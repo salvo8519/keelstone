@@ -1,6 +1,7 @@
 {%- if enable_teams and use_postgresql %}
-"""Account deletion repository (Keelstone). System sessions only: the queries span the tables of
-every tenant the account touched (``app/services/account_deletion.py``)."""
+"""Deletion repository of accounts and organizations (Keelstone). System sessions only: the
+queries span the tables of every tenant an account touched (``app/services/account_deletion.py``,
+``app/services/organization_deletion.py``)."""
 
 from collections.abc import Sequence
 from datetime import datetime, timedelta
@@ -26,11 +27,16 @@ from app.db.models.user import User
 # --- The request -----------------------------------------------------------------------------
 
 
-async def lock_user(db: AsyncSession, user_id: UUID) -> User | None:
+async def lock_user(db: AsyncSession, user_id: UUID, *, shared: bool = False) -> User | None:
     """The user, locked until the end of the transaction (requests, cancellations and the purge
-    of one account wait for each other)."""
+    of one account wait for each other). ``shared``: for an action of the user (the deletion of
+    an organization), which waits for a change of the account in progress and blocks the next
+    one, without excluding other reads."""
     result = await db.execute(
-        select(User).where(User.id == user_id).with_for_update().execution_options(populate_existing=True)
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update(read=shared)
+        .execution_options(populate_existing=True)
     )
     return result.scalar_one_or_none()
 
@@ -181,20 +187,21 @@ def _shared_with_others(user_id: UUID) -> Any:
     )
 
 
-async def delete_conversations(db: AsyncSession, user_id: UUID, organization_ids: Sequence[UUID]) -> int:
-    """Delete the user's private conversations, and every conversation of the organizations that
-    are deleted: the user's, those of their API keys and those kept after an earlier member's
-    deletion. Those of former members of these organizations stay theirs (their organization
-    becomes NULL)."""
-    kept = and_(Conversation.organization_id.is_not(None), Conversation.organization_id.not_in(organization_ids))
-    result = await db.execute(
-        delete(Conversation).where(
-            or_(
-                and_(Conversation.user_id == user_id, not_(and_(kept, _shared_with_others(user_id)))),
-                and_(Conversation.organization_id.in_(organization_ids), Conversation.user_id.is_(None)),
-            )
-        )
-    )
+async def delete_private_conversations(db: AsyncSession, user_id: UUID) -> int:
+    """Delete the user's conversations, except those of an organization shared with other
+    members (kept without their author, ``keep_shared_conversations``). Run after the user's
+    organizations that go are deleted with their conversations."""
+    kept = and_(Conversation.organization_id.is_not(None), _shared_with_others(user_id))
+    result = await db.execute(delete(Conversation).where(Conversation.user_id == user_id, not_(kept)))
+    return result.rowcount or 0
+
+
+async def delete_organization_conversations(db: AsyncSession, organization_ids: Sequence[UUID]) -> int:
+    """Delete every conversation of the organizations: their members' and former members',
+    their API keys', and those kept after a member's deletion."""
+    if not organization_ids:
+        return 0
+    result = await db.execute(delete(Conversation).where(Conversation.organization_id.in_(organization_ids)))
     return result.rowcount or 0
 
 
@@ -214,19 +221,21 @@ async def keep_shared_conversations(db: AsyncSession, user_id: UUID) -> int:
 {%- if enable_rag %}
 
 
-async def knowledge_bases_to_delete(
-    db: AsyncSession, user_id: UUID, organization_ids: Sequence[UUID]
-) -> list[KnowledgeBase]:
-    """The user's personal knowledge bases and those of the organizations that are deleted."""
+async def personal_knowledge_bases(db: AsyncSession, user_id: UUID) -> list[KnowledgeBase]:
+    """The user's personal knowledge bases, whatever organization they were created in."""
     result = await db.execute(
         select(KnowledgeBase).where(
-            or_(
-                and_(KnowledgeBase.scope == KBScope.PERSONAL.value, KnowledgeBase.owner_user_id == user_id),
-                and_(
-                    KnowledgeBase.scope == KBScope.ORG.value,
-                    KnowledgeBase.organization_id.in_(organization_ids),
-                ),
-            )
+            KnowledgeBase.scope == KBScope.PERSONAL.value, KnowledgeBase.owner_user_id == user_id
+        )
+    )
+    return list(result.scalars())
+
+
+async def organization_knowledge_bases(db: AsyncSession, organization_ids: Sequence[UUID]) -> list[KnowledgeBase]:
+    """The knowledge bases of the organizations."""
+    result = await db.execute(
+        select(KnowledgeBase).where(
+            KnowledgeBase.scope == KBScope.ORG.value, KnowledgeBase.organization_id.in_(organization_ids)
         )
     )
     return list(result.scalars())
@@ -239,17 +248,18 @@ def _documents_to_delete(knowledge_base_ids: Sequence[UUID], organization_ids: S
     )
 
 
-async def loose_document_vectors(db: AsyncSession, organization_ids: Sequence[UUID]) -> list[tuple[str, str]]:
-    """(collection, vector document id) of the documents of deleted organizations that belong to
-    no knowledge base (their collection is not dropped with one)."""
+async def document_vectors(
+    db: AsyncSession, knowledge_base_ids: Sequence[UUID], organization_ids: Sequence[UUID]
+) -> list[tuple[str, str]]:
+    """(collection, vector document id) of the documents ``delete_knowledge_content`` deletes:
+    those of the knowledge bases, and those of the organizations outside any knowledge base."""
     result = await db.execute(
         select(RAGDocument.collection_name, RAGDocument.vector_document_id).where(
-            RAGDocument.knowledge_base_id.is_(None),
-            RAGDocument.organization_id.in_(organization_ids),
+            _documents_to_delete(knowledge_base_ids, organization_ids),
             RAGDocument.vector_document_id.is_not(None),
         )
     )
-    return [(collection, document) for collection, document in result.all()]
+    return [(collection, document) for collection, document in result.all() if document is not None]
 
 
 async def delete_knowledge_content(
@@ -270,11 +280,14 @@ async def delete_knowledge_content(
 {%- endif %}
 
 
-async def delete_organizations(db: AsyncSession, organization_ids: Sequence[UUID]) -> None:
-    """Delete organizations; members, invitations, API keys, stored objects and integrations go
-    with them (ON DELETE CASCADE)."""
-    if organization_ids:
-        await db.execute(delete(Organization).where(Organization.id.in_(organization_ids)))
+async def delete_organizations(db: AsyncSession, organization_ids: Sequence[UUID]) -> int:
+    """Delete organizations, the number deleted; members, invitations, API keys, stored objects
+    and integrations go with them (ON DELETE CASCADE). Their conversations, knowledge bases and
+    documents are deleted first (``app/services/organization_deletion.py``)."""
+    if not organization_ids:
+        return 0
+    result = await db.execute(delete(Organization).where(Organization.id.in_(organization_ids)))
+    return result.rowcount or 0
 
 
 async def delete_api_keys_created_by(db: AsyncSession, user_id: UUID) -> None:

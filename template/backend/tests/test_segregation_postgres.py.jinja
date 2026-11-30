@@ -18,7 +18,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.db.models  # noqa: F401  (registers every table on the metadata)
 from app.db.base import Base
-from app.db.tenancy import CLOSED_TABLES, POLICIES, TENANT_ROLE, UNISOLATED_TABLES, Principal, login_statements
+from app.db.tenancy import (
+    CLOSED_TABLES,
+    POLICIES,
+    TENANT_ROLE,
+    UNISOLATED_TABLES,
+    Principal,
+    login_statements,
+    security_schema,
+)
 from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
 
 pytestmark = pytest.mark.anyio
@@ -166,6 +174,20 @@ def _user(world: World, user: uuid.UUID, org: uuid.UUID | None = None) -> Princi
 
 
 # --- No principal: nothing ---------------------------------------------------------------
+
+
+async def test_only_the_application_login_executes_the_security_functions(world: World) -> None:
+    """Keelstone (issue #21): the functions of the security schema run with the owner's rights;
+    PostgreSQL lets every role (PUBLIC) execute a new function unless it is revoked."""
+    async with world.db.system() as s:
+        rows = (await s.execute(text(
+            "SELECT p.proname, has_function_privilege('public', p.oid, 'EXECUTE'),"
+            " has_function_privilege(:tenant, p.oid, 'EXECUTE')"
+            " FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = :security"
+        ), {"tenant": TENANT_ROLE, "security": security_schema(world.db.schema)})).all()
+    assert {name for name, _, _ in rows} >= {"lock_organization", "in_organization", "drop_unread_kept_conversations"}
+    assert [name for name, public, _ in rows if public] == []
+    assert [name for name, _, tenant in rows if not tenant] == []
 
 
 async def test_a_request_without_principal_sees_nothing(world: World) -> None:

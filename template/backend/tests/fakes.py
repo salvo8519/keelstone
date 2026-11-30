@@ -70,3 +70,34 @@ class DownRedis(FailingRedis):
 
     def __init__(self) -> None:
         super().__init__(*OPERATIONS)
+
+
+class FakeVectorStore:
+    """The vector store calls of a deferred vector deletion (app/services/vector_cleanup.py),
+    recorded. ``collections`` names the collections, or maps each to the documents whose vectors
+    it holds (``vectors`` is then what is left)."""
+
+    def __init__(self, collections: set[str] | dict[str, set[str]] | None = None) -> None:
+        held = collections if isinstance(collections, dict) else {name: set() for name in collections or ()}
+        self._held = {name: set(documents) for name, documents in held.items()}
+        self.dropped: list[str] = []
+        self.documents: list[tuple[str, str]] = []
+
+    @property
+    def collections(self) -> set[str]:
+        return set(self._held)
+
+    @property
+    def vectors(self) -> set[tuple[str, str]]:
+        return {(name, document) for name, documents in self._held.items() for document in documents}
+
+    async def list_collections(self) -> list[str]:
+        return sorted(self._held)
+
+    async def delete_collection(self, name: str) -> None:
+        self._held.pop(name, None)
+        self.dropped.append(name)
+
+    async def delete_document(self, collection: str, document: str) -> None:
+        self._held.get(collection, set()).discard(document)
+        self.documents.append((collection, document))

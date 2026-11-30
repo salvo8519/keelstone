@@ -143,6 +143,10 @@ def event_kinds() -> Mapping[str, EventKind]:
 
     kinds |= VECTOR_CLEANUP
 {%- endif %}
+    # Keelstone: the avatar of a deleted organization (issue #21).
+    from app.services.organization_deletion import EVENT_KINDS as ORGANIZATION_DELETION
+
+    kinds |= ORGANIZATION_DELETION
     return kinds
 
 

@@ -1,0 +1,528 @@
+{%- if enable_teams and use_postgresql and use_jwt %}
+"""Deletion of an organization by its owner (Keelstone, issue #21).
+
+``DELETE /api/v1/orgs/{id}`` answered 204 and left the organization row (row level security hid
+it once its memberships were gone) and, through the ``SET NULL`` references, its conversations,
+knowledge bases, documents and vectors without an organization, readable by nobody and kept
+with no limit. The requests run through the application against a real database, under row
+level security; the vectors and the avatar are removed as the worker delivers the outbox
+events. The owner proves their identity again, as for the deletion of an account.
+"""
+
+import asyncio
+import secrets
+import time
+import uuid
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+
+from app.api.deps import get_redis
+from app.core.config import settings
+from app.core.exceptions import AuthenticationError, AuthorizationError, NotFoundError
+from app.core.security import create_access_token, get_password_hash, issue_session_tokens
+from app.db.base import Base
+from app.db.models.user import User
+from app.db.tenancy import Principal
+from app.main import app
+from app.repositories import account_deletion_repo, user_repo
+from app.services import organization_deletion, outbox
+from app.services.file_storage import avatar_folder
+from app.services.organization import OrganizationService
+from tests.fakes import {% if enable_rag %}FakeVectorStore, {% endif %}MemoryRedis
+from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database, serving
+
+pytestmark = pytest.mark.anyio
+
+API = settings.API_V1_STR
+# A password made at run time (no secret-shaped literal in the sources).
+PASSWORD = f"pw-{secrets.token_hex(8)}"
+# How long a test waits for the deletion to queue on another transaction's lock.
+LOCK_WAIT_TIMEOUT = 10
+
+
+@pytest.fixture
+async def database() -> AsyncIterator[SegregatedDatabase]:
+    await require_postgres("organization deletion")
+    async with segregated_database() as database:
+        yield database
+
+
+@pytest.fixture
+async def client(database: SegregatedDatabase) -> AsyncIterator[AsyncClient]:
+    redis = MemoryRedis()
+    app.dependency_overrides[get_redis] = lambda: redis
+    with serving(app, database):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            yield ac
+    app.dependency_overrides.clear()
+
+
+async def _user(database: SegregatedDatabase, email: str, *, password: bool = True) -> User:
+    async with database.system() as db:
+        user = await user_repo.create(db, email=email, hashed_password=get_password_hash(PASSWORD) if password else None)
+        await OrganizationService(db).create_personal_org(user.id, email)
+        await db.commit()
+        return user
+
+
+async def _team(database: SegregatedDatabase, name: str, *, owner: uuid.UUID, members: dict[uuid.UUID, str]) -> uuid.UUID:
+    async with database.system() as s:
+        org = await insert_row(s, "organizations", name=name, slug=f"{name.lower()}-{uuid.uuid4().hex[:6]}",
+                               created_by_user_id=owner)
+        await s.execute(text("UPDATE organizations SET avatar_url = :a WHERE id = :o"),
+                        {"a": f"{avatar_folder('organization', org)}/logo.png", "o": org})
+        await insert_row(s, "organization_members", organization_id=org, user_id=owner, role="owner")
+        for member, role in members.items():
+            await insert_row(s, "organization_members", organization_id=org, user_id=member, role=role)
+        await s.commit()
+    return org
+
+
+async def _personal(database: SegregatedDatabase, user: uuid.UUID) -> uuid.UUID:
+    return (await _rows(database, "SELECT id FROM organizations WHERE created_by_user_id = :u AND is_personal", u=user))[0][0]
+
+
+async def _rows(database: SegregatedDatabase, statement: str, **params: Any) -> list[Any]:
+    async with database.system() as db:
+        return list(await db.execute(text(statement), params))
+
+
+async def _ids(database: SegregatedDatabase, table: str) -> set[uuid.UUID]:
+    return {row_id for (row_id,) in await _rows(database, f"SELECT id FROM {table}")}
+
+
+def _bearer(user: User) -> dict[str, str]:
+    return {"Authorization": f"Bearer {issue_session_tokens(user)[0]}"}
+
+
+def _delete(client: AsyncClient, org: uuid.UUID, user: User, proof: Any = None, headers: Any = None) -> Any:
+    """The owner's request, with the current password unless ``proof`` says otherwise."""
+    body = {"current_password": PASSWORD} if proof is None else proof
+    return client.request("DELETE", f"{API}/orgs/{org}", json=body, headers=headers or _bearer(user))
+
+
+async def _drain_avatars(database: SegregatedDatabase) -> AsyncMock:
+    """Deliver the avatar events as the worker does; the removals, recorded."""
+    events = [e for (e,) in await _rows(database, "SELECT id FROM outbox_events WHERE kind = :k", k=organization_deletion.AVATAR_KIND)]
+    with patch.object(organization_deletion, "delete_avatar", new=AsyncMock()) as delete_avatar:
+        assert (await outbox.drain(database.system, ids=events)).delivered == len(events)
+    return delete_avatar
+
+
+def _key(s: Any, org: uuid.UUID, creator: uuid.UUID) -> Any:
+    return insert_row(s, "api_keys", organization_id=org, name="key", prefix=f"k_{uuid.uuid4().hex[:12]}",
+                      secret_hash="0" * 64, scopes=["agent:run"], created_by_user_id=creator)
+
+
+def _object(s: Any, *, org: uuid.UUID | None = None, user: uuid.UUID | None = None) -> Any:
+    object_id = uuid.uuid4()
+    owner = f"org/{org}" if org else f"user/{user}"
+    return insert_row(s, "stored_objects", id=object_id, organization_id=org, user_id=user, size=1,
+                      content_type="text/plain", backend="local", storage_key=f"{owner}/{object_id}", status="available")
+
+
+@pytest.fixture
+async def world(database: SegregatedDatabase) -> dict[str, Any]:
+    """Team (Ada owner, Bob admin, Carol member) with data of every kind, and Other (Eve owner,
+    Bob member) with data that must stay."""
+    ada, bob, carol, dan, eve = [await _user(database, f"{name}@example.com") for name in ("ada", "bob", "carol", "dan", "eve")]
+    team = await _team(database, "Team", owner=ada.id, members={bob.id: "admin", carol.id: "member"})
+    other = await _team(database, "Other", owner=eve.id, members={bob.id: "member"})
+    w: dict[str, Any] = {"ada": ada, "bob": bob, "carol": carol, "eve": eve, "team": team, "other": other}
+    async with database.system() as s:
+        # Conversations of Team: a member's private one, one shared with another member, one of
+        # an API key, one kept after its author's deletion, and one of a former member (Dan).
+        private = await insert_row(s, "conversations", user_id=ada.id, organization_id=team, title="private")
+        shared = await insert_row(s, "conversations", user_id=bob.id, organization_id=team, title="shared")
+        await insert_row(s, "conversation_shares", conversation_id=shared, shared_by=bob.id, shared_with=carol.id, permission="view")
+        message = await insert_row(s, "messages", conversation_id=shared, role="user", content="team words")
+        attachment = await _object(s, user=bob.id)
+        await insert_row(s, "chat_files", user_id=bob.id, message_id=message, filename="a.txt", mime_type="text/plain",
+                         size=1, stored_object_id=attachment, file_type="text")
+        await insert_row(s, "conversations", organization_id=team, title="key")
+        kept = await insert_row(s, "conversations", organization_id=team, title="kept", author_deleted=True)
+        await insert_row(s, "conversation_shares", conversation_id=kept, shared_with=carol.id, permission="view")
+        await insert_row(s, "conversations", user_id=dan.id, organization_id=team, title="former member")
+        for conversation in (private, kept):
+            await insert_row(s, "messages", conversation_id=conversation, role="user", content="secret")
+        await _key(s, team, ada.id)
+        await insert_row(s, "invitations", organization_id=team, email="zoe@example.com", invited_by_user_id=ada.id,
+                         token=uuid.uuid4().hex, expires_at=text("now() + interval '1 day'"))
+        await _object(s, org=team)
+        # What stays: Bob's conversations elsewhere, and Other's data.
+        w["stay_conversations"] = {
+            await insert_row(s, "conversations", user_id=bob.id, organization_id=other, title="bob in other"),
+            await insert_row(s, "conversations", user_id=bob.id, organization_id=await _personal(database, bob.id)),
+            await insert_row(s, "conversations", organization_id=other, title="key of other"),
+        }
+        w["stay_key"] = await _key(s, other, eve.id)
+        w["stay_invitation"] = await insert_row(s, "invitations", organization_id=other, email="zoe@example.com",
+                                                invited_by_user_id=eve.id, token=uuid.uuid4().hex,
+                                                expires_at=text("now() + interval '1 day'"))
+        w["stay_objects"] = {attachment, await _object(s, org=other)}
+{%- if enable_rag %}
+        kb_team = await insert_row(s, "knowledge_bases", scope="org", organization_id=team, name="team", collection_name="kb_team")
+        await insert_row(s, "rag_documents", knowledge_base_id=kb_team, organization_id=team, collection_name="kb_team",
+                         filename="team.pdf", filetype="pdf", stored_object_id=await _object(s, org=team),
+                         vector_document_id="v1", status="done")
+        await insert_row(s, "rag_documents", knowledge_base_id=None, organization_id=team, collection_name="loose",
+                         filename="loose.pdf", filetype="pdf", vector_document_id="v2", status="done")
+        # A member's personal knowledge base, created while Team was active: it is the member's.
+        kb_bob = await insert_row(s, "knowledge_bases", scope="personal", owner_user_id=bob.id, organization_id=team,
+                                  name="bob", collection_name="kb_bob")
+        doc_bob = await insert_row(s, "rag_documents", knowledge_base_id=kb_bob, organization_id=team, collection_name="kb_bob",
+                                   filename="bob.pdf", filetype="pdf", vector_document_id="v3", status="done")
+        kb_other = await insert_row(s, "knowledge_bases", scope="org", organization_id=other, name="other", collection_name="kb_other")
+        doc_other = await insert_row(s, "rag_documents", knowledge_base_id=kb_other, organization_id=other,
+                                     collection_name="kb_other", filename="o.pdf", filetype="pdf", vector_document_id="v4", status="done")
+        w["stay_knowledge_bases"] = {kb_bob, kb_other}
+        w["stay_documents"] = {doc_bob, doc_other}
+{%- endif %}
+        await s.commit()
+    return w
+
+
+async def test_the_owner_deletes_the_organization_with_everything_in_it(client, database, world) -> None:
+    ada, bob, team, other = world["ada"], world["bob"], world["team"], world["other"]
+
+    with patch.object(organization_deletion, "delete_avatar", new=AsyncMock()) as removed_before_commit:
+        answer = await _delete(client, team, ada)
+
+    assert answer.status_code == 204, answer.text
+    removed_before_commit.assert_not_awaited()
+    assert await _rows(database, "SELECT id FROM organizations WHERE id = :o", o=team) == []
+    # Nothing keeps the organization's id but the audit log, which records the deletion.
+    for table in Base.metadata.sorted_tables:
+        if "organization_id" in table.c and table.name != "app_admin_audit_logs":
+            left = await _rows(database, f"SELECT count(*) FROM {table.name} WHERE organization_id = :o", o=team)
+            assert left == [(0,)], table.name
+    audit = await _rows(database, "SELECT actor_user_id, action, target_id, details FROM app_admin_audit_logs WHERE organization_id = :o", o=team)
+    assert audit == [(ada.id, organization_deletion.DELETED, str(team), {"name": "Team"})]
+    # The avatar file goes after the commit, through the outbox.
+    (await _drain_avatars(database)).assert_awaited_once_with(
+        avatar_folder("organization", team), f"{avatar_folder('organization', team)}/logo.png"
+    )
+    # Nothing was left without an organization either: what remains is what was elsewhere.
+    assert await _ids(database, "conversations") == world["stay_conversations"]
+    assert await _rows(database, "SELECT count(*) FROM conversation_shares") == [(0,)]
+    assert await _rows(database, "SELECT count(*) FROM chat_files") == [(0,)], "the attachment goes with its message"
+    assert await _rows(database, "SELECT count(*) FROM messages") == [(0,)]
+    assert await _ids(database, "api_keys") == {world["stay_key"]}
+    assert await _ids(database, "invitations") == {world["stay_invitation"]}
+    assert await _ids(database, "stored_objects") == world["stay_objects"]
+    assert await _rows(database, "SELECT count(*) FROM organization_members WHERE organization_id = :o", o=team) == [(0,)]
+{%- if enable_rag %}
+    assert await _ids(database, "knowledge_bases") == world["stay_knowledge_bases"]
+    assert await _ids(database, "rag_documents") == world["stay_documents"]
+    # The vectors go after the commit, through the outbox.
+    store = FakeVectorStore({"kb_team": {"v1"}, "loose": {"v2"}, "kb_bob": {"v3"}, "kb_other": {"v4"}})
+    events = [e for (e,) in await _rows(database, "SELECT id FROM outbox_events WHERE kind LIKE 'vector_store.%'")]
+    with patch("app.services.vector_cleanup.build_vector_store", return_value=store):
+        assert (await outbox.drain(database.system, ids=events)).delivered == len(events) == 3
+    assert store.dropped == ["kb_team"]
+    assert store.collections == {"kb_bob", "kb_other", "loose"}
+    assert store.vectors == {("kb_bob", "v3"), ("kb_other", "v4")}
+{%- endif %}
+    # The members see it gone; Bob keeps Other.
+    listed = await client.get(f"{API}/orgs", headers=_bearer(bob))
+    assert {org["id"] for org in listed.json()["items"]} == {str(other), str(await _personal(database, bob.id))}
+
+
+@pytest.mark.parametrize(
+    ("requester", "target", "status_code"),
+    [
+        ("bob", "team", 403),  # an admin
+        ("carol", "team", 403),  # a member
+        ("eve", "team", 404),  # not a member: the organization is not even named
+        ("ada", "personal", 400),  # a personal organization
+        ("ada", "unknown", 404),
+    ],
+)
+async def test_only_the_owner_deletes_a_team_organization(
+    client, database, world, requester: str, target: str, status_code: int
+) -> None:
+    user = world[requester]
+    org = {"team": world["team"], "personal": await _personal(database, user.id), "unknown": uuid.uuid4()}[target]
+    before = {table: await _rows(database, f"SELECT count(*) FROM {table}") for table in ("organizations", "conversations", "organization_members")}
+
+    refused = await _delete(client, org, user)
+
+    assert refused.status_code == status_code, refused.text
+    after = {table: await _rows(database, f"SELECT count(*) FROM {table}") for table in before}
+    assert after == before
+    assert await _rows(database, "SELECT count(*) FROM outbox_events") == [(0,)]
+
+
+async def test_a_deletion_without_a_session_is_refused(client, database, world) -> None:
+    assert (await client.delete(f"{API}/orgs/{world['team']}")).status_code == 401
+    assert await _rows(database, "SELECT count(*) FROM organizations WHERE id = :o", o=world["team"]) == [(1,)]
+
+
+async def test_never_a_success_while_the_organization_row_stays(client, database, world, monkeypatch) -> None:
+    """The defect of #11: the row stayed and the route answered 204. If the row is not deleted,
+    the deletion fails and nothing of it is committed."""
+    monkeypatch.setattr(account_deletion_repo, "delete_organizations", AsyncMock(return_value=0))
+    conversations = await _ids(database, "conversations")
+
+    with pytest.raises(LookupError):
+        await organization_deletion.delete_organization(world["team"], actor_id=world["ada"].id)
+
+    assert await _rows(database, "SELECT count(*) FROM organizations WHERE id = :o", o=world["team"]) == [(1,)]
+    assert await _ids(database, "conversations") == conversations
+    assert await _rows(database, "SELECT count(*) FROM outbox_events") == [(0,)], "no avatar removal, no vector deletion"
+    assert await _rows(database, "SELECT count(*) FROM app_admin_audit_logs") == [(0,)]
+
+
+async def test_the_avatar_is_removed_again_while_the_storage_fails(client, database, world) -> None:
+    assert (await _delete(client, world["team"], world["ada"])).status_code == 204
+    (event,) = (await _rows(database, "SELECT id FROM outbox_events WHERE kind = :k", k=organization_deletion.AVATAR_KIND))[0]
+    storage = MagicMock()
+    storage.delete = AsyncMock(side_effect=OSError("storage unavailable"))
+
+    with patch("app.services.file_storage.get_file_storage", return_value=storage):
+        failed = await outbox.drain(database.system, ids=[event])
+
+    assert (failed.delivered, failed.retried) == (0, 1)
+    storage.delete.assert_awaited_once()
+    # A file that is already gone is not an error: the next attempt is delivered.
+    async with database.system() as db:
+        await db.execute(text("UPDATE outbox_events SET next_attempt_at = now() WHERE id = :e"), {"e": event})
+        await db.commit()
+    assert (await outbox.drain(database.system, ids=[event])).delivered == 1
+
+
+# --- Proof of identity --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("proof", [{}, {"current_password": None}, {"current_password": "wrong-password-1"}])
+async def test_the_owner_proves_their_identity_again(client, database, world, proof: dict) -> None:
+    """A session alone (a stolen cookie, an unlocked computer) does not delete an organization."""
+    refused = await _delete(client, world["team"], world["ada"], proof=proof)
+
+    assert refused.status_code == 400, refused.text
+    assert await _rows(database, "SELECT count(*) FROM organizations WHERE id = :o", o=world["team"]) == [(1,)]
+    assert await _rows(database, "SELECT count(*) FROM app_admin_audit_logs") == [(0,)]
+
+
+def _access_token(user: User, *, signed_in_at: int | None, actor: User | None = None) -> dict[str, str]:
+    token = create_access_token(user.id, version=user.token_epoch, signed_in_at=signed_in_at, actor=actor)
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def test_an_owner_without_a_password_needs_a_recent_sign_in(client, database) -> None:
+    from app.services.user import REAUTHENTICATION_WINDOW
+
+    ada = await _user(database, "ada@example.com", password=False)
+    team = await _team(database, "Team", owner=ada.id, members={})
+    now = int(datetime.now(UTC).timestamp())
+    stale = _access_token(ada, signed_in_at=now - int(REAUTHENTICATION_WINDOW.total_seconds()) - 5)
+
+    refused = await _delete(client, team, ada, proof={}, headers=stale)
+
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["details"]["reason"] == "recent_sign_in_required"
+    assert await _rows(database, "SELECT count(*) FROM organizations WHERE id = :o", o=team) == [(1,)]
+    recent = await _delete(client, team, ada, proof={}, headers=_access_token(ada, signed_in_at=now))
+    assert recent.status_code == 204, recent.text
+
+
+async def test_an_administrator_impersonating_the_owner_cannot_delete(client, database) -> None:
+    """An impersonation has no sign-in time of the owner, and the administrator does not know the
+    owner's password."""
+    ada = await _user(database, "ada@example.com", password=False)
+    async with database.system() as db:
+        root = await user_repo.create(db, email="root@example.com", hashed_password=get_password_hash(PASSWORD),
+                                      role="admin", is_app_admin=True)
+        await db.commit()
+    team = await _team(database, "Team", owner=ada.id, members={})
+
+    refused = await _delete(client, team, ada, proof={}, headers=_access_token(ada, signed_in_at=None, actor=root))
+
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["details"]["reason"] == "recent_sign_in_required"
+    assert await _rows(database, "SELECT count(*) FROM organizations WHERE id = :o", o=team) == [(1,)]
+{%- if enable_rate_limiting %}
+
+
+async def test_password_guesses_share_the_budget_of_every_re_authentication(client, database, world) -> None:
+    """Guessing on another route exhausts the guesses here too: the right password is refused."""
+    from app.services.rate_limit import DEFAULT_RATE_LIMITS, RateLimitCategory
+
+    ada = world["ada"]
+    for n in range(DEFAULT_RATE_LIMITS[RateLimitCategory.REAUTH].per_user or 0):
+        guess = await client.patch(f"{API}/users/me/password", headers=_bearer(ada),
+                                   json={"current_password": f"guess-{n:04d}", "new_password": "new-password-9"})
+        assert guess.status_code == 400, guess.text
+
+    refused = await _delete(client, world["team"], ada)
+
+    assert refused.status_code == 429, refused.text
+    assert refused.json()["details"]["category"] == RateLimitCategory.REAUTH
+    assert await _rows(database, "SELECT count(*) FROM organizations WHERE id = :o", o=world["team"]) == [(1,)]
+{%- endif %}
+
+
+# --- Concurrent changes -------------------------------------------------------------------
+
+
+async def _lock_waiters(database: SegregatedDatabase) -> int:
+    async with database.system() as probe:
+        return int(await probe.scalar(text(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+        )) or 0)
+
+
+async def _delete_while(database: SegregatedDatabase, world: dict[str, Any], *steps: Any) -> BaseException | None:
+    """Run the owner's deletion while another transaction has run ``steps`` (SQL, or functions of
+    its session) without committing; commit it once the deletion waits for its locks. The
+    deletion's error, or None."""
+    params = {"team": world["team"], "ada": world["ada"].id}
+    async with database.system() as holder:
+        for step in steps:
+            await (holder.execute(text(step), params) if isinstance(step, str) else step(holder))
+        deletion = _start_deletion(world)
+        await _until_waiting(database, deletion)
+        await holder.commit()
+    return await _outcome(deletion)
+
+
+def _start_deletion(world: dict[str, Any]) -> asyncio.Task:
+    return asyncio.create_task(organization_deletion.delete_organization(world["team"], actor_id=world["ada"].id))
+
+
+async def _until_waiting(database: SegregatedDatabase, deletion: asyncio.Task) -> None:
+    deadline = time.monotonic() + LOCK_WAIT_TIMEOUT
+    while not await _lock_waiters(database):
+        assert not deletion.done(), "the deletion did not wait for the other transaction"
+        assert time.monotonic() < deadline, "the deletion never waited"
+        await asyncio.sleep(0.05)
+
+
+async def _outcome(deletion: asyncio.Task) -> BaseException | None:
+    try:
+        await deletion
+    except Exception as error:
+        return error
+    return None
+
+
+async def _waited_on(database: SegregatedDatabase) -> set[str]:
+    """The tables whose rows the waiting transactions wait for."""
+    async with database.system() as probe:
+        rows = await probe.execute(text(
+            "SELECT c.relname FROM pg_locks l JOIN pg_class c ON c.oid = l.relation"
+            " JOIN pg_stat_activity a ON a.pid = l.pid"
+            " WHERE a.datname = current_database() AND a.wait_event_type = 'Lock' AND l.locktype = 'tuple'"
+        ))
+        return {name for (name,) in rows}
+
+
+async def test_a_conversation_created_meanwhile_goes_with_the_organization(client, database, world) -> None:
+    """The organization is locked first: work that references it finishes before the deletion
+    decides what to delete, instead of losing its organization afterwards."""
+    late = uuid.uuid4()
+    error = await _delete_while(
+        database, world,
+        lambda s: insert_row(s, "conversations", id=late, user_id=world["carol"].id, organization_id=world["team"], title="late"),
+    )
+
+    assert error is None
+    assert await _rows(database, "SELECT count(*) FROM conversations WHERE id = :c", c=late) == [(0,)]
+    assert await _rows(database, "SELECT count(*) FROM conversations WHERE organization_id IS NULL") == [(0,)]
+
+
+@pytest.mark.parametrize("change", ["leave", "remove"])
+async def test_a_membership_change_and_the_deletion_lock_in_one_order(client, database, world, change: str) -> None:
+    """Carol leaves Team, or Bob removes her, while Ada deletes it. The change locks the
+    organization before the membership and the conversations it touches (the kept conversation
+    Carol was the last reader of goes with her), so the deletion waits for it on the
+    organization, before holding anything the change needs: no cycle of waits (a deadlock)."""
+    from app.services.member import MemberService
+
+    team, carol, bob = world["team"], world["carol"], world["bob"]
+    actor = carol if change == "leave" else bob
+    async with database.app() as session:
+        with acting_as(Principal(user_id=actor.id, organization_id=team)):
+            members = MemberService(session)
+            await (members.leave(team, carol.id) if change == "leave" else members.remove(team, carol.id, bob.id))
+        deletion = _start_deletion(world)
+        await _until_waiting(database, deletion)
+        assert await _waited_on(database) == {"organizations"}
+        await session.commit()
+
+    assert await _outcome(deletion) is None
+    assert await _rows(database, "SELECT count(*) FROM organizations WHERE id = :o", o=team) == [(0,)]
+
+
+async def test_a_non_member_is_refused_without_taking_a_lock(client, database, world) -> None:
+    """Eve, not a member of Team, cannot make Team's deletion and membership changes wait: she is
+    refused before any lock on its row, even while another transaction holds that row."""
+    async with database.system() as holder:
+        await holder.execute(text("SELECT id FROM organizations WHERE id = :team FOR UPDATE"), {"team": world["team"]})
+        with pytest.raises(NotFoundError):
+            await asyncio.wait_for(
+                organization_deletion.delete_organization(world["team"], actor_id=world["eve"].id), timeout=LOCK_WAIT_TIMEOUT
+            )
+        await holder.rollback()
+
+async def test_a_demotion_in_progress_is_waited_for_and_seen(client, database, world) -> None:
+    error = await _delete_while(
+        database, world,
+        "UPDATE organization_members SET role = 'member' WHERE organization_id = :team AND user_id = :ada",
+    )
+
+    assert isinstance(error, AuthorizationError)
+    assert await _rows(database, "SELECT count(*) FROM organizations WHERE id = :o", o=world["team"]) == [(1,)]
+
+
+async def test_an_owner_whose_deletion_is_scheduled_meanwhile_is_refused(client, database, world) -> None:
+    """The acting account is locked before the organization, in the order of the purge."""
+    error = await _delete_while(
+        database, world,
+        "SELECT id FROM users WHERE id = :ada FOR UPDATE",
+        "UPDATE users SET is_active = false, deletion_requested_at = now() WHERE id = :ada",
+    )
+
+    assert isinstance(error, AuthenticationError)
+    assert await _rows(database, "SELECT count(*) FROM organizations WHERE id = :o", o=world["team"]) == [(1,)]
+
+
+@pytest.mark.parametrize("change", [{"is_active": False}, {"deletion_requested_at": datetime.now(UTC)}])
+async def test_an_inactive_or_scheduled_owner_is_refused(client, database, world, change: dict) -> None:
+    async with database.system() as db:
+        await user_repo.update(db, db_user=await user_repo.get_by_id(db, world["ada"].id), update_data=change)
+        await db.commit()
+
+    with pytest.raises(AuthenticationError):
+        await organization_deletion.delete_organization(world["team"], actor_id=world["ada"].id)
+
+    assert await _rows(database, "SELECT count(*) FROM organizations WHERE id = :o", o=world["team"]) == [(1,)]
+{%- if enable_rag %}
+
+
+async def test_a_collection_another_document_uses_is_not_dropped(client, database, world) -> None:
+    """A document of another organization outside any knowledge base stored its vectors in the
+    collection of the deleted knowledge base: the collection stays, with that document's vectors
+    only; the deleted knowledge base's documents lose theirs."""
+    async with database.system() as s:
+        await insert_row(s, "rag_documents", knowledge_base_id=None, organization_id=world["other"], collection_name="kb_team",
+                         filename="legacy.pdf", filetype="pdf", vector_document_id="v9", status="done")
+        await s.commit()
+    assert (await _delete(client, world["team"], world["ada"])).status_code == 204
+
+    store = FakeVectorStore({"kb_team": {"v1", "v9"}, "loose": {"v2"}})
+    events = [e for (e,) in await _rows(database, "SELECT id FROM outbox_events WHERE kind LIKE 'vector_store.%'")]
+    with patch("app.services.vector_cleanup.build_vector_store", return_value=store):
+        report = await outbox.drain(database.system, ids=events)
+
+    assert (report.delivered, report.discarded) == (2, 1)
+    assert store.dropped == []
+    assert store.vectors == {("kb_team", "v9")}
+{%- endif %}
+{%- endif %}

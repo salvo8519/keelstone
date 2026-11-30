@@ -32,7 +32,7 @@ from app.main import app
 from app.repositories import account_deletion_repo, user_repo
 from app.services import account_deletion, account_emails, outbox
 from app.services.organization import OrganizationService
-from tests.fakes import MemoryRedis
+from tests.fakes import {% if enable_rag %}FakeVectorStore, {% endif %}MemoryRedis
 from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database, serving
 
 pytestmark = pytest.mark.anyio
@@ -142,25 +142,6 @@ async def _make_due(database: SegregatedDatabase, user_id: uuid.UUID) -> None:
         days=settings.ACCOUNT_DELETION_GRACE_DAYS,
         id=user_id,
     )
-
-
-class FakeVectorStore:
-    """The vector store calls of the purge, recorded."""
-
-    def __init__(self, collections: set[str] | None = None) -> None:
-        self.collections = set(collections or ())
-        self.dropped: list[str] = []
-        self.documents: list[tuple[str, str]] = []
-
-    async def list_collections(self) -> list[str]:
-        return sorted(self.collections)
-
-    async def delete_collection(self, name: str) -> None:
-        self.collections.discard(name)
-        self.dropped.append(name)
-
-    async def delete_document(self, collection: str, document: str) -> None:
-        self.documents.append((collection, document))
 
 
 async def _purge(database: SegregatedDatabase, **options: Any) -> Any:
@@ -653,14 +634,15 @@ async def test_the_purge_deletes_keeps_and_pseudonymises_as_decided(client, data
     assert {d for (d,) in await _rows(database, "SELECT collection_name FROM rag_documents")} == {"kb_team"}
     assert {o for (o,) in await _rows(database, "SELECT id FROM stored_objects")} == {team_object}
     # The vectors go after the commit, through the outbox, retried until the store answers.
-    store = FakeVectorStore({"kb_ada", "kb_solo", "kb_team", "loose"})
+    store = FakeVectorStore({"kb_ada": {"v1"}, "kb_solo": {"v2"}, "kb_team": {"v3"}, "loose": {"v4"}})
     vector_events = [e for (e,) in await _rows(database, "SELECT id FROM outbox_events WHERE kind LIKE 'vector_store.%'")]
-    assert len(vector_events) == 3
+    # Two collections, and each deleted document's vectors on their own.
+    assert len(vector_events) == 5
     with patch("app.services.vector_cleanup.build_vector_store", return_value=store):
-        assert (await outbox.drain(database.system, ids=vector_events)).delivered == 3
+        assert (await outbox.drain(database.system, ids=vector_events)).delivered == 5
     assert sorted(store.dropped) == ["kb_ada", "kb_solo"]
-    assert store.documents == [("loose", "v4")]
     assert store.collections == {"kb_team", "loose"}
+    assert store.vectors == {("kb_team", "v3")}
 {%- endif %}
     # Audit: kept, every occurrence of Ada replaced by one pseudonym.
     audit = {i: (actor, target, details, ip) for i, actor, target, details, ip in await _rows(
@@ -907,6 +889,27 @@ async def test_kept_conversations_go_with_the_organization_of_their_last_member(
         if user is ada:
             assert await _kept(database) == {shared}
     assert await _rows(database, "SELECT id FROM conversations") == []
+    assert await _rows(database, "SELECT id FROM organizations WHERE id = :o", o=team) == []
+
+
+async def test_the_organization_of_the_last_member_goes_with_every_conversation_in_it(client, database) -> None:
+    """The purge deletes an organization on the path of its owner's deletion (issue #21): the
+    conversations of a former member go with it too, not left without an organization."""
+    ada = await _user(database, "ada@example.com")
+    carol = await _user(database, "carol@example.com")
+    team = await _team(database, "Team", owner=ada.id)
+    async with database.system() as s:
+        # Carol left Team; her conversation in it stayed.
+        former = await insert_row(s, "conversations", user_id=carol.id, organization_id=team, title="former")
+        elsewhere = await insert_row(s, "conversations", user_id=carol.id, organization_id=await _personal(database, carol.id))
+        await s.commit()
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    await _make_due(database, ada.id)
+
+    assert (await _purge(database)).purged == 1
+
+    assert former not in {c for (c,) in await _rows(database, "SELECT id FROM conversations")}
+    assert await _rows(database, "SELECT id FROM conversations") == [(elsewhere,)]
     assert await _rows(database, "SELECT id FROM organizations WHERE id = :o", o=team) == []
 
 

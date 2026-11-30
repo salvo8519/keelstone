@@ -20,11 +20,8 @@ from app.schemas.user import (
     UserUpdate,
 )
 {%- if enable_rate_limiting %}
-from app.services.rate_limit import RateLimitCategory, make_user_rate_limit_dep
-
-# Keelstone: proving the administrator's identity again counts against the budget per user of
-# every re-authentication (category ``reauth``, as on /users/me).
-ReauthLimit = make_user_rate_limit_dep(RateLimitCategory.REAUTH)
+# Keelstone: the budget of every re-authentication (``reauth``).
+from app.api.rate_limit_deps import ReauthLimit
 {%- endif %}
 
 router = APIRouter()

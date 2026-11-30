@@ -74,12 +74,8 @@ from app.services.user import UserService
 from app.schemas.user import UserRead
 {%- endif %}
 {%- if enable_rate_limiting and not use_delegated_auth %}
-from app.services.rate_limit import (
-    RateLimitCategory,
-    check_rate_limit,
-    client_ip,
-    make_anonymous_rate_limit_dep,
-)
+from app.api.rate_limit_deps import make_anonymous_rate_limit_dep
+from app.services.rate_limit import RateLimitCategory, check_rate_limit, client_ip
 
 # Unauthenticated endpoints: the only scope available is the caller's IP, and
 # these are exactly the routes that need one (credential stuffing, reset-email
