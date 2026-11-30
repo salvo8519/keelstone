@@ -8,6 +8,11 @@ receive the tokens as cookies that scripts cannot read:
 * ``refresh_token``: HttpOnly, sent only to ``/api/v1/auth/session``, where a new pair is
   issued; never readable by the page and never in a response body.
 
+A request from an allowed browser origin (``browser_request``) is in cookie mode: the routes
+that issue a session (sign-in, sign-in link, refresh, SSO exchange) set the cookies and leave
+the tokens out of the body, so a script in the page cannot read them even when it starts a
+sign-in itself.
+
 Both are ``SameSite=Lax`` and, outside local development, ``Secure``. Cookies travel with
 requests a browser makes on its own, so requests authenticated by a cookie are also checked
 against cross-site request forgery: an unsafe method (or a WebSocket handshake) must come from
@@ -86,6 +91,14 @@ def trusted_origin(origin: str | None, referer: str | None = None) -> bool:
     allowed = {_origin(entry) for entry in settings.CORS_ORIGINS} - {None}
     source = origin if origin is not None else referer
     return _origin(source) in allowed
+
+
+def browser_request(request: Request) -> bool:
+    """The request comes from an allowed browser origin: the session goes only into cookies.
+
+    Programs send neither Origin nor Referer and read the tokens from the body.
+    """
+    return trusted_origin(request.headers.get("origin"), request.headers.get("referer"))
 
 
 def require_trusted_origin(request: Request) -> None:

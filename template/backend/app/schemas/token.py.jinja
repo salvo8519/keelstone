@@ -3,14 +3,23 @@
 
 from typing import Literal
 
+from pydantic import Field
+
 from app.schemas.base import BaseSchema
+
+COOKIE_SESSION_NOTE = "Null for a request from an allowed browser origin: the session is in cookies."
 
 
 class Token(BaseSchema):
-    """OAuth2 token response with refresh token."""
+    """OAuth2 token response with refresh token.
 
-    access_token: str
-    refresh_token: str
+    Keelstone: the tokens are null for a request from an allowed browser origin, which receives
+    the session as HttpOnly cookies only (app/core/session_cookies.py); programs, which send
+    no Origin and no Referer, read them here.
+    """
+
+    access_token: str | None = Field(..., description=COOKIE_SESSION_NOTE)
+    refresh_token: str | None = Field(..., description=COOKIE_SESSION_NOTE)
     token_type: str = "bearer"  # noqa: S105 - the OAuth token type
 
 

@@ -141,14 +141,26 @@ expires, the frontend renews the session once from the refresh cookie and repeat
 the new tokens are set as cookies, never returned to the page. Signing out removes the cookies
 and ends the session (see below).
 
+A browser receives its session only as these cookies, never in a response body. A sign-in
+(`POST /api/v1/auth/login`, `POST /api/v1/auth/magic-link/verify`) and a refresh
+(`POST /api/v1/auth/refresh`) requested from an origin listed in `CORS_ORIGINS`, named by the
+`Origin` header or, when it is missing, by the `Referer`, set the cookies and return
+`access_token` and `refresh_token` as `null`: a script in the page cannot read the refresh token
+even when it starts a sign-in itself. The renewal from the refresh cookie and the exchange of a
+single sign-on code return no body at all. Programs send neither header and read the tokens
+from the body, as OAuth2 password clients expect. To try the API from the interactive reference
+(`/docs`), authorize with a bearer token obtained from the command line
+(`POST /api/v1/auth/login` with `curl`) or with an API key: a sign-in made from a browser receives
+cookies only.
+
 Because a browser attaches cookies by itself, a request authenticated by a cookie that changes
 something (any method but GET, HEAD and OPTIONS), and a WebSocket opened with a cookie, must
 come from an origin listed in `CORS_ORIGINS`; otherwise it is refused (cross-site request
 forgery). Programs (scripts, services, CI) send `Authorization: Bearer` or an API key, which a
 browser never attaches by itself, and are not affected.
 
-Signing in and signing out set or remove cookies before anyone is authenticated, so they are
-refused when the browser names another site in `Origin` or `Referer`: a page elsewhere cannot
+Signing in, a refresh and signing out set or remove cookies before anyone is authenticated, so
+they are refused when the browser names another site in `Origin` or `Referer`: a page elsewhere cannot
 sign the browser into an account of its choice (login CSRF). Programs send neither header.
 
 ## Ending sessions

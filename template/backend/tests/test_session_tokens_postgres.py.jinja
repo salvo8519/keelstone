@@ -1,0 +1,229 @@
+{%- if use_jwt and not use_delegated_auth and not enable_session_management %}
+"""A browser receives its session only as HttpOnly cookies, never in a response body (Keelstone).
+
+A request from an allowed browser origin (cookie mode, app/core/session_cookies.py) gets the
+session cookies and a body without tokens, so a script running in the page cannot read the
+refresh token even when it manages to start a sign-in. A program sends no Origin and no
+Referer and keeps reading the tokens from the body, as OAuth2 password clients expect. The
+requests run through the application against a real database, under row level security.
+"""
+
+from collections.abc import AsyncIterator
+from typing import Any
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from app.api.deps import get_redis
+from app.core.config import settings
+from app.core.security import get_password_hash
+from app.core.session_cookies import ACCESS_COOKIE, REFRESH_COOKIE
+from app.db.models.user import User
+from app.main import app
+from app.repositories import user_repo
+from app.services.organization import OrganizationService
+{%- if enable_email %}
+from app.services.user import UserService
+{%- endif %}
+from tests.fakes import MemoryRedis
+from tests.postgres import SegregatedDatabase, require_postgres, segregated_database, serving
+
+pytestmark = pytest.mark.anyio
+
+API = settings.API_V1_STR
+TRUSTED = settings.CORS_ORIGINS[0]
+PASSWORD = "sign-in-password-1"
+EMAIL = "ada@example.com"
+# The two ways a browser names the page of a request; Referer only when Origin is missing.
+BROWSERS = [{"Origin": TRUSTED}, {"Referer": TRUSTED + "/login"}]
+TOKENS = ("access_token", "refresh_token")
+
+
+@pytest.fixture
+async def database() -> AsyncIterator[SegregatedDatabase]:
+    await require_postgres("session tokens")
+    async with segregated_database() as database:
+        yield database
+
+
+@pytest.fixture
+async def client(database: SegregatedDatabase) -> AsyncIterator[AsyncClient]:
+    redis = MemoryRedis()
+    app.dependency_overrides[get_redis] = lambda: redis
+    with serving(app, database):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            yield ac
+    app.dependency_overrides.clear()
+
+
+async def _user(database: SegregatedDatabase, email: str = EMAIL) -> User:
+    async with database.system() as db:
+        user = await user_repo.create(db, email=email, hashed_password=get_password_hash(PASSWORD))
+        await OrganizationService(db).create_personal_org(user.id, email)
+        await db.commit()
+        return user
+
+
+async def _login(client: AsyncClient, headers: dict[str, str] | None = None) -> Any:
+    return await client.post(
+        f"{API}/auth/login", data={"username": EMAIL, "password": PASSWORD}, headers=headers or {}
+    )
+
+
+def _session_cookies(response: Any) -> dict[str, str]:
+    """The session cookies set by a response, by name (the header, lower case)."""
+    cookies = {c.split("=", 1)[0]: c.lower() for c in response.headers.get_list("set-cookie")}
+    return {name: cookies[name] for name in (ACCESS_COOKIE, REFRESH_COOKIE) if name in cookies}
+
+
+def _assert_cookie_session(response: Any) -> None:
+    """The session is in HttpOnly cookies and nowhere in the body."""
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert all(body.get(name) is None for name in TOKENS), body
+    for value in _session_cookies(response).values():
+        assert "httponly" in value
+    assert _session_cookies(response).keys() == {ACCESS_COOKIE, REFRESH_COOKIE}
+    for name in TOKENS:
+        assert response.cookies.get(name, "") not in response.text
+
+
+def _bearer(body: dict[str, str]) -> dict[str, str]:
+    return {"Authorization": f"Bearer {body['access_token']}"}
+
+
+@pytest.mark.parametrize("browser", BROWSERS, ids=["origin", "referer"])
+async def test_a_browser_sign_in_keeps_the_tokens_out_of_the_body(
+    client, database, browser
+) -> None:
+    ada = await _user(database)
+
+    signed_in = await _login(client, browser)
+
+    _assert_cookie_session(signed_in)
+    me = await client.get(f"{API}/auth/me")  # the cookie alone, as a browser sends it
+    assert me.status_code == 200 and me.json()["id"] == str(ada.id)
+
+
+async def test_a_program_reads_the_tokens_from_the_body(client, database) -> None:
+    await _user(database)
+
+    signed_in = await _login(client)
+
+    assert signed_in.status_code == 200, signed_in.text
+    body = signed_in.json()
+    assert all(body[name] for name in TOKENS) and body["token_type"] == "bearer"
+    client.cookies.clear()
+    assert (await client.get(f"{API}/auth/me", headers=_bearer(body))).status_code == 200
+
+
+async def test_a_browser_refresh_moves_the_session_into_cookies(client, database) -> None:
+    """A refresh token sent in a body by a browser is rotated into cookies, never echoed."""
+    await _user(database)
+    program = (await _login(client)).json()
+    client.cookies.clear()
+
+    renewed = await client.post(
+        f"{API}/auth/refresh", json={"refresh_token": program["refresh_token"]}, headers={"Origin": TRUSTED}
+    )
+
+    _assert_cookie_session(renewed)
+    assert (await client.get(f"{API}/auth/me")).status_code == 200
+
+
+async def test_a_program_refresh_returns_the_new_tokens(client, database) -> None:
+    await _user(database)
+    program = (await _login(client)).json()
+    client.cookies.clear()
+
+    renewed = await client.post(f"{API}/auth/refresh", json={"refresh_token": program["refresh_token"]})
+
+    assert renewed.status_code == 200, renewed.text
+    body = renewed.json()
+    assert all(body[name] for name in TOKENS)
+    assert body["refresh_token"] != program["refresh_token"], "the refresh token is rotated"
+    client.cookies.clear()
+    assert (await client.get(f"{API}/auth/me", headers=_bearer(body))).status_code == 200
+
+
+async def test_a_refresh_is_refused_from_another_site(client, database) -> None:
+    """Login CSRF: a page elsewhere must not plant its own session in the browser."""
+    await _user(database)
+    program = (await _login(client)).json()
+    client.cookies.clear()
+
+    refused = await client.post(
+        f"{API}/auth/refresh",
+        json={"refresh_token": program["refresh_token"]},
+        headers={"Origin": "https://attacker.example"},
+    )
+
+    assert refused.status_code == 403
+    assert not _session_cookies(refused)
+    # The refusal did not spend the refresh token.
+    kept = await client.post(f"{API}/auth/refresh", json={"refresh_token": program["refresh_token"]})
+    assert kept.status_code == 200, kept.text
+
+
+async def test_a_refresh_is_refused_from_a_foreign_referer_without_origin(client, database) -> None:
+    """A browser that sends no Origin is judged by its Referer."""
+    await _user(database)
+    program = (await _login(client)).json()
+    client.cookies.clear()
+
+    refused = await client.post(
+        f"{API}/auth/refresh",
+        json={"refresh_token": program["refresh_token"]},
+        headers={"Referer": "https://attacker.example/page"},
+    )
+
+    assert refused.status_code == 403
+    assert not _session_cookies(refused)
+
+
+async def test_a_sign_in_from_an_opaque_origin_is_refused_whatever_the_referer(client, database) -> None:
+    """A sandboxed frame sends "Origin: null": an allowed Referer is no second chance."""
+    await _user(database)
+
+    refused = await _login(client, {"Origin": "null", "Referer": TRUSTED + "/login"})
+
+    assert refused.status_code == 403
+    assert not _session_cookies(refused)
+    assert all(name not in refused.text for name in TOKENS)
+{%- if enable_email %}
+
+
+async def _sign_in_link(database: SegregatedDatabase) -> str:
+    async with database.system() as db:
+        issued = await UserService(db).issue_magic_link_token(EMAIL)
+    assert issued is not None
+    return issued[1]
+
+
+@pytest.mark.parametrize("browser", BROWSERS, ids=["origin", "referer"])
+async def test_a_browser_sign_in_link_keeps_the_tokens_out_of_the_body(
+    client, database, browser
+) -> None:
+    ada = await _user(database)
+    link = await _sign_in_link(database)
+
+    redeemed = await client.post(f"{API}/auth/magic-link/verify", json={"token": link}, headers=browser)
+
+    _assert_cookie_session(redeemed)
+    me = await client.get(f"{API}/auth/me")
+    assert me.status_code == 200 and me.json()["id"] == str(ada.id)
+
+
+async def test_a_program_reads_the_tokens_of_a_sign_in_link_from_the_body(client, database) -> None:
+    await _user(database)
+    link = await _sign_in_link(database)
+
+    redeemed = await client.post(f"{API}/auth/magic-link/verify", json={"token": link})
+
+    assert redeemed.status_code == 200, redeemed.text
+    body = redeemed.json()
+    assert all(body[name] for name in TOKENS)
+    client.cookies.clear()
+    assert (await client.get(f"{API}/auth/me", headers=_bearer(body))).status_code == 200
+{%- endif %}
+{%- endif %}

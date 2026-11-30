@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 051b77e2816f -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 4ab7ddae3fa2 -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -151,14 +151,27 @@ accesso scade, il frontend rinnova la sessione una volta dal cookie di refresh e
 richiesta; i nuovi token sono impostati come cookie, mai restituiti alla pagina. L'uscita
 rimuove i cookie e chiude la sessione (vedi sotto).
 
+Un browser riceve la sessione solo come questi cookie, mai nel corpo di una risposta. Un
+accesso (`POST /api/v1/auth/login`, `POST /api/v1/auth/magic-link/verify`) e un refresh
+(`POST /api/v1/auth/refresh`) richiesti da un'origine elencata in `CORS_ORIGINS`, indicata
+dall'intestazione `Origin` o, quando manca, dal `Referer`, impostano i cookie e restituiscono
+`access_token` e `refresh_token` come `null`: uno script della pagina non può leggere il token
+di refresh nemmeno quando avvia lui stesso un accesso. Il rinnovo dal cookie di refresh e lo
+scambio di un codice di single sign-on non restituiscono alcun corpo. I programmi non inviano
+nessuna delle due intestazioni e leggono i token dal corpo, come si aspettano i client OAuth2
+con password. Per provare le API dal riferimento interattivo
+(`/docs`), autorizzarsi con un token bearer ottenuto dalla riga di comando
+(`POST /api/v1/auth/login` con `curl`) o con una API key: un accesso fatto da un browser riceve solo
+cookie.
+
 Poiché un browser allega i cookie da solo, una richiesta autenticata da un cookie che modifica
 qualcosa (qualsiasi metodo tranne GET, HEAD e OPTIONS), e una WebSocket aperta con un cookie,
 deve provenire da un'origine elencata in `CORS_ORIGINS`; altrimenti viene rifiutata (cross-site
 request forgery). I programmi (script, servizi, CI) inviano `Authorization: Bearer` o una API
 key, che un browser non allega mai da solo, e non sono interessati.
 
-L'accesso e l'uscita impostano o rimuovono cookie prima che qualcuno sia autenticato, quindi
-vengono rifiutati quando il browser indica un altro sito in `Origin` o `Referer`: una pagina
+L'accesso, il refresh e l'uscita impostano o rimuovono cookie prima che qualcuno sia
+autenticato, quindi vengono rifiutati quando il browser indica un altro sito in `Origin` o `Referer`: una pagina
 altrove non può far accedere il browser a un account scelto da lei (login CSRF). I programmi
 non inviano nessuna delle due intestazioni.
 
