@@ -1,0 +1,88 @@
+{%- if enable_kubernetes %}
+{%- set clients = ["backend"]
+    + (["celery-worker", "celery-beat"] if use_celery else [])
+    + (["taskiq-worker", "taskiq-scheduler"] if use_taskiq else [])
+    + (["arq-worker"] if use_arq else []) %}
+{%- set stores = [("database", 5432, "PostgreSQL")]
+    + ([("redis", 6379, "Redis")] if enable_redis else [])
+    + ([("vector-store", 6333, "Qdrant")] if use_qdrant else []) %}
+# Network policies for {{ project_name }} (Keelstone).
+#
+# Ingress to every pod of the namespace is denied, then opened only where the application needs
+# it: the ingress controller to the API, the API and its workers to the data stores. They take
+# effect only with a network plugin that enforces NetworkPolicy (Calico, Cilium, Antrea, the
+# policy enforcement of a managed cluster); without one they are accepted and ignored.
+#
+# The data stores are not deployed by these manifests. Run them in this namespace, behind the
+# Services the config map names, with the label {{ kubernetes_store_label }} set to database{% if enable_redis %},
+# redis{% endif %}{% if use_qdrant %} or vector-store{% endif %} on their pods; a store outside the cluster is not covered. The policies
+# admit the application only: the stores' own traffic (replication, exporters, backups) needs
+# policies of its own. Egress is not restricted.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ dns_name }}-default-deny-ingress
+  namespace: {{ dns_name }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+# The ingress controller reaches the API{% if enable_prometheus %}; the Prometheus pods scrape /metrics on the same port{% endif %}.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ dns_name }}-backend-ingress
+  namespace: {{ dns_name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ dns_name }}
+      app.kubernetes.io/component: backend
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ kubernetes_ingress_namespace }}
+{%- if enable_prometheus %}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ kubernetes_monitoring_namespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ kubernetes_monitoring_app }}
+{%- endif %}
+      ports:
+        - protocol: TCP
+          port: {{ backend_port }}
+{%- for component, port, product in stores %}
+---
+# The API and its workers reach {{ product }}.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ dns_name }}-{{ component }}-ingress
+  namespace: {{ dns_name }}
+spec:
+  podSelector:
+    matchLabels:
+      {{ kubernetes_store_label }}: {{ component }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+{%- for client in clients %}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ dns_name }}
+              app.kubernetes.io/component: {{ client }}
+{%- endfor %}
+      ports:
+        - protocol: TCP
+          port: {{ port }}
+{%- endfor %}
+{%- else %}
+# Kubernetes is disabled for this project
+{%- endif %}

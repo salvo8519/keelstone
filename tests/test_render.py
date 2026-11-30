@@ -6,6 +6,7 @@ must have, plus the files each answer adds or removes.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import py_compile
 import re
@@ -481,3 +482,331 @@ def test_legacy_invitation_links_stay_out_of_the_frontend_logs(render: Render) -
     # The legacy page is served by the application route, like every other page.
     assert "try_files $uri /index.html;" in conf
     assert "location ~" not in conf
+
+
+# --- Kubernetes network policies (issue 17) ----------------------------------------------------
+
+KUBERNETES_CASES = [case for case in CASES if CASES[case].get("kubernetes", True)]
+
+
+def _documents(path: Path) -> list[dict[str, Any]]:
+    return [doc for doc in yaml.safe_load_all(path.read_text(encoding="utf-8")) if doc]
+
+
+def _policy_paths(policy: dict[str, Any], slug: str) -> set[tuple[str, str, int]]:
+    """The paths a policy opens: (target, source, port).
+
+    The target is the API (``backend``) or a data store (``store:<value>`` of the store label);
+    a source is a component of the application, the ingress controller's namespace, or the
+    Prometheus pods of the monitoring namespace. Fails on any rule broader than that.
+    """
+    store_label = _template_default("kubernetes_store_label")
+    spec = policy["spec"]
+    assert spec["policyTypes"] == ["Ingress"], policy["metadata"]["name"]
+    target = spec["podSelector"]["matchLabels"]
+    if set(target) == {store_label}:
+        # Data stores are selected by their own label only: charts own the standard ones.
+        name = f"store:{target[store_label]}"
+    else:
+        assert set(target) == {"app.kubernetes.io/name", "app.kubernetes.io/component"}, target
+        assert target["app.kubernetes.io/name"] == slug
+        name = target["app.kubernetes.io/component"]
+    paths = set()
+    for rule in spec["ingress"]:
+        # An empty or missing "from" or "ports" would open the target to every source or port.
+        assert rule.get("from") and rule.get("ports"), policy["metadata"]["name"]
+        ports = []
+        for port in rule["ports"]:
+            assert set(port) == {"protocol", "port"} and port["protocol"] == "TCP", port
+            ports.append(int(port["port"]))
+        for source in rule["from"]:
+            assert "ipBlock" not in source, source
+            pods = source.get("podSelector", {}).get("matchLabels")
+            if "namespaceSelector" in source:
+                labels = source["namespaceSelector"]["matchLabels"]
+                assert set(labels) == {"kubernetes.io/metadata.name"}, labels
+                origin = f"namespace:{labels['kubernetes.io/metadata.name']}"
+                if pods is not None:  # pods of that namespace only, in the same peer
+                    assert set(pods) == {"app.kubernetes.io/name"}, pods
+                    origin += f"/{pods['app.kubernetes.io/name']}"
+            else:
+                assert set(source) == {"podSelector"}, source
+                assert set(pods) == {"app.kubernetes.io/name", "app.kubernetes.io/component"}
+                assert pods["app.kubernetes.io/name"] == slug
+                origin = f"component:{pods['app.kubernetes.io/component']}"
+            paths |= {(name, origin, port) for port in ports}
+    return paths
+
+
+@pytest.mark.parametrize("case", KUBERNETES_CASES)
+def test_kubernetes_network_policies_open_only_the_expected_paths(
+    render: Render, case: str
+) -> None:
+    """Default deny of ingress in the namespace, then only the paths the application uses."""
+    project = render(answers(case))
+    kubernetes = project / "kubernetes"
+    slug = "acme-service"  # the project name in the form Kubernetes accepts for names
+    kustomization = yaml.safe_load((kubernetes / "kustomization.yaml").read_text(encoding="utf-8"))
+    assert "networkpolicy.yaml" in kustomization["resources"]
+    # Kustomize must not rewrite the selectors of the policies: they hold the labels written here.
+    assert "commonLabels" not in kustomization
+    assert all(entry["includeSelectors"] is False for entry in kustomization["labels"])
+
+    policies = _documents(kubernetes / "networkpolicy.yaml")
+    assert {policy["kind"] for policy in policies} == {"NetworkPolicy"}
+    assert {policy["metadata"]["namespace"] for policy in policies} == {slug}
+    deny = [policy for policy in policies if policy["spec"]["podSelector"] == {}]
+    assert len(deny) == 1 and deny[0]["spec"] == {"podSelector": {}, "policyTypes": ["Ingress"]}
+
+    config = _documents(kubernetes / "configmap.yaml")[0]["data"]
+    clients = {
+        doc["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/component"]
+        for doc in _documents(kubernetes / "deployment.yaml")
+        if doc["kind"] == "Deployment"
+    }
+    assert "backend" in clients and len(clients) > 1, "the API and its workers"
+    stores = {"database": int(config["POSTGRES_PORT"])}
+    if "REDIS_PORT" in config:
+        stores["redis"] = int(config["REDIS_PORT"])
+    if "QDRANT_PORT" in config:
+        stores["vector-store"] = int(config["QDRANT_PORT"])
+    backend_port = int(_documents(kubernetes / "service.yaml")[0]["spec"]["ports"][0]["port"])
+    expected = {
+        ("backend", f"namespace:{_template_default('kubernetes_ingress_namespace')}", backend_port)
+    }
+    expected |= {
+        (f"store:{store}", f"component:{client}", port)
+        for store, port in stores.items()
+        for client in clients
+    }
+    if CASES[case].get("vector_database", "qdrant") == "qdrant":
+        assert "vector-store" in stores
+    # Metrics are on in every case: Prometheus pods of the monitoring namespace scrape the API.
+    monitoring = (
+        f"namespace:{_template_default('kubernetes_monitoring_namespace')}"
+        f"/{_template_default('kubernetes_monitoring_app')}"
+    )
+    expected.add(("backend", monitoring, backend_port))
+    opened = set().union(*(_policy_paths(p, slug) for p in policies if p not in deny))
+    assert opened == expected
+
+
+DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
+
+
+@pytest.mark.parametrize("case", KUBERNETES_CASES)
+def test_kubernetes_names_are_accepted_by_the_api_server(render: Render, case: str) -> None:
+    """Names and namespaces are DNS labels: an underscore makes the API server refuse them."""
+    kubernetes = render(answers(case)) / "kubernetes"
+    kustomization = yaml.safe_load((kubernetes / "kustomization.yaml").read_text(encoding="utf-8"))
+    names = [kustomization["namespace"]]
+    for resource in kustomization["resources"]:
+        for doc in _documents(kubernetes / resource):
+            names += [doc["metadata"]["name"], doc["metadata"].get("namespace", "acme-service")]
+            names += [str(value) for value in doc["metadata"].get("labels", {}).values()]
+    # Objects named by other objects: config maps, secrets, claims and services.
+    references = json.dumps(
+        [_documents(kubernetes / "deployment.yaml"), _documents(kubernetes / "ingress.yaml")]
+    )
+    kinds = "configMapRef|secretRef|secretKeyRef|service"
+    names += re.findall(rf'"(?:{kinds})": \{{"name": "([^"]+)"', references)
+    names += re.findall(r'"claimName": "([^"]+)"', references)
+    assert len(names) > 10, names
+    assert [name for name in names if not DNS_LABEL.fullmatch(name.replace(".", "-"))] == []
+    assert (
+        {kustomization["namespace"]}
+        == {
+            doc["metadata"].get("namespace", kustomization["namespace"])
+            for resource in kustomization["resources"]
+            for doc in _documents(kubernetes / resource)
+            if doc["kind"] != "Namespace"
+        }
+        == {"acme-service"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "accepted"),
+    [
+        ("acme_service", True),
+        ("abc", True),
+        ("a" * 55, True),
+        ("a" * 56, False),  # acme...-backend would exceed the 63 characters of a DNS label
+        ("acme_", False),  # acme- is not a DNS label
+        ("ab", False),  # a bucket name has at least 3 characters
+        ("1acme", False),
+        ("acme\n", False),  # "$" would accept a final line break
+        ("xn__acme", False),  # the bucket name xn--acme is reserved by S3
+        ("sthree_acme", False),
+        ("amzn_s3_demo_acme", False),
+        ("acme_s3alias", False),
+        ("acme__ol_s3", False),
+        ("acme__x_s3", False),
+        ("acme__table_s3", False),
+        ("acme_s3", True),
+    ],
+)
+def test_project_name_fits_dns_names(tmp_path: Path, name: str, accepted: bool) -> None:
+    def generate() -> None:
+        run_copy(
+            str(ROOT),
+            tmp_path,
+            data={"project_name": name},
+            defaults=True,
+            unsafe=True,
+            vcs_ref="HEAD",
+            quiet=True,
+            skip_tasks=True,
+            pretend=True,
+        )
+
+    if accepted:
+        generate()
+    else:
+        with pytest.raises(ValueError):
+            generate()
+
+
+@pytest.mark.parametrize("case", KUBERNETES_CASES)
+def test_kubernetes_settings_are_complete_for_production(render: Render, case: str) -> None:
+    """Forwarded headers trusted from the pod network only; every worker has its secret."""
+    kubernetes = render(answers(case)) / "kubernetes"
+    config = _documents(kubernetes / "configmap.yaml")[0]["data"]
+    networks = [ipaddress.ip_network(value) for value in config["FORWARDED_ALLOW_IPS"].split(",")]
+    assert networks and all(network.is_private for network in networks), networks
+    # The default bucket follows the DNS name: S3 bucket names allow no underscore.
+    assert config["S3_BUCKET"] == "acme-service"
+    # One Redis password to rotate: ARQ reads the same key of the Secret (see the broker test).
+    assert "ARQ_REDIS_PASSWORD" not in _documents(kubernetes / "secret.yaml")[0]["stringData"]
+
+
+def _deployments(kubernetes: Path) -> list[dict[str, Any]]:
+    return [
+        doc for doc in _documents(kubernetes / "deployment.yaml") if doc["kind"] == "Deployment"
+    ]
+
+
+@pytest.mark.parametrize("case", KUBERNETES_CASES)
+def test_kubernetes_volumes_exist_and_fit_their_access_mode(render: Render, case: str) -> None:
+    """Every claim a pod mounts is a resource of the kustomization; a ReadWriteOnce volume
+    is mounted by one pod at a time, so its Deployment runs one replica and replaces it."""
+    kubernetes = render(answers(case)) / "kubernetes"
+    kustomization = yaml.safe_load((kubernetes / "kustomization.yaml").read_text(encoding="utf-8"))
+    claims = {
+        doc["metadata"]["name"]: doc
+        for resource in kustomization["resources"]
+        for doc in _documents(kubernetes / resource)
+        if doc["kind"] == "PersistentVolumeClaim"
+    }
+    mounted = 0
+    for deployment in _deployments(kubernetes):
+        pod = deployment["spec"]["template"]["spec"]
+        for volume in pod.get("volumes", []):
+            if "persistentVolumeClaim" not in volume:
+                continue
+            mounted += 1
+            claim = claims[volume["persistentVolumeClaim"]["claimName"]]
+            assert claim["metadata"]["labels"]["app.kubernetes.io/name"] == "acme-service"
+            if claim["spec"]["accessModes"] == ["ReadWriteOnce"]:
+                assert deployment["spec"]["replicas"] == 1, deployment["metadata"]["name"]
+                assert deployment["spec"]["strategy"] == {"type": "Recreate"}
+            # The volume is writable by the image's user (the group of the volume's files).
+            user = pod["containers"][0]["securityContext"]["runAsUser"]
+            assert pod["securityContext"]["fsGroup"] == user
+    assert mounted, "the backend keeps its avatars on a volume"
+
+
+BROKER_URLS = {
+    "celery": ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND"),
+    "taskiq": ("TASKIQ_BROKER_URL", "TASKIQ_RESULT_BACKEND"),
+}
+
+
+@pytest.mark.parametrize("task_backend", ["taskiq", "celery", "arq"])
+def test_kubernetes_broker_urls_carry_the_redis_password(render: Render, task_backend: str) -> None:
+    """Broker URLs are built in each pod from the Secret's password, never kept without it.
+
+    ARQ reads host, port and password separately (ARQ_REDIS_PASSWORD in the Secret).
+    """
+    project = render({"project_name": "acme_service", "task_backend": task_backend})
+    kubernetes = project / "kubernetes"
+    config = _documents(kubernetes / "configmap.yaml")[0]["data"]
+    assert not [key for key in config if key.endswith(("_BROKER_URL", "_RESULT_BACKEND"))]
+    assert not [value for value in config.values() if "redis://" in str(value)]
+    secret = _documents(kubernetes / "secret.yaml")[0]
+    names = BROKER_URLS.get(task_backend, ())
+    for deployment in _deployments(kubernetes):
+        env = deployment["spec"]["template"]["spec"]["containers"][0].get("env", [])
+        defined: dict[str, int] = {entry["name"]: n for n, entry in enumerate(env)}
+        assert set(names) <= set(defined), deployment["metadata"]["name"]
+        for n, entry in enumerate(env):
+            for reference in re.findall(r"\$\((\w+)\)", entry.get("value", "")):
+                # Kubernetes expands only variables defined earlier in the same list.
+                assert defined.get(reference, n) < n, (deployment["metadata"]["name"], entry)
+        secret_ref = {"name": secret["metadata"]["name"], "key": "REDIS_PASSWORD"}
+        if names:
+            source = env[defined["REDIS_PASSWORD"]]["valueFrom"]["secretKeyRef"]
+            assert source == secret_ref
+            for name in names:
+                assert env[defined[name]]["value"].startswith("redis://:$(REDIS_PASSWORD)@")
+        if task_backend == "arq":
+            # ARQ reads its password apart, from the same key of the Secret.
+            source = env[defined["ARQ_REDIS_PASSWORD"]]["valueFrom"]["secretKeyRef"]
+            assert source == secret_ref, deployment["metadata"]["name"]
+
+
+def test_backend_image_user_is_the_kubernetes_user(render: Render) -> None:
+    """The image creates its user with the uid the Deployment runs as and gives the volume."""
+    project = render(answers("defaults"))
+    dockerfile = (project / "backend" / "Dockerfile").read_text(encoding="utf-8")
+    found = re.search(r"adduser --uid (\d+) ", dockerfile)
+    assert found, "the image creates its user with an explicit uid"
+    uid = int(found.group(1))
+    backend = next(
+        d
+        for d in _deployments(project / "kubernetes")
+        if d["metadata"]["name"].endswith("-backend")
+    )
+    pod = backend["spec"]["template"]["spec"]
+    assert pod["containers"][0]["securityContext"]["runAsUser"] == uid
+    assert pod["securityContext"]["fsGroup"] == uid
+    assert uid == int(_template_default("container_uid"))
+
+
+@pytest.mark.parametrize("task_backend", ["taskiq", "celery", "arq"])
+def test_kubernetes_api_runs_the_production_server_command(
+    render: Render, task_backend: str
+) -> None:
+    """The API pod runs the command of the production Compose stack (websockets-sansio, proxy
+    headers), not the development server of the image."""
+    project = render({"project_name": "acme_service", "task_backend": task_backend})
+    compose = yaml.safe_load((project / "docker-compose.prod.yml").read_text(encoding="utf-8"))
+    command = compose["services"]["app"]["command"]
+    assert "--ws websockets-sansio" in command and "--proxy-headers" in command
+    backend = next(
+        d
+        for d in _deployments(project / "kubernetes")
+        if d["metadata"]["name"].endswith("-backend")
+    )
+    assert backend["spec"]["template"]["spec"]["containers"][0]["command"] == command.split()
+
+
+@pytest.mark.parametrize("task_backend", ["taskiq", "celery", "arq"])
+def test_api_worker_processes_follow_each_runtime(render: Render, task_backend: str) -> None:
+    """The shared command fixes no worker count: Uvicorn reads WEB_CONCURRENCY, 4 under the
+    production Compose stack, 2 in the Kubernetes pod, whose memory limit is sized for them."""
+    project = render({"project_name": "acme_service", "task_backend": task_backend})
+    compose = yaml.safe_load((project / "docker-compose.prod.yml").read_text(encoding="utf-8"))
+    app = compose["services"]["app"]
+    assert "--workers" not in app["command"]
+    compose_workers = _template_default("compose_web_concurrency")
+    assert _environment(app)["WEB_CONCURRENCY"] == compose_workers == "4"
+    for deployment in _deployments(project / "kubernetes"):
+        container = deployment["spec"]["template"]["spec"]["containers"][0]
+        env = {entry["name"]: entry.get("value") for entry in container.get("env", [])}
+        if deployment["metadata"]["name"].endswith("-backend"):
+            assert env["WEB_CONCURRENCY"] == _template_default("kubernetes_web_concurrency") == "2"
+            assert "--workers" not in container["command"]
+            assert container["resources"]["limits"]["memory"] == "1Gi"
+        else:
+            assert "WEB_CONCURRENCY" not in env, deployment["metadata"]["name"]

@@ -3,9 +3,9 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: {{ project_slug }}
+  name: {{ dns_name }}
   labels:
-    app.kubernetes.io/name: {{ project_slug }}
+    app.kubernetes.io/name: {{ dns_name }}
     app.kubernetes.io/managed-by: kubectl
 {%- else %}
 # Kubernetes is disabled for this project

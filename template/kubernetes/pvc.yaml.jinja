@@ -1,0 +1,22 @@
+{%- if enable_kubernetes %}
+# Volume of the API for avatars (MEDIA_DIR); documents and chat files go to object storage.
+# ReadWriteOnce: one node mounts it, so the API runs one replica (deployment.yaml). To run more,
+# use a storage class that offers ReadWriteMany (NFS, Amazon EFS, Azure Files), set it below
+# with accessModes [ReadWriteMany], then raise the replicas and use the RollingUpdate strategy.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ dns_name }}-media
+  namespace: {{ dns_name }}
+  labels:
+    app.kubernetes.io/name: {{ dns_name }}
+    app.kubernetes.io/component: backend
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+{%- else %}
+# Kubernetes is disabled for this project
+{%- endif %}

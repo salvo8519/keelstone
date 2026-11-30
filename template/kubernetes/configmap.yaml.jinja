@@ -3,10 +3,10 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ project_slug }}-config
-  namespace: {{ project_slug }}
+  name: {{ dns_name }}-config
+  namespace: {{ dns_name }}
   labels:
-    app.kubernetes.io/name: {{ project_slug }}
+    app.kubernetes.io/name: {{ dns_name }}
     app.kubernetes.io/component: backend
 data:
   # Application settings
@@ -14,6 +14,10 @@ data:
   DEBUG: "false"
   PROJECT_NAME: "{{ project_name }}"
   API_V1_STR: "/api/v1"
+  # Keelstone: the API trusts X-Forwarded-For and X-Forwarded-Proto only from these addresses
+  # (read by Uvicorn). Set the pod network of your cluster, where the ingress controller runs;
+  # the network policies admit only it and Prometheus to the API port.
+  FORWARDED_ALLOW_IPS: "10.0.0.0/8"
   TIMEZONE: "{{ timezone }}"
 
   # PostgreSQL settings
@@ -28,17 +32,7 @@ data:
   REDIS_DB: "0"
 {%- endif %}
 
-{%- if use_celery %}
-  # Celery settings
-  CELERY_BROKER_URL: "redis://redis-service:6379/0"
-  CELERY_RESULT_BACKEND: "redis://redis-service:6379/0"
-{%- endif %}
 
-{%- if use_taskiq %}
-  # Taskiq settings
-  TASKIQ_BROKER_URL: "redis://redis-service:6379/1"
-  TASKIQ_RESULT_BACKEND: "redis://redis-service:6379/1"
-{%- endif %}
 
 {%- if use_arq %}
   # ARQ settings
@@ -70,7 +64,7 @@ data:
 
 {%- if enable_cors %}
   # CORS settings (adjust for your domain)
-  CORS_ORIGINS: '["https://{{ project_slug }}.example.com"]'
+  CORS_ORIGINS: '["https://{{ dns_name }}.example.com"]'
 {%- endif %}
 {%- if enable_file_storage %}
   # Object storage of documents: an external S3-compatible service (AWS S3, Cloudflare R2,
