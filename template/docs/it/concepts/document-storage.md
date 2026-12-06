@@ -1,6 +1,6 @@
 ---
 source: concepts/document-storage.md
-source_hash: 156ccb113cb1
+source_hash: b15aa27ac638
 ---
 # Archiviazione dei documenti
 
@@ -111,10 +111,12 @@ release:
 
 - `garage/garage.toml` configura un nodo con una copia di ogni oggetto. Non contiene segreti:
   Garage legge `GARAGE_RPC_SECRET` e `GARAGE_ADMIN_TOKEN` dal proprio ambiente.
-- `garage-init` esegue `cmd garage-bootstrap` a ogni avvio: tramite l'API di amministrazione
-  di Garage assegna al nodo un ruolo nel layout, importa la chiave dell'applicazione, crea il
-  bucket e concede alla chiave l'accesso. Ogni passo già fatto viene saltato. L'API attende
-  che finisca.
+- `garage-init` esegue il bootstrap (`python -m app.services.garage`, anche
+  `cmd garage-bootstrap`) a ogni avvio. Non carica le impostazioni dell'API e riceve solo i
+  segreti di Garage e la chiave e il bucket S3 dell'applicazione, non `backend/.env`. Tramite
+  l'API di amministrazione di Garage assegna al nodo un ruolo nel layout, importa la chiave
+  dell'applicazione, crea il bucket e concede alla chiave l'accesso. Ogni passo già fatto viene
+  saltato. L'API attende che finisca.
 - `garage/storage.env` indirizza l'API e i worker verso Garage. Le chiavi vengono da
   `garage/development.env` in sviluppo (valori pubblicati, solo per la macchina di uno
   sviluppatore), da `.env.prod-local` con `make prod-local` (generate a caso), e da

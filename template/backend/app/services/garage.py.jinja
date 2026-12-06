@@ -1,0 +1,221 @@
+{%- if enable_teams and use_postgresql %}
+"""Bootstrap of the Garage service of the Compose stacks (Keelstone).
+
+Prepares a single Garage node for the application through version 2 of its administration API:
+the layout, the application key (imported, so it is the one the application uses), the bucket and
+the key's access to it. Idempotent; the stacks run it at every start, in an init container:
+
+    python -m app.services.garage
+
+It reads only its own values from the environment (GARAGE_ADMIN_URL, GARAGE_ADMIN_TOKEN,
+GARAGE_RPC_SECRET, S3_BUCKET, S3_ACCESS_KEY, S3_SECRET_KEY, ENVIRONMENT) and never loads the
+settings of the API, which in a deployed environment require every secret of the API: the init
+container of the production stack receives the Garage values and nothing else. It is also
+``{{ project_slug }} cmd garage-bootstrap`` (registered by ``app/commands/storage.py``).
+"""
+
+import asyncio
+import os
+import re
+import time
+from typing import Any
+
+import click
+import httpx
+
+from app.commands import command, error, success
+from app.core.secret_rules import (
+    DEPLOYED_ENVIRONMENTS,
+    ENVIRONMENTS,
+    MIN_DEPLOYED_KEY_ID_LENGTH,
+    WEAK_SECRET_RULE,
+    is_weak_secret,
+)
+
+# Garage imports keys in its own format: "GK" and 24 hexadecimal digits, a 64-digit secret.
+GARAGE_KEY_ID = re.compile(r"^GK[0-9a-f]{24}$")
+GARAGE_SECRET = re.compile(r"^[0-9a-f]{64}$")
+
+
+class GarageError(RuntimeError):
+    """The Garage administration API refused a step."""
+
+
+async def _call(client: httpx.AsyncClient, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    response = await client.request(method, path, **kwargs)
+    if response.status_code >= 400 and response.status_code != 404:
+        raise GarageError(f"{method} {path}: HTTP {response.status_code} {response.text[:200]}")
+    return response
+
+
+async def bootstrap_garage(
+    client: httpx.AsyncClient,
+    *,
+    bucket: str,
+    access_key: str,
+    secret_key: str,
+    zone: str = "dc1",
+    capacity: int = 10 * 1000**3,
+) -> list[str]:
+    """Make a single Garage node ready for the application (idempotent); the steps taken.
+
+    Uses version 2 of the administration API: a layout with this node, the application key
+    (imported, so it comes from the settings), the bucket, and the key's access to it.
+    """
+    if not GARAGE_KEY_ID.match(access_key) or not GARAGE_SECRET.match(secret_key):
+        raise GarageError(
+            "S3_ACCESS_KEY must be GK followed by 24 hexadecimal digits and S3_SECRET_KEY"
+            " 64 hexadecimal digits (Garage key format)"
+        )
+    steps: list[str] = []
+    layout = (await _call(client, "GET", "/v2/GetClusterLayout")).json()
+    if not layout.get("roles"):
+        status = (await _call(client, "GET", "/v2/GetClusterStatus")).json()
+        node = status["nodes"][0]["id"]
+        await _call(
+            client,
+            "POST",
+            "/v2/UpdateClusterLayout",
+            json={"roles": [{"id": node, "zone": zone, "capacity": capacity, "tags": []}]},
+        )
+        await _call(client, "POST", "/v2/ApplyClusterLayout", json={"version": layout["version"] + 1})
+        steps.append("layout")
+
+    key = await _call(client, "GET", "/v2/GetKeyInfo", params={"id": access_key})
+    if key.status_code == 404:
+        await _call(
+            client,
+            "POST",
+            "/v2/ImportKey",
+            json={"accessKeyId": access_key, "secretAccessKey": secret_key, "name": f"{bucket}-app"},
+        )
+        steps.append("key")
+
+    found = await _call(client, "GET", "/v2/GetBucketInfo", params={"globalAlias": bucket})
+    if found.status_code == 404:
+        found = await _call(client, "POST", "/v2/CreateBucket", json={"globalAlias": bucket})
+        steps.append("bucket")
+    await _call(
+        client,
+        "POST",
+        "/v2/AllowBucketKey",
+        json={
+            "bucketId": found.json()["id"],
+            "accessKeyId": access_key,
+            "permissions": {"read": True, "write": True, "owner": False},
+        },
+    )
+    return steps
+
+
+async def _wait_for_garage(client: httpx.AsyncClient, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            response = await client.get("/v2/GetClusterStatus")
+            if response.status_code == 200:
+                return
+            if response.status_code in (401, 403):
+                raise GarageError("the administration token is refused (GARAGE_ADMIN_TOKEN)")
+        except httpx.TransportError:
+            pass
+        if time.monotonic() > deadline:
+            raise GarageError("Garage did not answer in time")
+        await asyncio.sleep(1)
+
+
+
+def _refuse_empty_environment(ctx: click.Context, param: click.Parameter, value: str) -> str:
+    """Click reads an empty ENVIRONMENT as unset, which would mean the default ("local") and no
+    check; the settings refuse it, and so does the bootstrap."""
+    if os.environ.get("ENVIRONMENT") == "":
+        raise click.BadParameter("ENVIRONMENT is set but empty", ctx=ctx, param=param)
+    return value
+
+
+@command("garage-bootstrap", help="Prepare a Garage server: layout, application key and bucket")
+@click.option("--admin-url", envvar="GARAGE_ADMIN_URL", default="http://garage:3903", show_default=True)
+@click.option("--admin-token", envvar="GARAGE_ADMIN_TOKEN", required=True, help="Or GARAGE_ADMIN_TOKEN")
+@click.option(
+    "--rpc-secret",
+    envvar="GARAGE_RPC_SECRET",
+    default="",
+    help="Or GARAGE_RPC_SECRET; not used, only checked in staging and production",
+)
+# The same default as the S3_BUCKET setting of the API (storage_bucket in the template).
+@click.option("--bucket", envvar="S3_BUCKET", default="{{ storage_bucket }}", show_default=True)
+@click.option("--access-key", envvar="S3_ACCESS_KEY", required=True, help="Or S3_ACCESS_KEY")
+@click.option("--secret-key", envvar="S3_SECRET_KEY", required=True, help="Or S3_SECRET_KEY")
+# The environments of the ENVIRONMENT setting, same default: a misspelt one would skip the checks.
+@click.option(
+    "--environment",
+    envvar="ENVIRONMENT",
+    type=click.Choice(ENVIRONMENTS),
+    default="local",
+    show_default=True,
+    callback=_refuse_empty_environment,
+)
+@click.option("--zone", default="dc1", show_default=True)
+@click.option("--capacity-gb", default=10, show_default=True, type=click.IntRange(1))
+@click.option("--timeout", default=60, show_default=True, type=click.IntRange(1))
+def garage_bootstrap(
+    admin_url: str,
+    admin_token: str,
+    rpc_secret: str,
+    bucket: str,
+    access_key: str,
+    secret_key: str,
+    environment: str,
+    zone: str,
+    capacity_gb: int,
+    timeout: int,
+) -> None:
+    """Idempotent: run it at every start (the Compose stacks do, in an init container).
+
+    In staging and production it first refuses weak Garage secrets and a weak application key,
+    by the rule of the application's own (``is_weak_secret``, as the settings check the S3 key):
+    the API waits for this command, so a deployment with the published development values of
+    garage/development.env does not start, and no guessable key is imported into Garage.
+    """
+    if environment in DEPLOYED_ENVIRONMENTS:
+        checked = (
+            ("GARAGE_ADMIN_TOKEN", admin_token, None),
+            ("GARAGE_RPC_SECRET", rpc_secret, None),
+            ("S3_ACCESS_KEY", access_key, MIN_DEPLOYED_KEY_ID_LENGTH),
+            ("S3_SECRET_KEY", secret_key, None),
+        )
+        weak = [
+            name
+            for name, value, min_length in checked
+            # The RPC secret is checked when given: the Compose stacks always give it.
+            if (value or name != "GARAGE_RPC_SECRET")
+            and (is_weak_secret(value, min_length=min_length) if min_length else is_weak_secret(value))
+        ]
+        if weak:
+            error(f"Garage bootstrap refused: {', '.join(weak)} {WEAK_SECRET_RULE} in {environment}")
+            raise SystemExit(1)
+
+    async def _run() -> list[str]:
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        async with httpx.AsyncClient(base_url=admin_url, headers=headers, timeout=10) as client:
+            await _wait_for_garage(client, timeout)
+            return await bootstrap_garage(
+                client,
+                bucket=bucket,
+                access_key=access_key,
+                secret_key=secret_key,
+                zone=zone,
+                capacity=capacity_gb * 1000**3,
+            )
+
+    try:
+        steps = asyncio.run(_run())
+    except GarageError as failure:
+        error(f"Garage bootstrap failed: {failure}")
+        raise SystemExit(1) from None
+    success(f"Garage ready (bucket {bucket}): {', '.join(steps) or 'nothing to change'}.")
+
+
+if __name__ == "__main__":
+    garage_bootstrap()
+{%- endif %}

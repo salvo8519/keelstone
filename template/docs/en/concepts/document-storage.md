@@ -100,9 +100,11 @@ an S3-compatible object store by Deuxfleurs, in its own container, pinned to a r
 
 - `garage/garage.toml` configures one node with one copy of every object. It holds no secret:
   Garage reads `GARAGE_RPC_SECRET` and `GARAGE_ADMIN_TOKEN` from its environment.
-- `garage-init` runs `cmd garage-bootstrap` at every start: through Garage's administration
-  API it assigns the node a role in the layout, imports the application's key, creates the
-  bucket and grants the key access to it. Every step is skipped when already done. The API
+- `garage-init` runs the bootstrap (`python -m app.services.garage`, also
+  `cmd garage-bootstrap`) at every start. It loads no settings of the API and receives only the
+  Garage secrets and the application's S3 key and bucket, not `backend/.env`. Through Garage's
+  administration API it assigns the node a role in the layout, imports the application's key,
+  creates the bucket and grants the key access to it. Every step is skipped when already done. The API
   waits for it.
 - `garage/storage.env` points the API and the workers at Garage. The keys come from
   `garage/development.env` in development (published values, for a developer's machine only),

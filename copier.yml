@@ -302,6 +302,20 @@ storage_bucket:
   default: "{{ dns_name }}"
 
 # --- Vector store ----------------------------------------------------------------
+qdrant_version:
+  type: str
+  when: false
+  # Single source of the Qdrant release of the Compose stacks. Production runs its unprivileged
+  # variant (<version>-unprivileged, built by Qdrant's release workflow with USER_ID=1000).
+  default: v1.19.2
+
+qdrant_uid:
+  type: int
+  when: false
+  # The user of the unprivileged Qdrant image (USER_ID of Qdrant's Dockerfile): the production
+  # stack hands the storage volume to it before Qdrant starts.
+  default: 1000
+
 qdrant_health_check:
   type: str
   when: false

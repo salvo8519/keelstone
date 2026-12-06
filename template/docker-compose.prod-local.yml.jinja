@@ -41,16 +41,9 @@ services:
 {%- endif %}
       - ./.env.prod-local
 {%- endfor %}
-{%- if enable_file_storage %}
-
-  # Garage reads its secrets from .env.prod-local through the interpolation of
-  # docker-compose.prod.yml; the bootstrap reads the S3 key from the same file.
-  garage-init:
-    env_file:
-      - ./backend/.env
-      - ./garage/storage.env
-      - ./.env.prod-local
-{%- endif %}
+{#- Keelstone: garage-init needs no override. Garage, its bootstrap and Qdrant read their secrets
+    from .env.prod-local through the interpolation of docker-compose.prod.yml (make prod-local
+    passes it with --env-file), and receive nothing else (issue 18). #}
 {%- if use_frontend %}
 
   frontend:

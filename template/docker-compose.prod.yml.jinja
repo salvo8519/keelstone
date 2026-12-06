@@ -1,6 +1,9 @@
 {#- Keelstone: Qdrant runs with this key and the API and the workers send it; Compose stops when
     it is missing or empty (an empty key would turn Qdrant's authentication off). #}
 {%- set qdrant_api_key = "${QDRANT_API_KEY:?QDRANT_API_KEY is required (openssl rand -hex 32)}" %}
+{#- Keelstone: one bucket for the Garage bootstrap and every S3 client of the stack, from the
+    interpolation of the --env-file (backend/.env, or .env.prod-local for the rehearsal). #}
+{%- set s3_bucket = "${S3_BUCKET:-" ~ storage_bucket ~ "}" %}
 {%- if enable_docker %}
 # Production configuration
 {%- if include_traefik_service %}
@@ -156,6 +159,9 @@ services:
     environment:
       - DEBUG=false
       - ENVIRONMENT=production
+{%- if enable_file_storage %}
+      - S3_BUCKET={{ s3_bucket }}
+{%- endif %}
       # Keelstone: Uvicorn worker processes (compose_web_concurrency in copier.yml).
       - WEB_CONCURRENCY={{ compose_web_concurrency }}
       - POSTGRES_HOST=db
@@ -403,17 +409,61 @@ services:
 
 {%- if use_qdrant %}
 
+  # Keelstone: the storage volume belongs to the user of the unprivileged image. A volume written
+  # by the root image of earlier versions is handed over once (only files owned by another user
+  # are changed); the container has no network and stops.
+  qdrant-storage-owner:
+    image: qdrant/qdrant:{{ qdrant_version }}-unprivileged
+    container_name: {{ project_slug }}_qdrant_storage_owner
+    user: "0:0"
+    network_mode: none
+    # Root with two capabilities only: change owners and read the directories. Links are not
+    # followed (-h) and other file systems are not entered (-xdev).
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_READ_SEARCH
+    security_opt:
+      - no-new-privileges:true
+    command: ["find", "/qdrant/storage", "-xdev", "!", "-user", "{{ qdrant_uid }}", "-exec", "chown", "-h", "{{ qdrant_uid }}:{{ qdrant_uid }}", "{}", "+"]
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: "no"
+
   qdrant:
-    image: qdrant/qdrant:v1.19.2
+    image: qdrant/qdrant:{{ qdrant_version }}-unprivileged
     container_name: {{ project_slug }}_qdrant
     # Keelstone: every request needs the key (REST and gRPC) except the health endpoints, and
     # only the API and the workers share the network of Qdrant (vector-store); no published port.
-    environment:
-      - QDRANT__SERVICE__API_KEY={{ qdrant_api_key }}
+    # The key reaches Qdrant as a Compose secret (a file in /run/secrets) and the start command
+    # exports it to the Qdrant process only: in the container's environment
+    # (QDRANT__SERVICE__API_KEY) it was visible to docker inspect, and Qdrant reads no _FILE
+    # variables. An empty or unreadable secret stops the start, since an empty key turns Qdrant's
+    # authentication off. The image runs as an unprivileged user (qdrant_uid).
+    command:
+      - bash
+      - -c
+      - >-
+        set -eu;
+        key="$$(cat /run/secrets/qdrant_api_key)";
+        [ -n "$$key" ] || { echo "Qdrant API key is empty" >&2; exit 1; };
+        export QDRANT__SERVICE__API_KEY="$$key";
+        exec ./entrypoint.sh
+    # No capability: an unprivileged user, ports above 1024 and a volume it owns.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    secrets:
+      - qdrant_api_key
     volumes:
       - qdrant_data:/qdrant/storage
     networks:
       - vector-store
+    depends_on:
+      qdrant-storage-owner:
+        condition: service_completed_successfully
     healthcheck:
       # The Qdrant image has no curl, so the upstream check never passed.
       test: ["CMD-SHELL", "{{ qdrant_health_check }}"]
@@ -449,6 +499,9 @@ services:
     environment:
       - DEBUG=false
       - ENVIRONMENT=production
+{%- if enable_file_storage %}
+      - S3_BUCKET={{ s3_bucket }}
+{%- endif %}
 {%- if enable_redis %}
       - REDIS_HOST=redis
 {%- endif %}
@@ -535,15 +588,11 @@ services:
     image: {{ project_slug }}_backend:prod
     pull_policy: never
     container_name: {{ project_slug }}_flower
-    command: celery -A app.worker.celery_app flower --port=5555
-    env_file:
-      - ./backend/.env
+    # Keelstone: the broker only, without the application (-A), so neither backend/.env nor the
+    # settings: Flower reads CELERY_BROKER_URL and its login, and receives no other secret.
+    command: celery flower --port=5555
     environment:
-      - DEBUG=false
-      - ENVIRONMENT=production
-      - REDIS_HOST=redis
       - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
-      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
       - FLOWER_BASIC_AUTH=${FLOWER_USER:-admin}:${FLOWER_PASSWORD:?FLOWER_PASSWORD is required}
 {%- if include_traefik_labels %}
     networks:
@@ -600,6 +649,9 @@ services:
     environment:
       - DEBUG=false
       - ENVIRONMENT=production
+{%- if enable_file_storage %}
+      - S3_BUCKET={{ s3_bucket }}
+{%- endif %}
       - POSTGRES_HOST=db
 {%- if enable_redis %}
       - REDIS_HOST=redis
@@ -705,6 +757,9 @@ services:
     environment:
       - DEBUG=false
       - ENVIRONMENT=production
+{%- if enable_file_storage %}
+      - S3_BUCKET={{ s3_bucket }}
+{%- endif %}
       - POSTGRES_HOST=db
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
       - POSTGRES_APP_PASSWORD=${POSTGRES_APP_PASSWORD}
@@ -827,15 +882,19 @@ services:
     image: {{ project_slug }}_backend:prod
     pull_policy: never
     container_name: {{ project_slug }}_garage_init
-    command: {{ project_slug }} cmd garage-bootstrap
+    # Keelstone: the bootstrap loads no settings (app/services/garage.py), so it receives its own
+    # values only, not backend/.env: the Garage secrets, the application's S3 key and bucket.
+    command: python -m app.services.garage
     env_file:
-      - ./backend/.env
       - ./garage/storage.env
     # The same values the garage service receives: the bootstrap refuses weak ones, and the API
     # waits for the bootstrap, so a stack with the development values of Garage does not start.
     environment:
       <<: *garage-secrets
       ENVIRONMENT: production
+      S3_BUCKET: {{ s3_bucket }}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY is required}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY is required}
     networks:
       - backend-internal
     depends_on:
@@ -870,13 +929,20 @@ networks:
     driver: bridge
     internal: true
 {%- endif %}
-{%- if enable_redis %}
+{%- if enable_redis or use_qdrant %}
 
 secrets:
+{%- endif %}
+{%- if enable_redis %}
   # The password of Valkey, read from the environment of `docker compose` (backend/.env or
   # .env.prod-local through --env-file) and mounted as a file, never in the container's Env.
   redis_password:
     environment: REDIS_PASSWORD
+{%- endif %}
+{%- if use_qdrant %}
+  # The API key of Qdrant, the same way (the API and the workers still receive it in QDRANT_API_KEY).
+  qdrant_api_key:
+    environment: QDRANT_API_KEY
 {%- endif %}
 
 volumes:

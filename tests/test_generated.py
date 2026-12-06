@@ -237,6 +237,33 @@ def test_default_project_compose_stacks_are_valid(render: Render) -> None:
         waits_for = app["depends_on"]["garage-init"]["condition"]
         assert waits_for == "service_completed_successfully", name
         assert "--forwarded-allow-ips" not in " ".join(app["command"]), name
+        # Least privilege, as Compose resolves it (issue 18): the bootstrap receives its own
+        # values only, and the Qdrant key reaches Qdrant as a secret, not in its environment.
+        assert set(bootstrap) == {
+            "GARAGE_RPC_SECRET",
+            "GARAGE_ADMIN_TOKEN",
+            "ENVIRONMENT",
+            "S3_BUCKET",
+            "S3_ACCESS_KEY",
+            "S3_SECRET_KEY",
+            "STORAGE_BACKEND",
+            "S3_ENDPOINT",
+            "S3_REGION",
+            "S3_ADDRESSING_STYLE",
+            "GARAGE_ADMIN_URL",
+        }, name
+        qdrant = services["qdrant"]
+        assert not qdrant.get("environment"), name
+        assert qdrant["image"].endswith("-unprivileged"), name
+        assert [entry["source"] for entry in qdrant["secrets"]] == ["qdrant_api_key"], name
+        assert resolved[name]["secrets"]["qdrant_api_key"]["environment"] == "QDRANT_API_KEY"
+        # One bucket: the bootstrap prepares the bucket the API and the workers use.
+        buckets = {
+            service: values["environment"]["S3_BUCKET"]
+            for service, values in services.items()
+            if "S3_BUCKET" in (values.get("environment") or {})
+        }
+        assert {"app", "garage-init"} < set(buckets) and len(set(buckets.values())) == 1, buckets
     # One required variable missing at a time: Compose reports only the first one it meets, and
     # which one comes first depends on its version.
     for variable, message in (
