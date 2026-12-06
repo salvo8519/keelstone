@@ -403,12 +403,15 @@ async def _pseudonymise_audit(sessions: SessionFactory, user_id: UUID, email: st
     """Pseudonymise the audit entries of the user, ``AUDIT_PAGE_SIZE`` per transaction; False
     when the time of the run (``stop``) is up first."""
     after: UUID | None = None
+    names: dict[str, str] | None = None
     while True:
         if time.monotonic() >= stop:
             return False
         async with sessions() as db:
+            # The searched values lowered by the database once per account (issue #28).
+            names = names or await account_deletion_repo.search_names(db, user_id, email)
             entries = await account_deletion_repo.audit_entries_naming(
-                db, user_id, email, after=after, limit=AUDIT_PAGE_SIZE
+                db, user_id, email, names=names, after=after, limit=AUDIT_PAGE_SIZE
             )
             await _rewrite_audit(db, user_id, email, entries)
             await db.commit()

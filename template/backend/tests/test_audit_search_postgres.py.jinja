@@ -92,7 +92,8 @@ async def test_the_search_reads_indexes_only(database, entries) -> None:
     of its three conditions has an index the planner can use."""
     async with database.system() as db:
         await db.execute(text("SET LOCAL enable_seqscan = off"))
-        query = account_deletion_repo.audit_search(ADA, ADA_MAIL)
+        names = await account_deletion_repo.search_names(db, ADA, ADA_MAIL)
+        query = account_deletion_repo.audit_search(ADA, names)
         compiled = query.compile(dialect=db.bind.dialect, compile_kwargs={"literal_binds": True})
         plan = "\n".join(row[0] for row in await db.execute(text(f"EXPLAIN {compiled}")))
 
@@ -187,4 +188,39 @@ async def test_the_rewrite_replaces_exactly_what_the_search_matched(database, em
     for value in lookalikes:
         assert rows[mentions[value]]["email"] == (alias if matches[value] else value), value
     assert rows[acted]["cc"] == [alias if matches[value] else value for value in lookalikes]
+
+
+async def test_a_value_the_index_holds_once_lowered_is_found_through_it(database) -> None:
+    """Between two thirds of the bound and the bound itself (here 212 bytes), a value is looked
+    up through the index, not over the details of every entry."""
+    address = "a" * 200 + "@example.com"
+    assert 171 <= len(address.encode()) <= DETAIL_STRING_MAX_BYTES
+    entry = await _entry(database, details={"email": address.upper()})
+
+    async with database.system() as db:
+        found = {e.id for e in await account_deletion_repo.audit_entries_naming(db, ADA, address)}
+        names = await account_deletion_repo.search_names(db, ADA, address)
+        query = account_deletion_repo.audit_search(ADA, names)
+        compiled = str(query.compile(dialect=db.bind.dialect, compile_kwargs={"literal_binds": True}))
+
+    assert entry in found
+    assert "jsonb_path_query" not in compiled, "an indexable value takes the index"
+
+
+async def test_a_value_the_collation_lengthens_beyond_the_bound_is_still_found(database) -> None:
+    """Lowering can lengthen a value: under a Turkish collation each "I" becomes a dotless i, U+0131
+    (one byte to two), so 140 of them and a domain (152 bytes) lower to 292 bytes, which the index does not
+    hold. The route is decided on the database's lowering of the value, never on its length
+    before it. The lowering is given here as such a collation would return it, so the test does
+    not depend on the collation of the server."""
+    address = "I" * 140 + "@example.com"
+    lowered = "\u0131" * 140 + "@example.com"
+    assert len(address.encode()) <= DETAIL_STRING_MAX_BYTES < len(lowered.encode())
+    entry = await _entry(database, details={"email": lowered})
+
+    async with database.system() as db:
+        names = {str(ADA): str(ADA), address: lowered}
+        found = {e.id for e in await account_deletion_repo.audit_entries_naming(db, ADA, address, names=names)}
+
+    assert entry in found
 {%- endif %}
