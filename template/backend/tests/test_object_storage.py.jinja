@@ -328,6 +328,16 @@ def test_deployed_garage_bootstrap_refuses_a_weak_application_key(
     assert code == 0, output
 
 
+def test_deployed_garage_bootstrap_judges_the_key_id_as_the_settings_do(garage_reached: list[str]) -> None:
+    """Issue 19: a Garage key id with ten doubled neighbours, which a random draw produces about
+    once in two million, starts the bootstrap as it starts the settings (one rule:
+    ``is_weak_deployed``)."""
+    real = {"GARAGE_ADMIN_TOKEN": secrets.token_hex(32), "GARAGE_RPC_SECRET": secrets.token_hex(32)}
+    code, output = _bootstrap({**real, "S3_ACCESS_KEY": "GK" + "77003399552288116644aebf"})
+    assert code == 0, output
+    assert garage_reached == ["garage"]
+
+
 @pytest.mark.parametrize("environment", ["Production", "prod", ""])
 def test_garage_bootstrap_accepts_only_the_environments_of_the_settings(
     environment: str, garage_reached: list[str]

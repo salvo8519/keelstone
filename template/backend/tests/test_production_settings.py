@@ -5,6 +5,8 @@ before the application runs with ENVIRONMENT=production.
 """
 
 import base64
+import math
+import random
 import re
 import secrets
 import string
@@ -20,6 +22,7 @@ from app.core.config import (
     MIN_DEPLOYED_KEY_ID_LENGTH,
     MIN_DEPLOYED_SECRET_DISTINCT_CHARACTERS,
     MIN_DEPLOYED_SECRET_LENGTH,
+    MIN_GENERATED_KEY_ID_DISTINCT_CHARACTERS,
     MIN_PROJECT_SECRET_WORD_LENGTH,
     MIN_SIGNING_KEY_LENGTH,
     OPTIONAL_SECRETS_WHEN_DEPLOYED,
@@ -29,9 +32,12 @@ from app.core.config import (
     SECRETS_WHEN_DEPLOYED,
     WEAK_SECRET_RULE,
     Settings,
+    is_generated_key_id,
     is_placeholder_secret,
+    is_weak_key_id,
     is_weak_secret,
 )
+from app.core.secret_rules import _MIN_DOUBLED_SHARE
 
 DEFAULTED_SECRETS = tuple(
     name
@@ -167,8 +173,9 @@ def test_stand_ins_are_recognised_in_any_spelling(value: str) -> None:
 
 
 def test_random_secrets_are_not_stand_ins() -> None:
-    assert not is_placeholder_secret(secrets.token_hex(32))
-    assert not is_placeholder_secret(secrets.token_urlsafe(32).replace("x", "y"))
+    rng = _draws("random secrets are not stand-ins")
+    assert not is_placeholder_secret(rng.randbytes(32).hex())
+    assert not is_placeholder_secret(base64.urlsafe_b64encode(rng.randbytes(32)).decode().replace("x", "y"))
 
 
 def _env_values(path: Path) -> set[str]:
@@ -287,7 +294,8 @@ def test_short_guessable_secrets_are_weak(value: str) -> None:
 
 def _strong_but_short(length: int) -> str:
     """A random value that every check of the rule but the length accepts."""
-    while is_weak_secret(value := _random(_BASE62, length), min_length=length):
+    rng = _draws(f"strong but short, {length}")
+    while is_weak_secret(value := _random(_BASE62, length, rng), min_length=length):
         pass
     return value
 
@@ -304,7 +312,7 @@ def test_secrets_of_16_to_31_characters_are_refused(name: str, length: int) -> N
 
 
 def test_the_project_name_is_refused_in_a_secret() -> None:
-    value = f"{PROJECT_SECRET_WORD}-{PROJECT_SECRET_WORD}-" + _random(_BASE62, 20)
+    value = f"{PROJECT_SECRET_WORD}-{PROJECT_SECRET_WORD}-" + _random(_BASE62, 20, _draws("project name"))
     if len(PROJECT_SECRET_WORD) >= MIN_PROJECT_SECRET_WORD_LENGTH:
         _assert_refused_by_the_rule("API_KEY", value)
     else:
@@ -330,67 +338,171 @@ def test_secrets_at_the_minimum_strength_start() -> None:
     assert _production(**dict.fromkeys(names, value)).ENVIRONMENT == "production"
 
 
-def _random(alphabet: str, length: int) -> str:
-    return "".join(secrets.choice(alphabet) for _ in range(length))
+def _random(alphabet: str, length: int, rng: random.Random) -> str:
+    return "".join(rng.choice(alphabet) for _ in range(length))
+
+
+def _draws(case: str) -> random.Random:
+    """Draws seeded by the name of the case: the same values on every run (issue 19).
+
+    The checks of the rule refuse a random value with a small chance; drawn from the system,
+    a run could meet one such value and fail once in hundreds of runs, without a trace.
+    """
+    return random.Random(case)
 
 
 _BASE62 = string.ascii_letters + string.digits
 # Secrets of the generators of the project and of the providers, built at run time.
-SECRET_FORMATS: dict[str, Callable[[], str]] = {
-    "openssl rand -hex 32 (documented generator)": lambda: secrets.token_hex(32),
-    "make prod-local passwords (token_hex(24))": lambda: secrets.token_hex(24),
-    "32 hexadecimal digits (openssl rand -hex 16)": lambda: secrets.token_hex(16),
-    "32 random letters and digits": lambda: _random(_BASE62, 32),
-    "urlsafe token": lambda: secrets.token_urlsafe(32),
-    "base64 of 32 bytes": lambda: base64.b64encode(secrets.token_bytes(32)).decode(),
-    "stripe secret key": lambda: "sk_live_" + _random(_BASE62, 99),
-    "stripe webhook secret": lambda: "whsec_" + _random(_BASE62, 32),
-    "aws secret access key": lambda: _random(_BASE62 + "+/", 40),
+# Each takes the draws (_draws), so that a run is reproducible.
+SECRET_FORMATS: dict[str, Callable[[random.Random], str]] = {
+    "openssl rand -hex 32 (documented generator)": lambda rng: rng.randbytes(32).hex(),
+    "make prod-local passwords (token_hex(24))": lambda rng: rng.randbytes(24).hex(),
+    "32 hexadecimal digits (openssl rand -hex 16)": lambda rng: rng.randbytes(16).hex(),
+    "32 random letters and digits": lambda rng: _random(_BASE62, 32, rng),
+    "urlsafe token": lambda rng: base64.urlsafe_b64encode(rng.randbytes(32)).rstrip(b"=").decode(),
+    "base64 of 32 bytes": lambda rng: base64.b64encode(rng.randbytes(32)).decode(),
+    "stripe secret key": lambda rng: "sk_live_" + _random(_BASE62, 99, rng),
+    "stripe webhook secret": lambda rng: "whsec_" + _random(_BASE62, 32, rng),
+    "aws secret access key": lambda rng: _random(_BASE62 + "+/", 40, rng),
 }
 # Access key ids, checked with their own minimum (DEPLOYED_KEY_IDS).
-KEY_ID_FORMATS: dict[str, Callable[[], str]] = {
-    "garage key (make prod-local)": lambda: "GK" + secrets.token_hex(12),
-    "aws access key id": lambda: "AKIA" + _random(string.ascii_uppercase + "234567", 16),
+KEY_ID_FORMATS: dict[str, Callable[[random.Random], str]] = {
+    "garage key (make prod-local)": lambda rng: "GK" + rng.randbytes(12).hex(),
+    "aws access key id": lambda rng: "AKIA" + _random(string.ascii_uppercase + "234567", 16, rng),
 }
-
-
+# Key ids in the generated formats, constructed (not drawn) so that each one meets a chance
+# check of the rule that refused it before issue 19: ten doubled neighbours in a Garage key
+# (about 4.9e-7 of the keys), "7e57" and "7357" read as "test" twice in a Garage key (about
+# 1.4e-7), a six-letter well-known word in an AWS key id (about 7e-7 for all such words), seven
+# different characters in all in an AWS key id (4.6e-7). Built at run time, like the values
+# above, so that the secret scan does not take them for keys.
+CONSTRUCTED_KEY_IDS = [
+    "GK" + "77003399552288116644aebf",
+    "GK" + "".join(("7e57", "7357", "c0f9a2e8b1d6d4ab")),
+    "".join(("AK", "IA", "SECRET", "QZ2XW6VBNM")),
+    "".join(("AK", "IA", "Q2ZWKAIZQW2IAKZQ")),
+]
 @pytest.mark.parametrize("fmt", sorted(SECRET_FORMATS))
 def test_generated_and_provider_secrets_are_never_refused(fmt: str) -> None:
     """A real key must start: no check of the rule may refuse one by chance."""
-    refused = [
-        value for value in (SECRET_FORMATS[fmt]() for _ in range(3000)) if is_weak_secret(value)
-    ]
+    rng = _draws(fmt)
+    refused = [value for value in (SECRET_FORMATS[fmt](rng) for _ in range(3000)) if is_weak_secret(value)]
     assert refused == []
 
 
 @pytest.mark.parametrize("fmt", sorted(KEY_ID_FORMATS))
 def test_generated_and_provider_key_ids_are_never_refused(fmt: str) -> None:
-    refused = [
-        value
-        for value in (KEY_ID_FORMATS[fmt]() for _ in range(3000))
-        if is_weak_secret(value, min_length=MIN_DEPLOYED_KEY_ID_LENGTH)
-    ]
+    rng = _draws(fmt)
+    refused = [value for value in (KEY_ID_FORMATS[fmt](rng) for _ in range(3000)) if is_weak_key_id(value)]
     assert refused == []
+
+
+@pytest.mark.parametrize("value", CONSTRUCTED_KEY_IDS)
+def test_key_ids_in_a_generated_format_skip_the_chance_checks(value: str) -> None:
+    """Issue 19: a key id in a format a service generates is random by construction, so the
+    checks for typed values, which refuse some random values by chance, are not applied to it.
+    The same value as a secret, or as a key id in no known format, is still checked."""
+    assert is_generated_key_id(value)
+    assert is_weak_secret(value, min_length=MIN_DEPLOYED_KEY_ID_LENGTH), "refused before issue 19"
+    assert not is_weak_key_id(value)
+
+
+def test_the_published_garage_key_stays_refused() -> None:
+    published = next(value for value in PUBLISHED_DEVELOPMENT_SECRETS if value.startswith("GK"))
+    assert is_generated_key_id(published)
+    assert is_weak_key_id(published)
+    assert is_weak_key_id(published.lower().replace("gk", "GK", 1))
+    assert is_weak_key_id(" " + published + " ")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "".join(("AK", "IA", "X" * 16)),
+        "".join(("AK", "IA", "IOSFODNN7EXAMPLE")),
+        "".join(("AS", "IA", "IOSFODNN7EXAMPLE")),
+        "".join(("AK", "IA", "CHANGEME", "2345QZ7W")),
+        "GK" + "ab" * 12,
+        "GK" + "0123" * 6,
+    ],
+)
+def test_a_stand_in_in_a_generated_format_stays_refused(value: str) -> None:
+    """A typed value can match a format: too few different characters, a stand-in, the example
+    of the AWS documentation."""
+    assert is_generated_key_id(value)
+    assert is_weak_key_id(value)
+
+
+def _fewer_distinct(symbols: int, draws: int, floor: int) -> float:
+    """The chance that ``draws`` uniform draws among ``symbols`` show fewer than ``floor``
+    different symbols, exact (inclusion and exclusion over the symbols that appear)."""
+    total = 0.0
+    for k in range(1, floor):
+        onto = sum((-1) ** j * math.comb(k, j) * (k - j) ** draws for j in range(k + 1))
+        total += math.comb(symbols, k) * onto / symbols**draws
+    return total
+
+
+@pytest.mark.parametrize(("symbols", "draws"), [(16, 24), (32, 16)], ids=["garage", "aws"])
+def test_the_distinct_floor_refuses_a_generated_key_id_less_than_once_in_a_billion(
+    symbols: int, draws: int
+) -> None:
+    assert _fewer_distinct(symbols, draws, MIN_GENERATED_KEY_ID_DISTINCT_CHARACTERS) < 1e-9
+
+
+# Typed values that the rule refuses as secrets and as key ids in no known format; a Garage key
+# made of doubled pairs matches the Garage format and is accepted as a key id (it names the key;
+# its secret, S3_SECRET_KEY, is checked as every secret).
+TYPED_VALUES = {
+    "doubled characters and a suffix": "".join(char * 2 for char in "zyxwvu12kmpq") + "x7",
+    "a long known word": "development" + "-q7z2k9x4m1w8p3v6r5t0",
+    "minio stand-in": "-".join(("minio" + "admin", "prod1")),
+}
+
+
+@pytest.mark.parametrize("name", sorted(TYPED_VALUES))
+def test_typed_values_are_refused_as_secrets_and_as_key_ids(name: str) -> None:
+    value = TYPED_VALUES[name]
+    assert not is_generated_key_id(value)
+    assert is_weak_secret(value)
+    assert is_weak_key_id(value)
+
+
+def test_a_garage_key_of_doubled_pairs_is_a_weak_secret_and_an_accepted_key_id() -> None:
+    value = "GK" + "aabbccddeeff001122334455"
+    assert is_weak_secret(value) and is_weak_secret(value, min_length=MIN_DEPLOYED_KEY_ID_LENGTH)
+    assert not is_weak_key_id(value)
+
+
+def test_doubled_characters_refuse_a_generated_secret_less_than_once_in_ten_million() -> None:
+    """The chance, exact, for the shortest generated secret (openssl rand -hex 16: 32
+    hexadecimal digits, 31 neighbouring pairs, each equal with probability 1/16)."""
+    pairs, p = MIN_DEPLOYED_SECRET_LENGTH - 1, 1 / 16
+    needed = math.ceil(_MIN_DOUBLED_SHARE * pairs)
+    chance = sum(math.comb(pairs, k) * p**k * (1 - p) ** (pairs - k) for k in range(needed, pairs + 1))
+    assert chance < 1e-7
 
 
 @pytest.mark.parametrize("name", sorted(DEPLOYED_KEY_IDS & set(OPTIONAL_SECRETS)))
 def test_access_key_ids_have_their_own_minimum(name: str) -> None:
-    assert _production(**{name: KEY_ID_FORMATS["aws access key id"]()}).ENVIRONMENT == "production"
+    key_id = KEY_ID_FORMATS["aws access key id"](_draws(name))
+    assert _production(**{name: key_id}).ENVIRONMENT == "production"
     with pytest.raises(ValidationError, match=_refused_by_the_rule(name)):
-        _production(**{name: _random(_BASE62, MIN_DEPLOYED_KEY_ID_LENGTH - 1)})
+        _production(**{name: _random(_BASE62, MIN_DEPLOYED_KEY_ID_LENGTH - 1, _draws(f"{name}, short"))})
 
 
 def test_a_well_known_word_inside_a_random_key_is_not_refused() -> None:
     """ "whsec_" followed by "ret" spells "secret": a small share of the key, so it starts."""
-    assert not is_weak_secret("whsec_" + "ret" + _random(_BASE62, 29))
-    assert not is_weak_secret(_random(_BASE62, 20) + "password" + _random(_BASE62, 20))
+    rng = _draws("a well-known word inside a random key")
+    assert not is_weak_secret("whsec_" + "ret" + _random(_BASE62, 29, rng))
+    assert not is_weak_secret(_random(_BASE62, 20, rng) + "password" + _random(_BASE62, 20, rng))
 
 
 @pytest.mark.parametrize(
     "vendor", ["stripe secret key", "base64 of 32 bytes", "aws secret access key"]
 )
 def test_three_x_inside_a_real_key_is_not_a_stand_in(vendor: str) -> None:
-    value = SECRET_FORMATS[vendor]()
+    value = SECRET_FORMATS[vendor](_draws(vendor))
     middle = len(value) // 2
     value = value[:middle] + "xxx" + value[middle:]
     assert not is_placeholder_secret(value)
