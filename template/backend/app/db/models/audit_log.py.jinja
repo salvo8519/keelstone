@@ -57,13 +57,21 @@ from app.db.base import Base, TimestampMixin
 # GIN index on it; the target through its own index (the actor already had one). Migration k0015
 # creates them from these definitions; the test databases get them with the table.
 DETAIL_STRINGS_FUNCTION = "audit_detail_strings"
-# Built from the constant above only: no input reaches it.
+# Longest string of the details the index holds, in bytes. A GIN key cannot exceed about 2700
+# bytes, and a longer one would make the INSERT of the entry fail, and with it the audited
+# action. The values the search looks for (an account's id and address) are far shorter; a
+# longer one is searched without the index (app/repositories/account_deletion.py).
+DETAIL_STRING_MAX_BYTES = 256
+# Built from the constants above only: no input reaches it. Every name is qualified, so the
+# function reads the same whatever the search path of its caller.
 DETAIL_STRINGS_DDL = (
-    "CREATE OR REPLACE FUNCTION " + DETAIL_STRINGS_FUNCTION + "(details jsonb) RETURNS text[]"  # noqa: S608
-    " LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$"
-    " SELECT coalesce(array_agg(DISTINCT lower(v #>> '{}')), '{}'::text[])"
-    " FROM jsonb_path_query(details, 'lax $.**') AS v"
-    " WHERE jsonb_typeof(v) = 'string' $$"
+    "CREATE OR REPLACE FUNCTION " + DETAIL_STRINGS_FUNCTION + "(details pg_catalog.jsonb)"  # noqa: S608
+    " RETURNS pg_catalog.text[] LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$"
+    " SELECT coalesce(pg_catalog.array_agg(DISTINCT s.value), '{}'::pg_catalog.text[])"
+    " FROM (SELECT pg_catalog.lower(v OPERATOR(pg_catalog.#>>) '{}'::pg_catalog.text[]) AS value"
+    " FROM pg_catalog.jsonb_path_query(details, 'lax $.**') AS v"
+    " WHERE pg_catalog.jsonb_typeof(v) OPERATOR(pg_catalog.=) 'string') AS s"
+    " WHERE pg_catalog.octet_length(s.value) OPERATOR(pg_catalog.<=) " + str(DETAIL_STRING_MAX_BYTES) + " $$"
 )
 DETAIL_STRINGS_INDEX = "app_admin_audit_logs_detail_strings_idx"
 TARGET_INDEX = "app_admin_audit_logs_target_id_idx"

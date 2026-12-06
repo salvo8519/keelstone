@@ -474,6 +474,14 @@ class TestMigrations:
         try:
             self._alembic("downgrade", "k0014_invitation_token_hash")
             assert state() == (set(), 0)
+            # An index an interrupted CONCURRENTLY build left INVALID is built again.
+            self._sql(f'CREATE INDEX "{TARGET_INDEX}" ON app_admin_audit_logs (target_id)')
+            self._sql("UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(:i)", i=TARGET_INDEX)
         finally:
             self._alembic("upgrade", "head")
         assert state() == ({DETAIL_STRINGS_INDEX, TARGET_INDEX}, 1)
+        assert self._sql(
+            "SELECT bool_and(i.indisvalid) FROM pg_index i WHERE i.indexrelid IN (to_regclass(:a), to_regclass(:b))",
+            a=DETAIL_STRINGS_INDEX,
+            b=TARGET_INDEX,
+        ) == [(True,)]

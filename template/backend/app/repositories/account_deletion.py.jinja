@@ -8,12 +8,12 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import ARRAY, Text, and_, cast, delete, exists, func, not_, or_, select, update
+from sqlalchemy import ARRAY, Text, and_, cast, delete, exists, func, not_, or_, select, text, update
 from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.api_key import ApiKey
-from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION, AppAdminAuditLog
+from app.db.models.audit_log import DETAIL_STRING_MAX_BYTES, DETAIL_STRINGS_FUNCTION, AppAdminAuditLog
 from app.db.models.conversation import Conversation
 from app.db.models.conversation_share import ConversationShare
 {%- if enable_rag %}
@@ -331,9 +331,24 @@ def _details_naming(*values: str) -> Any:
     them (``lad@example.com``, ``bad@example.com.evil.org``) does not match. Keelstone (issue
     #28): an overlap with the lowered strings of the details, which their GIN index answers
     (``audit_detail_strings``, app/db/models/audit_log.py); a subquery over the details of each
-    row read the whole table for every page."""
-    strings = getattr(func, DETAIL_STRINGS_FUNCTION)(AppAdminAuditLog.details)
-    return strings.op("&&")(cast(array([value.lower() for value in values]), ARRAY(Text)))
+    row read the whole table for every page. The index holds the strings of at most
+    ``DETAIL_STRING_MAX_BYTES``: a longer value is matched over the details themselves, so it is
+    found too, without the index."""
+    lowered = [value.lower() for value in values]
+    short = [value for value in lowered if len(value.encode()) <= DETAIL_STRING_MAX_BYTES]
+    beyond = [value for value in lowered if value not in short]
+    conditions = []
+    if short:
+        strings = getattr(func, DETAIL_STRINGS_FUNCTION)(AppAdminAuditLog.details)
+        conditions.append(strings.op("&&")(cast(array(short), ARRAY(Text))))
+    if beyond:
+        conditions.append(
+            text(
+                "EXISTS (SELECT 1 FROM jsonb_path_query(app_admin_audit_logs.details, 'lax $.**') AS v(value)"
+                " WHERE jsonb_typeof(v.value) = 'string' AND lower(v.value #>> '{}') = ANY(:long_names))"
+            ).bindparams(long_names=beyond)
+        )
+    return or_(*conditions)
 
 
 def audit_search(

@@ -8,6 +8,7 @@ reads indexes only: the actor and the target by their B-tree indexes, the detail
 index on the lowered strings they hold (``audit_detail_strings``, migration k0015).
 """
 
+import secrets
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -15,9 +16,10 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
-from app.db.models.audit_log import DETAIL_STRINGS_INDEX, TARGET_INDEX
+from app.db.models.audit_log import DETAIL_STRING_MAX_BYTES, DETAIL_STRINGS_FUNCTION, DETAIL_STRINGS_INDEX, TARGET_INDEX
+from app.db.tenancy import TENANT_ROLE, Principal
 from app.repositories import account_deletion_repo
-from tests.postgres import SegregatedDatabase, insert_row, require_postgres, segregated_database
+from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
 
 pytestmark = pytest.mark.anyio
 
@@ -96,4 +98,58 @@ async def test_the_search_reads_indexes_only(database, entries) -> None:
 
     assert "Seq Scan" not in plan, plan
     assert DETAIL_STRINGS_INDEX in plan and TARGET_INDEX in plan, plan
+
+
+async def _write_as_the_application(database: SegregatedDatabase, details: Any) -> uuid.UUID:
+    """An entry written as the application writes it: the application login, its own actor."""
+    with acting_as(Principal(user_id=ADA)):
+        async with database.app() as session:
+            entry = await insert_row(session, "app_admin_audit_logs", actor_user_id=ADA, action="test.long", details=details)
+            await session.commit()
+    return entry
+
+
+async def test_a_long_detail_does_not_fail_the_audited_action(database) -> None:
+    """A GIN key cannot exceed about 2700 bytes: a long string of the details (here 10 KB that do
+    not compress) is left out of the index instead of failing the INSERT, and the action with it."""
+    long_value = secrets.token_urlsafe(7500)
+
+    entry = await _write_as_the_application(database, {"note": long_value, "email": "ada@example.com"})
+
+    async with database.system() as db:
+        strings = (await db.execute(
+            text(f"SELECT {DETAIL_STRINGS_FUNCTION}(details) FROM app_admin_audit_logs WHERE id = :e"), {"e": entry}
+        )).scalar_one()
+        found = {e.id for e in await account_deletion_repo.audit_entries_naming(db, BOB, "ada@example.com")}
+    assert strings == ["ada@example.com"]
+    assert entry in found
+
+
+async def test_a_value_longer_than_the_index_holds_is_still_found(database) -> None:
+    """The search never misses a value the index leaves out: a longer one is matched over the
+    details themselves."""
+    address = "a" * (DETAIL_STRING_MAX_BYTES + 1 - len("@example.com")) + "@example.com"
+    assert len(address.encode()) > DETAIL_STRING_MAX_BYTES
+    entry = await _entry(database, details={"email": address.upper()})
+    other = await _entry(database, details={"email": "b" + address})
+
+    async with database.system() as db:
+        found = {e.id for e in await account_deletion_repo.audit_entries_naming(db, ADA, address)}
+
+    assert entry in found and other not in found
+
+
+async def test_the_application_login_writes_entries_without_the_right_of_public(database) -> None:
+    """The function of the index is granted to the application login itself: taking the default
+    right of PUBLIC away does not stop the audited actions."""
+    async with database.system() as db:
+        await db.execute(text(f"REVOKE EXECUTE ON FUNCTION {DETAIL_STRINGS_FUNCTION}(jsonb) FROM PUBLIC"))
+        granted = (await db.execute(
+            text(f"SELECT has_function_privilege(:role, '{DETAIL_STRINGS_FUNCTION}(jsonb)', 'EXECUTE')"),
+            {"role": TENANT_ROLE},
+        )).scalar_one()
+        await db.commit()
+
+    assert granted
+    assert await _write_as_the_application(database, {"email": "ada@example.com"})
 {%- endif %}

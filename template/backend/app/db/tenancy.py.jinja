@@ -67,6 +67,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION
 from app.db.models.organization import ORG_WRITER_ROLES
 from app.db.models.stored_object import ORGANIZATION_PREFIX, USER_PREFIX
 from app.db.session import REQUEST_SESSION
@@ -739,6 +740,13 @@ def segregation_statements(tables: set[str], schema: str = "public") -> list[str
     # the security schema run with the owner's rights, so only the application login may.
     statements.append(f'REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA "{security}" FROM PUBLIC')
     statements.append(f'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA "{security}" TO "{TENANT_ROLE}"')
+    # Keelstone (issue #28): the application login writes audit entries, and their index computes
+    # audit_detail_strings: granted explicitly, not left to the default right of PUBLIC. Once
+    # the function exists (k0015 creates it; earlier migrations apply these statements too).
+    statements.append(
+        f"DO $$ BEGIN IF to_regprocedure('\"{schema}\".{DETAIL_STRINGS_FUNCTION}(jsonb)') IS NOT NULL THEN"
+        f' GRANT EXECUTE ON FUNCTION "{schema}".{DETAIL_STRINGS_FUNCTION}(jsonb) TO "{TENANT_ROLE}"; END IF; END $$'
+    )
     for table in sorted(tables):
         if table in CLOSED_TABLES:
             statements += closing_statements(table)
