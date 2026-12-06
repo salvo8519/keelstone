@@ -8,6 +8,7 @@ from app.api.deps import CurrentUser, InvitationSvc, SystemInvitationSvc
 from app.schemas.organization import (
     InvitationAccept,
     InvitationCreate,
+    InvitationDecline,
     InvitationList,
     InvitationRead,
 )
@@ -31,13 +32,17 @@ async def create_invitation(
 ) -> Any:
     """Invite a user to the organization by email. Requires Owner or Admin."""
     invite = await service.invite(org_id, data.email, data.role, requester_id=user.id)
+    return _read(invite)
+
+
+def _read(invite: Any) -> InvitationRead:
+    """Keelstone: never the token, which only the e-mail to the invited address carries."""
     return InvitationRead(
         id=invite.id,
         organization_id=invite.organization_id,
         email=invite.email,
         role=invite.role,
         status=invite.status,
-        token=invite.token,
         expires_at=invite.expires_at,
         created_at=invite.created_at,
     )
@@ -56,20 +61,26 @@ async def list_invitations(
     invites = await service.list_for_org(
         org_id, user.id, status=status_filter, skip=skip, limit=limit
     )
-    items = [
-        InvitationRead(
-            id=inv.id,
-            organization_id=inv.organization_id,
-            email=inv.email,
-            role=inv.role,
-            status=inv.status,
-            token=inv.token,
-            expires_at=inv.expires_at,
-            created_at=inv.created_at,
-        )
-        for inv in invites
-    ]
+    items = [_read(inv) for inv in invites]
     return InvitationList(items=items, total=len(items))
+
+
+@org_router.delete(
+    "/{org_id}/invitations/{invitation_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None
+)
+async def revoke_invitation(
+    org_id: UUID,
+    invitation_id: UUID,
+    service: InvitationSvc,
+    user: CurrentUser,
+) -> None:
+    """Revoke a pending invitation of the organization. Requires Owner or Admin.
+
+    \f
+    Keelstone (issue #27): by its id. Upstream took the token in the path
+    (``DELETE /invitations/{token}``), which the access log, the log of the system session and
+    the warnings of a refusal recorded."""
+    await service.revoke(org_id, invitation_id, requester_id=user.id)
 
 
 @token_router.post(
@@ -95,18 +106,25 @@ async def accept_invitation(
     await service.accept(data.token, accepting_user_id=user.id)
 
 
-@token_router.delete("/invitations/{token}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
-async def revoke_invitation(
-    token: str,
+@token_router.post(
+    "/invitations/decline",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+{%- if enable_rate_limiting %}
+    dependencies=[InvitationRateLimit],
+{%- endif %}
+)
+async def decline_invitation(
+    data: InvitationDecline,
     service: SystemInvitationSvc,
     user: CurrentUser,
 ) -> None:
-    """Revoke a pending invitation. Owner/Admin of the org, or the invitee themselves.
+    """Decline an invitation token, as its invitee: the invitation can no longer be accepted.
 
     \f
-    Keelstone: the invitee is not a member, so the token lookup runs as the system; the service
-    checks who may revoke."""
-    await service.revoke(token, requester_id=user.id)
+    Keelstone (issue #27): the token travels in the body, and only the invitee with a confirmed
+    address may decline, as for accepting (the same refusals, ``details.reason``)."""
+    await service.decline(data.token, user_id=user.id)
 
 
 {%- else %}

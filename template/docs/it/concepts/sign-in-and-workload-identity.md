@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 4ab7ddae3fa2 -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 844603ed830d -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -99,7 +99,7 @@ pagina accetta l'invito con un clic, non al caricamento, e solo per l'account de
 invitato una volta confermato quell'indirizzo: chiunque può registrare un indirizzo, quindi un
 account che non ha dimostrato di controllarlo viene rifiutato (`unverified`, un `403`) e riceve
 la proposta di un link di accesso, che conferma l'indirizzo; il lettore riapre poi l'invito
-dalla sua e-mail. Anche per ritirare un invito l'invitato deve aver confermato l'indirizzo. A chi non ha effettuato l'accesso la pagina propone di accedere o di
+dalla sua e-mail. Anche per rifiutare un invito l'invitato deve aver confermato l'indirizzo. A chi non ha effettuato l'accesso la pagina propone di accedere o di
 registrarsi con quell'indirizzo; il token attende nel `sessionStorage` della scheda, mai in un
 indirizzo, per al massimo 30 minuti dalla prima visita, e l'accesso riporta il lettore alla pagina. La pagina
 dimentica il token quando l'invito è concluso, e così fa la fine di una sessione (un'uscita, un
@@ -115,9 +115,26 @@ accettazioni sono limitate per utente (10 ogni 15 minuti per impostazione predef
 (`/invitations/<token>`): funzionano ancora fino alla scadenza, perché la pagina sposta il token
 nel frammento. Il server web del frontend non registra nel log quelle richieste e la loro pagina
 non invia il Referer (`frontend/nginx.conf`), ma un proxy davanti a esso le registra se non è
-configurato allo stesso modo. Limite noto: l'elenco degli inviti e la loro revoca
-(`DELETE /api/v1/invitations/{token}`) espongono ancora il token, che il database conserva in
-chiaro.
+configurato allo stesso modo.
+
+Solo l'e-mail all'indirizzo invitato porta il token. Nessuna route lo riceve nel percorso e
+nessuna risposta lo restituisce: l'elenco e la creazione degli inviti per i proprietari e gli
+amministratori di un'organizzazione (`InvitationRead`) mostrano indirizzo, ruolo, stato e
+scadenza, non il token. Il database conserva solo l'HMAC-SHA256 del token con la `SECRET_KEY`,
+come per i segreti delle chiavi API, così una copia della tabella o di un backup non fornisce
+inviti utilizzabili; un link viene verificato tramite il suo hash, in tempo costante. Ruotare la
+`SECRET_KEY` invalida i link già inviati: gli inviti vanno inviati di nuovo. Le route:
+
+| Route | Chi | Cosa |
+| --- | --- | --- |
+| `POST /api/v1/invitations/accept` | L'invitato, con l'indirizzo confermato | Entra nell'organizzazione (token nel corpo) |
+| `POST /api/v1/invitations/decline` | L'invitato, con l'indirizzo confermato | Rifiuta: il link smette di funzionare (token nel corpo, gli stessi rifiuti dell'accettazione) |
+| `DELETE /api/v1/orgs/{org_id}/invitations/{invitation_id}` | Un proprietario o un amministratore dell'organizzazione | Revoca un invito in attesa tramite il suo id |
+
+Il rifiuto conta sullo stesso limite per utente dell'accettazione (categoria `invitation`).
+L'aggiornamento a questa versione calcola l'hash dei token degli inviti esistenti (migrazione
+`k0014_invitation_token_hash`), così i link già inviati continuano a funzionare. Il downgrade non
+può ricostruire un token dal suo hash: revoca gli inviti in attesa, che vanno inviati di nuovo.
 
 Le e-mail dell'account (benvenuto, avviso di una registrazione con un indirizzo già noto, link
 di conferma, avvisi, link di reset e di accesso) sono eventi della

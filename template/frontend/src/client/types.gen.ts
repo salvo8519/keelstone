@@ -1150,6 +1150,8 @@ export type ImpersonateResponse = {
 
 /**
  * InvitationAccept
+ *
+ * The invitee accepts the invitation.
  */
 export type InvitationAccept = {
     /**
@@ -1170,6 +1172,18 @@ export type InvitationCreate = {
      * Role
      */
     role?: string;
+};
+
+/**
+ * InvitationDecline
+ *
+ * The invitee declines the invitation.
+ */
+export type InvitationDecline = {
+    /**
+     * Token
+     */
+    token: string;
 };
 
 /**
@@ -1210,10 +1224,6 @@ export type InvitationRead = {
      * Status
      */
     status: string;
-    /**
-     * Token
-     */
-    token: string;
     /**
      * Expires At
      */
@@ -6458,6 +6468,40 @@ export type invitationsCreateInvitationResponses = {
 
 export type invitationsCreateInvitationResponse = invitationsCreateInvitationResponses[keyof invitationsCreateInvitationResponses];
 
+export type invitationsRevokeInvitationData = {
+    body?: never;
+    path: {
+        /**
+         * Org Id
+         */
+        org_id: string;
+        /**
+         * Invitation Id
+         */
+        invitation_id: string;
+    };
+    query?: never;
+    url: '/api/v1/orgs/{org_id}/invitations/{invitation_id}';
+};
+
+export type invitationsRevokeInvitationErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type invitationsRevokeInvitationError = invitationsRevokeInvitationErrors[keyof invitationsRevokeInvitationErrors];
+
+export type invitationsRevokeInvitationResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type invitationsRevokeInvitationResponse = invitationsRevokeInvitationResponses[keyof invitationsRevokeInvitationResponses];
+
 export type invitationsAcceptInvitationData = {
     body: InvitationAccept;
     path?: never;
@@ -6483,35 +6527,30 @@ export type invitationsAcceptInvitationResponses = {
 
 export type invitationsAcceptInvitationResponse = invitationsAcceptInvitationResponses[keyof invitationsAcceptInvitationResponses];
 
-export type invitationsRevokeInvitationData = {
-    body?: never;
-    path: {
-        /**
-         * Token
-         */
-        token: string;
-    };
+export type invitationsDeclineInvitationData = {
+    body: InvitationDecline;
+    path?: never;
     query?: never;
-    url: '/api/v1/invitations/{token}';
+    url: '/api/v1/invitations/decline';
 };
 
-export type invitationsRevokeInvitationErrors = {
+export type invitationsDeclineInvitationErrors = {
     /**
      * Validation Error
      */
     422: HTTPValidationError;
 };
 
-export type invitationsRevokeInvitationError = invitationsRevokeInvitationErrors[keyof invitationsRevokeInvitationErrors];
+export type invitationsDeclineInvitationError = invitationsDeclineInvitationErrors[keyof invitationsDeclineInvitationErrors];
 
-export type invitationsRevokeInvitationResponses = {
+export type invitationsDeclineInvitationResponses = {
     /**
      * Successful Response
      */
     204: void;
 };
 
-export type invitationsRevokeInvitationResponse = invitationsRevokeInvitationResponses[keyof invitationsRevokeInvitationResponses];
+export type invitationsDeclineInvitationResponse = invitationsDeclineInvitationResponses[keyof invitationsDeclineInvitationResponses];
 
 export type apiKeysListScopesData = {
     body?: never;

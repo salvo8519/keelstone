@@ -228,6 +228,8 @@ class TestInvitationRepository:
     @pytest.mark.anyio
     async def test_get_by_token_found(self, mock_db):
         mock_invite = MagicMock()
+        # Keelstone: the row keeps the hash of the token (issue #27).
+        mock_invite.token_hash = invitation_repo.token_hash("sometoken123")
         mock_result = MagicMock()
         mock_result.scalar_one_or_none.return_value = mock_invite
         mock_db.execute.return_value = mock_result
@@ -235,6 +237,16 @@ class TestInvitationRepository:
         result = await invitation_repo.get_by_token(mock_db, "sometoken123")
 
         assert result == mock_invite
+
+    @pytest.mark.anyio
+    async def test_get_by_token_confirms_the_hash(self, mock_db):
+        mock_invite = MagicMock()
+        mock_invite.token_hash = invitation_repo.token_hash("another-token")
+        mock_result = MagicMock()
+        mock_result.scalar_one_or_none.return_value = mock_invite
+        mock_db.execute.return_value = mock_result
+
+        assert await invitation_repo.get_by_token(mock_db, "sometoken123") is None
 
     @pytest.mark.anyio
     async def test_get_by_token_not_found(self, mock_db):
@@ -257,7 +269,7 @@ class TestInvitationRepository:
         mock_db.add.side_effect = capture_add
         mock_db.refresh.side_effect = lambda obj: None
 
-        await invitation_repo.create(
+        _, token = await invitation_repo.create(
             mock_db,
             organization_id=uuid.uuid4(),
             email="bob@example.com",
@@ -266,6 +278,9 @@ class TestInvitationRepository:
 
         mock_db.add.assert_called_once()
         mock_db.flush.assert_called_once()
+        # Keelstone: the token goes to the caller (the e-mail); the row keeps only its hash.
+        assert created_invite is not None
+        assert created_invite.token_hash == invitation_repo.token_hash(token) != token
 
     @pytest.mark.anyio
     async def test_create_invitation_lowercases_email(self, mock_db):

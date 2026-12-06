@@ -85,7 +85,9 @@ class InvitationService:
                 details={"email": normalized_email},
             )
 
-        invite = await invitation_repo.create(
+        # Keelstone: the token goes to the e-mail only; the database keeps its hash and no
+        # response returns it (issue #27).
+        invite, token = await invitation_repo.create(
             self.db,
             organization_id=organization_id,
             email=normalized_email,
@@ -104,7 +106,7 @@ class InvitationService:
             org = await organization_repo.get_by_id(self.db, organization_id)
             requester_user = await user_repo.get_by_id(self.db, requester_id)
             # Keelstone: the token travels in the fragment, out of every server log and Referer.
-            accept_url = frontend_link("/invitations", invite.token)
+            accept_url = frontend_link("/invitations", token)
             # Keelstone: the invitee may have no account yet: the organization's language.
             language = EmailService.language(org.default_locale if org else None)
             await get_email_service().send_invitation(
@@ -140,10 +142,11 @@ class InvitationService:
             self.db, organization_id, status=status, skip=skip, limit=limit
         )
 
-    async def accept(self, token: str, accepting_user_id: UUID):
-        """Make the signed-in user a member of the organization of the invitation ``token``.
+    async def _for_invitee(self, token: str, user_id: UUID):
+        """Keelstone: the pending invitation ``token`` and the account of its invitee, who is
+        ``user_id``: the rules of the link, for accepting and declining alike.
 
-        Keelstone: every refusal names its reason in ``details.reason`` (``LINK_*`` of
+        Every refusal names its reason in ``details.reason`` (``LINK_*`` of
         ``app/core/security.py``), which the page of the link translates. The refusals of
         another account and of an address not confirmed yet are 403s, not 401s: the browser
         takes a 401 for an expired session.
@@ -166,19 +169,24 @@ class InvitationService:
         if invite.expires_at and invite.expires_at < datetime.now(UTC):
             raise BadRequestError(message="Invitation has expired", details={"reason": LINK_EXPIRED})
 
-        accepting_user = await user_repo.get_by_id(self.db, accepting_user_id)
-        if not accepting_user or accepting_user.email.lower() != invite.email:
+        invitee = await user_repo.get_by_id(self.db, user_id)
+        if not invitee or invitee.email.lower() != invite.email:
             raise AuthorizationError(
                 message="This invitation was sent to a different email address.",
                 details={"reason": LINK_WRONG_ACCOUNT},
             )
         # Keelstone: anyone can register the invited address; only whoever proved control of it
-        # (a sign-in link, a password reset, a verified single sign-on) joins the organization.
-        if not accepting_user.email_verified:
+        # (a sign-in link, a password reset, a verified single sign-on) decides on the invitation.
+        if not invitee.email_verified:
             raise AuthorizationError(
                 message="Confirm your email address before accepting the invitation.",
                 details={"reason": LINK_UNVERIFIED},
             )
+        return invite
+
+    async def accept(self, token: str, accepting_user_id: UUID):
+        """Make the signed-in user a member of the organization of the invitation ``token``."""
+        invite = await self._for_invitee(token, accepting_user_id)
 
         existing = await member_repo.get(
             self.db, organization_id=invite.organization_id, user_id=accepting_user_id
@@ -212,9 +220,23 @@ class InvitationService:
         )
         return invite
 
-    async def revoke(self, token: str, requester_id: UUID):
-        """Invitees can revoke their own invitation — not just OWNER/ADMIN."""
-        invite = await invitation_repo.get_by_token(self.db, token)
+    async def decline(self, token: str, user_id: UUID):
+        """Keelstone (issue #27): the invitee declines the invitation ``token``, with the rules of
+        accepting it (only a confirmed invited address)."""
+        invite = await self._for_invitee(token, user_id)
+        await invitation_repo.decline(self.db, invite)
+        logger.info("Invitation %s declined (org %s)", invite.id, invite.organization_id)
+        return invite
+
+    async def revoke(self, organization_id: UUID, invitation_id: UUID, requester_id: UUID):
+        """Keelstone (issue #27): an Owner or Admin of the organization revokes a pending
+        invitation by its id. Upstream took the token in the path, which the access log, the log
+        of the system session and the refusal warnings recorded."""
+        requester = await member_repo.get(self.db, organization_id=organization_id, user_id=requester_id)
+        if not requester or requester.role not in (OrgRole.OWNER.value, OrgRole.ADMIN.value):
+            raise AuthorizationError(message="Only Owner or Admin can revoke invitations")
+
+        invite = await invitation_repo.get_in_org(self.db, organization_id, invitation_id)
         if not invite:
             raise NotFoundError(message="Invitation not found")
 
@@ -223,22 +245,6 @@ class InvitationService:
                 message="Only pending invitations can be revoked",
                 details={"status": invite.status},
             )
-
-        requester = await member_repo.get(
-            self.db, organization_id=invite.organization_id, user_id=requester_id
-        )
-        accepting_user = await user_repo.get_by_id(self.db, requester_id)
-        # Keelstone: as for accepting, the invitee is whoever confirmed the invited address.
-        is_own_invite = (
-            accepting_user is not None
-            and accepting_user.email.lower() == invite.email
-            and accepting_user.email_verified
-        )
-
-        if not is_own_invite and (
-            not requester or requester.role not in (OrgRole.OWNER.value, OrgRole.ADMIN.value)
-        ):
-            raise AuthorizationError(message="Only Owner or Admin can revoke invitations")
 
         await invitation_repo.revoke(self.db, invite)
         return invite

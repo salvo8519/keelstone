@@ -1,0 +1,66 @@
+{%- if enable_teams and use_postgresql %}
+"""invitations keep the hash of their token, not the token (Keelstone)
+
+Revision ID: k0014_invitation_token_hash
+Revises: k0013_organization_lock
+Create Date: 2026-12-06T00:00:00+00:00
+
+invitations.token held the token of every invitation in clear: a read of the table or of a
+backup yielded usable invitations. It is replaced by invitations.token_hash, the HMAC-SHA256 of
+the token under SECRET_KEY, as for the secrets of API keys (app/core/api_keys.py). The upgrade
+hashes the existing tokens, so the links already sent keep working (with the SECRET_KEY of the
+deployment that runs it).
+
+The downgrade cannot restore a token from its hash: it revokes every pending invitation, whose
+link could no longer be redeemed, and gives each row an unusable token of its own (the column is
+unique and not null). The invitations must be sent again.
+"""
+
+import sqlalchemy as sa
+from alembic import op
+
+from app.core import api_keys
+from app.core.config import settings
+
+revision = "k0014_invitation_token_hash"
+down_revision = "k0013_organization_lock"
+branch_labels = None
+depends_on = None
+
+# Names of the constraint and the index of the token as 0001 created them, and of the index of
+# the hash as the models name it (app/db/base.py, NAMING_CONVENTION).
+CLEAR_UNIQUE = "uq_invitation_token"
+CLEAR_INDEX = "ix_invitation_token"
+HASH_INDEX = "invitations_token_hash_idx"
+# Rows hashed per statement batch.
+BATCH = 500
+
+
+def upgrade() -> None:
+    op.add_column("invitations", sa.Column("token_hash", sa.String(64), nullable=True))
+    connection = op.get_bind()
+    rows = connection.execute(sa.text("SELECT id, token FROM invitations")).all()
+    update = sa.text("UPDATE invitations SET token_hash = :hash WHERE id = :id")
+    for start in range(0, len(rows), BATCH):
+        batch = rows[start : start + BATCH]
+        connection.execute(
+            update,
+            [{"id": row.id, "hash": api_keys.hash_secret(row.token, settings.SECRET_KEY)} for row in batch],
+        )
+    op.alter_column("invitations", "token_hash", nullable=False)
+    op.create_index(HASH_INDEX, "invitations", ["token_hash"], unique=True)
+    # Its constraint and index go with the column.
+    op.drop_column("invitations", "token")
+
+
+def downgrade() -> None:
+    op.add_column("invitations", sa.Column("token", sa.String(64), nullable=True))
+    op.execute("UPDATE invitations SET status = 'revoked' WHERE status = 'pending'")
+    # Unusable: nobody was ever sent it, and its value is no secret.
+    op.execute("UPDATE invitations SET token = 'void-' || replace(id::text, '-', '')")
+    op.alter_column("invitations", "token", nullable=False)
+    op.create_unique_constraint(CLEAR_UNIQUE, "invitations", ["token"])
+    op.create_index(CLEAR_INDEX, "invitations", ["token"], unique=True)
+    op.drop_index(HASH_INDEX, table_name="invitations")
+    op.drop_column("invitations", "token_hash")
+{%- endif %}

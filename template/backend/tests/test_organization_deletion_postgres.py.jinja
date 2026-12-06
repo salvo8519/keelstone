@@ -153,7 +153,7 @@ async def world(database: SegregatedDatabase) -> dict[str, Any]:
             await insert_row(s, "messages", conversation_id=conversation, role="user", content="secret")
         await _key(s, team, ada.id)
         await insert_row(s, "invitations", organization_id=team, email="zoe@example.com", invited_by_user_id=ada.id,
-                         token=uuid.uuid4().hex, expires_at=text("now() + interval '1 day'"))
+                         token_hash=uuid.uuid4().hex, expires_at=text("now() + interval '1 day'"))
         await _object(s, org=team)
         # What stays: Bob's conversations elsewhere, and Other's data.
         w["stay_conversations"] = {
@@ -163,7 +163,7 @@ async def world(database: SegregatedDatabase) -> dict[str, Any]:
         }
         w["stay_key"] = await _key(s, other, eve.id)
         w["stay_invitation"] = await insert_row(s, "invitations", organization_id=other, email="zoe@example.com",
-                                                invited_by_user_id=eve.id, token=uuid.uuid4().hex,
+                                                invited_by_user_id=eve.id, token_hash=uuid.uuid4().hex,
                                                 expires_at=text("now() + interval '1 day'"))
         w["stay_objects"] = {attachment, await _object(s, org=other)}
 {%- if enable_rag %}
