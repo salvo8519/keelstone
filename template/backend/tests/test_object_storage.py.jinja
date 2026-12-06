@@ -9,7 +9,10 @@ import hashlib
 import json
 import os
 import secrets
+import subprocess
+import sys
 import time
+import typing
 import uuid
 from pathlib import Path
 
@@ -19,10 +22,10 @@ import pytest
 from click.testing import CliRunner
 from moto import mock_aws
 
-from app.commands import storage as storage_commands
-from app.commands.storage import GarageError, bootstrap_garage, garage_bootstrap
-from app.core.config import settings
+from app.core.config import Settings, settings
+from app.core.secret_rules import ENVIRONMENTS
 from app.services import file_storage
+from app.services import garage as garage_module
 from app.services.file_storage import (
     S3_PART_SIZE,
     LocalFileStorage,
@@ -32,6 +35,7 @@ from app.services.file_storage import (
     get_file_storage,
     iter_bytes,
 )
+from app.services.garage import GarageError, bootstrap_garage, garage_bootstrap
 
 pytestmark = pytest.mark.anyio
 
@@ -237,13 +241,16 @@ def garage_reached(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     async def bootstrap(client: httpx.AsyncClient, **kwargs: object) -> list[str]:
         return []
 
-    monkeypatch.setattr(storage_commands, "_wait_for_garage", wait)
-    monkeypatch.setattr(storage_commands, "bootstrap_garage", bootstrap)
+    monkeypatch.setattr(garage_module, "_wait_for_garage", wait)
+    monkeypatch.setattr(garage_module, "bootstrap_garage", bootstrap)
     return reached
 
 
-def _bootstrap(env: dict[str, str]) -> tuple[int, str]:
-    result = CliRunner().invoke(garage_bootstrap, [], env=env)
+def _bootstrap(env: dict[str, str], environment: str = "production") -> tuple[int, str]:
+    # Only its own values: the bootstrap reads the environment, never the settings of the API.
+    real_key = {"S3_ACCESS_KEY": "GK" + secrets.token_hex(12), "S3_SECRET_KEY": secrets.token_hex(32)}
+    values = {"ENVIRONMENT": environment, **real_key, **env}
+    result = CliRunner().invoke(garage_bootstrap, [], env=values)
     return result.exit_code, result.output
 
 
@@ -252,9 +259,9 @@ def test_deployed_garage_bootstrap_refuses_the_published_development_secrets(
     environment: str, monkeypatch: pytest.MonkeyPatch, garage_reached: list[str]
 ) -> None:
     """An operator who copies garage/development.env to production gets no stack."""
-    monkeypatch.setattr(settings, "ENVIRONMENT", environment)
     code, output = _bootstrap(
-        {"GARAGE_ADMIN_TOKEN": _published("GARAGE_ADMIN_TOKEN"), "GARAGE_RPC_SECRET": _published("GARAGE_RPC_SECRET")}
+        {"GARAGE_ADMIN_TOKEN": _published("GARAGE_ADMIN_TOKEN"), "GARAGE_RPC_SECRET": _published("GARAGE_RPC_SECRET")},
+        environment,
     )
     assert code == 1
     assert "GARAGE_ADMIN_TOKEN, GARAGE_RPC_SECRET must be set to real secrets" in output
@@ -265,7 +272,6 @@ def test_deployed_garage_bootstrap_refuses_the_published_development_secrets(
 def test_deployed_garage_bootstrap_refuses_each_weak_secret(
     weak: str, monkeypatch: pytest.MonkeyPatch, garage_reached: list[str]
 ) -> None:
-    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
     env = {"GARAGE_ADMIN_TOKEN": secrets.token_hex(32), "GARAGE_RPC_SECRET": secrets.token_hex(32), weak: "0" * 64}
     code, output = _bootstrap(env)
     assert code == 1
@@ -276,7 +282,6 @@ def test_deployed_garage_bootstrap_refuses_each_weak_secret(
 def test_deployed_garage_bootstrap_refuses_an_empty_admin_token(
     monkeypatch: pytest.MonkeyPatch, garage_reached: list[str]
 ) -> None:
-    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
     code, output = _bootstrap({"GARAGE_ADMIN_TOKEN": " ", "GARAGE_RPC_SECRET": secrets.token_hex(32)})
     assert code == 1
     assert "GARAGE_ADMIN_TOKEN must be set to real secrets" in output
@@ -285,7 +290,6 @@ def test_deployed_garage_bootstrap_refuses_an_empty_admin_token(
 def test_deployed_garage_bootstrap_runs_with_real_secrets(
     monkeypatch: pytest.MonkeyPatch, garage_reached: list[str]
 ) -> None:
-    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
     code, output = _bootstrap({"GARAGE_ADMIN_TOKEN": secrets.token_hex(32), "GARAGE_RPC_SECRET": secrets.token_hex(32)})
     assert code == 0, output
     assert garage_reached == ["garage"]
@@ -294,10 +298,71 @@ def test_deployed_garage_bootstrap_runs_with_real_secrets(
 def test_development_garage_bootstrap_accepts_the_published_secrets(
     monkeypatch: pytest.MonkeyPatch, garage_reached: list[str]
 ) -> None:
-    monkeypatch.setattr(settings, "ENVIRONMENT", "local")
     code, output = _bootstrap(
-        {"GARAGE_ADMIN_TOKEN": _published("GARAGE_ADMIN_TOKEN"), "GARAGE_RPC_SECRET": _published("GARAGE_RPC_SECRET")}
+        {"GARAGE_ADMIN_TOKEN": _published("GARAGE_ADMIN_TOKEN"), "GARAGE_RPC_SECRET": _published("GARAGE_RPC_SECRET")},
+        "local",
     )
     assert code == 0, output
     assert garage_reached == ["garage"]
+
+
+@pytest.mark.parametrize(
+    ("name", "weak"),
+    [
+        # Garage's format (GK and 24 hexadecimal digits, 64 for the secret) but guessable.
+        ("S3_ACCESS_KEY", "GK" + "0" * 24),
+        ("S3_SECRET_KEY", "0" * 64),
+        ("S3_SECRET_KEY", "ab" * 32),
+    ],
+)
+def test_deployed_garage_bootstrap_refuses_a_weak_application_key(
+    name: str, weak: str, garage_reached: list[str]
+) -> None:
+    """The key is imported into Garage as it is: a deployment refuses a weak one, as the settings do."""
+    real = {"GARAGE_ADMIN_TOKEN": secrets.token_hex(32), "GARAGE_RPC_SECRET": secrets.token_hex(32)}
+    code, output = _bootstrap({**real, name: weak})
+    assert code == 1
+    assert f"{name} must be set to real secrets" in output
+    assert garage_reached == []
+    code, output = _bootstrap({**real, name: weak}, "local")
+    assert code == 0, output
+
+
+@pytest.mark.parametrize("environment", ["Production", "prod", ""])
+def test_garage_bootstrap_accepts_only_the_environments_of_the_settings(
+    environment: str, garage_reached: list[str]
+) -> None:
+    """A misspelt environment would skip the checks of a deployed one: it is refused."""
+    real = {"GARAGE_ADMIN_TOKEN": secrets.token_hex(32), "GARAGE_RPC_SECRET": secrets.token_hex(32)}
+    code, _ = _bootstrap(real, environment)
+    assert code == 2
+    assert garage_reached == []
+
+
+def test_garage_bootstrap_environments_are_those_of_the_settings() -> None:
+    assert typing.get_args(Settings.model_fields["ENVIRONMENT"].annotation) == ENVIRONMENTS
+
+
+def test_garage_bootstrap_loads_no_settings() -> None:
+    """The production init container receives the Garage values only: in a deployed
+    environment the settings of the API would refuse to load without every other secret."""
+    probe = (
+        "import sys\n"
+        "from app.services.garage import garage_bootstrap\n"
+        "assert 'app.core.config' not in sys.modules, 'the settings were loaded'\n"
+        "print(garage_bootstrap.name)\n"
+    )
+    environment = {
+        "PATH": os.environ["PATH"],
+        "ENVIRONMENT": "production",
+        "GARAGE_ADMIN_TOKEN": secrets.token_hex(32),
+        "S3_ACCESS_KEY": ACCESS_KEY,
+        "S3_SECRET_KEY": SECRET_KEY,
+    }
+    backend = Path(__file__).resolve().parents[1]
+    done = subprocess.run(
+        [sys.executable, "-c", probe], cwd=backend, env=environment, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "garage-bootstrap"
 {%- endif %}

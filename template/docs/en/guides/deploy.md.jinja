@@ -96,6 +96,20 @@ Not applicable: this project has no frontend.
 
 ---
 
+{%- set rotated = ["redis"] + (["qdrant"] if use_qdrant else []) + ["app"] + (["celery_worker", "celery_beat", "flower"] if use_celery else []) + (["taskiq_worker", "taskiq_scheduler"] if use_taskiq else []) + (["arq_worker"] if use_arq else []) %}
+### Rotating a secret
+
+Change the value in `backend/.env`, then apply it. Valkey{% if use_qdrant %} and Qdrant{% endif %} read their secrets
+(`REDIS_PASSWORD`{% if use_qdrant %}, `QDRANT_API_KEY`{% endif %}) as Compose secrets, which Compose copies when it
+creates a container and does not compare on a later `up`: recreate them with the services that
+use the same values, or they keep the old one.
+
+```bash
+docker compose --env-file backend/.env -f docker-compose.prod.yml up -d --force-recreate {{ rotated | join(" ") }}
+```
+
+The services stop for the time of the restart.
+
 ## Environment validation in production
 
 Before promoting to prod, run:

@@ -351,16 +351,21 @@ def test_production_qdrant_requires_its_key(render: Render, task_backend: str) -
     project = render({"project_name": "acme_service", "task_backend": task_backend})
     compose = yaml.safe_load((project / "docker-compose.prod.yml").read_text(encoding="utf-8"))
     services = compose["services"]
-    required = _environment(services["qdrant"])["QDRANT__SERVICE__API_KEY"]
+    required = _environment(services["app"])["QDRANT_API_KEY"]
     # Compose stops on a missing or empty value (":?"), with a message naming the variable.
     assert re.fullmatch(r"\$\{QDRANT_API_KEY:\?QDRANT_API_KEY is required[^}]*\}", required)
+    # Qdrant itself reads the same variable, as a Compose secret (issue 18).
+    assert compose["secrets"]["qdrant_api_key"] == {"environment": "QDRANT_API_KEY"}
+    assert services["qdrant"]["secrets"] == ["qdrant_api_key"]
     clients = {name for name, service in services.items() if "QDRANT_HOST" in _environment(service)}
     assert clients == {"app", *QDRANT_WORKERS[task_backend]}
     for name in clients:
         assert _environment(services[name])["QDRANT_API_KEY"] == required, name
     # Only the API and the workers reach Qdrant: it is alone on its own internal network.
     assert services["qdrant"]["networks"] == ["vector-store"]
-    members = {name for name, service in services.items() if "vector-store" in service["networks"]}
+    members = {
+        name for name, service in services.items() if "vector-store" in service.get("networks", [])
+    }
     assert members == {"qdrant", *clients}
     assert compose["networks"]["vector-store"]["internal"] is True
 
@@ -864,3 +869,120 @@ def test_kubernetes_avatar_writers_share_the_volume(render: Render, task_backend
                 "topologyKey": "kubernetes.io/hostname",
             }
         ], component
+
+
+# --- Least privilege in the production stack (issue 18) ----------------------------------------
+
+
+def _production(project: Path) -> dict[str, Any]:
+    compose: dict[str, Any] = yaml.safe_load(
+        (project / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    )
+    return compose
+
+
+def test_garage_init_receives_only_its_values(render: Render) -> None:
+    """The bootstrap reads no settings: it gets the Garage secrets and the S3 key, nothing else."""
+    project = render(answers("defaults"))
+    services = _production(project)["services"]
+    init = services["garage-init"]
+    assert init["env_file"] == ["./garage/storage.env"], "backend/.env holds every secret"
+    assert set(_environment(init)) == {
+        "GARAGE_RPC_SECRET",
+        "GARAGE_ADMIN_TOKEN",
+        "ENVIRONMENT",
+        "S3_BUCKET",
+        "S3_ACCESS_KEY",
+        "S3_SECRET_KEY",
+    }
+    assert init["command"] == "python -m app.services.garage"
+    # The same Garage secrets as the garage service; the bucket default of the settings.
+    garage = _environment(services["garage"])
+    assert {k: _environment(init)[k] for k in garage} == garage
+    config = (project / "backend" / "app" / "core" / "config.py").read_text(encoding="utf-8")
+    bucket = re.search(r'S3_BUCKET: str = "([^"]+)"', config)
+    assert bucket, "the settings define the default bucket"
+    assert _environment(init)["S3_BUCKET"] == f"${{S3_BUCKET:-{bucket.group(1)}}}"
+    clients = [
+        n for n, svc in services.items() if "./garage/storage.env" in svc.get("env_file", [])
+    ]
+    assert {"app", "garage-init"} < set(clients)
+    for name in clients:
+        assert _environment(services[name])["S3_BUCKET"] == _environment(init)["S3_BUCKET"], name
+    # The env file it keeps holds addresses, not secrets.
+    storage_env = (project / "garage" / "storage.env").read_text(encoding="utf-8")
+    values = [line for line in storage_env.splitlines() if line and not line.startswith("#")]
+    assert {line.split("=", 1)[0] for line in values} == {
+        "STORAGE_BACKEND",
+        "S3_ENDPOINT",
+        "S3_REGION",
+        "S3_ADDRESSING_STYLE",
+        "GARAGE_ADMIN_URL",
+    }
+
+
+def test_flower_receives_only_the_broker_and_its_login(render: Render) -> None:
+    project = render(answers("api-only-celery-langgraph"))
+    flower = _production(project)["services"]["flower"]
+    assert "env_file" not in flower
+    assert set(_environment(flower)) == {"CELERY_BROKER_URL", "FLOWER_BASIC_AUTH"}
+    # Without -A the application (and its settings) is not imported: Flower needs the broker only.
+    assert flower["command"] == "celery flower --port=5555"
+
+
+def test_production_qdrant_reads_its_key_from_a_secret_and_runs_unprivileged(
+    render: Render,
+) -> None:
+    project = render(answers("defaults"))
+    compose = _production(project)
+    services = compose["services"]
+    qdrant = services["qdrant"]
+    version = _template_default("qdrant_version")
+    assert qdrant["image"] == f"qdrant/qdrant:{version}-unprivileged"
+    # The key is not in the container's configuration (docker inspect): a Compose secret, read
+    # by the start command into the environment of the Qdrant process only. An empty or
+    # unreadable secret stops the start: Qdrant would otherwise run without authentication.
+    assert "environment" not in qdrant
+    assert qdrant["secrets"] == ["qdrant_api_key"]
+    assert compose["secrets"]["qdrant_api_key"] == {"environment": "QDRANT_API_KEY"}
+    assert qdrant["command"][:2] == ["bash", "-c"]
+    assert qdrant["command"][-1] == (
+        "set -eu; "
+        'key="$$(cat /run/secrets/qdrant_api_key)"; '
+        '[ -n "$$key" ] || { echo "Qdrant API key is empty" >&2; exit 1; }; '
+        'export QDRANT__SERVICE__API_KEY="$$key"; '
+        "exec ./entrypoint.sh"
+    )
+    assert "config" not in qdrant["command"][-1] and "/tmp" not in qdrant["command"][-1]
+    # Qdrant needs no capability (unprivileged user, ports above 1024, its own volume).
+    assert qdrant["cap_drop"] == ["ALL"] and "cap_add" not in qdrant
+    assert qdrant["security_opt"] == ["no-new-privileges:true"]
+    # Storage written by the root image before is handed to the qdrant user first.
+    owner = services["qdrant-storage-owner"]
+    uid = _template_default("qdrant_uid")
+    assert owner["image"] == qdrant["image"] and owner["user"] == "0:0"
+    assert owner["network_mode"] == "none" and owner["restart"] == "no"
+    assert owner["command"] == [
+        "find",
+        "/qdrant/storage",
+        "-xdev",
+        "!",
+        "-user",
+        str(uid),
+        "-exec",
+        "chown",
+        "-h",
+        f"{uid}:{uid}",
+        "{}",
+        "+",
+    ]
+    assert owner["cap_drop"] == ["ALL"]
+    assert sorted(owner["cap_add"]) == ["CHOWN", "DAC_READ_SEARCH"]
+    assert owner["security_opt"] == ["no-new-privileges:true"]
+    assert owner["volumes"] == qdrant["volumes"]
+    waits = qdrant["depends_on"]["qdrant-storage-owner"]["condition"]
+    assert waits == "service_completed_successfully"
+    # The development stacks run the same Qdrant release.
+    for stack in ("docker-compose.yml", "docker-compose.dev.yml"):
+        dev = yaml.safe_load((project / stack).read_text(encoding="utf-8"))["services"]["qdrant"]
+        assert dev["image"] == f"qdrant/qdrant:{version}", stack
