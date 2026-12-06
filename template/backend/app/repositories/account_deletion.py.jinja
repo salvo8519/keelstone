@@ -3,7 +3,7 @@
 queries span the tables of every tenant an account touched (``app/services/account_deletion.py``,
 ``app/services/organization_deletion.py``)."""
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -325,30 +325,48 @@ async def pseudonymise_invitations_received(
     )
 
 
+def _lowered(values: Sequence[str]) -> Any:
+    """``values`` lowered by the database, as ``lower()`` lowers what it compares them with: the
+    rewrite of the entries compares with the same function (``lowered``)."""
+    return cast(array([func.lower(cast(value, Text)) for value in values]), ARRAY(Text))
+
+
 def _details_naming(*values: str) -> Any:
     """The details of an audit entry hold, at any depth, a string value equal to one of
-    ``values``, without case. Whole values only: another person's address that contains one of
-    them (``lad@example.com``, ``bad@example.com.evil.org``) does not match. Keelstone (issue
-    #28): an overlap with the lowered strings of the details, which their GIN index answers
-    (``audit_detail_strings``, app/db/models/audit_log.py); a subquery over the details of each
-    row read the whole table for every page. The index holds the strings of at most
-    ``DETAIL_STRING_MAX_BYTES``: a longer value is matched over the details themselves, so it is
-    found too, without the index."""
-    lowered = [value.lower() for value in values]
-    short = [value for value in lowered if len(value.encode()) <= DETAIL_STRING_MAX_BYTES]
-    beyond = [value for value in lowered if value not in short]
+    ``values``, without case (the database's ``lower()``). Whole values only: another person's
+    address that contains one of them (``lad@example.com``, ``bad@example.com.evil.org``) does
+    not match. Keelstone (issue #28): an overlap with the lowered strings of the details, which
+    their GIN index answers (``audit_detail_strings``, app/db/models/audit_log.py); a subquery
+    over the details of each row read the whole table for every page. The index holds the
+    strings of at most ``DETAIL_STRING_MAX_BYTES``; a value that might lower to more (lowering
+    can lengthen a UTF-8 string by half) is matched over the details themselves, so it is found
+    too, without the index."""
+    indexed = [value for value in values if len(value.encode()) * 3 <= DETAIL_STRING_MAX_BYTES * 2]
+    beyond = [value for value in values if value not in indexed]
     conditions = []
-    if short:
+    if indexed:
         strings = getattr(func, DETAIL_STRINGS_FUNCTION)(AppAdminAuditLog.details)
-        conditions.append(strings.op("&&")(cast(array(short), ARRAY(Text))))
+        conditions.append(strings.op("&&")(_lowered(indexed)))
     if beyond:
         conditions.append(
             text(
                 "EXISTS (SELECT 1 FROM jsonb_path_query(app_admin_audit_logs.details, 'lax $.**') AS v(value)"
-                " WHERE jsonb_typeof(v.value) = 'string' AND lower(v.value #>> '{}') = ANY(:long_names))"
+                " WHERE jsonb_typeof(v.value) = 'string'"
+                " AND lower(v.value #>> '{}') = ANY(SELECT lower(n) FROM unnest(CAST(:long_names AS text[])) AS n))"
             ).bindparams(long_names=beyond)
         )
     return or_(*conditions)
+
+
+async def lowered(db: AsyncSession, values: Iterable[str]) -> dict[str, str]:
+    """Each of ``values`` lowered by the database's ``lower()``, the function of the search."""
+    distinct = sorted(set(values))
+    if not distinct:
+        return {}
+    result = await db.execute(
+        text("SELECT v, lower(v) FROM unnest(CAST(:values AS text[])) AS v").bindparams(values=distinct)
+    )
+    return {str(value): str(lower) for value, lower in result.tuples()}
 
 
 def audit_search(

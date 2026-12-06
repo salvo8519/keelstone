@@ -152,4 +152,39 @@ async def test_the_application_login_writes_entries_without_the_right_of_public(
 
     assert granted
     assert await _write_as_the_application(database, {"email": "ada@example.com"})
+
+
+@pytest.mark.parametrize(
+    ("email", "lookalikes"),
+    [
+        # Python's casefold made "strasse" the same as "straße"; the database's lower() does not.
+        ("straße@example.com", ["STRAẞE@EXAMPLE.COM", "strasse@example.com", "STRASSE@example.com"]),
+        # Python's lower() gives "i̇" (two characters) for "İ"; the database's lower() may give "i".
+        ("ida@example.com", ["İDA@example.com", "IDA@example.com"]),
+    ],
+)
+async def test_the_rewrite_replaces_exactly_what_the_search_matched(database, email: str, lookalikes: list[str]) -> None:
+    """The search compares with the database's lower(); the rewrite compares the same way, so a
+    value is pseudonymised if and only if the search took it for the account's address."""
+    from app.services import account_deletion
+
+    user = uuid.uuid4()
+    mentions = {value: await _entry(database, details={"email": value}) for value in lookalikes}
+    acted = await _entry(database, actor_user_id=user, details={"cc": lookalikes})
+
+    async with database.system() as db:
+        matches = dict((await db.execute(
+            text("SELECT v, lower(v) = lower(:email) FROM unnest(CAST(:values AS text[])) AS v"),
+            {"email": email, "values": lookalikes},
+        )).all())
+        found = await account_deletion_repo.audit_entries_naming(db, user, email)
+        await account_deletion._rewrite_audit(db, user, email, found)
+        await db.commit()
+        rows = dict((await db.execute(text("SELECT id, details FROM app_admin_audit_logs"))).all())
+
+    alias = str(account_deletion.pseudonym(user))
+    assert {entry.id for entry in found} == {mentions[v] for v in lookalikes if matches[v]} | {acted}
+    for value in lookalikes:
+        assert rows[mentions[value]]["email"] == (alias if matches[value] else value), value
+    assert rows[acted]["cc"] == [alias if matches[value] else value for value in lookalikes]
 {%- endif %}

@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: cc9df996e70e
+source_hash: '526957132450'
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -72,7 +72,10 @@ fermata. La ricerca delle voci che riguardano l'account legge solo indici (l'aut
 destinatario e un indice GIN sulle stringhe dei dettagli fino a 256 byte; un valore più lungo
 viene confrontato direttamente sui dettagli), così il suo tempo dipende dalle voci che riguardano
 l'account, non dalla dimensione del registro di audit. La migrazione `k0015_audit_subject_search`
-costruisce gli indici senza bloccare la scrittura delle voci di audit. Un errore lascia l'account intatto (le voci di audit già pseudonimizzate restano tali)
+costruisce gli indici senza bloccare la scrittura delle voci di audit. La ricerca e la
+pseudonimizzazione confrontano senza distinzione di maiuscole tramite il `lower()` del database,
+così concordano su ogni indirizzo; come ogni indice su `lower()`, l'indice GIN richiede un
+`REINDEX` dopo un aggiornamento della libreria di collation del sistema operativo. Un errore lascia l'account intatto (le voci di audit già pseudonimizzate restano tali)
 e l'esecuzione successiva riprova; un'esecuzione interrotta (un crash, un deploy) perde solo la
 transazione in corso. Le organizzazioni dell'account vengono bloccate all'inizio della sua
 transazione, così le cancellazioni di due membri della stessa organizzazione decidono una dopo
