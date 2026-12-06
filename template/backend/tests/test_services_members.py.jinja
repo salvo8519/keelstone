@@ -23,6 +23,7 @@ class TestMemberService:
         db.flush = AsyncMock()
         db.refresh = AsyncMock()
         db.delete = AsyncMock()
+        db.scalar = AsyncMock(return_value=True)  # Keelstone: the organization lock (issue #21)
         return db
 
     @pytest.fixture

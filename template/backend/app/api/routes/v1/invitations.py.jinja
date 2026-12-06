@@ -12,7 +12,8 @@ from app.schemas.organization import (
     InvitationRead,
 )
 {%- if enable_rate_limiting %}
-from app.services.rate_limit import RateLimitCategory, make_user_rate_limit_dep
+from app.api.rate_limit_deps import make_user_rate_limit_dep
+from app.services.rate_limit import RateLimitCategory
 
 InvitationRateLimit = make_user_rate_limit_dep(RateLimitCategory.INVITATION)
 {%- endif %}

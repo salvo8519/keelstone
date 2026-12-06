@@ -16,13 +16,17 @@ async def get(
     *,
     organization_id: UUID,
     user_id: UUID,
+    lock: bool = False,
 ) -> OrganizationMember | None:
-    result = await db.execute(
-        select(OrganizationMember).where(
-            OrganizationMember.organization_id == organization_id,
-            OrganizationMember.user_id == user_id,
-        )
+    query = select(OrganizationMember).where(
+        OrganizationMember.organization_id == organization_id,
+        OrganizationMember.user_id == user_id,
     )
+    if lock:
+        # Keelstone: read for a decision (FOR SHARE): a change of the role in progress is waited
+        # for and seen, and none starts until the transaction ends.
+        query = query.with_for_update(read=True).execution_options(populate_existing=True)
+    result = await db.execute(query)
     return result.scalar_one_or_none()
 
 

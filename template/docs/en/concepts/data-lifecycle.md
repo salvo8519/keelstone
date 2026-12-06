@@ -1,8 +1,13 @@
-# Data lifecycle: deleting an account
+# Data lifecycle: deleting an account or an organization
 
 An account is deleted in two phases: a request, which takes effect at once, and a purge, which
 removes the data after a grace period. The user and a platform administrator use the same path
 (`app/services/account_deletion.py`), so the outcome does not depend on who asked.
+
+An organization is deleted at once by its owner, with everything that belongs to it
+([below](#deleting-an-organization)). The purge of an account deletes the organizations the user
+is the last member of on the same path, so an organization's data goes with it whichever way it
+goes.
 
 ## The request
 
@@ -73,7 +78,7 @@ deletion first, then the oldest admin, then the oldest member. The transfer is a
 | Data | What the purge does |
 | --- | --- |
 | The account, its memberships, preferences, slash commands, ratings | Deleted |
-| Personal organization, and any organization of which the user is the only member | Deleted with its conversations (those kept after an earlier member's deletion included), knowledge bases, documents, vectors, API keys, invitations and files |
+| Personal organization, and any organization of which the user is the only member | Deleted with all its data, as by its owner ([below](#deleting-an-organization)) |
 | Private conversations | Deleted |
 | Conversations shared with other members of an organization that stays | Kept without their author, shown as a deleted user (`author_deleted`); links the user made to them are removed |
 | Files attached in the chat | Deleted; the messages stay without the attachment |
@@ -95,6 +100,56 @@ an author (`conversation_access` in `app/db/tenancy.py`) excludes those whose au
 deleted, and no API key can create such a conversation. Only the members it was shared with
 keep reading it. When the last of them is gone (purged in turn, left the organization, removed
 from it, or gave the share up), the conversation is deleted in the same transaction.
+
+## Deleting an organization {#deleting-an-organization}
+
+`DELETE /api/v1/orgs/{id}` deletes a team organization at once and for good, and answers
+`204 No Content` only once its row is gone. Only an owner may delete it, and the owner proves
+their identity again, with the rules of the deletion of an account: the current password in the
+body (`{"current_password": ...}`) when the account has one, otherwise a sign-in within the last
+5 minutes. A session alone (a stolen cookie, an unlocked computer) is not enough, and neither is
+an administrator's impersonation of the owner: it carries no sign-in time of the owner. The
+attempts count against the same limit per user as every re-authentication (`reauth`). The
+request is refused, and nothing is deleted:
+
+| Answer | When |
+| --- | --- |
+| `400 Bad Request` | The current password is missing or wrong; or the organization is a personal one, which goes with its account |
+| `401 Unauthorized` | The owner's account was deactivated or scheduled for deletion meanwhile (`details.reason`) |
+| `403 Forbidden` | The user is a member, but not an owner; or an account without a password signed in more than 5 minutes ago (`recent_sign_in_required`: sign in again) |
+| `404 Not Found` | The organization does not exist, or the user is not a member of it |
+| `429 Too Many Requests` | Too many re-authentication attempts |
+
+The deletion runs in one declared system session (`app/services/organization_deletion.py`), in
+a fixed order, and is committed whole or not at all. Row level security cannot do this in the
+request's session: once the memberships are gone it hides the organization from the request.
+A user who is not a member is refused before any lock, so they cannot make the organization
+wait. The locks follow the order of the purge of an account: the owner's account first (a purge or a
+deactivation in progress is waited for, and refuses the deletion), then the organization (a
+purge of one of its members waits; a conversation being created in it is either deleted with it
+or refused), then the owner's membership (a change of role in progress is waited for and seen).
+Every change of membership (leaving, removing a member, changing a role, transferring the
+ownership) locks the organization before the membership rows too, so it and the deletion never
+wait for each other in a cycle.
+
+| Data | What the deletion does |
+| --- | --- |
+| Conversations of the organization | Deleted, with their messages, shares and attachments: those of every member, private or shared, those of former members, those of its API keys and those kept after a member's deletion |
+| Knowledge bases of the organization, and its documents outside a knowledge base | Deleted; their vectors are deleted by the worker after the commit, through the [outbox](outbox.md): each document's vectors, and the collection of each knowledge base unless a document outside any knowledge base still uses it |
+| Personal knowledge bases of members | Kept: they belong to the member, whatever organization was active when they were created |
+| Memberships, invitations, API keys, integrations | Deleted |
+| Files of the organization (stored objects) | Deleted; the bytes are removed by the daily storage cleanup |
+| Avatar | Deleted by the worker after the commit, through the outbox, and retried while the storage fails; a deletion that fails keeps it |
+| Audit log | Kept; one more entry (`organization.deleted`) records who deleted the organization and its name |
+
+The rule is the one of the purge of an account: what belongs to an organization goes with it.
+A member's conversation lives in an organization (the conversation list is the active
+organization's), so it goes with the organization even when its author stays: the private
+conversations of the members inside the organization are deleted with it. Conversations,
+knowledge bases and documents reference their organization with `ON DELETE SET NULL`; deleting
+the row alone would leave them without an organization, readable by nobody and kept with no
+limit. The deletion is checked: if the row is not deleted, the transaction fails and nothing is
+committed.
 
 ## Pseudonyms
 

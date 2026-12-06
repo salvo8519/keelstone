@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AuthorizationError, BadRequestError, NotFoundError
 from app.db.models.organization import OrgRole, OrganizationMember
-from app.repositories import member_repo, user_repo
+from app.repositories import member_repo, organization_repo, user_repo
 {%- if enable_teams and use_postgresql and use_jwt %}
 from app.repositories import conversation_repo
 {%- endif %}
@@ -54,6 +54,7 @@ class MemberService:
         - ADMIN can only assign/change to MEMBER or VIEWER (cannot promote to ADMIN/OWNER).
         - OWNER cannot be demoted via this method (use transfer_ownership).
         """
+        await self._lock_organization(organization_id)
         requester = await member_repo.get(self.db, organization_id=organization_id, user_id=requester_id)
         if not requester or requester.role not in (OrgRole.OWNER.value, OrgRole.ADMIN.value):
             raise AuthorizationError(message="Only Owner or Admin can change member roles")
@@ -88,6 +89,7 @@ class MemberService:
         - ADMIN cannot remove another ADMIN or OWNER.
         - Last OWNER cannot be removed.
         """
+        await self._lock_organization(organization_id)
         requester = await member_repo.get(self.db, organization_id=organization_id, user_id=requester_id)
         if not requester or requester.role not in (OrgRole.OWNER.value, OrgRole.ADMIN.value):
             raise AuthorizationError(message="Only Owner or Admin can remove members")
@@ -117,6 +119,7 @@ class MemberService:
 
         OWNER must transfer ownership first (unless they are the last member — then delete org).
         """
+        await self._lock_organization(organization_id)
         membership = await member_repo.get(self.db, organization_id=organization_id, user_id=requester_id)
         if not membership:
             raise NotFoundError(message="Organization not found", details={"org_id": str(organization_id)})
@@ -142,6 +145,7 @@ class MemberService:
 
         Only the current OWNER may call this.
         """
+        await self._lock_organization(organization_id)
         requester = await member_repo.get(self.db, organization_id=organization_id, user_id=requester_id)
         if not requester or requester.role != OrgRole.OWNER.value:
             raise AuthorizationError(message="Only the Owner can transfer ownership")
@@ -166,6 +170,13 @@ class MemberService:
             requester_id,
             new_owner_user_id,
         )
+
+    async def _lock_organization(self, organization_id: UUID) -> None:
+        """Keelstone (issue #21): a change of membership locks the organization before the
+        membership rows, in the order of the deletion of the organization."""
+{%- if use_postgresql %}
+        await organization_repo.lock_for_membership_change(self.db, organization_id)
+{%- endif %}
 
     async def _count_owners(self, organization_id: UUID) -> int:
         result = await self.db.execute(

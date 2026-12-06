@@ -1676,13 +1676,26 @@ export class OrganizationsService {
     /**
      * Delete Organization
      *
-     * Delete an organization. Requires Owner role. Personal orgs cannot be deleted.
+     * Delete an organization with all its data, at once and for good. Requires Owner role.
+     * Personal orgs cannot be deleted.
+     *
+     * Its conversations (those of every member, private ones included), knowledge bases,
+     * documents, API keys, invitations and files are deleted; the vectors and the avatar follow
+     * once the deletion is committed.
+     *
+     * The owner proves their identity again: the current password when the account has one (400
+     * when it is missing or wrong), otherwise a sign-in within the last 5 minutes (403 with the
+     * reason ``recent_sign_in_required``: sign in again).
      */
     public static deleteOrganization<ThrowOnError extends boolean = true>(options: Options<organizationsDeleteOrganizationData, ThrowOnError>): RequestResult<organizationsDeleteOrganizationResponses, organizationsDeleteOrganizationErrors, ThrowOnError> {
         return (options.client ?? client).delete<organizationsDeleteOrganizationResponses, organizationsDeleteOrganizationErrors, ThrowOnError>({
             security: [{ scheme: 'bearer', type: 'http' }],
             url: '/api/v1/orgs/{org_id}',
-            ...options
+            ...options,
+            headers: {
+                'Content-Type': 'application/json',
+                ...options.headers
+            }
         });
     }
     

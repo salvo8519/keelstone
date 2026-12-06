@@ -7,10 +7,7 @@ export type ClientOptions = {
 /**
  * AccountDeletion
  *
- * Keelstone: the caller's proof of identity for deleting their own account.
- *
- * The current password when the account has one; an account without a password (single
- * sign-on only) sends no body and needs a recent sign-in instead.
+ * Keelstone: the caller's proof of identity for deleting an account.
  */
 export type AccountDeletion = {
     /**
@@ -1732,6 +1729,20 @@ export type OrganizationCreate = {
      * Slug
      */
     slug?: string | null;
+};
+
+/**
+ * OrganizationDeletion
+ *
+ * Keelstone: the owner's proof of identity for deleting an organization.
+ */
+export type OrganizationDeletion = {
+    /**
+     * Current Password
+     *
+     * The current password; required when the account has one.
+     */
+    current_password?: string | null;
 };
 
 /**
@@ -6047,7 +6058,10 @@ export type organizationsCreateOrganizationResponses = {
 export type organizationsCreateOrganizationResponse = organizationsCreateOrganizationResponses[keyof organizationsCreateOrganizationResponses];
 
 export type organizationsDeleteOrganizationData = {
-    body?: never;
+    /**
+     * Body
+     */
+    body?: OrganizationDeletion | null;
     path: {
         /**
          * Org Id

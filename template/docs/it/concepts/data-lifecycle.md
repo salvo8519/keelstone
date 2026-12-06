@@ -1,13 +1,18 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 695e0a66a467
+source_hash: a10fb9c1bb85
 ---
-# Ciclo di vita dei dati: eliminare un account
+# Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
 Un account viene eliminato in due fasi: una richiesta, che ha effetto subito, e una
 cancellazione definitiva, che rimuove i dati dopo un periodo di tolleranza. L'utente e un
 amministratore della piattaforma seguono lo stesso percorso (`app/services/account_deletion.py`),
 quindi il risultato non dipende da chi ha chiesto.
+
+Un'organizzazione viene eliminata subito dal suo proprietario, con tutto ciò che le appartiene
+([sotto](#eliminare-unorganizzazione)). La cancellazione definitiva di un account elimina le
+organizzazioni di cui l'utente è l'ultimo membro con lo stesso percorso, così i dati di
+un'organizzazione se ne vanno con lei in qualunque modo venga eliminata.
 
 ## La richiesta
 
@@ -83,7 +88,7 @@ dell'utente come autore.
 | Dati | Che cosa fa la cancellazione definitiva |
 | --- | --- |
 | L'account, le sue appartenenze, preferenze, comandi slash, valutazioni | Eliminati |
-| Organizzazione personale, e ogni organizzazione di cui l'utente è l'unico membro | Eliminata con le conversazioni (comprese quelle mantenute dopo l'eliminazione di un membro precedente), basi di conoscenza, documenti, vettori, chiavi API, inviti e file |
+| Organizzazione personale, e ogni organizzazione di cui l'utente è l'unico membro | Eliminata con tutti i suoi dati, come dal suo proprietario ([sotto](#eliminare-unorganizzazione)) |
 | Conversazioni private | Eliminate |
 | Conversazioni condivise con altri membri di un'organizzazione che resta | Mantenute senza autore, mostrate come di un utente eliminato (`author_deleted`); i link creati dall'utente vengono rimossi |
 | File allegati nella chat | Eliminati; i messaggi restano senza l'allegato |
@@ -106,6 +111,60 @@ cui autore è stato eliminato, e nessuna chiave API può crearne una. Solo i mem
 condivisa continuano a leggerla. Quando l'ultimo di loro non c'è più (cancellato a sua volta,
 uscito dall'organizzazione, rimosso, o ha rinunciato alla condivisione), la conversazione viene
 eliminata nella stessa transazione.
+
+## Eliminare un'organizzazione {#eliminare-unorganizzazione}
+
+`DELETE /api/v1/orgs/{id}` elimina un'organizzazione di team subito e per sempre, e risponde
+`204 No Content` solo quando la sua riga non c'è più. Solo un proprietario può eliminarla, e
+dimostra di nuovo la propria identità, con le regole dell'eliminazione di un account: la
+password attuale nel corpo (`{"current_password": ...}`) se l'account ne ha una, altrimenti un
+accesso negli ultimi 5 minuti. Una sessione da sola (un cookie rubato, un computer lasciato
+sbloccato) non basta, e nemmeno l'impersonificazione del proprietario da parte di un
+amministratore: non porta l'ora di accesso del proprietario. I tentativi contano sullo stesso
+limite per utente di ogni nuova autenticazione (`reauth`). La richiesta viene rifiutata, e nulla
+viene eliminato:
+
+| Risposta | Quando |
+| --- | --- |
+| `400 Bad Request` | La password attuale manca o è errata; oppure l'organizzazione è personale, e se ne va con il suo account |
+| `401 Unauthorized` | L'account del proprietario è stato disattivato o messo in cancellazione nel frattempo (`details.reason`) |
+| `403 Forbidden` | L'utente è un membro, ma non un proprietario; oppure un account senza password ha effettuato l'accesso più di 5 minuti fa (`recent_sign_in_required`: accedere di nuovo) |
+| `404 Not Found` | L'organizzazione non esiste, o l'utente non ne è membro |
+| `429 Too Many Requests` | Troppi tentativi di nuova autenticazione |
+
+L'eliminazione avviene in una sessione di sistema dichiarata
+(`app/services/organization_deletion.py`), in un ordine fisso, e viene confermata per intero o
+per niente. La sicurezza a livello di riga non permette di farlo nella sessione della richiesta:
+una volta eliminate le appartenenze, nasconde l'organizzazione alla richiesta. Un utente che non
+ne è membro viene rifiutato prima di qualsiasi blocco, così non può far attendere
+l'organizzazione. I blocchi seguono l'ordine della cancellazione definitiva di un account: prima l'account del proprietario (una
+cancellazione definitiva o una disattivazione in corso viene attesa, e rifiuta l'eliminazione),
+poi l'organizzazione (la cancellazione definitiva di uno dei suoi membri attende; una
+conversazione creata in quel momento viene eliminata con lei o rifiutata), poi l'appartenenza
+del proprietario (un cambio di ruolo in corso viene atteso e visto). Anche ogni modifica delle
+appartenenze (uscita, rimozione di un membro, cambio di ruolo, trasferimento della proprietà)
+blocca l'organizzazione prima delle righe delle appartenenze, così la modifica e l'eliminazione
+non si attendono mai a vicenda in un ciclo.
+
+| Dati | Cosa fa l'eliminazione |
+| --- | --- |
+| Conversazioni dell'organizzazione | Eliminate, con messaggi, condivisioni e allegati: quelle di ogni membro, private o condivise, quelle degli ex membri, quelle delle sue chiavi API e quelle mantenute dopo l'eliminazione di un membro |
+| Basi di conoscenza dell'organizzazione, e i suoi documenti fuori da una base di conoscenza | Eliminati; i vettori vengono eliminati dal worker dopo il commit, tramite l'[outbox](outbox.md): quelli di ogni documento, e la collezione di ogni base di conoscenza salvo che un documento fuori da qualsiasi base di conoscenza la usi ancora |
+| Basi di conoscenza personali dei membri | Mantenute: appartengono al membro, qualunque organizzazione fosse attiva quando sono state create |
+| Appartenenze, inviti, chiavi API, integrazioni | Eliminati |
+| File dell'organizzazione (oggetti archiviati) | Eliminati; i byte vengono rimossi dalla pulizia giornaliera dell'archivio |
+| Avatar | Eliminato dal worker dopo il commit, tramite l'outbox, e ritentato finché l'archivio non risponde; un'eliminazione fallita lo conserva |
+| Registro di audit | Mantenuto; una voce in più (`organization.deleted`) registra chi ha eliminato l'organizzazione e il suo nome |
+
+La regola è quella della cancellazione definitiva di un account: ciò che appartiene a
+un'organizzazione se ne va con lei. La conversazione di un membro vive in un'organizzazione
+(l'elenco delle conversazioni è quello dell'organizzazione attiva), quindi se ne va con
+l'organizzazione anche quando il suo autore resta: le conversazioni private dei membri
+all'interno dell'organizzazione vengono eliminate con lei. Conversazioni, basi di conoscenza e documenti
+fanno riferimento alla loro organizzazione con `ON DELETE SET NULL`; eliminare la sola riga li
+lascerebbe senza organizzazione, leggibili da nessuno e conservati senza limite. L'eliminazione
+viene verificata: se la riga non viene eliminata, la transazione fallisce e nulla viene
+confermato.
 
 ## Pseudonimi
 

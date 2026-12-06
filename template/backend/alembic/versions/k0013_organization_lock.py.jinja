@@ -1,0 +1,33 @@
+{%- if enable_teams and use_postgresql %}
+"""changes of memberships lock their organization first (Keelstone)
+
+Revision ID: k0013_organization_lock
+Revises: k0012_account_deletion
+Create Date: 2026-12-06T00:00:00+00:00
+
+Adds the function lock_organization (app/db/tenancy.py): the changes of memberships (leave,
+remove, role change, transfer of ownership) lock their organization before the membership rows,
+in the order of the deletion of an organization, so that the two never wait for each other in
+a cycle (issue #21). The segregation statements applied again also take the right to execute
+the functions of the security schema from PUBLIC: only the application login keeps it.
+"""
+
+from alembic import op
+
+from app.db.tenancy import security_schema, segregation_statements
+
+revision = "k0013_organization_lock"
+down_revision = "k0012_account_deletion"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements(set()):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    op.execute(f'DROP FUNCTION IF EXISTS "{security_schema("public")}".lock_organization(uuid)')
+{%- endif %}

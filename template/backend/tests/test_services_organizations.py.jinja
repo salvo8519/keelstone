@@ -79,45 +79,6 @@ class TestOrganizationService:
         assert result == mock_org
 
     @pytest.mark.anyio
-    async def test_delete_blocks_personal_org(self, service, mock_db):
-        mock_org = MagicMock()
-        mock_org.is_personal = True
-        mock_membership = MagicMock()
-        mock_membership.role = "owner"
-
-        with (
-            patch.object(service, "get_for_user", new=AsyncMock(return_value=(mock_org, mock_membership))),
-            pytest.raises(BadRequestError),
-        ):
-            await service.delete(uuid.uuid4(), uuid.uuid4())
-
-    @pytest.mark.anyio
-    async def test_delete_blocks_non_owner(self, service, mock_db):
-        mock_org = MagicMock()
-        mock_org.is_personal = False
-        mock_membership = MagicMock()
-        mock_membership.role = "admin"
-
-        with (
-            patch.object(service, "get_for_user", new=AsyncMock(return_value=(mock_org, mock_membership))),
-            pytest.raises(AuthorizationError),
-        ):
-            await service.delete(uuid.uuid4(), uuid.uuid4())
-
-    @pytest.mark.anyio
-    async def test_delete_succeeds_for_owner(self, service, mock_db):
-        mock_org = MagicMock()
-        mock_org.is_personal = False
-        mock_membership = MagicMock()
-        mock_membership.role = "owner"
-
-        with (
-            patch.object(service, "get_for_user", new=AsyncMock(return_value=(mock_org, mock_membership))),
-            patch("app.services.organization.organization_repo.delete", new=AsyncMock()),
-        ):
-            await service.delete(uuid.uuid4(), uuid.uuid4())
-
-    @pytest.mark.anyio
     async def test_update_requires_admin_or_owner(self, service, mock_db):
         mock_org = MagicMock()
         mock_membership = MagicMock()

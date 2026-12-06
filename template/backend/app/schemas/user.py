@@ -148,8 +148,8 @@ class EmailChangeAccepted(BaseSchema):
     )
 
 
-class AccountDeletion(BaseSchema):
-    """Keelstone: the caller's proof of identity for deleting their own account.
+class IdentityProof(BaseSchema):
+    """Keelstone: the caller proves their identity again (``UserService.confirm_identity``).
 
     The current password when the account has one; an account without a password (single
     sign-on only) sends no body and needs a recent sign-in instead.
@@ -160,6 +160,10 @@ class AccountDeletion(BaseSchema):
         max_length=128,
         description="The current password; required when the account has one.",
     )
+
+
+class AccountDeletion(IdentityProof):
+    """Keelstone: the caller's proof of identity for deleting an account."""
 
 
 # Keelstone: why a deletion request is refused (409), in the documentation of the routes.

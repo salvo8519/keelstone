@@ -1,0 +1,163 @@
+{%- if enable_teams and use_postgresql %}
+"""Deletion of an organization with everything that belongs to it (Keelstone, issue #21).
+
+One path for the two ways an organization goes: its owner deletes it (``delete_organization``,
+``DELETE /api/v1/orgs/{id}``, after proving their identity again), or the purge of its last
+member's account takes it (``app/services/account_deletion.py``). Both run ``delete_with_data``
+in a declared system session, in this order:
+
+1. the knowledge bases of the organization, and its documents that belong to no knowledge base;
+   their vectors are deleted by the worker once the transaction is committed (outbox events,
+   ``app/services/vector_cleanup.py``): a rollback deletes no vector;
+2. every conversation of the organization: its members' (private or shared), its former
+   members', its API keys', and those kept after an earlier member's deletion; their messages,
+   shares and attachments go with them;
+3. the avatar file, removed by the worker once the transaction is committed (outbox event
+   ``AVATAR_KIND``): a rollback keeps it;
+4. the organization row; memberships, invitations, API keys, stored objects (their bytes are
+   removed by the storage cleanup) and integrations go with it (``ON DELETE CASCADE``).
+
+Conversations, knowledge bases and documents reference their organization ``ON DELETE SET
+NULL``: deleting the row alone left them without an organization, readable by nobody and kept
+with no limit. A member's personal knowledge bases are the member's and stay. The audit log
+keeps its entries, and one more records who deleted the organization.
+
+The request session cannot do it: once the memberships are gone row level security hides the
+organization from the request, and its delete touched no row while the route answered 204.
+The deletion is therefore checked: an organization whose row is not deleted fails the whole
+transaction.
+
+Locks, in the order of the purge: the acting account (shared), then the organization, then the
+actor's membership (shared). A purge or a change of the account in progress is waited for, and
+an account deactivated or scheduled for deletion meanwhile is refused; work that references the
+organization (a new conversation) finishes before the deletion decides, or fails after it; a
+change of the actor's role in progress is waited for and seen.
+"""
+
+import logging
+from collections.abc import Sequence
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.audit import record_audit
+from app.core.exceptions import AuthorizationError, BadRequestError, NotFoundError
+from app.core.security import ensure_can_sign_in
+{%- if enable_rag %}
+from app.db.models.knowledge_base import KnowledgeBase
+{%- endif %}
+from app.db.models.organization import Organization, OrgRole
+from app.db.session import system_session
+from app.repositories import account_deletion_repo, member_repo, organization_repo
+{%- if enable_rag %}
+from app.services import vector_cleanup
+{%- endif %}
+from app.services.file_storage import avatar_folder, delete_avatar
+from app.services.outbox import Delivery, EventKind, Send, enqueue
+
+logger = logging.getLogger(__name__)
+
+# Audit action of a deletion by the owner.
+DELETED = "organization.deleted"
+# Outbox event: remove the avatar file of a deleted organization.
+AVATAR_KIND = "organization.remove_avatar"
+
+
+async def delete_organization(org_id: UUID, *, actor_id: UUID, ip_address: str | None = None) -> None:
+    """Delete the team organization ``org_id`` with its data, asked by its owner ``actor_id``.
+
+    The route has confirmed the actor's identity (``UserService.confirm_identity``).
+
+    Raises:
+        AuthenticationError: The actor's account is deactivated or scheduled for deletion.
+        NotFoundError: No such organization, or the actor is not a member of it.
+        BadRequestError: A personal organization (it goes with its account).
+        AuthorizationError: The actor is not an owner.
+        LookupError: The row was not deleted; nothing is committed.
+    """
+    async with system_session("organization deletion") as db:
+        actor = await account_deletion_repo.lock_user(db, actor_id, shared=True)
+        if actor is None:
+            raise NotFoundError(message="User not found", details={"user_id": str(actor_id)})
+        # Deactivated or scheduled for deletion since the request was authenticated.
+        ensure_can_sign_in(actor)
+        not_found = NotFoundError(message="Organization not found", details={"org_id": str(org_id)})
+        # A user who is not a member is refused before any lock: they cannot make the deletions
+        # and membership changes of another organization wait.
+        if await member_repo.get(db, organization_id=org_id, user_id=actor_id) is None:
+            raise not_found
+        # Locked until the commit: a purge of one of its members waits, and decides after. The
+        # membership is read again under its lock (it may have changed meanwhile).
+        org = await organization_repo.get_by_id_for_update(db, org_id)
+        membership = await member_repo.get(db, organization_id=org_id, user_id=actor_id, lock=True) if org else None
+        if org is None or membership is None:
+            raise not_found
+        if org.is_personal:
+            raise BadRequestError(message="Personal organization cannot be deleted")
+        if membership.role != OrgRole.OWNER.value:
+            raise AuthorizationError(message="Only the Owner can delete the organization")
+        await record_audit(
+            db,
+            actor_user_id=actor_id,
+            action=DELETED,
+            organization_id=org.id,
+            target_type="organization",
+            target_id=str(org.id),
+            details={"name": org.name},
+            ip_address=ip_address,
+        )
+        await delete_with_data(db, [org])
+    logger.info("organization_deleted", extra={"organization_id": str(org_id)})
+
+
+async def delete_with_data(db: AsyncSession, organizations: Sequence[Organization]) -> None:
+    """Delete ``organizations`` with everything that belongs to them, in the transaction of
+    ``db`` (a system session; the caller locked them). Raises ``LookupError`` when a row was
+    not deleted."""
+    ids = [org.id for org in organizations]
+    if not ids:
+        return
+{%- if enable_rag %}
+    await delete_knowledge(db, await account_deletion_repo.organization_knowledge_bases(db, ids), ids)
+{%- endif %}
+    await account_deletion_repo.delete_organization_conversations(db, ids)
+    for org in organizations:
+        if org.avatar_url:
+            await enqueue(db, AVATAR_KIND, {"organization_id": str(org.id), "avatar": org.avatar_url})
+    if await account_deletion_repo.delete_organizations(db, ids) != len(ids):
+        raise LookupError("an organization was not deleted")
+{%- if enable_rag %}
+
+
+async def delete_knowledge(
+    db: AsyncSession, knowledge_bases: Sequence[KnowledgeBase], organization_ids: Sequence[UUID]
+) -> None:
+    """Delete ``knowledge_bases`` with their documents, and the documents of ``organization_ids``
+    that belong to no knowledge base. Their vectors are deleted by the worker once the
+    transaction is committed: a rollback deletes nothing, a failing store is retried.
+
+    Each document's vectors are deleted on their own, next to the drop of the knowledge base's
+    collection: when the drop is discarded (a document outside any knowledge base still uses the
+    collection, ``vector_cleanup``), only that document's vectors stay."""
+    knowledge_base_ids = [kb.id for kb in knowledge_bases]
+    for kb in knowledge_bases:
+        await vector_cleanup.delete_collection_later(db, kb.collection_name)
+    for collection, document in await account_deletion_repo.document_vectors(db, knowledge_base_ids, organization_ids):
+        await vector_cleanup.delete_document_later(db, collection, document)
+    await account_deletion_repo.delete_knowledge_content(db, knowledge_base_ids, organization_ids)
+{%- endif %}
+
+
+async def _prepare_avatar(db: AsyncSession, delivery: Delivery) -> Send:
+    folder = avatar_folder("organization", UUID(delivery.payload["organization_id"]))
+
+    async def send() -> None:
+        # Only a file inside the organization's folder is removed; a failing storage raises and
+        # the event is retried.
+        await delete_avatar(folder, delivery.payload["avatar"])
+
+    return send
+
+
+EVENT_KINDS: dict[str, EventKind] = {AVATAR_KIND: EventKind(_prepare_avatar)}
+{%- endif %}

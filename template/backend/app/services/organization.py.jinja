@@ -148,17 +148,6 @@ class OrganizationService:
             default_locale=data.default_locale,
         )
 
-    async def delete(self, org_id: UUID, requester_id: UUID) -> None:
-        """Delete org. Requires OWNER role. Personal orgs cannot be deleted."""
-        org, membership = await self.get_for_user(org_id, requester_id)
-
-        if org.is_personal:
-            raise BadRequestError(message="Personal organization cannot be deleted")
-        if membership.role != OrgRole.OWNER.value:
-            raise AuthorizationError(message="Only the Owner can delete the organization")
-
-        await organization_repo.delete(self.db, org)
-
     async def upload_avatar(
         self,
         org_id: UUID,
