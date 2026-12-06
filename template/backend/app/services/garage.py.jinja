@@ -27,9 +27,8 @@ from app.commands import command, error, success
 from app.core.secret_rules import (
     DEPLOYED_ENVIRONMENTS,
     ENVIRONMENTS,
-    MIN_DEPLOYED_KEY_ID_LENGTH,
     WEAK_SECRET_RULE,
-    is_weak_secret,
+    is_weak_deployed,
 )
 
 # Garage imports keys in its own format: "GK" and 24 hexadecimal digits, a 64-digit secret.
@@ -173,23 +172,23 @@ def garage_bootstrap(
     """Idempotent: run it at every start (the Compose stacks do, in an init container).
 
     In staging and production it first refuses weak Garage secrets and a weak application key,
-    by the rule of the application's own (``is_weak_secret``, as the settings check the S3 key):
+    by the rule of the application's own (``is_weak_deployed``, as the settings check them):
     the API waits for this command, so a deployment with the published development values of
     garage/development.env does not start, and no guessable key is imported into Garage.
     """
     if environment in DEPLOYED_ENVIRONMENTS:
         checked = (
-            ("GARAGE_ADMIN_TOKEN", admin_token, None),
-            ("GARAGE_RPC_SECRET", rpc_secret, None),
-            ("S3_ACCESS_KEY", access_key, MIN_DEPLOYED_KEY_ID_LENGTH),
-            ("S3_SECRET_KEY", secret_key, None),
+            ("GARAGE_ADMIN_TOKEN", admin_token),
+            ("GARAGE_RPC_SECRET", rpc_secret),
+            ("S3_ACCESS_KEY", access_key),
+            ("S3_SECRET_KEY", secret_key),
         )
         weak = [
             name
-            for name, value, min_length in checked
+            for name, value in checked
             # The RPC secret is checked when given: the Compose stacks always give it.
-            if (value or name != "GARAGE_RPC_SECRET")
-            and (is_weak_secret(value, min_length=min_length) if min_length else is_weak_secret(value))
+            # Keelstone, issue 19: the rule of the settings, so the key id is judged the same.
+            if (value or name != "GARAGE_RPC_SECRET") and is_weak_deployed(name, value)
         ]
         if weak:
             error(f"Garage bootstrap refused: {', '.join(weak)} {WEAK_SECRET_RULE} in {environment}")

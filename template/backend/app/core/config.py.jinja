@@ -41,9 +41,14 @@ from app.core.secret_rules import (  # noqa: F401 - re-exported, the settings' r
     PUBLISHED_DEVELOPMENT_SECRETS as PUBLISHED_DEVELOPMENT_SECRETS,
     WEAK_SECRET_RULE as WEAK_SECRET_RULE,
     WELL_KNOWN_SECRET_WORDS as WELL_KNOWN_SECRET_WORDS,
-    _min_length as _min_length,
+    GENERATED_KEY_ID_FORMATS as GENERATED_KEY_ID_FORMATS,
+    MIN_GENERATED_KEY_ID_DISTINCT_CHARACTERS as MIN_GENERATED_KEY_ID_DISTINCT_CHARACTERS,
+    DOCUMENTED_EXAMPLE_KEY_IDS as DOCUMENTED_EXAMPLE_KEY_IDS,
     database_password_problem as database_password_problem,
+    is_generated_key_id as is_generated_key_id,
     is_placeholder_secret as is_placeholder_secret,
+    is_weak_deployed as is_weak_deployed,
+    is_weak_key_id as is_weak_key_id,
     is_weak_secret as is_weak_secret,
 )
 from app.core.workload_identity import WorkloadTrust
@@ -999,7 +1004,7 @@ class Settings(BaseSettings):
         weak += [
             name
             for name in OPTIONAL_SECRETS_WHEN_DEPLOYED
-            if (value := getattr(self, name, None)) and is_weak_secret(value, min_length=_min_length(name))
+            if (value := getattr(self, name, None)) and is_weak_deployed(name, value)
         ]
         if any(is_weak_secret(key) for key in getattr(self, "DATA_ENCRYPTION_KEYS", [])):
             weak.append("DATA_ENCRYPTION_KEYS")

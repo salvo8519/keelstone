@@ -49,6 +49,14 @@ secret is weak, and names the settings to change. The secrets checked are those 
 A word that occurs by chance inside a random key covers a small share of it: keys issued by
 providers (Stripe, AWS) and generated values are accepted.
 
+An access key id in a format that Garage or AWS generates (`GK` and 24 hexadecimal digits;
+`AKIA` or `ASIA` and 16 of `A-Z` and `2-7`) is random by construction: the checks for typed
+values, which refuse some random values by chance, are not applied to it. It is refused only
+when it is a stand-in, a published value, the example of the AWS documentation, or when its
+random part has fewer than 5 different characters (`GENERATED_KEY_ID_FORMATS` in
+`app/core/secret_rules.py`). An id made of words in that format is accepted: the id names the key,
+and the secret of the key is checked in full.
+
 `SECRET_KEY`, `AUDIT_PSEUDONYM_KEY` and each `DATA_ENCRYPTION_KEYS` entry need 32 characters in every environment.
 {%- if enable_file_storage %}
 `cmd garage-bootstrap` applies the same rule to `GARAGE_ADMIN_TOKEN` and `GARAGE_RPC_SECRET`,
