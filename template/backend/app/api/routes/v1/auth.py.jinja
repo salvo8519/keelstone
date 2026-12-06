@@ -60,6 +60,7 @@ from app.schemas.password_reset import (
 {%- if not use_delegated_auth %}
 from app.core.session_cookies import (
     REFRESH_COOKIE,
+    browser_request,
     clear_session_cookies,
     refuse_foreign_origin,
     require_trusted_origin,
@@ -95,6 +96,19 @@ router = APIRouter()
 INVALID_REFRESH = "Invalid or expired refresh token"
 
 
+def _issued_session(request: Request, response: Response, access_token: str, refresh_token: str) -> Token:
+    """Keelstone: hand a new session to its client.
+
+    Browsers keep it in HttpOnly cookies and get no token in the body, so a script in the page
+    cannot read them (app/core/session_cookies.py); programs, which send no Origin and no
+    Referer, read the tokens from the body, as OAuth2 password clients expect.
+    """
+    set_session_cookies(response, access_token, refresh_token)
+    if browser_request(request):
+        return Token(access_token=None, refresh_token=None)
+    return Token(access_token=access_token, refresh_token=refresh_token)
+
+
 @router.post(
     "/login",
     response_model=Token,
@@ -111,7 +125,11 @@ async def login(
     session_service: SessionSvc,
 {%- endif %}
 ) -> Any:
-    """OAuth2 password login, returns access and refresh tokens."""
+    """OAuth2 password login.
+
+    The session is set as HttpOnly cookies. The access and refresh tokens are also returned in
+    the body to programs; a request from an allowed browser origin receives them as null.
+    """
     # Keelstone: a page of another site must not sign the browser into an account of its
     # choice (login CSRF). Programs send no Origin and no Referer and are accepted.
     refuse_foreign_origin(request)
@@ -127,10 +145,7 @@ async def login(
         user_agent=request.headers.get("User-Agent"),
     )
 {%- endif %}
-    # Keelstone: browsers keep the session in HttpOnly cookies (app/core/session_cookies.py);
-    # programs read the tokens from the body, as OAuth2 password clients expect.
-    set_session_cookies(response, access_token, refresh_token)
-    return Token(access_token=access_token, refresh_token=refresh_token)
+    return _issued_session(request, response, access_token, refresh_token)
 
 
 @router.post(
@@ -194,6 +209,7 @@ async def _refreshing_user(
 @router.post("/refresh", response_model=Token)
 async def refresh_token(
     request: Request,
+    response: Response,
     body: RefreshTokenRequest,
     user_service: AuthUserSvc,
     redis: Redis,
@@ -201,7 +217,14 @@ async def refresh_token(
     session_service: SessionSvc,
 {%- endif %}
 ) -> Any:
-    """Exchange a refresh token for a new access token."""
+    """Exchange a refresh token for a new access and refresh token.
+
+    A request from an allowed browser origin receives the new session as HttpOnly cookies and
+    null tokens in the body, as after a sign-in.
+    """
+    # Keelstone: the new session may go into the browser's cookies, so a page of another site
+    # must not plant its own (login CSRF). Programs send no Origin and no Referer.
+    refuse_foreign_origin(request)
     # Keelstone: the token is checked and rotated first, so a rotated token presented again ends
     # its session (reuse detection) even when its tracked session is already closed.
     user, claims = await _refreshing_user(request, body.refresh_token, user_service, redis)
@@ -221,7 +244,7 @@ async def refresh_token(
         user_agent=request.headers.get("User-Agent"),
     )
 {%- endif %}
-    return Token(access_token=access_token, refresh_token=new_refresh_token)
+    return _issued_session(request, response, access_token, new_refresh_token)
 
 
 async def _end_refresh(token: str | None, redis: Redis) -> None:
@@ -402,7 +425,7 @@ async def verify_magic_link(
     session_service: SessionSvc,
 {%- endif %}
 ) -> Any:
-    """Exchange a magic-link token for an access + refresh token pair.
+    """Exchange a magic-link token for a session, as a password sign-in does.
 
     \f
     Keelstone: browsers keep the session in HttpOnly cookies, as after a password sign-in
@@ -422,6 +445,5 @@ async def verify_magic_link(
         user_agent=request.headers.get("User-Agent"),
     )
 {%- endif %}
-    set_session_cookies(response, access_token, refresh_token)
-    return Token(access_token=access_token, refresh_token=refresh_token)
+    return _issued_session(request, response, access_token, refresh_token)
 {%- endif %}

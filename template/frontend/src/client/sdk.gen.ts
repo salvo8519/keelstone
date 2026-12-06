@@ -103,7 +103,10 @@ export class AuthService {
     /**
      * Login
      *
-     * OAuth2 password login, returns access and refresh tokens.
+     * OAuth2 password login.
+     *
+     * The session is set as HttpOnly cookies. The access and refresh tokens are also returned in
+     * the body to programs; a request from an allowed browser origin receives them as null.
      */
     public static login<ThrowOnError extends boolean = true>(options: Options<authLoginData, ThrowOnError>): RequestResult<authLoginResponses, authLoginErrors, ThrowOnError> {
         return (options.client ?? client).post<authLoginResponses, authLoginErrors, ThrowOnError>({
@@ -141,7 +144,10 @@ export class AuthService {
     /**
      * Refresh Token
      *
-     * Exchange a refresh token for a new access token.
+     * Exchange a refresh token for a new access and refresh token.
+     *
+     * A request from an allowed browser origin receives the new session as HttpOnly cookies and
+     * null tokens in the body, as after a sign-in.
      */
     public static refreshToken<ThrowOnError extends boolean = true>(options: Options<authRefreshTokenData, ThrowOnError>): RequestResult<authRefreshTokenResponses, authRefreshTokenErrors, ThrowOnError> {
         return (options.client ?? client).post<authRefreshTokenResponses, authRefreshTokenErrors, ThrowOnError>({
@@ -303,7 +309,7 @@ export class AuthService {
     /**
      * Verify Magic Link
      *
-     * Exchange a magic-link token for an access + refresh token pair.
+     * Exchange a magic-link token for a session, as a password sign-in does.
      */
     public static verifyMagicLink<ThrowOnError extends boolean = true>(options: Options<authVerifyMagicLinkData, ThrowOnError>): RequestResult<authVerifyMagicLinkResponses, authVerifyMagicLinkErrors, ThrowOnError> {
         return (options.client ?? client).post<authVerifyMagicLinkResponses, authVerifyMagicLinkErrors, ThrowOnError>({

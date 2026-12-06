@@ -2699,16 +2699,24 @@ export type SyncSourceUpdate = {
  * Token
  *
  * OAuth2 token response with refresh token.
+ *
+ * Keelstone: the tokens are null for a request from an allowed browser origin, which receives
+ * the session as HttpOnly cookies only (app/core/session_cookies.py); programs, which send
+ * no Origin and no Referer, read them here.
  */
 export type Token = {
     /**
      * Access Token
+     *
+     * Null for a request from an allowed browser origin: the session is in cookies.
      */
-    access_token: string;
+    access_token: string | null;
     /**
      * Refresh Token
+     *
+     * Null for a request from an allowed browser origin: the session is in cookies.
      */
-    refresh_token: string;
+    refresh_token: string | null;
     /**
      * Token Type
      */

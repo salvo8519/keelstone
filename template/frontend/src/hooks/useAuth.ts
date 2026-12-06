@@ -90,7 +90,7 @@ const useAuth = () => {
 
   const login = async (data: AccessToken): Promise<boolean> => {
     await endBrowserSession()
-    // The API sets the session cookies; the tokens in the body are for programs.
+    // The API sets the session cookies; a browser receives no token in the body.
     await AuthService.login({ body: data })
     return completeSignIn()
   }
