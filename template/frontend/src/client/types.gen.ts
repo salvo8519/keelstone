@@ -3001,7 +3001,11 @@ export type UserRegister = {
 /**
  * UserRole
  *
- * User role enumeration for API schemas.
+ * User role enumeration.
+ *
+ * Roles hierarchy (higher includes lower permissions):
+ * - ADMIN: Full system access, can manage users and settings
+ * - USER: Standard user access
  */
 export type UserRole = 'admin' | 'user';
 

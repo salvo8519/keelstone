@@ -1,12 +1,13 @@
 """User schemas."""
 
 from datetime import datetime
-from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
 from pydantic import ConfigDict, EmailStr, Field, field_validator
 
+# Keelstone: the role is the model's enum, one source for the database and the API.
+from app.db.models.user import UserRole
 from app.schemas.base import BaseSchema, TimestampSchema
 
 
@@ -20,13 +21,6 @@ def _supported_locale(value: str | None) -> str | None:
     if code is None:
         raise ValueError(f"unsupported language; use one of: {', '.join(SUPPORTED_LANGUAGES)}")
     return code
-
-
-class UserRole(StrEnum):
-    """User role enumeration for API schemas."""
-
-    ADMIN = "admin"
-    USER = "user"
 
 
 class UserBase(BaseSchema):
