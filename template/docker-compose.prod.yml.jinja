@@ -156,6 +156,8 @@ services:
     environment:
       - DEBUG=false
       - ENVIRONMENT=production
+      # Keelstone: Uvicorn worker processes (compose_web_concurrency in copier.yml).
+      - WEB_CONCURRENCY={{ compose_web_concurrency }}
       - POSTGRES_HOST=db
 {%- if include_traefik_service or include_nginx_service %}
       # The proxy's network (networks below); only it may set the client address and scheme.
@@ -194,7 +196,8 @@ services:
     # Keelstone: websockets-sansio as in development (the default implementation breaks the
     # chat WebSocket), and the client address and scheme from the proxy. Uvicorn trusts the
     # X-Forwarded-* headers only from the addresses in FORWARDED_ALLOW_IPS (environment above).
-    command: uvicorn app.main:app --host 0.0.0.0 --port {{ backend_port }} --workers 4 --ws websockets-sansio --proxy-headers
+    # The same command runs the API on Kubernetes (template/_includes/production_server_command.jinja).
+    command: {% include "template/_includes/production_server_command.jinja" %}
 {%- if include_traefik_labels %}
     networks:
       - traefik-public

@@ -3,7 +3,7 @@
 This project was generated with the following deployment-related flags:
 
 {% if enable_docker %}- OK Docker / `docker-compose.yml`{% else %}- ERROR No Docker (manual deploy){% endif %}
-{% if enable_kubernetes %}- OK Kubernetes manifests in `k8s/`{% else %}- ERROR No Kubernetes manifests{% endif %}
+{% if enable_kubernetes %}- OK Kubernetes manifests in `kubernetes/`{% else %}- ERROR No Kubernetes manifests{% endif %}
 - CI: `{{ ci_type }}`
 {% if use_nginx %}- Reverse proxy: Nginx{% endif %}
 {% if use_traefik %}- Reverse proxy: Traefik{% endif %}

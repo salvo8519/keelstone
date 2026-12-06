@@ -4,10 +4,10 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ project_slug }}-ingress
-  namespace: {{ project_slug }}
+  name: {{ dns_name }}-ingress
+  namespace: {{ dns_name }}
   labels:
-    app.kubernetes.io/name: {{ project_slug }}
+    app.kubernetes.io/name: {{ dns_name }}
     app.kubernetes.io/component: ingress
   annotations:
     # Nginx Ingress Controller annotations
@@ -27,7 +27,7 @@ spec:
   # tls:
   #   - hosts:
   #       - api.example.com
-  #     secretName: {{ project_slug }}-tls
+  #     secretName: {{ dns_name }}-tls
   rules:
     - host: api.example.com  # Replace with your domain
       http:
@@ -36,7 +36,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ project_slug }}-backend
+                name: {{ dns_name }}-backend
                 port:
                   number: {{ backend_port }}
 {%- else %}

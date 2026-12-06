@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 060652a33f08 -->
+<!-- i18n source: concepts/api-reference-and-observability.md source_hash: c6704251871e -->
 # Riferimento API e osservabilità
 
 ## Riferimento API
@@ -49,6 +49,12 @@ OpenTelemetry.
 metriche standard del processo. Con `PROMETHEUS_AUTH_TOKEN` l'endpoint lo richiede come bearer
 token. L'endpoint è servito sulla porta dell'API, quindi staging e produzione non si avviano
 senza un token; lo stesso token va dato allo scraper (`authorization` nel job di Prometheus).
+
+Limite noto: il registro delle metriche appartiene a un solo processo; la raccolta multiprocesso
+non è configurata. Lo stack Compose di produzione esegue quattro processi Uvicorn
+(`WEB_CONCURRENCY`), quindi ogni scrape risponde con i contatori di uno di essi, scelto dalla
+connessione, e le serie saltano tra uno scrape e l'altro. Per questo il Deployment Kubernetes
+esegue un processo per pod e scala per pod.
 
 ## Sonde di salute
 

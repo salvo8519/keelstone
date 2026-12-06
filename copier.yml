@@ -30,15 +30,33 @@ project_name:
   type: str
   help: Project name in snake_case (used for the Python package and the CLI)
   default: my_project
+  # The name also becomes DNS names (dns_name below, the same replacement): Kubernetes object
+  # names such as <name>-backend are DNS labels of at most 63 characters, and the default S3
+  # bucket has at least 3 and avoids the prefixes and suffixes S3 reserves.
   validator: >-
-    {% if not (project_name | regex_search('^[a-z][a-z0-9_]*$')) %}
-    Use lowercase letters, digits and underscores, starting with a letter.
+    {% set dns = project_name | replace('_', '-') %}
+    {% if not (project_name | regex_search('^[a-z][a-z0-9_]*[a-z0-9]\\Z')) %}
+    Use lowercase letters, digits and underscores, starting with a letter and ending with a
+    letter or a digit.
+    {% elif project_name | length < 3 %}
+    Use at least 3 characters.
+    {% elif (project_name ~ '-backend') | length > 63 %}
+    Use at most {{ 63 - ('-backend' | length) }} characters.
+    {% elif dns | regex_search('^(xn--|sthree-|amzn-s3-demo-)|(-s3alias|--ol-s3|--x-s3|--table-s3)\\Z') %}
+    The name {{ dns }} is reserved for S3 buckets: change its beginning or its end.
     {% endif %}
 
 project_slug:
   type: str
   when: false
   default: "{{ project_name.lower().replace('-', '_') }}"
+
+dns_name:
+  type: str
+  when: false
+  # Single source of the project name where DNS rules apply, which allow no underscore: the
+  # namespace and the object names of kubernetes/, and the default bucket of the object storage.
+  default: "{{ project_slug | replace('_', '-') }}"
 
 project_description:
   type: str
@@ -216,6 +234,60 @@ local_bind_address:
   # firewalld. Another machine reaches them through an SSH tunnel (docs/en/getting-started.md).
   default: 127.0.0.1
 
+# --- API worker processes -------------------------------------------------------
+# Uvicorn reads WEB_CONCURRENCY as its number of worker processes (--workers is not in the shared
+# command, template/_includes/production_server_command.jinja), so each runtime sets its own.
+compose_web_concurrency:
+  type: int
+  when: false
+  # docker-compose.prod.yml: one host, the API scaled by processes. Known limit: each scrape of
+  # /metrics sees one of the four processes (the registry is per process).
+  default: 4
+
+kubernetes_web_concurrency:
+  type: int
+  when: false
+  # kubernetes/deployment.yaml: one process per pod. The Prometheus registry of the API is per
+  # process (multiprocess collection is not configured), so with several processes each scrape
+  # would see one of them. The pod's memory limit is sized for one.
+  default: 1
+
+# --- Kubernetes ------------------------------------------------------------------
+container_uid:
+  type: int
+  when: false
+  # Single source of the user of the backend image (backend/Dockerfile): the Kubernetes Deployment
+  # runs as it and gives it the volume's files (fsGroup).
+  default: 1000
+
+kubernetes_ingress_namespace:
+  type: str
+  when: false
+  # Namespace of the ingress controller (ingress-nginx, class "nginx" in kubernetes/ingress.yaml):
+  # the only source the network policies admit to the API port from outside the namespace.
+  default: ingress-nginx
+
+kubernetes_monitoring_namespace:
+  type: str
+  when: false
+  # Namespace of the Prometheus that scrapes /metrics, admitted to the API port by the network
+  # policies when metrics are enabled, together with kubernetes_monitoring_app.
+  default: monitoring
+
+kubernetes_monitoring_app:
+  type: str
+  when: false
+  # Value of app.kubernetes.io/name on the Prometheus pods (the Prometheus Operator sets it).
+  default: prometheus
+
+kubernetes_store_label:
+  type: str
+  when: false
+  # Label key that marks the data stores for the network policies, with the values database,
+  # redis and vector-store. A key of its own: Helm charts and operators set
+  # app.kubernetes.io/name and component on their pods, so those cannot be relied on.
+  default: keelstone.dev/store
+
 # --- Object storage --------------------------------------------------------------
 garage_image:
   type: str
@@ -226,8 +298,8 @@ garage_image:
 storage_bucket:
   type: str
   when: false
-  # Default bucket of the object storage: S3 bucket names allow no underscore.
-  default: "{{ project_slug | replace('_', '-') }}"
+  # Default bucket of the object storage (S3 bucket names follow DNS rules).
+  default: "{{ dns_name }}"
 
 # --- Vector store ----------------------------------------------------------------
 qdrant_health_check:

@@ -1,23 +1,116 @@
 {%- if enable_kubernetes %}
+{#- Keelstone: the broker URLs carry the Redis password, read from the Secret into the pod's
+    environment with the host and port of the config map, and expanded by Kubernetes in the
+    entries that follow them ($(REDIS_PASSWORD), $(REDIS_HOST), $(REDIS_PORT)). #}
+{%- macro container_env(web_concurrency=none) %}
+{%- if web_concurrency or use_celery or use_taskiq or use_arq %}
+          env:
+{%- endif %}
+{%- if web_concurrency %}
+            # Uvicorn worker processes (kubernetes_web_concurrency): {{ web_concurrency }}, because the
+            # metrics registry is per process and a scrape of several would see one of them; about
+            # 400 MiB, within the 512Mi memory limit below.
+            - name: WEB_CONCURRENCY
+              value: "{{ web_concurrency }}"
+{%- endif %}
+{%- if use_celery or use_taskiq %}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ dns_name }}-secrets
+                  key: REDIS_PASSWORD
+            - name: REDIS_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ dns_name }}-config
+                  key: REDIS_HOST
+            - name: REDIS_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ dns_name }}-config
+                  key: REDIS_PORT
+{%- if use_celery %}
+            - name: CELERY_BROKER_URL
+              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
+            - name: CELERY_RESULT_BACKEND
+              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
+{%- endif %}
+{%- if use_taskiq %}
+            - name: TASKIQ_BROKER_URL
+              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/1"
+            - name: TASKIQ_RESULT_BACKEND
+              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/1"
+{%- endif %}
+{%- elif use_arq %}
+            # ARQ reads its password apart: the same key of the Secret, one value to rotate.
+            - name: ARQ_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ dns_name }}-secrets
+                  key: REDIS_PASSWORD
+{%- endif %}
+{%- endmacro %}
+{#- Keelstone: the avatar volume (kubernetes/pvc.yaml), mounted by every pod that writes or
+    removes avatars: the API, and the task worker that runs the account purge. #}
+{%- macro media_pod(beside_backend=false) %}
+      # The volume's files belong to the group of the image's user, so it can write them.
+      securityContext:
+        fsGroup: {{ container_uid }}
+{%- if beside_backend %}
+      # The volume is ReadWriteOnce, attached to one node at a time: this pod runs beside the API.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: {{ dns_name }}
+                  app.kubernetes.io/component: backend
+              topologyKey: kubernetes.io/hostname
+{%- endif %}
+{%- endmacro %}
+{%- macro media_mount() %}
+          volumeMounts:
+            - name: media-data
+              mountPath: /app/media
+{%- if use_chromadb %}
+            - name: chroma-data
+              mountPath: /app/chroma_data
+{%- endif %}
+{%- endmacro %}
+{%- macro media_volumes() %}
+      volumes:
+        - name: media-data
+          persistentVolumeClaim:
+            claimName: {{ dns_name }}-media
+{%- if use_chromadb %}
+        - name: chroma-data
+          persistentVolumeClaim:
+            claimName: {{ dns_name }}-chroma
+{%- endif %}
+{%- endmacro %}
 # Deployment for {{ project_name }} Backend
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ project_slug }}-backend
-  namespace: {{ project_slug }}
+  name: {{ dns_name }}-backend
+  namespace: {{ dns_name }}
   labels:
-    app.kubernetes.io/name: {{ project_slug }}
+    app.kubernetes.io/name: {{ dns_name }}
     app.kubernetes.io/component: backend
 spec:
-  replicas: 2
+  # Keelstone: one replica, replaced rather than rolled, because the avatar volume is
+  # ReadWriteOnce (kubernetes/pvc.yaml explains how to run more).
+  replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ project_slug }}
+      app.kubernetes.io/name: {{ dns_name }}
       app.kubernetes.io/component: backend
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ project_slug }}
+        app.kubernetes.io/name: {{ dns_name }}
         app.kubernetes.io/component: backend
 {%- if enable_prometheus %}
       annotations:
@@ -26,18 +119,24 @@ spec:
         prometheus.io/path: "/metrics"
 {%- endif %}
     spec:
+{{- media_pod() }}
       containers:
         - name: backend
           image: {{ project_slug }}:latest
           imagePullPolicy: Always
+          # Keelstone: the command of the production Compose stack, not the image's development
+          # server: websockets-sansio for the chat WebSocket, forwarded headers from the proxy.
+{%- set server_command %}{% include "template/_includes/production_server_command.jinja" %}{% endset %}
+          command: {{ server_command.split() | tojson }}
           ports:
             - containerPort: {{ backend_port }}
               name: http
           envFrom:
             - configMapRef:
-                name: {{ project_slug }}-config
+                name: {{ dns_name }}-config
             - secretRef:
-                name: {{ project_slug }}-secrets
+                name: {{ dns_name }}-secrets
+{{- container_env(kubernetes_web_concurrency) }}
           resources:
             requests:
               memory: "256Mi"
@@ -61,26 +160,12 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
-          volumeMounts:
-            - name: media-data
-              mountPath: /app/media
-{%- if use_chromadb %}
-            - name: chroma-data
-              mountPath: /app/chroma_data
-{%- endif %}
+{{- media_mount() }}
           securityContext:
             runAsNonRoot: true
-            runAsUser: 1000
+            runAsUser: {{ container_uid }}
             allowPrivilegeEscalation: false
-      volumes:
-        - name: media-data
-          persistentVolumeClaim:
-            claimName: {{ project_slug }}-media
-{%- if use_chromadb %}
-        - name: chroma-data
-          persistentVolumeClaim:
-            claimName: {{ project_slug }}-chroma
-{%- endif %}
+{{- media_volumes() }}
       restartPolicy: Always
 
 ---
@@ -89,23 +174,24 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ project_slug }}-celery-worker
-  namespace: {{ project_slug }}
+  name: {{ dns_name }}-celery-worker
+  namespace: {{ dns_name }}
   labels:
-    app.kubernetes.io/name: {{ project_slug }}
+    app.kubernetes.io/name: {{ dns_name }}
     app.kubernetes.io/component: celery-worker
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ project_slug }}
+      app.kubernetes.io/name: {{ dns_name }}
       app.kubernetes.io/component: celery-worker
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ project_slug }}
+        app.kubernetes.io/name: {{ dns_name }}
         app.kubernetes.io/component: celery-worker
     spec:
+{{- media_pod(beside_backend=true) }}
       containers:
         - name: celery-worker
           image: {{ project_slug }}:latest
@@ -113,9 +199,10 @@ spec:
           command: ["celery", "-A", "app.worker.celery_app", "worker", "--loglevel=info"]
           envFrom:
             - configMapRef:
-                name: {{ project_slug }}-config
+                name: {{ dns_name }}-config
             - secretRef:
-                name: {{ project_slug }}-secrets
+                name: {{ dns_name }}-secrets
+{{- container_env() }}
           resources:
             requests:
               memory: "256Mi"
@@ -123,6 +210,8 @@ spec:
             limits:
               memory: "512Mi"
               cpu: "500m"
+{{- media_mount() }}
+{{- media_volumes() }}
       restartPolicy: Always
 
 ---
@@ -130,21 +219,21 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ project_slug }}-celery-beat
-  namespace: {{ project_slug }}
+  name: {{ dns_name }}-celery-beat
+  namespace: {{ dns_name }}
   labels:
-    app.kubernetes.io/name: {{ project_slug }}
+    app.kubernetes.io/name: {{ dns_name }}
     app.kubernetes.io/component: celery-beat
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ project_slug }}
+      app.kubernetes.io/name: {{ dns_name }}
       app.kubernetes.io/component: celery-beat
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ project_slug }}
+        app.kubernetes.io/name: {{ dns_name }}
         app.kubernetes.io/component: celery-beat
     spec:
       containers:
@@ -154,9 +243,10 @@ spec:
           command: ["celery", "-A", "app.worker.celery_app", "beat", "--loglevel=info"]
           envFrom:
             - configMapRef:
-                name: {{ project_slug }}-config
+                name: {{ dns_name }}-config
             - secretRef:
-                name: {{ project_slug }}-secrets
+                name: {{ dns_name }}-secrets
+{{- container_env() }}
           resources:
             requests:
               memory: "128Mi"
@@ -173,23 +263,24 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ project_slug }}-taskiq-worker
-  namespace: {{ project_slug }}
+  name: {{ dns_name }}-taskiq-worker
+  namespace: {{ dns_name }}
   labels:
-    app.kubernetes.io/name: {{ project_slug }}
+    app.kubernetes.io/name: {{ dns_name }}
     app.kubernetes.io/component: taskiq-worker
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ project_slug }}
+      app.kubernetes.io/name: {{ dns_name }}
       app.kubernetes.io/component: taskiq-worker
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ project_slug }}
+        app.kubernetes.io/name: {{ dns_name }}
         app.kubernetes.io/component: taskiq-worker
     spec:
+{{- media_pod(beside_backend=true) }}
       containers:
         - name: taskiq-worker
           image: {{ project_slug }}:latest
@@ -197,9 +288,10 @@ spec:
           command: ["taskiq", "worker", "app.worker.taskiq_worker:broker", "--workers", "2"]
           envFrom:
             - configMapRef:
-                name: {{ project_slug }}-config
+                name: {{ dns_name }}-config
             - secretRef:
-                name: {{ project_slug }}-secrets
+                name: {{ dns_name }}-secrets
+{{- container_env() }}
           resources:
             requests:
               memory: "256Mi"
@@ -207,16 +299,18 @@ spec:
             limits:
               memory: "512Mi"
               cpu: "500m"
+{{- media_mount() }}
+{{- media_volumes() }}
       restartPolicy: Always
 ---
 # Taskiq Scheduler Deployment (Keelstone: exactly one replica, so each schedule fires once)
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ project_slug }}-taskiq-scheduler
-  namespace: {{ project_slug }}
+  name: {{ dns_name }}-taskiq-scheduler
+  namespace: {{ dns_name }}
   labels:
-    app.kubernetes.io/name: {{ project_slug }}
+    app.kubernetes.io/name: {{ dns_name }}
     app.kubernetes.io/component: taskiq-scheduler
 spec:
   replicas: 1
@@ -224,12 +318,12 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ project_slug }}
+      app.kubernetes.io/name: {{ dns_name }}
       app.kubernetes.io/component: taskiq-scheduler
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ project_slug }}
+        app.kubernetes.io/name: {{ dns_name }}
         app.kubernetes.io/component: taskiq-scheduler
     spec:
       containers:
@@ -239,9 +333,10 @@ spec:
           command: ["taskiq", "scheduler", "app.worker.taskiq_worker:scheduler"]
           envFrom:
             - configMapRef:
-                name: {{ project_slug }}-config
+                name: {{ dns_name }}-config
             - secretRef:
-                name: {{ project_slug }}-secrets
+                name: {{ dns_name }}-secrets
+{{- container_env() }}
           resources:
             requests:
               memory: "128Mi"
@@ -258,23 +353,24 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ project_slug }}-arq-worker
-  namespace: {{ project_slug }}
+  name: {{ dns_name }}-arq-worker
+  namespace: {{ dns_name }}
   labels:
-    app.kubernetes.io/name: {{ project_slug }}
+    app.kubernetes.io/name: {{ dns_name }}
     app.kubernetes.io/component: arq-worker
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ project_slug }}
+      app.kubernetes.io/name: {{ dns_name }}
       app.kubernetes.io/component: arq-worker
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ project_slug }}
+        app.kubernetes.io/name: {{ dns_name }}
         app.kubernetes.io/component: arq-worker
     spec:
+{{- media_pod(beside_backend=true) }}
       containers:
         - name: arq-worker
           image: {{ project_slug }}:latest
@@ -282,9 +378,10 @@ spec:
           command: ["arq", "app.worker.arq_app.WorkerSettings"]
           envFrom:
             - configMapRef:
-                name: {{ project_slug }}-config
+                name: {{ dns_name }}-config
             - secretRef:
-                name: {{ project_slug }}-secrets
+                name: {{ dns_name }}-secrets
+{{- container_env() }}
           resources:
             requests:
               memory: "256Mi"
@@ -292,6 +389,8 @@ spec:
             limits:
               memory: "512Mi"
               cpu: "500m"
+{{- media_mount() }}
+{{- media_volumes() }}
       restartPolicy: Always
 {%- endif %}
 {%- else %}

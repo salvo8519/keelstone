@@ -3,10 +3,10 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ project_slug }}-backend
-  namespace: {{ project_slug }}
+  name: {{ dns_name }}-backend
+  namespace: {{ dns_name }}
   labels:
-    app.kubernetes.io/name: {{ project_slug }}
+    app.kubernetes.io/name: {{ dns_name }}
     app.kubernetes.io/component: backend
 spec:
   type: ClusterIP
@@ -16,7 +16,7 @@ spec:
       protocol: TCP
       name: http
   selector:
-    app.kubernetes.io/name: {{ project_slug }}
+    app.kubernetes.io/name: {{ dns_name }}
     app.kubernetes.io/component: backend
 {%- else %}
 # Kubernetes is disabled for this project

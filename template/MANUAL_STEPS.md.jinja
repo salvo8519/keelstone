@@ -194,10 +194,11 @@ These are used to sign JWTs and authenticate service-to-service calls. Rotate at
 
 ## Kubernetes deploy
 
-- [ ] Build + push images: see `docs/en/guides/deploy.md` → Kubernetes section.
-- [ ] Create cluster secret from `.env`: `kubectl create secret generic app-secrets --from-env-file=backend/.env`.
-- [ ] Update image tags in `k8s/deployment.yaml`.
-- [ ] Apply: `kubectl apply -f k8s/`.
+- [ ] Build and push the backend image; in `kubernetes/kustomization.yaml` (`images`), keep `name: {{ project_slug }}`, the image the manifests reference, and set `newName` to the pushed image (for example `registry.example.com/{{ dns_name }}`) and `newTag` to its tag.
+- [ ] Set the values of `kubernetes/secret.yaml` (`{{ dns_name }}-secrets`) from your secret manager.
+- [ ] Use a network plugin that enforces NetworkPolicy, label the pods of the data stores with `{{ kubernetes_store_label }}`, and set `FORWARDED_ALLOW_IPS` in `kubernetes/configmap.yaml` to the pod network (README, Kubernetes).
+- [ ] Check the storage class of `kubernetes/pvc.yaml`; for more than one API replica use a `ReadWriteMany` class, then raise the replicas and switch to `RollingUpdate` (README, Kubernetes).
+- [ ] Apply: `kubectl apply -k kubernetes/`.
 {%- endif %}
 
 ---

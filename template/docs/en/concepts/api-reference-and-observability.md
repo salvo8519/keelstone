@@ -47,6 +47,12 @@ standard process metrics. With `PROMETHEUS_AUTH_TOKEN` the endpoint requires it 
 token. The endpoint is served on the API port, so staging and production refuse to start
 without a token; give the same token to the scraper (`authorization` in the Prometheus job).
 
+Known limit: the metrics registry belongs to one process; multiprocess collection is not
+configured. The production Compose stack runs four Uvicorn processes (`WEB_CONCURRENCY`), so each
+scrape answers with the counters of one of them, chosen by the connection, and the series jump
+between scrapes. The Kubernetes Deployment runs one process per pod for this reason, and scales
+by pods.
+
 ## Health probes
 
 `/api/v1/health/live` and `/api/v1/health/ready` answer without authentication, so they report
