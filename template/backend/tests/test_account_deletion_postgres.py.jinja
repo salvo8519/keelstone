@@ -267,9 +267,9 @@ async def test_pending_invitations_sent_go_with_the_request(client, database) ->
     later = datetime.now(UTC) + timedelta(days=1)
     async with database.system() as s:
         pending = await insert_row(s, "invitations", organization_id=team, email="dan@example.com", invited_by_user_id=ada.id,
-                                   token=uuid.uuid4().hex, expires_at=later)
+                                   token_hash=uuid.uuid4().hex, expires_at=later)
         accepted = await insert_row(s, "invitations", organization_id=team, email="eve@example.com", invited_by_user_id=ada.id,
-                                    token=uuid.uuid4().hex, expires_at=later, status="accepted")
+                                    token_hash=uuid.uuid4().hex, expires_at=later, status="accepted")
         await s.commit()
 
     assert (await _delete_me(client, ada)).status_code == 202
@@ -527,16 +527,16 @@ async def test_the_purge_deletes_keeps_and_pseudonymises_as_decided(client, data
                                       secret_hash="0" * 64, scopes=["agent:run"], created_by_user_id=bob.id)
         later = now + timedelta(days=1)
         pending_sent = await insert_row(s, "invitations", organization_id=team, email="dan@example.com", invited_by_user_id=ada.id,
-                                        token=uuid.uuid4().hex, expires_at=later)
+                                        token_hash=uuid.uuid4().hex, expires_at=later)
         accepted_sent = await insert_row(s, "invitations", organization_id=team, email="carol@example.com", invited_by_user_id=ada.id,
-                                         token=uuid.uuid4().hex, expires_at=later, status="accepted", accepted_by_user_id=carol)
+                                         token_hash=uuid.uuid4().hex, expires_at=later, status="accepted", accepted_by_user_id=carol)
         received = await insert_row(s, "invitations", organization_id=team, email="ada@example.com", invited_by_user_id=bob.id,
-                                    token=uuid.uuid4().hex, expires_at=later, status="accepted", accepted_by_user_id=ada.id)
+                                    token_hash=uuid.uuid4().hex, expires_at=later, status="accepted", accepted_by_user_id=ada.id)
         received_pending = await insert_row(s, "invitations", organization_id=team, email="ADA@example.com",
-                                            invited_by_user_id=bob.id, token=uuid.uuid4().hex, expires_at=later)
+                                            invited_by_user_id=bob.id, token_hash=uuid.uuid4().hex, expires_at=later)
         # Accepted under an address Ada had before: found by its acceptor.
         received_before = await insert_row(s, "invitations", organization_id=team, email="ada.old@example.com",
-                                           invited_by_user_id=bob.id, token=uuid.uuid4().hex, expires_at=later,
+                                           invited_by_user_id=bob.id, token_hash=uuid.uuid4().hex, expires_at=later,
                                            status="accepted", accepted_by_user_id=ada.id)
 {%- if enable_rag %}
         kb_personal = await insert_row(s, "knowledge_bases", scope="personal", owner_user_id=ada.id, organization_id=team,

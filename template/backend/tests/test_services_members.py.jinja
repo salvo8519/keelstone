@@ -231,12 +231,15 @@ class TestInvitationService:
     async def test_revoke_raises_if_not_pending(self, service):
         mock_invite = MagicMock()
         mock_invite.status = "expired"
+        admin = MagicMock()
+        admin.role = "admin"
 
         with (
-            patch("app.services.invitation.invitation_repo.get_by_token", new=AsyncMock(return_value=mock_invite)),
+            patch("app.services.invitation.member_repo.get", new=AsyncMock(return_value=admin)),
+            patch("app.services.invitation.invitation_repo.get_in_org", new=AsyncMock(return_value=mock_invite)),
             pytest.raises(BadRequestError),
         ):
-            await service.revoke("some-token", requester_id=uuid.uuid4())
+            await service.revoke(uuid.uuid4(), uuid.uuid4(), requester_id=uuid.uuid4())
 
 
 {%- else %}

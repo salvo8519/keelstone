@@ -97,7 +97,7 @@ async def world():
                 await _insert(s, "api_keys", organization_id=org, name="ci", prefix=f"key_{uuid.uuid4().hex[:12]}",
                               secret_hash="0" * 64, scopes=["agent:run"])
                 await _insert(s, "invitations", organization_id=org, email="x@example.com", invited_by_user_id=a1 if org == org_a else b1,
-                              token=uuid.uuid4().hex, expires_at=datetime.now(UTC) + timedelta(days=1))
+                              token_hash=uuid.uuid4().hex, expires_at=datetime.now(UTC) + timedelta(days=1))
             for user in (a1, b1):
                 await _insert(s, "user_slash_commands", user_id=user, name=f"cmd_{user.hex[:6]}")
             await _insert(s, "app_admin_audit_logs", actor_user_id=a1, action="seed")

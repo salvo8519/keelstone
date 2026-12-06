@@ -312,7 +312,7 @@ class TestMigrations:
                 u=users[1],
             )
             self._sql(
-                "INSERT INTO invitations (id, organization_id, email, role, token, status, expires_at)"
+                "INSERT INTO invitations (id, organization_id, email, role, token_hash, status, expires_at)"
                 " VALUES (:i, :o, 'x@example.com', 'member', :t, 'accepted', now())",
                 i=invitation,
                 o=kept_org,
@@ -400,3 +400,53 @@ class TestMigrations:
         finally:
             self._alembic("upgrade", "head")
         assert functions() == 1
+
+    def test_invitation_tokens_are_hashed_and_the_downgrade_voids_the_pending_ones(self):
+        """Keelstone (issue #27, k0014): the migration replaces every stored token with its HMAC,
+        so the links already sent keep working; the downgrade cannot restore a token from its
+        hash, so it revokes the pending invitations and gives every row an unusable token."""
+        import uuid
+
+        from app.repositories.invitation import token_hash
+
+        org, pending, accepted = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        sent = f"sent-{uuid.uuid4().hex}"
+        self._alembic("upgrade", "head")
+        self._alembic("downgrade", "k0013_organization_lock")
+        try:
+            self._sql(
+                "INSERT INTO organizations (id, name, slug, is_personal) VALUES (:id, 'o', :slug, false)",
+                id=org,
+                slug=str(org),
+            )
+            for invitation, token, status in ((pending, sent, "pending"), (accepted, uuid.uuid4().hex, "accepted")):
+                self._sql(
+                    "INSERT INTO invitations (id, organization_id, email, role, token, status, expires_at)"
+                    " VALUES (:i, :o, 'x@example.com', 'member', :t, :s, now() + interval '1 day')",
+                    i=invitation,
+                    o=org,
+                    t=token,
+                    s=status,
+                )
+
+            self._alembic("upgrade", "head")
+
+            assert self._sql("SELECT token_hash, status FROM invitations WHERE id = :i", i=pending) == [
+                (token_hash(sent), "pending")
+            ]
+            assert self._sql(
+                "SELECT count(*) FROM information_schema.columns WHERE table_name = 'invitations'"
+                " AND column_name = 'token' AND table_schema = 'public'"
+            ) == [(0,)]
+
+            self._alembic("downgrade", "k0013_organization_lock")
+
+            rows = dict(self._sql("SELECT id, status FROM invitations WHERE organization_id = :o", o=org))
+            assert rows == {pending: "revoked", accepted: "accepted"}
+            tokens = [token for (token,) in self._sql("SELECT token FROM invitations WHERE organization_id = :o", o=org)]
+            assert len(tokens) == 2 and sent not in tokens and all(tokens)
+            # Not derivable from the row.
+            assert all(token.removeprefix("void-") not in (str(pending).replace("-", ""), str(accepted).replace("-", "")) for token in tokens)
+        finally:
+            self._alembic("upgrade", "head")
+            self._sql("DELETE FROM organizations WHERE id = :o", o=org)

@@ -90,7 +90,7 @@ An invitation to an organization opens `/invitations`, with its token in the fra
 The page accepts the invitation on a click, not when it loads, and only for the account of the
 invited address once that address is confirmed: anyone can register an address, so an account
 that has not proved control of it is refused (`unverified`, a `403`) and offered a sign-in link,
-which confirms the address; the reader then opens the invitation again from its e-mail. The invitee withdraws an invitation only with a confirmed address as well. A
+which confirms the address; the reader then opens the invitation again from its e-mail. The invitee declines an invitation only with a confirmed address as well. A
 reader who is not signed in is offered to sign in or to register with that address; the token
 waits in the `sessionStorage` of the tab, never in an address, for at most 30 minutes from the
 first visit, and the
@@ -107,9 +107,28 @@ user (10 every 15 minutes by default, category `invitation`). Links sent before 
 carry the token in the path (`/invitations/<token>`): they still work until they expire, the
 page moving the token into the fragment. The web server of the frontend does not log those
 requests and their page sends no Referer (`frontend/nginx.conf`), but a proxy in front of it
-logs them unless configured the same way. Known limit: the list of invitations and their
-revocation (`DELETE /api/v1/invitations/{token}`) still expose the token, which the database
-stores in clear.
+logs them unless configured the same way.
+
+Only the e-mail to the invited address carries the token. No route takes it in its path and no
+response returns it: the list and the creation of invitations for an organization's owners and
+admins (`InvitationRead`) show the address, role, status and expiry, not the token. The database
+keeps only the HMAC-SHA256 of the token under `SECRET_KEY`, the helper of API key secrets with a
+label of its own, so that a hash of one kind never stands for the other, and a copy of the table
+or of a backup yields no usable invitation; a link is found by its hash. Rotating `SECRET_KEY`
+voids the links already sent, while their invitations stay pending, and a new invitation to the
+same address is refused while one is pending: an owner or admin revokes the old invitation by
+its id, then invites again. The routes:
+
+| Route | Who | What |
+| --- | --- | --- |
+| `POST /api/v1/invitations/accept` | The invitee, address confirmed | Joins the organization (token in the body) |
+| `POST /api/v1/invitations/decline` | The invitee, address confirmed | Declines: the link stops working (token in the body, the refusals of the accept) |
+| `DELETE /api/v1/orgs/{org_id}/invitations/{invitation_id}` | An owner or admin of the organization | Revokes a pending invitation by its id |
+
+The decline counts against the per-user limit of the accept (category `invitation`). Upgrading
+to this version hashes the tokens of the existing invitations (migration
+`k0014_invitation_token_hash`), so the links already sent keep working. The downgrade cannot
+restore a token from its hash: it revokes the pending invitations, which must be sent again.
 
 Account e-mails (welcome, notice of a registration with a known address, confirmation links,
 notices, reset and sign-in links) are events of the [transactional outbox](outbox.md), written

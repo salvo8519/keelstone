@@ -119,7 +119,6 @@ class InvitationRead(BaseSchema):
     email: str
     role: str
     status: str
-    token: str
     expires_at: datetime
     created_at: datetime
     invited_by: UserRead | None = None
@@ -130,8 +129,19 @@ class InvitationList(BaseSchema):
     total: int
 
 
-class InvitationAccept(BaseSchema):
-    token: str
+class InvitationToken(BaseSchema):
+    """Keelstone: the token of an invitation, from its e-mail, in the body of a request: never
+    in a path, which logs and browsers record."""
+
+    token: str = Field(min_length=1, max_length=256)
+
+
+class InvitationAccept(InvitationToken):
+    """The invitee accepts the invitation."""
+
+
+class InvitationDecline(InvitationToken):
+    """The invitee declines the invitation."""
 
 
 class TransferOwnershipRequest(BaseSchema):
