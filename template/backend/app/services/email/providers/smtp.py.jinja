@@ -62,9 +62,17 @@ class SMTPProvider:
                 msg,
                 hostname=self.host,
                 port=self.port,
-                username=self.username,
-                password=self.password,
+                # Keelstone: aiosmtplib signs in whenever a user name is not None, and an empty
+                # SMTP_USER (the default) is no account: a relay without authentication refused
+                # every message.
+                username=self.username or None,
+                password=self.password if self.username else None,
                 use_tls=self.use_tls,
+                # Keelstone: with credentials and without implicit TLS (SMTP_TLS false, as on port
+                # 587), STARTTLS is required: aiosmtplib upgraded only when the server offered
+                # it, so a server without it, or a connection stripped of it, received the
+                # credentials in plain text. A relay without authentication needs no upgrade.
+                start_tls=True if self.username and not self.use_tls else None,
             )
             msg_id = f"smtp_{uuid.uuid4()}"
             logger.info(

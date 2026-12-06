@@ -287,6 +287,41 @@ kubernetes_store_label:
   # redis and vector-store. A key of its own: Helm charts and operators set
   # app.kubernetes.io/name and component on their pods, so those cannot be relied on.
   default: keelstone.dev/store
+# --- Development administrator ---------------------------------------------------
+development_admin_email:
+  type: str
+  when: false
+  # Single source of the administrator that `make seed` creates on the development stack and
+  # with which the end-to-end tests sign in (make e2e). Published: never a deployed account.
+  default: admin@example.com
+
+development_admin_password:
+  type: str
+  when: false
+  # Published with the project; the command line refuses it in staging and production
+  # (PUBLISHED_DEVELOPMENT_ADMIN_PASSWORD in backend/app/core/secret_rules.py).
+  default: admin123
+
+# --- Development mail ------------------------------------------------------------
+mailpit_image:
+  type: str
+  when: false
+  # Single source of the Mailpit image of the development stacks, pinned to a release. Mailpit
+  # receives every e-mail of the development stack and shows it, instead of delivering it.
+  default: axllent/mailpit:v1.34.1
+
+mailpit_smtp_port:
+  type: int
+  when: false
+  # Single source of the SMTP port of Mailpit: the backend sends to it (mailpit/development.env).
+  default: 1025
+
+mailpit_http_port:
+  type: int
+  when: false
+  # Single source of the web and API port of Mailpit: the developer reads the e-mails there and
+  # the end-to-end tests read the links (MAILPIT_HOST in frontend/.env).
+  default: 8025
 
 # --- Object storage --------------------------------------------------------------
 garage_image:

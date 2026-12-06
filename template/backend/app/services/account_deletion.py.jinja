@@ -278,6 +278,12 @@ async def purge_due(
             if user is None:
                 break
             user_id = user.id
+            if getattr(user, "is_app_admin", False):
+                # Keelstone: a second defence; a promotion refuses a scheduled account
+                # (ensure_can_be_promoted), and an administrator is never purged.
+                logger.warning("account_purge_skipped_administrator", extra={"user_id": str(user_id)})
+                passed.append(user_id)
+                continue
             if user.purge_started_at is None:
                 # Recorded and committed before the first irreversible step (the audit pages):
                 # a cancellation is refused from now on. The account is claimed again after the

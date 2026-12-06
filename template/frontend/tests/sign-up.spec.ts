@@ -1,5 +1,6 @@
 import { expect, type Page, test } from "@playwright/test"
 
+import { waitForEmailHtml } from "./utils/mailpit"
 import { randomEmail, randomPassword } from "./utils/random"
 
 test.use({ storageState: { cookies: [], origins: [] } })
@@ -70,7 +71,7 @@ test("Sign up with invalid email", async ({ page }) => {
   await expect(page.getByText("Invalid email address")).toBeVisible()
 })
 
-test("Sign up with existing email", async ({ page }) => {
+test("Sign up with existing email", async ({ page, request }) => {
   const fullName = "Test User"
   const email = randomEmail()
   const password = randomPassword()
@@ -86,9 +87,14 @@ test("Sign up with existing email", async ({ page }) => {
   await fillForm(page, fullName, email, password, password)
   await page.getByRole("button", { name: "Sign Up" }).click()
 
-  await expect(
-    page.getByText("The user with this email already exists in the system"),
-  ).toBeVisible()
+  // Keelstone: the answer is the same as for a new address (no account enumeration); the owner
+  // of the address is told by e-mail.
+  await expect(page).toHaveURL(/\/login$/)
+  const notice = await waitForEmailHtml({
+    request,
+    query: `to:${email} subject:"account"`,
+  })
+  expect(notice).toContain("/login")
 })
 
 test("Sign up with weak password", async ({ page }) => {

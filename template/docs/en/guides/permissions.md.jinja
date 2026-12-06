@@ -246,11 +246,14 @@ server-to-server communication.
 ### Via CLI
 
 ```bash
+# A password of 8 characters or more
+ADMIN_PASSWORD="$(openssl rand -base64 18)"
+
 # Create a regular user
-uv run {{ project_slug }} user create --email user@example.com --password secret
+uv run {{ project_slug }} user create --email user@example.com --password "$ADMIN_PASSWORD"
 
 # Create an admin user
-uv run {{ project_slug }} user create-admin --email admin@example.com --password secret
+uv run {{ project_slug }} user create-admin --email admin@example.com --password "$ADMIN_PASSWORD"
 
 # Change user role
 uv run {{ project_slug }} user set-role user@example.com --role admin
@@ -267,7 +270,7 @@ make user-list       # List all users
 ### Via Quickstart
 
 ```bash
-make quickstart      # Creates admin@example.com / admin123 (development only)
+make quickstart      # Creates {{ development_admin_email }} / {{ development_admin_password }} (development only)
 ```
 
 {%- else %}

@@ -431,6 +431,10 @@ class Settings(BaseSettings):
 
     RATE_LIMIT_REQUESTS: int = {{ rate_limit_requests }}
     RATE_LIMIT_PERIOD: int = {{ rate_limit_period }}  # seconds
+    # Keelstone, issue 24: the end-to-end suite (frontend/tests) signs in and registers more
+    # often than the per-address limit of the sign-in routes allows (5 every 15 minutes). True
+    # only for such a run on a developer's machine or a CI runner: refused when deployed.
+    RATE_LIMITS_DISABLED: bool = False
 {%- endif %}
 
 {%- if use_celery %}
@@ -876,7 +880,10 @@ class Settings(BaseSettings):
     SMTP_PORT: int = 587
     SMTP_USER: str = ""
     SMTP_PASSWORD: str = ""
-    SMTP_TLS: bool = True
+    # Keelstone: false, as port 587 expects (a plain connection upgraded with STARTTLS, required
+    # by the SMTP provider when it signs in); upstream paired 587 with implicit TLS, which
+    # servers on 587 do not speak. True for implicit TLS, usually on port 465.
+    SMTP_TLS: bool = False
 {%- endif %}
     LOG_PROVIDER_WRITE_TO_DISK: bool = False
 {%- endif %}
@@ -1012,6 +1019,8 @@ class Settings(BaseSettings):
             raise ValueError(f"{', '.join(weak)} {WEAK_SECRET_RULE} in {self.ENVIRONMENT} (openssl rand -hex 32)")
         if self.DEBUG:
             raise ValueError(f"DEBUG must be false in {self.ENVIRONMENT}")
+        if getattr(self, "RATE_LIMITS_DISABLED", False):
+            raise ValueError(f"RATE_LIMITS_DISABLED must be false in {self.ENVIRONMENT}: it is for end-to-end test runs")
 {%- if enable_email %}
         if self.EMAIL_PROVIDER not in EMAIL_DELIVERY_PROVIDERS:
             # The log provider delivers nothing and writes the text of each e-mail, links

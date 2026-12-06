@@ -326,6 +326,15 @@ def test_secret_key_weak_values_are_refused_by_one_check_or_the_other(value: str
         _production(SECRET_KEY=value)
 
 
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_switching_off_the_rate_limits_is_refused_when_deployed(environment: str) -> None:
+    """Keelstone, issue 24: the switch exists for end-to-end runs on a developer's machine or
+    a CI runner only."""
+    with pytest.raises(ValidationError, match="RATE_LIMITS_DISABLED"):
+        _production(environment, RATE_LIMITS_DISABLED=True)
+    assert Settings(ENVIRONMENT="local", RATE_LIMITS_DISABLED=True).RATE_LIMITS_DISABLED
+
+
 def test_secrets_at_the_minimum_strength_start() -> None:
     # 32 characters, eight distinct, few neighbours on the keyboard, no repeated piece.
     value = "aqzmwkxpzkxpmwqapxwakqmzmpaxkwzq"

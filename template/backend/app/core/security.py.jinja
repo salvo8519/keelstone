@@ -14,7 +14,7 @@ from pwdlib.hashers.argon2 import Argon2Hasher
 from pwdlib.hashers.bcrypt import BcryptHasher
 
 from app.core.config import settings
-from app.core.exceptions import AuthenticationError
+from app.core.exceptions import AuthenticationError, ConflictError
 
 {%- if use_delegated_auth %}
 
@@ -226,6 +226,20 @@ def sign_in_refusal(user: Any) -> str | None:
     if not user.is_active:
         return ACCOUNT_DISABLED
     return None
+
+
+def ensure_can_be_promoted(user: Any) -> None:
+    """Keelstone: an account scheduled for deletion is not made a platform administrator.
+
+    It is deactivated and waits for its purge; the cancellation of the deletion comes first.
+    Checked wherever the platform role is granted (``UserService.update``,
+    ``user_repo.set_platform_admin``).
+    """
+    if getattr(user, "deletion_requested_at", None) is not None:
+        raise ConflictError(
+            message="An account scheduled for deletion cannot be made an administrator: cancel the deletion first",
+            details={"reason": DELETION_SCHEDULED},
+        )
 
 
 def ensure_can_sign_in(user: Any) -> None:

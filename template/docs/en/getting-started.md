@@ -16,6 +16,19 @@ make dev
 `make dev` builds the backend image and starts the services with Docker Compose. `make help`
 lists every command.
 
+The stack delivers no e-mail: Mailpit receives every one (password reset, sign-in links,
+invitations, address confirmations) and shows it on <http://localhost:8025>. The settings that
+send to it are in `mailpit/development.env`, read after `backend/.env` by the API and the
+workers: they override the e-mail settings of `backend/.env` (`EMAIL_PROVIDER` and the `SMTP_`
+settings) in these stacks. Mailpit has no authentication: anyone on this machine, and every
+container of the stack, can read the e-mails, links included. Use the stack with test accounts
+only.
+
+Outside these stacks the API sends through `SMTP_HOST` on port 587 with STARTTLS, the defaults
+(`SMTP_PORT=587`, `SMTP_TLS=false`); with `SMTP_USER` set, a server that does not offer STARTTLS
+receives no credential and the message is not sent. `SMTP_TLS=true` selects TLS from the start
+of the connection, usually on port 465.
+
 ## Reach the stack from another machine
 
 The stacks of a developer's machine (`docker-compose.yml`, `docker-compose.dev.yml`,
@@ -56,8 +69,26 @@ bun run test:unit   # unit tests, also run in CI
 bun run lint        # Biome
 ```
 
-`bun run test` runs the Playwright tests against a running stack; the tests that read e-mails
-also need a Mailpit server (`MAILPIT_HOST`). They are not part of CI.
+The end-to-end tests (Playwright, `frontend/tests`) run against the development stack, the
+Vite server (started by the tests on port 3000, the frontend address the API allows) and
+Mailpit, where the tests read the links sent by e-mail:
+
+```bash
+RATE_LIMITS_DISABLED=true make dev seed   # the stack, without rate limits, and its administrator
+cd frontend && bunx playwright install chromium && cd ..
+make e2e
+```
+
+The suite signs in and registers more often than the sign-in limit allows (5 requests every
+15 minutes per address): `RATE_LIMITS_DISABLED=true` switches the limits off for the run, and a
+staging or production start refuses it. Run `make dev` again without it afterwards. The job
+`e2e` of the GitHub workflow runs the same commands on pushes to the main branch and on pull
+requests (about 15 minutes) and keeps the Playwright report when a test fails.
+
+The development switches, `RATE_LIMITS_DISABLED` and the published password of the
+development administrator (refused by `user create` when deployed), are accepted with
+`ENVIRONMENT` set to `local` or `development`. A development server that is reachable from a
+network runs with `ENVIRONMENT=staging` and its checks, or does not use them.
 
 ## Translations
 

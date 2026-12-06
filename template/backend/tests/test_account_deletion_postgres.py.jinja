@@ -6,7 +6,10 @@ the purge runs as the worker runs it. Each dependent row is checked: gone, kept 
 user, or pseudonymised, as the decision of issue #13 says.
 """
 
+import asyncio
+import logging
 import secrets
+import time
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -26,12 +29,15 @@ from app.core.security import (
     get_password_hash,
     issue_session_tokens,
 )
-from app.db.models.user import User
+from app.db.models.user import User, UserRole
 from app.db.tenancy import Principal
 from app.main import app
 from app.repositories import account_deletion_repo, user_repo
 from app.services import account_deletion, account_emails, outbox
+from app.core.exceptions import ConflictError
+from app.schemas.user import UserUpdate
 from app.services.organization import OrganizationService
+from app.services.user import UserService
 from tests.fakes import {% if enable_rag %}FakeVectorStore, {% endif %}MemoryRedis
 from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database, serving
 
@@ -295,6 +301,79 @@ async def test_an_administrator_cannot_reactivate_a_scheduled_account_by_editing
     # Other changes are not refused.
     renamed = await client.patch(f"{API}/admin/users/{ada.id}", json={"full_name": "A."}, headers=_bearer(root))
     assert renamed.status_code == 200, renamed.text
+
+
+async def test_a_scheduled_account_cannot_be_made_an_administrator(client, database) -> None:
+    """Issue 24 (review): a promotion would give a deactivated account, waiting for its purge,
+    the platform role; the cancellation comes first."""
+    root = await _admin(database)
+    ada = await _user(database, "ada@example.com")
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+
+    for route in (f"{API}/admin/users/{ada.id}", f"{API}/users/{ada.id}"):
+        refused = await client.patch(route, json={"role": "admin"}, headers=_bearer(root))
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["details"]["reason"] == "deletion_scheduled"
+    stored = await _reload(database, ada.id)
+    assert stored is not None and not stored.is_app_admin and stored.role == "user"
+
+
+async def _promote_through_the_service(database: SegregatedDatabase, user_id: uuid.UUID) -> None:
+    async with database.system() as db:
+        await UserService(db).update(user_id, UserUpdate(role=UserRole.ADMIN))
+        await db.commit()
+
+
+async def _promote_through_the_repository(database: SegregatedDatabase, user_id: uuid.UUID) -> None:
+    async with database.system() as db:
+        user = await user_repo.get_by_id(db, user_id)
+        assert user is not None
+        await user_repo.set_platform_admin(db, user, admin=True)
+        await db.commit()
+
+
+@pytest.mark.parametrize("promote", [_promote_through_the_service, _promote_through_the_repository])
+async def test_a_promotion_waits_for_a_deletion_request_in_progress(client, database, promote) -> None:
+    """Issue 24 (review): the deletion request locks the account (``lock_user``); a promotion
+    that read it before the request committed would make a scheduled account an administrator.
+    The promotion reads the account again under the same lock, so it sees the schedule."""
+    await _admin(database)
+    ada = await _user(database, "ada@example.com")
+
+    async with database.system() as request:
+        await account_deletion_repo.lock_user(request, ada.id)
+        await request.execute(
+            text("UPDATE users SET deletion_requested_at = now(), is_active = false WHERE id = :id"), {"id": ada.id}
+        )
+        promotion = asyncio.create_task(promote(database, ada.id))
+        deadline = time.monotonic() + LOCK_WAIT_TIMEOUT
+        while not await _someone_waits_for_a_lock(database):
+            assert not promotion.done(), "the promotion did not wait for the request"
+            assert time.monotonic() < deadline, "the promotion never waited for the request's lock"
+            await asyncio.sleep(0.05)
+        await request.commit()
+
+    with pytest.raises(ConflictError):
+        await promotion
+    stored = await _reload(database, ada.id)
+    assert stored is not None and not stored.is_app_admin and stored.role == "user"
+
+
+async def test_the_purge_leaves_an_administrator_alone(client, database, caplog) -> None:
+    """Second defence: an account that became an administrator however it happened is not
+    purged; the run says so in the log."""
+    await _admin(database)
+    ada = await _user(database, "ada@example.com")
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    await _make_due(database, ada.id)
+    await _execute(database, "UPDATE users SET role = 'admin', is_app_admin = true WHERE id = :id", id=ada.id)
+
+    with caplog.at_level(logging.WARNING, logger=account_deletion.logger.name):
+        report = await _purge(database)
+
+    assert report.purged == 0
+    assert await _reload(database, ada.id) is not None
+    assert any(record.getMessage() == "account_purge_skipped_administrator" for record in caplog.records)
 
 
 async def test_a_scheduled_account_reactivated_by_other_means_still_cannot_sign_in_nor_be_purged(
@@ -976,6 +1055,17 @@ async def test_a_kept_conversation_follows_its_shares_and_nobody_deletes_it(
 
 # How long the first purge waits for the second to queue behind its locks before failing.
 LOCK_WAIT_TIMEOUT = 10.0
+
+
+async def _someone_waits_for_a_lock(database: SegregatedDatabase) -> bool:
+    async with database.system() as probe:
+        waiting = await probe.scalar(
+            text(
+                "SELECT count(*) FROM pg_stat_activity"
+                " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            )
+        )
+        return bool(waiting)
 
 
 async def _purging_together(database: SegregatedDatabase, first: Any, second: Any, monkeypatch: Any) -> None:

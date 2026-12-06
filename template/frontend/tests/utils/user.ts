@@ -29,5 +29,7 @@ export async function logInUser(page: Page, email: string, password: string) {
 export async function logOutUser(page: Page) {
   await page.getByTestId("user-menu").click()
   await page.getByRole("menuitem", { name: "Log out" }).click()
-  await page.goto("/login")
+  // Keelstone: the sign-out ends the session on the server first and then opens the login page;
+  // opening it at once raced the sign-out, and the page sent a still signed-in browser home.
+  await page.waitForURL("/login")
 }

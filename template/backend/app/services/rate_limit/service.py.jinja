@@ -9,6 +9,7 @@ from collections import OrderedDict
 
 from fastapi import Request
 
+from app.core.config import settings
 from app.core.exceptions import RateLimitError, StoreUnavailableError
 from app.services.rate_limit.rules import DEFAULT_RATE_LIMITS, FAIL_CLOSED_CATEGORIES, RateLimitRule
 from app.services.rate_limit.storage import (
@@ -133,7 +134,8 @@ async def check_rate_limit(
         is_admin: If True, all limits are bypassed.
         plan_features: org.subscription.price.plan.features dict (or None for free-tier defaults).
     """
-    if is_admin:
+    # Keelstone: RATE_LIMITS_DISABLED is refused in deployed environments (app/core/config.py).
+    if is_admin or settings.RATE_LIMITS_DISABLED:
         return
 
     storage = _get_storage()

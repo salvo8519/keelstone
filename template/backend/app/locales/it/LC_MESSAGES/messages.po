@@ -535,6 +535,13 @@ msgstr ""
 msgid "Remove the administrator role before deleting this account"
 msgstr "Rimuovi il ruolo di amministratore prima di eliminare questo account"
 
+msgid ""
+"An account scheduled for deletion cannot be made an administrator: cancel"
+" the deletion first"
+msgstr ""
+"Un account di cui è programmata l'eliminazione non può diventare "
+"amministratore: annulla prima l'eliminazione"
+
 msgid "This account is scheduled for deletion: it cannot be impersonated"
 msgstr ""
 "L'eliminazione di questo account è programmata: non è possibile "

@@ -9,6 +9,7 @@ import asyncio
 import click
 
 from app.commands import command, error, success, warning
+from app.core.exceptions import ConflictError
 from app.db.session import system_session
 from app.repositories import user_repo
 
@@ -21,8 +22,15 @@ def create_app_admin(email: str, revoke: bool) -> None:
 
 
 async def _run(email: str, revoke: bool) -> None:
-    async with system_session("command line: create-app-admin") as db:
-        user = await user_repo.get_by_email(db, email)
+    async with system_session("command line: create-app-admin, find the account") as db:
+        found = await user_repo.get_by_email(db, email)
+    if not found:
+        error(f"No user found with email: {email}")
+        return
+    # Keelstone: the writing session names the account by id (the logs redact addresses).
+    action = "revoke" if revoke else "grant"
+    async with system_session(f"command line: create-app-admin, {action} {found.id}") as db:
+        user = await user_repo.get_by_id(db, found.id)
         if not user:
             error(f"No user found with email: {email}")
             return
@@ -37,6 +45,9 @@ async def _run(email: str, revoke: bool) -> None:
             if getattr(user, "is_app_admin", False):
                 warning(f"{email} is already an app admin.")
                 return
-            await user_repo.set_platform_admin(db, user, admin=True)
+            try:
+                await user_repo.set_platform_admin(db, user, admin=True)
+            except ConflictError as refused:
+                error(refused.message)
+                return
             success(f"App-admin privileges granted to {email}.")
-

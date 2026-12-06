@@ -1,6 +1,7 @@
 {%- if enable_email %}
 """What the e-mail providers do with a message from the outbox (Keelstone, issue #14)."""
 
+import asyncio
 import logging
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -39,6 +40,103 @@ async def test_smtp_derives_the_message_id_from_the_outbox_event(delivery_id: st
     assert result.accepted
     header = sent.await_args.args[0]["Message-ID"]
     assert header == (f"<{delivery_id}@mail.example>" if delivery_id else None)
+
+
+@pytest.mark.parametrize(("user", "password", "login"), [("", "", None), ("mailer", "pw", ("mailer", "pw"))])
+async def test_smtp_signs_in_only_with_credentials(user: str, password: str, login: tuple[str, str] | None) -> None:
+    """Keelstone, issue 24: an empty SMTP_USER (the default) is no sign-in. aiosmtplib signs in
+    whenever a user name is not None, so a relay without authentication (Mailpit, a relay of
+    the internal network) refused every message."""
+    with patch("aiosmtplib.send", new=AsyncMock()) as sent:
+        await SMTPProvider("localhost", 25, user, password, use_tls=False).send(_message())
+
+    kwargs = sent.await_args.kwargs
+    assert (kwargs["username"], kwargs["password"]) == (login or (None, None))
+
+
+async def test_the_default_settings_send_with_starttls_when_signing_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keelstone, issue 24 (review): the defaults paired port 587 with implicit TLS
+    (SMTP_TLS true), which servers on 587 do not speak. On 587 the connection starts plain and
+    is upgraded with STARTTLS, required by the provider when it signs in."""
+    from app.core.config import Settings
+    from app.services.email import get_email_provider
+
+    defaults = {name: Settings.model_fields[name].default for name in ("SMTP_PORT", "SMTP_TLS")}
+    assert defaults == {"SMTP_PORT": 587, "SMTP_TLS": False}
+    monkeypatch.setattr(settings, "EMAIL_PROVIDER", "smtp")
+    monkeypatch.setattr(settings, "SMTP_PORT", defaults["SMTP_PORT"])
+    monkeypatch.setattr(settings, "SMTP_TLS", defaults["SMTP_TLS"])
+    monkeypatch.setattr(settings, "SMTP_USER", "mailer")
+    monkeypatch.setattr(settings, "SMTP_PASSWORD", "pw")
+    with patch("aiosmtplib.send", new=AsyncMock()) as sent:
+        await get_email_provider().send(_message())
+
+    kwargs = sent.await_args.kwargs
+    assert (kwargs["port"], kwargs["use_tls"], kwargs["start_tls"]) == (587, False, True)
+
+
+def test_the_example_configuration_states_the_defaults() -> None:
+    """backend/.env.example repeats the defaults of the settings, the one source."""
+    from pathlib import Path
+
+    from app.core.config import Settings
+
+    example = (Path(__file__).resolve().parents[1] / ".env.example").read_text(encoding="utf-8")
+    values = dict(line.split("=", 1) for line in example.splitlines() if line.startswith("SMTP_"))
+    assert values["SMTP_PORT"] == str(Settings.model_fields["SMTP_PORT"].default)
+    assert values["SMTP_TLS"] == str(Settings.model_fields["SMTP_TLS"].default).lower()
+
+
+async def _plain_server(commands: list[str]) -> asyncio.Server:
+    """An SMTP server that offers AUTH and no STARTTLS (or a connection stripped of it)."""
+
+    async def session(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writer.write(b"220 relay ready\r\n")
+        while line := (await reader.readline()).decode().strip():
+            commands.append(line.split(" ", 1)[0].upper())
+            if line.upper().startswith("EHLO"):
+                writer.write(b"250-relay\r\n250 AUTH PLAIN LOGIN\r\n")
+            elif line.upper().startswith("QUIT"):
+                writer.write(b"221 bye\r\n")
+                break
+            elif line.upper() == "DATA":
+                writer.write(b"354 go on\r\n")
+                await writer.drain()
+                while (await reader.readline()).rstrip(b"\r\n") != b".":
+                    pass
+                writer.write(b"250 queued\r\n")
+            else:
+                writer.write(b"235 accepted\r\n" if line.upper().startswith("AUTH") else b"250 ok\r\n")
+            await writer.drain()
+        writer.close()
+
+    return await asyncio.start_server(session, "127.0.0.1", 0)
+
+
+async def test_smtp_never_sends_credentials_over_plain_text() -> None:
+    """Keelstone, issue 24 (review): with credentials and without implicit TLS, aiosmtplib
+    upgraded with STARTTLS only when the server offered it, and otherwise signed in in plain
+    text. The provider now requires STARTTLS: no credential leaves without encryption."""
+    commands: list[str] = []
+    server = await _plain_server(commands)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        result = await SMTPProvider("127.0.0.1", port, "mailer", "pw", use_tls=False).send(_message())
+
+    assert not result.accepted
+    assert "AUTH" not in commands, commands
+
+
+async def test_smtp_without_credentials_needs_no_encryption() -> None:
+    """A relay without authentication (Mailpit, a relay of the internal network) still works."""
+    commands: list[str] = []
+    server = await _plain_server(commands)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        result = await SMTPProvider("127.0.0.1", port, "", "", use_tls=False).send(_message())
+
+    assert result.accepted, result.error
+    assert "AUTH" not in commands and "DATA" in commands, commands
 {%- endif %}
 
 
