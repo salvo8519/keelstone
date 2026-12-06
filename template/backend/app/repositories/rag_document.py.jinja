@@ -211,16 +211,13 @@ async def delete_by_collection(db: AsyncSession, collection_name: str) -> int:
     return result.rowcount  # ty: ignore[unresolved-attribute]
 
 
-async def vectors_in_use(db: AsyncSession, collection_name: str, vector_document_id: str) -> bool:
-    """Keelstone: a document of ``collection_name`` holds the vectors ``vector_document_id``."""
-    result = await db.execute(
-        select(RAGDocument.id)
-        .where(
-            RAGDocument.collection_name == collection_name,
-            RAGDocument.vector_document_id == vector_document_id,
-        )
-        .limit(1)
-    )
+async def vectors_in_use(db: AsyncSession, collection_name: str, vector_document_id: str | None = None) -> bool:
+    """Keelstone: a document of ``collection_name`` holds the vectors ``vector_document_id``, or,
+    without one, any vectors of the collection."""
+    query = select(RAGDocument.id).where(RAGDocument.collection_name == collection_name)
+    if vector_document_id is not None:
+        query = query.where(RAGDocument.vector_document_id == vector_document_id)
+    result = await db.execute(query.limit(1))
     return result.scalar_one_or_none() is not None
 
 

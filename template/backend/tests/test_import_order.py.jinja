@@ -1,0 +1,42 @@
+{%- if enable_rate_limiting %}
+"""The modules of the rate limiter load in any order (Keelstone).
+
+The rate limit service imported ``app.api.deps`` for its FastAPI dependencies, and
+``app.api.deps`` imports the API key service, which imports the rate limit service: importing
+``app.services.rate_limit`` or ``app.services.api_key`` first failed with a circular import.
+The dependencies live in ``app/api/rate_limit_deps.py`` now.
+"""
+
+import subprocess
+import sys
+
+import pytest
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "app.services.rate_limit",
+        "app.services.rate_limit.service",
+{%- if use_postgresql and enable_teams %}
+        "app.services.api_key",
+{%- endif %}
+        "app.api.rate_limit_deps",
+        "app.api.deps",
+    ],
+)
+def test_a_module_imports_first_in_a_fresh_interpreter(module: str) -> None:
+    result = subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_rate_limit_service_does_not_read_the_api_layer() -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", "import sys, app.services.rate_limit; print('app.api.deps' in sys.modules)"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False"
+{%- endif %}

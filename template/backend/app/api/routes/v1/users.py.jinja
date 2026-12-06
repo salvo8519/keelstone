@@ -36,15 +36,12 @@ from app.schemas.user import (
 from app.schemas.user import EmailChangeAccepted, EmailChangeRequest
 {%- endif %}
 {%- if enable_rate_limiting %}
-from app.services.rate_limit import RateLimitCategory, make_user_rate_limit_dep
-
-# Keelstone: the routes that ask the caller to prove their identity again count every attempt
-# against one budget per user shared by all of them, so that a session cannot guess the password
-# on one route after exhausting another, and per client IP (category ``reauth``). They do not
-# use the sign-in limit (``auth``): behind a shared address, one user's attempts would lock
-# colleagues out of signing in. While the limiter cannot count, they answer 503.
-ReauthLimit = make_user_rate_limit_dep(RateLimitCategory.REAUTH)
+# Keelstone: the budget of every re-authentication (``reauth``).
+from app.api.rate_limit_deps import ReauthLimit
 {%- if enable_email %}
+from app.api.rate_limit_deps import make_user_rate_limit_dep
+from app.services.rate_limit import RateLimitCategory
+
 # A change request also sends e-mail to an address the caller chooses: limited per user too.
 EmailChangeUserLimit = make_user_rate_limit_dep(RateLimitCategory.EMAIL_CHANGE)
 {%- endif %}

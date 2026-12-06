@@ -373,3 +373,30 @@ class TestMigrations:
             self._sql("DELETE FROM conversations WHERE id IN (:a, :b)", a=conversation, b=kept)
             self._sql("DELETE FROM organizations WHERE id IN (:a, :b)", a=kept_org, b=empty_org)
             self._sql("DELETE FROM users WHERE id IN (:a, :b)", a=users[0], b=users[1])
+
+    def test_organization_lock_migration_and_its_downgrade(self):
+        """Keelstone (issue #21, k0013): the function that locks an organization before a change
+        of membership comes with the migration and goes with its downgrade."""
+        from app.db.tenancy import TENANT_ROLE, security_schema
+
+        def functions() -> int:
+            return self._sql("SELECT count(*) FROM pg_proc WHERE proname = 'lock_organization'")[0][0]
+
+        self._alembic("upgrade", "head")
+        assert functions() == 1
+        # The functions of the security schema run with the owner's rights: not executable by
+        # every role (PUBLIC), only by the application login.
+        executable = self._sql(
+            "SELECT p.proname, has_function_privilege('public', p.oid, 'EXECUTE'),"
+            " has_function_privilege(:tenant, p.oid, 'EXECUTE')"
+            " FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = :security",
+            tenant=TENANT_ROLE,
+            security=security_schema("public"),
+        )
+        assert executable and all(not public and tenant for _, public, tenant in executable), executable
+        try:
+            self._alembic("downgrade", "k0012_account_deletion")
+            assert functions() == 0
+        finally:
+            self._alembic("upgrade", "head")
+        assert functions() == 1

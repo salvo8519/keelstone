@@ -555,11 +555,18 @@ def is_inside(folder: str, key: str | None) -> bool:
     )
 
 
+async def delete_avatar(folder: str, current: str | None) -> None:
+    """Keelstone: remove the avatar ``current`` if it lies in its owner's ``folder``. A file that
+    is already gone is not an error (``BaseFileStorage.delete``); a storage that fails raises, so
+    a caller that retries (the outbox) retries."""
+    if is_inside(folder, current):
+        await get_file_storage("local").delete(current)  # type: ignore[arg-type]
+
+
 async def remove_avatar(folder: str, current: str | None) -> None:
     """Remove the avatar ``current`` if it lies in its owner's ``folder`` (best effort)."""
-    if is_inside(folder, current):
-        with contextlib.suppress(Exception):
-            await get_file_storage("local").delete(current)  # type: ignore[arg-type]
+    with contextlib.suppress(Exception):
+        await delete_avatar(folder, current)
 
 
 async def replace_avatar(folder: str, current: str | None, filename: str, data: bytes) -> str:

@@ -7,15 +7,9 @@ import logging
 import time
 from collections import OrderedDict
 
-from fastapi import Depends, Request
+from fastapi import Request
 
 from app.core.exceptions import RateLimitError, StoreUnavailableError
-
-{%- if enable_teams %}
-from app.api.deps import ActiveOrg, CurrentUser
-{%- else %}
-from app.api.deps import CurrentUser
-{%- endif %}
 from app.services.rate_limit.rules import DEFAULT_RATE_LIMITS, FAIL_CLOSED_CATEGORIES, RateLimitRule
 from app.services.rate_limit.storage import (
     RateLimitResult,
@@ -201,7 +195,7 @@ def _raise_429(result: RateLimitResult, category: str, scope: str) -> None:
 {%- if enable_teams %}
 
 
-def _plan_features(active_org: object) -> dict | None:
+def organization_plan_features(active_org: object) -> dict | None:
     """Read plan features off the org's subscription, if it has one.
 
     Every hop is optional: an org may have no subscription, a subscription may
@@ -219,81 +213,6 @@ def _plan_features(active_org: object) -> dict | None:
     features: dict | None = plan.features
     return features or {}
 {%- endif %}
-
-
-def make_rate_limit_dep(category: str):
-    """FastAPI dependency factory for an *authenticated* route.
-
-    Scopes the limit to the user{% if enable_teams %} and the active org{% endif %}.
-    Unauthenticated routes must use :func:`make_anonymous_rate_limit_dep` — they
-    run before auth and so cannot depend on ``CurrentUser``.
-
-    Usage::
-
-        AgentRateLimit = make_rate_limit_dep(RateLimitCategory.AGENT_INVOCATION)
-
-        @router.post("/invoke", dependencies=[AgentRateLimit])
-        async def invoke(user: CurrentUser) -> Any:
-            ...
-    """
-{%- if enable_teams %}
-
-    async def _dep(request: Request, user: CurrentUser, active_org: ActiveOrg) -> None:
-        await check_rate_limit(
-            category=category,
-            client_ip=client_ip(request),
-            user_id=str(user.id),
-            org_id=str(active_org.id),
-            is_admin=getattr(user, "is_app_admin", False),
-            plan_features=_plan_features(active_org),
-        )
-{%- else %}
-
-    async def _dep(request: Request, user: CurrentUser) -> None:
-        await check_rate_limit(
-            category=category,
-            client_ip=client_ip(request),
-            user_id=str(user.id),
-            is_admin=getattr(user, "is_app_admin", False),
-        )
-{%- endif %}
-
-    return Depends(_dep)
-
-
-def make_user_rate_limit_dep(category: str):
-    """Keelstone: FastAPI dependency factory for an authenticated route limited per user only.
-
-    Unlike :func:`make_rate_limit_dep`, it needs no active organization and reads no plan: for
-    routes about the caller's own account. Platform administrators are limited too.
-    """
-
-    async def _dep(request: Request, user: CurrentUser) -> None:
-        await check_rate_limit(category=category, client_ip=client_ip(request), user_id=str(user.id))
-
-    return Depends(_dep)
-
-
-def make_anonymous_rate_limit_dep(category: str):
-    """FastAPI dependency factory for an *unauthenticated* route — per-IP only.
-
-    This is what guards ``/auth/*``: those endpoints run before authentication,
-    so there is no user to scope to, and they are exactly the ones that need an
-    IP limit (credential stuffing, reset-email flooding).
-
-    Usage::
-
-        AuthRateLimit = make_anonymous_rate_limit_dep(RateLimitCategory.AUTH)
-
-        @router.post("/login", dependencies=[AuthRateLimit])
-        async def login(...) -> Any:
-            ...
-    """
-
-    async def _dep(request: Request) -> None:
-        await check_rate_limit(category=category, client_ip=client_ip(request))
-
-    return Depends(_dep)
 
 {%- else %}
 """Rate limit service — not enabled."""

@@ -5,17 +5,23 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile, status
 
-from app.api.deps import CurrentUser, OrganizationSvc
+from app.api.deps import CurrentUser, OrganizationSvc, UserSvc
 from app.core.user_content import avatar_response
 from app.db.models.organization import OrgRole
 from app.schemas.organization import (
     OrganizationCreate,
+    OrganizationDeletion,
     OrganizationList,
     OrganizationRead,
     OrganizationUpdate,
 )
+from app.services import organization_deletion
+{%- if enable_rate_limiting %}
+# Keelstone: the budget of every re-authentication (``reauth``).
+from app.api.rate_limit_deps import ReauthLimit
+{%- endif %}
 
 router = APIRouter()
 
@@ -91,14 +97,44 @@ async def update_organization(
     return _build_org_read(org, member_count, role)
 
 
-@router.delete("/{org_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
+@router.delete(
+    "/{org_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+{%- if enable_rate_limiting %}
+    dependencies=[ReauthLimit],
+{%- endif %}
+)
 async def delete_organization(
     org_id: UUID,
-    service: OrganizationSvc,
+    request: Request,
     user: CurrentUser,
+    user_service: UserSvc,
+    body: OrganizationDeletion | None = None,
 ) -> None:
-    """Delete an organization. Requires Owner role. Personal orgs cannot be deleted."""
-    await service.delete(org_id, requester_id=user.id)
+    """Delete an organization with all its data, at once and for good. Requires Owner role.
+    Personal orgs cannot be deleted.
+
+    Its conversations (those of every member, private ones included), knowledge bases,
+    documents, API keys, invitations and files are deleted; the vectors and the avatar follow
+    once the deletion is committed.
+
+    The owner proves their identity again: the current password when the account has one (400
+    when it is missing or wrong), otherwise a sign-in within the last 5 minutes (403 with the
+    reason ``recent_sign_in_required``: sign in again).
+
+    \f
+    Keelstone: upstream deleted the organization on the session alone, in the request's session,
+    where row level security hid the row once the memberships were gone: the route answered 204
+    and the row stayed. One path with the purge of an account, in a system session (issue #21).
+    """
+    claims = getattr(request.state, "session_claims", None)
+    await user_service.confirm_identity(
+        user, body.current_password if body else None, claims.signed_in_at if claims else None
+    )
+    await organization_deletion.delete_organization(
+        org_id, actor_id=user.id, ip_address=request.client.host if request.client else None
+    )
 
 
 @router.post("/{org_id}/avatar", response_model=OrganizationRead)

@@ -6,11 +6,14 @@ import uuid
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select{% if use_postgresql %}, text{% endif %}
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db.models.organization import Organization, OrganizationMember
+{%- if use_postgresql %}
+from app.db.tenancy import security_schema
+{%- endif %}
 {%- if enable_credits_system %}
 from app.db.models.user import User
 {%- endif %}
@@ -34,6 +37,20 @@ async def get_by_id_for_update(db: AsyncSession, org_id: UUID) -> Organization |
         select(Organization).where(Organization.id == org_id).with_for_update()
     )
     return result.scalar_one_or_none()
+
+
+{%- if use_postgresql %}
+
+
+async def lock_for_membership_change(db: AsyncSession, org_id: UUID) -> bool:
+    """Keelstone: lock the organization (FOR SHARE) before a membership changes, in a request
+    session, for a member; whether the acting principal belongs to it. The deletion of the
+    organization locks it first too, so the two never wait for each other in a cycle
+    (``lock_organization`` in app/db/tenancy.py). ``MemberService`` ignores the value: the
+    ``member_repo.get`` that follows refuses a user who does not belong to the organization."""
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    return bool(await db.scalar(text(f'SELECT "{schema}".lock_organization(:org)'), {"org": org_id}))
+{%- endif %}
 
 
 async def get_by_slug(db: AsyncSession, slug: str) -> Organization | None:
@@ -116,11 +133,6 @@ async def update(
     await db.flush()
     await db.refresh(org)
     return org
-
-
-async def delete(db: AsyncSession, org: Organization) -> None:
-    await db.delete(org)
-    await db.flush()
 
 
 async def count_members(db: AsyncSession, org_id: UUID) -> int:

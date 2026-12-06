@@ -9,7 +9,8 @@ from app.core import workload_identity
 from app.core.config import settings
 from app.core.exceptions import AuthenticationError
 from app.schemas.workload import WorkloadToken, WorkloadTokenRequest
-from app.services.rate_limit import RateLimitCategory, make_anonymous_rate_limit_dep
+from app.api.rate_limit_deps import make_anonymous_rate_limit_dep
+from app.services.rate_limit import RateLimitCategory
 
 logger = logging.getLogger(__name__)
 

@@ -485,6 +485,17 @@ def _functions(schema: str) -> list[str]:
                     WHERE s.conversation_id = c.id)
                 RETURNING 1)
                SELECT count(*)::integer FROM gone $$""",
+        # Keelstone (issue #21): locks an organization the acting user belongs to (FOR SHARE) for
+        # the rest of the transaction; whether it did. The changes of memberships take it before
+        # the membership rows, so that they and the deletion of the organization (which locks it
+        # FOR UPDATE first, app/services/organization_deletion.py) take their locks in one order
+        # and never wait for each other in a cycle. The application login cannot lock the row
+        # itself: a lock needs the UPDATE policy, which members other than owners and admins
+        # do not pass.
+        f"""CREATE OR REPLACE FUNCTION {S}.lock_organization(org uuid) RETURNS boolean
+            {definer_clause(schema, "VOLATILE")} AS
+            $$ SELECT EXISTS (SELECT 1 FROM (SELECT o.id FROM organizations o
+                WHERE o.id = org AND {S}.in_organization(org) FOR SHARE OF o) locked) $$""",
         # Trigger of NON_DECREASING_COLUMNS; the column is the trigger's argument.
         f"""CREATE OR REPLACE FUNCTION {S}.refuse_decrease() RETURNS trigger LANGUAGE plpgsql AS
             $$ BEGIN
@@ -724,6 +735,9 @@ def segregation_statements(tables: set[str], schema: str = "public") -> list[str
     security = security_schema(schema)
     statements = role_statements(schema) + _functions(schema)
     statements.append(f'GRANT USAGE ON SCHEMA "{security}" TO "{TENANT_ROLE}"')
+    # Keelstone (issue #21): PostgreSQL lets every role (PUBLIC) execute a new function; those of
+    # the security schema run with the owner's rights, so only the application login may.
+    statements.append(f'REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA "{security}" FROM PUBLIC')
     statements.append(f'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA "{security}" TO "{TENANT_ROLE}"')
     for table in sorted(tables):
         if table in CLOSED_TABLES:

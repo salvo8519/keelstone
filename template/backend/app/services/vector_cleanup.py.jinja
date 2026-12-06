@@ -7,7 +7,7 @@ app/services/account_deletion.py) writes these events in the same transaction in
 calling the store: the vectors are deleted by the worker once the rows are gone for good, and
 retried while the store does not answer. A rollback deletes nothing. Deleting what is already
 gone succeeds, so a repeated delivery is harmless. A collection or document a knowledge base or
-a document uses again when the event is delivered is left alone (the event is discarded).
+a document uses when the event is delivered is left alone (the event is discarded).
 """
 
 from typing import Any
@@ -38,6 +38,9 @@ async def _prepare_collection(db: AsyncSession, delivery: Delivery) -> Send:
     # The name was free once the event was written: a knowledge base created since may use it.
     if await knowledge_base_repo.get_by_collection_name(db, collection) is not None:
         raise Discard("a knowledge base uses the collection again")
+    # A document outside any knowledge base (another organization's) may store its vectors in it.
+    if await rag_document_repo.vectors_in_use(db, collection):
+        raise Discard("a document uses the collection")
 
     async def send() -> None:
         store = build_vector_store()
