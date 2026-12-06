@@ -8,11 +8,12 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, delete, exists, func, not_, or_, select, text, update
+from sqlalchemy import ARRAY, Text, and_, cast, delete, exists, func, not_, or_, select, update
+from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.api_key import ApiKey
-from app.db.models.audit_log import AppAdminAuditLog
+from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION, AppAdminAuditLog
 from app.db.models.conversation import Conversation
 from app.db.models.conversation_share import ConversationShare
 {%- if enable_rag %}
@@ -327,18 +328,19 @@ async def pseudonymise_invitations_received(
 def _details_naming(*values: str) -> Any:
     """The details of an audit entry hold, at any depth, a string value equal to one of
     ``values``, without case. Whole values only: another person's address that contains one of
-    them (``lad@example.com``, ``bad@example.com.evil.org``) does not match."""
-    return text(
-        "EXISTS (SELECT 1 FROM jsonb_path_query(app_admin_audit_logs.details, 'lax $.**') AS v(value)"
-        " WHERE jsonb_typeof(v.value) = 'string' AND lower(v.value #>> '{}') = ANY(:names))"
-    ).bindparams(names=[value.lower() for value in values])
+    them (``lad@example.com``, ``bad@example.com.evil.org``) does not match. Keelstone (issue
+    #28): an overlap with the lowered strings of the details, which their GIN index answers
+    (``audit_detail_strings``, app/db/models/audit_log.py); a subquery over the details of each
+    row read the whole table for every page."""
+    strings = getattr(func, DETAIL_STRINGS_FUNCTION)(AppAdminAuditLog.details)
+    return strings.op("&&")(cast(array([value.lower() for value in values]), ARRAY(Text)))
 
 
-async def audit_entries_naming(
-    db: AsyncSession, user_id: UUID, email: str, *, after: UUID | None = None, limit: int | None = None
-) -> list[AppAdminAuditLog]:
-    """The audit entries that name the user: as actor, as target, or in their details; in the
-    order of their ids, from ``after`` on and at most ``limit`` of them (a page)."""
+def audit_search(
+    user_id: UUID, email: str, *, after: UUID | None = None, limit: int | None = None
+) -> Any:
+    """The query of ``audit_entries_naming``. Each condition has an index (actor, target,
+    details), so the planner combines three index scans instead of reading the table."""
     query = select(AppAdminAuditLog).where(
         or_(
             AppAdminAuditLog.actor_user_id == user_id,
@@ -348,7 +350,15 @@ async def audit_entries_naming(
     )
     if after is not None:
         query = query.where(AppAdminAuditLog.id > after)
-    result = await db.execute(query.order_by(AppAdminAuditLog.id).limit(limit))
+    return query.order_by(AppAdminAuditLog.id).limit(limit)
+
+
+async def audit_entries_naming(
+    db: AsyncSession, user_id: UUID, email: str, *, after: UUID | None = None, limit: int | None = None
+) -> list[AppAdminAuditLog]:
+    """The audit entries that name the user: as actor, as target, or in their details; in the
+    order of their ids, from ``after`` on and at most ``limit`` of them (a page)."""
+    result = await db.execute(audit_search(user_id, email, after=after, limit=limit))
     return list(result.scalars())
 
 

@@ -45,17 +45,38 @@ class AppAdminAuditLog(TimestampMixin, SQLModel, table=True):
 import uuid
 from typing import Any
 
-from sqlalchemy import Boolean, String
+from sqlalchemy import DDL, Boolean, Index, String, event, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, TimestampMixin
+
+# Keelstone (issue #28): the search of the entries about an account (the purge of an account,
+# app/repositories/account_deletion.py) reads indexes only. The values of the details are found
+# through DETAIL_STRINGS_FUNCTION, the lowered strings an entry's details hold at any depth, and a
+# GIN index on it; the target through its own index (the actor already had one). Migration k0015
+# creates them from these definitions; the test databases get them with the table.
+DETAIL_STRINGS_FUNCTION = "audit_detail_strings"
+# Built from the constant above only: no input reaches it.
+DETAIL_STRINGS_DDL = (
+    "CREATE OR REPLACE FUNCTION " + DETAIL_STRINGS_FUNCTION + "(details jsonb) RETURNS text[]"  # noqa: S608
+    " LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$"
+    " SELECT coalesce(array_agg(DISTINCT lower(v #>> '{}')), '{}'::text[])"
+    " FROM jsonb_path_query(details, 'lax $.**') AS v"
+    " WHERE jsonb_typeof(v) = 'string' $$"
+)
+DETAIL_STRINGS_INDEX = "app_admin_audit_logs_detail_strings_idx"
+TARGET_INDEX = "app_admin_audit_logs_target_id_idx"
 
 
 class AppAdminAuditLog(Base, TimestampMixin):
     """Records privileged actions performed by app admins or org owners."""
 
     __tablename__ = "app_admin_audit_logs"
+    __table_args__ = (
+        Index(TARGET_INDEX, "target_id"),
+        Index(DETAIL_STRINGS_INDEX, text(f"{DETAIL_STRINGS_FUNCTION}(details)"), postgresql_using="gin"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     actor_user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
@@ -69,6 +90,9 @@ class AppAdminAuditLog(Base, TimestampMixin):
     def __repr__(self) -> str:
         return f"<AppAdminAuditLog(id={self.id}, action={self.action}, actor={self.actor_user_id})>"
 
+
+# The function the index uses exists before the table (create_all of the test databases).
+event.listen(AppAdminAuditLog.__table__, "before_create", DDL(DETAIL_STRINGS_DDL))
 
 {%- endif %}
 {%- else %}

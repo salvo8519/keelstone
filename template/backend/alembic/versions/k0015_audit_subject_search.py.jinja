@@ -1,0 +1,38 @@
+{%- if enable_teams and use_postgresql %}
+"""the search of the audit entries about an account reads indexes only (Keelstone)
+
+Revision ID: k0015_audit_subject_search
+Revises: k0014_invitation_token_hash
+Create Date: 2026-12-06T00:00:00+00:00
+
+The purge of an account pseudonymises every audit entry that names it (app/services/
+account_deletion.py). Its search matched the details with a subquery over jsonb_path_query on
+every row, and the target had no index: each page and the final pass read the whole table. This
+adds an index on target_id and a GIN index on audit_detail_strings(details), the lowered strings
+an entry's details hold at any depth (app/db/models/audit_log.py); actor_user_id already had one.
+The index is built from the existing rows, once.
+"""
+
+from alembic import op
+
+from app.db.models.audit_log import DETAIL_STRINGS_DDL, DETAIL_STRINGS_FUNCTION, DETAIL_STRINGS_INDEX, TARGET_INDEX
+
+revision = "k0015_audit_subject_search"
+down_revision = "k0014_invitation_token_hash"
+branch_labels = None
+depends_on = None
+
+TABLE = "app_admin_audit_logs"
+
+
+def upgrade() -> None:
+    op.execute(DETAIL_STRINGS_DDL)
+    op.create_index(TARGET_INDEX, TABLE, ["target_id"])
+    op.execute(f'CREATE INDEX "{DETAIL_STRINGS_INDEX}" ON "{TABLE}" USING gin ({DETAIL_STRINGS_FUNCTION}(details))')
+
+
+def downgrade() -> None:
+    op.drop_index(DETAIL_STRINGS_INDEX, table_name=TABLE)
+    op.drop_index(TARGET_INDEX, table_name=TABLE)
+    op.execute(f"DROP FUNCTION IF EXISTS {DETAIL_STRINGS_FUNCTION}(jsonb)")
+{%- endif %}

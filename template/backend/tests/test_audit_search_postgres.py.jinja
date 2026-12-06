@@ -1,0 +1,99 @@
+{%- if enable_teams and use_postgresql %}
+"""The search of the audit entries about an account (Keelstone, issue #28).
+
+The purge of an account pseudonymises every audit entry that names it: as actor, as target, or
+as a value of its details at any depth. The search matched the details with a subquery over
+``jsonb_path_query`` on every row, so each page and the final pass read the whole table. It now
+reads indexes only: the actor and the target by their B-tree indexes, the details through a GIN
+index on the lowered strings they hold (``audit_detail_strings``, migration k0015).
+"""
+
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any
+
+import pytest
+from sqlalchemy import text
+
+from app.db.models.audit_log import DETAIL_STRINGS_INDEX, TARGET_INDEX
+from app.repositories import account_deletion_repo
+from tests.postgres import SegregatedDatabase, insert_row, require_postgres, segregated_database
+
+pytestmark = pytest.mark.anyio
+
+ADA = uuid.uuid4()
+ADA_MAIL = "Ada@Example.com"
+BOB = uuid.uuid4()
+
+
+@pytest.fixture
+async def database() -> AsyncIterator[SegregatedDatabase]:
+    await require_postgres("audit search")
+    async with segregated_database() as database:
+        yield database
+
+
+async def _entry(database: SegregatedDatabase, **values: Any) -> uuid.UUID:
+    values.setdefault("actor_user_id", BOB)
+    values.setdefault("action", "test.action")
+    async with database.system() as s:
+        entry = await insert_row(s, "app_admin_audit_logs", **values)
+        await s.commit()
+    return entry
+
+
+@pytest.fixture
+async def entries(database: SegregatedDatabase) -> dict[str, uuid.UUID]:
+    """Entries about Ada in every place a name can be, and entries that only look like her."""
+    about = {
+        "actor": await _entry(database, actor_user_id=ADA),
+        "target": await _entry(database, target_type="user", target_id=str(ADA)),
+        "address": await _entry(database, details={"email": "ADA@example.COM"}),
+        "id_in_details": await _entry(database, details={"acting_admin_id": str(ADA)}),
+        "nested": await _entry(database, details={"changes": {"to": [{"cc": "ada@example.com"}]}}),
+    }
+    others = {
+        "bob": await _entry(database, target_type="user", target_id=str(BOB), details={"email": "bob@example.com"}),
+        "containing": await _entry(database, details={"email": "lada@example.com", "note": "ada@example.com.evil.org"}),
+        "free_text": await _entry(database, details={"note": "moved ada@example.com away"}),
+        "number": await _entry(database, details={"count": 3}),
+        "empty": await _entry(database, details=None),
+    }
+    return {**{f"about:{k}": v for k, v in about.items()}, **{f"other:{k}": v for k, v in others.items()}}
+
+
+async def test_the_search_finds_every_entry_about_the_account_and_no_other(database, entries) -> None:
+    async with database.system() as db:
+        found = {entry.id for entry in await account_deletion_repo.audit_entries_naming(db, ADA, ADA_MAIL)}
+
+    assert found == {entry for name, entry in entries.items() if name.startswith("about:")}
+
+
+async def test_the_search_pages_in_the_order_of_the_ids(database, entries) -> None:
+    about = sorted(entry for name, entry in entries.items() if name.startswith("about:"))
+    pages: list[list[uuid.UUID]] = []
+    after = None
+    async with database.system() as db:
+        while True:
+            page = await account_deletion_repo.audit_entries_naming(db, ADA, ADA_MAIL, after=after, limit=2)
+            pages.append([entry.id for entry in page])
+            if len(page) < 2:
+                break
+            after = page[-1].id
+
+    assert [entry for page in pages for entry in page] == about
+    assert [len(page) for page in pages] == [2, 2, 1]
+
+
+async def test_the_search_reads_indexes_only(database, entries) -> None:
+    """With sequential scans priced out, the plan of the search still reads no table scan: each
+    of its three conditions has an index the planner can use."""
+    async with database.system() as db:
+        await db.execute(text("SET LOCAL enable_seqscan = off"))
+        query = account_deletion_repo.audit_search(ADA, ADA_MAIL)
+        compiled = query.compile(dialect=db.bind.dialect, compile_kwargs={"literal_binds": True})
+        plan = "\n".join(row[0] for row in await db.execute(text(f"EXPLAIN {compiled}")))
+
+    assert "Seq Scan" not in plan, plan
+    assert DETAIL_STRINGS_INDEX in plan and TARGET_INDEX in plan, plan
+{%- endif %}

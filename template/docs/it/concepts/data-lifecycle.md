@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: a10fb9c1bb85
+source_hash: 5393531b0ccc
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -68,7 +68,9 @@ account il cui periodo di tolleranza è trascorso, a lotti, ciascun account in u
 transazione. Le voci di audit dell'account vengono pseudonimizzate per prime, una pagina per
 transazione, così una storia lunga non rende mai una transazione più lunga del job:
 un'esecuzione che esaurisce il tempo si ferma lì, e la successiva riprende da dove si era
-fermata. Un errore lascia l'account intatto (le voci di audit già pseudonimizzate restano tali)
+fermata. La ricerca delle voci che riguardano l'account legge solo indici (l'autore, il
+destinatario e un indice GIN sulle stringhe dei dettagli), così il suo tempo dipende dalle voci
+che riguardano l'account, non dalla dimensione del registro di audit. Un errore lascia l'account intatto (le voci di audit già pseudonimizzate restano tali)
 e l'esecuzione successiva riprova; un'esecuzione interrotta (un crash, un deploy) perde solo la
 transazione in corso. Le organizzazioni dell'account vengono bloccate all'inizio della sua
 transazione, così le cancellazioni di due membri della stessa organizzazione decidono una dopo
