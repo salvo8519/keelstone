@@ -1,14 +1,15 @@
 {%- if enable_kubernetes %}
 {#- Keelstone: the broker URLs carry the Redis password, read from the Secret into the pod's
-    environment and expanded by Kubernetes in the entries that follow it ($(REDIS_PASSWORD)). #}
+    environment with the host and port of the config map, and expanded by Kubernetes in the
+    entries that follow them ($(REDIS_PASSWORD), $(REDIS_HOST), $(REDIS_PORT)). #}
 {%- macro container_env(web_concurrency=none) %}
 {%- if web_concurrency or use_celery or use_taskiq or use_arq %}
           env:
 {%- endif %}
 {%- if web_concurrency %}
-            # Uvicorn worker processes (kubernetes_web_concurrency): one replica, because the
-            # avatar volume is ReadWriteOnce, with {{ web_concurrency }} processes of about 400 MiB each
-            # within the 1Gi memory limit below.
+            # Uvicorn worker processes (kubernetes_web_concurrency): {{ web_concurrency }}, because the
+            # metrics registry is per process and a scrape of several would see one of them; about
+            # 400 MiB, within the 512Mi memory limit below.
             - name: WEB_CONCURRENCY
               value: "{{ web_concurrency }}"
 {%- endif %}
@@ -18,17 +19,27 @@
                 secretKeyRef:
                   name: {{ dns_name }}-secrets
                   key: REDIS_PASSWORD
+            - name: REDIS_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ dns_name }}-config
+                  key: REDIS_HOST
+            - name: REDIS_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ dns_name }}-config
+                  key: REDIS_PORT
 {%- if use_celery %}
             - name: CELERY_BROKER_URL
-              value: "redis://:$(REDIS_PASSWORD)@redis-service:6379/0"
+              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
             - name: CELERY_RESULT_BACKEND
-              value: "redis://:$(REDIS_PASSWORD)@redis-service:6379/0"
+              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
 {%- endif %}
 {%- if use_taskiq %}
             - name: TASKIQ_BROKER_URL
-              value: "redis://:$(REDIS_PASSWORD)@redis-service:6379/1"
+              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/1"
             - name: TASKIQ_RESULT_BACKEND
-              value: "redis://:$(REDIS_PASSWORD)@redis-service:6379/1"
+              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/1"
 {%- endif %}
 {%- elif use_arq %}
             # ARQ reads its password apart: the same key of the Secret, one value to rotate.
@@ -37,6 +48,44 @@
                 secretKeyRef:
                   name: {{ dns_name }}-secrets
                   key: REDIS_PASSWORD
+{%- endif %}
+{%- endmacro %}
+{#- Keelstone: the avatar volume (kubernetes/pvc.yaml), mounted by every pod that writes or
+    removes avatars: the API, and the task worker that runs the account purge. #}
+{%- macro media_pod(beside_backend=false) %}
+      # The volume's files belong to the group of the image's user, so it can write them.
+      securityContext:
+        fsGroup: {{ container_uid }}
+{%- if beside_backend %}
+      # The volume is ReadWriteOnce, attached to one node at a time: this pod runs beside the API.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: {{ dns_name }}
+                  app.kubernetes.io/component: backend
+              topologyKey: kubernetes.io/hostname
+{%- endif %}
+{%- endmacro %}
+{%- macro media_mount() %}
+          volumeMounts:
+            - name: media-data
+              mountPath: /app/media
+{%- if use_chromadb %}
+            - name: chroma-data
+              mountPath: /app/chroma_data
+{%- endif %}
+{%- endmacro %}
+{%- macro media_volumes() %}
+      volumes:
+        - name: media-data
+          persistentVolumeClaim:
+            claimName: {{ dns_name }}-media
+{%- if use_chromadb %}
+        - name: chroma-data
+          persistentVolumeClaim:
+            claimName: {{ dns_name }}-chroma
 {%- endif %}
 {%- endmacro %}
 # Deployment for {{ project_name }} Backend
@@ -70,9 +119,7 @@ spec:
         prometheus.io/path: "/metrics"
 {%- endif %}
     spec:
-      # The volume's files belong to the group of the image's user, so it can write them.
-      securityContext:
-        fsGroup: {{ container_uid }}
+{{- media_pod() }}
       containers:
         - name: backend
           image: {{ project_slug }}:latest
@@ -92,10 +139,10 @@ spec:
 {{- container_env(kubernetes_web_concurrency) }}
           resources:
             requests:
-              memory: "512Mi"
+              memory: "256Mi"
               cpu: "100m"
             limits:
-              memory: "1Gi"
+              memory: "512Mi"
               cpu: "500m"
           livenessProbe:
             httpGet:
@@ -113,26 +160,12 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
-          volumeMounts:
-            - name: media-data
-              mountPath: /app/media
-{%- if use_chromadb %}
-            - name: chroma-data
-              mountPath: /app/chroma_data
-{%- endif %}
+{{- media_mount() }}
           securityContext:
             runAsNonRoot: true
             runAsUser: {{ container_uid }}
             allowPrivilegeEscalation: false
-      volumes:
-        - name: media-data
-          persistentVolumeClaim:
-            claimName: {{ dns_name }}-media
-{%- if use_chromadb %}
-        - name: chroma-data
-          persistentVolumeClaim:
-            claimName: {{ dns_name }}-chroma
-{%- endif %}
+{{- media_volumes() }}
       restartPolicy: Always
 
 ---
@@ -158,6 +191,7 @@ spec:
         app.kubernetes.io/name: {{ dns_name }}
         app.kubernetes.io/component: celery-worker
     spec:
+{{- media_pod(beside_backend=true) }}
       containers:
         - name: celery-worker
           image: {{ project_slug }}:latest
@@ -176,6 +210,8 @@ spec:
             limits:
               memory: "512Mi"
               cpu: "500m"
+{{- media_mount() }}
+{{- media_volumes() }}
       restartPolicy: Always
 
 ---
@@ -244,6 +280,7 @@ spec:
         app.kubernetes.io/name: {{ dns_name }}
         app.kubernetes.io/component: taskiq-worker
     spec:
+{{- media_pod(beside_backend=true) }}
       containers:
         - name: taskiq-worker
           image: {{ project_slug }}:latest
@@ -262,6 +299,8 @@ spec:
             limits:
               memory: "512Mi"
               cpu: "500m"
+{{- media_mount() }}
+{{- media_volumes() }}
       restartPolicy: Always
 ---
 # Taskiq Scheduler Deployment (Keelstone: exactly one replica, so each schedule fires once)
@@ -331,6 +370,7 @@ spec:
         app.kubernetes.io/name: {{ dns_name }}
         app.kubernetes.io/component: arq-worker
     spec:
+{{- media_pod(beside_backend=true) }}
       containers:
         - name: arq-worker
           image: {{ project_slug }}:latest
@@ -349,6 +389,8 @@ spec:
             limits:
               memory: "512Mi"
               cpu: "500m"
+{{- media_mount() }}
+{{- media_volumes() }}
       restartPolicy: Always
 {%- endif %}
 {%- else %}

@@ -327,8 +327,17 @@ chat files go to object storage. A `ReadWriteOnce` volume is mounted by one node
 API runs one replica and is replaced, not rolled, on each update (a short interruption). To run
 two or more replicas, give the claim a storage class that offers `ReadWriteMany` (NFS, Amazon
 EFS, Azure Files) with `accessModes: [ReadWriteMany]`, then raise `replicas` and set the strategy
-to `RollingUpdate` in `kubernetes/deployment.yaml`. The broker URLs of the API and the workers are
-built in each pod from `REDIS_PASSWORD` of the Secret.
+to `RollingUpdate` in `kubernetes/deployment.yaml`. The task worker mounts the same volume,
+because the account purge it runs removes avatars, and is scheduled on the node of the API (a
+`ReadWriteOnce` volume is attached to one node). On a cluster of several nodes, a new API pod
+placed on another node waits until the worker leaves the old one: with a `ReadWriteMany` class
+the pods are free. The broker URLs of the API and the workers are built in each pod from
+`REDIS_PASSWORD` of the Secret and the Redis host and port of the config map.
+
+The API runs one Uvicorn process per pod: its Prometheus registry is per process (multiprocess
+collection is not configured), so with several processes each scrape would see one of them.
+Known limit: the production Compose stack runs four processes (`WEB_CONCURRENCY`) and has this
+problem, its metrics jump between scrapes.
 
 `kubernetes/networkpolicy.yaml` denies all ingress to the pods of the namespace, then admits the
 ingress controller (namespace `{{ kubernetes_ingress_namespace }}`){% if enable_prometheus %} and the Prometheus pods

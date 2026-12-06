@@ -240,15 +240,17 @@ local_bind_address:
 compose_web_concurrency:
   type: int
   when: false
-  # docker-compose.prod.yml: one host, the API scaled by processes.
+  # docker-compose.prod.yml: one host, the API scaled by processes. Known limit: each scrape of
+  # /metrics sees one of the four processes (the registry is per process).
   default: 4
 
 kubernetes_web_concurrency:
   type: int
   when: false
-  # kubernetes/deployment.yaml: the API runs one replica (its avatar volume is ReadWriteOnce),
-  # so two processes serve while one is busy; the pod's memory limit is sized for them.
-  default: 2
+  # kubernetes/deployment.yaml: one process per pod. The Prometheus registry of the API is per
+  # process (multiprocess collection is not configured), so with several processes each scrape
+  # would see one of them. The pod's memory limit is sized for one.
+  default: 1
 
 # --- Kubernetes ------------------------------------------------------------------
 container_uid:

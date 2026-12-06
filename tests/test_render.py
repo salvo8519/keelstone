@@ -707,12 +707,15 @@ def test_kubernetes_volumes_exist_and_fit_their_access_mode(render: Render, case
             mounted += 1
             claim = claims[volume["persistentVolumeClaim"]["claimName"]]
             assert claim["metadata"]["labels"]["app.kubernetes.io/name"] == "acme-service"
-            if claim["spec"]["accessModes"] == ["ReadWriteOnce"]:
+            beside = "affinity" in pod  # placed on the node of the API (podAffinity)
+            if claim["spec"]["accessModes"] == ["ReadWriteOnce"] and not beside:
                 assert deployment["spec"]["replicas"] == 1, deployment["metadata"]["name"]
                 assert deployment["spec"]["strategy"] == {"type": "Recreate"}
             # The volume is writable by the image's user (the group of the volume's files).
-            user = pod["containers"][0]["securityContext"]["runAsUser"]
-            assert pod["securityContext"]["fsGroup"] == user
+            # Containers without runAsUser run as the image's user, created with container_uid.
+            user = pod["containers"][0].get("securityContext", {}).get("runAsUser")
+            assert pod["securityContext"]["fsGroup"] == int(_template_default("container_uid"))
+            assert user in (None, pod["securityContext"]["fsGroup"])
     assert mounted, "the backend keeps its avatars on a volume"
 
 
@@ -747,8 +750,13 @@ def test_kubernetes_broker_urls_carry_the_redis_password(render: Render, task_ba
         if names:
             source = env[defined["REDIS_PASSWORD"]]["valueFrom"]["secretKeyRef"]
             assert source == secret_ref
+            config_name = _documents(kubernetes / "configmap.yaml")[0]["metadata"]["name"]
+            for key in ("REDIS_HOST", "REDIS_PORT"):
+                source = env[defined[key]]["valueFrom"]["configMapKeyRef"]
+                assert source == {"name": config_name, "key": key}
             for name in names:
-                assert env[defined[name]]["value"].startswith("redis://:$(REDIS_PASSWORD)@")
+                url = env[defined[name]]["value"]
+                assert url.startswith("redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/")
         if task_backend == "arq":
             # ARQ reads its password apart, from the same key of the Secret.
             source = env[defined["ARQ_REDIS_PASSWORD"]]["valueFrom"]["secretKeyRef"]
@@ -794,7 +802,8 @@ def test_kubernetes_api_runs_the_production_server_command(
 @pytest.mark.parametrize("task_backend", ["taskiq", "celery", "arq"])
 def test_api_worker_processes_follow_each_runtime(render: Render, task_backend: str) -> None:
     """The shared command fixes no worker count: Uvicorn reads WEB_CONCURRENCY, 4 under the
-    production Compose stack, 2 in the Kubernetes pod, whose memory limit is sized for them."""
+    production Compose stack, 1 in the Kubernetes pod, whose memory limit is sized for it (the
+    metrics registry is per process: one process, one complete scrape)."""
     project = render({"project_name": "acme_service", "task_backend": task_backend})
     compose = yaml.safe_load((project / "docker-compose.prod.yml").read_text(encoding="utf-8"))
     app = compose["services"]["app"]
@@ -805,8 +814,53 @@ def test_api_worker_processes_follow_each_runtime(render: Render, task_backend: 
         container = deployment["spec"]["template"]["spec"]["containers"][0]
         env = {entry["name"]: entry.get("value") for entry in container.get("env", [])}
         if deployment["metadata"]["name"].endswith("-backend"):
-            assert env["WEB_CONCURRENCY"] == _template_default("kubernetes_web_concurrency") == "2"
+            assert env["WEB_CONCURRENCY"] == _template_default("kubernetes_web_concurrency") == "1"
             assert "--workers" not in container["command"]
-            assert container["resources"]["limits"]["memory"] == "1Gi"
+            assert container["resources"]["limits"]["memory"] == "512Mi"
         else:
             assert "WEB_CONCURRENCY" not in env, deployment["metadata"]["name"]
+
+
+# Pods that run the code removing avatars (app/services/file_storage.remove_avatar): the API
+# (avatar replacement) and the task workers (account purge, run in a worker). Schedulers only
+# enqueue.
+AVATAR_WRITERS = {
+    "taskiq": {"backend", "taskiq-worker"},
+    "celery": {"backend", "celery-worker"},
+    "arq": {"backend", "arq-worker"},
+}
+
+
+@pytest.mark.parametrize("task_backend", list(AVATAR_WRITERS))
+def test_kubernetes_avatar_writers_share_the_volume(render: Render, task_backend: str) -> None:
+    project = render({"project_name": "acme_service", "task_backend": task_backend})
+    deployments = {
+        d["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/component"]: d
+        for d in _deployments(project / "kubernetes")
+    }
+    assert AVATAR_WRITERS[task_backend] <= set(deployments)
+    backend_labels = deployments["backend"]["spec"]["template"]["metadata"]["labels"]
+    uid = int(_template_default("container_uid"))
+
+    def media(component: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        pod = deployments[component]["spec"]["template"]["spec"]
+        return pod.get("volumes", []), pod["containers"][0].get("volumeMounts", [])
+
+    volumes, mounts = media("backend")
+    for component, deployment in deployments.items():
+        pod = deployment["spec"]["template"]["spec"]
+        if component not in AVATAR_WRITERS[task_backend]:
+            assert "volumes" not in pod, component
+            continue
+        assert media(component) == (volumes, mounts), component
+        assert pod["securityContext"]["fsGroup"] == uid, component
+        if component == "backend":
+            continue
+        # A ReadWriteOnce volume is attached to one node: the worker runs beside the API.
+        terms = pod["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+        assert terms == [
+            {
+                "labelSelector": {"matchLabels": backend_labels},
+                "topologyKey": "kubernetes.io/hostname",
+            }
+        ], component
