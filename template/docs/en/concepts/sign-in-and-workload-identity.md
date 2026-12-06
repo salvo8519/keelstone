@@ -112,10 +112,12 @@ logs them unless configured the same way.
 Only the e-mail to the invited address carries the token. No route takes it in its path and no
 response returns it: the list and the creation of invitations for an organization's owners and
 admins (`InvitationRead`) show the address, role, status and expiry, not the token. The database
-keeps only the HMAC-SHA256 of the token under `SECRET_KEY`, as for the secrets of API keys, so a
-copy of the table or of a backup yields no usable invitation; a link is checked by its hash, in
-constant time. Rotating `SECRET_KEY` voids the links already sent: the invitations are sent
-again. The routes:
+keeps only the HMAC-SHA256 of the token under `SECRET_KEY`, the helper of API key secrets with a
+label of its own, so that a hash of one kind never stands for the other, and a copy of the table
+or of a backup yields no usable invitation; a link is found by its hash. Rotating `SECRET_KEY`
+voids the links already sent, while their invitations stay pending, and a new invitation to the
+same address is refused while one is pending: an owner or admin revokes the old invitation by
+its id, then invites again. The routes:
 
 | Route | Who | What |
 | --- | --- | --- |

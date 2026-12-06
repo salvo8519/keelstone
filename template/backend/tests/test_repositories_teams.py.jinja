@@ -238,15 +238,15 @@ class TestInvitationRepository:
 
         assert result == mock_invite
 
-    @pytest.mark.anyio
-    async def test_get_by_token_confirms_the_hash(self, mock_db):
-        mock_invite = MagicMock()
-        mock_invite.token_hash = invitation_repo.token_hash("another-token")
-        mock_result = MagicMock()
-        mock_result.scalar_one_or_none.return_value = mock_invite
-        mock_db.execute.return_value = mock_result
+    def test_an_invitation_token_and_an_api_key_secret_hash_apart(self):
+        """Keelstone (issue #27): the same HMAC under the same key, separated by a context, so
+        the hashes of one kind can never stand for the other."""
+        from app.core import api_keys
+        from app.core.config import settings
 
-        assert await invitation_repo.get_by_token(mock_db, "sometoken123") is None
+        value = "the-same-random-value"
+        assert invitation_repo.token_hash(value) != api_keys.hash_secret(value, settings.SECRET_KEY)
+        assert invitation_repo.token_hash(value) == invitation_repo.token_hash(value)
 
     @pytest.mark.anyio
     async def test_get_by_token_not_found(self, mock_db):

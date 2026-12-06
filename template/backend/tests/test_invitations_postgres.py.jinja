@@ -136,7 +136,7 @@ async def _invite(client: AsyncClient, owner: User, email: str = INVITEE) -> tup
 
 
 def _stored(token: str) -> Any:
-    return Invitation.token_hash == api_keys.hash_secret(token, settings.SECRET_KEY)
+    return Invitation.token_hash == invitation_repo.token_hash(token)
 
 
 async def _invitation(database: SegregatedDatabase, token: str) -> Invitation:
@@ -384,7 +384,9 @@ async def test_no_response_returns_the_token_and_the_database_keeps_its_hash(cli
         assert token not in answer.text
         assert "token" not in answer.text
     stored = await _invitation(database, token)
-    assert stored.token_hash == api_keys.hash_secret(token, settings.SECRET_KEY) != token
+    assert stored.token_hash == invitation_repo.token_hash(token) != token
+    # Separated from the hashes of API key secrets: the same value hashes differently as each.
+    assert stored.token_hash != api_keys.hash_secret(token, settings.SECRET_KEY)
     async with database.system() as db:
         columns = await db.execute(
             text("SELECT column_name FROM information_schema.columns WHERE table_name = 'invitations'"

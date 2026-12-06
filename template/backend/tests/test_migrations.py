@@ -407,8 +407,7 @@ class TestMigrations:
         hash, so it revokes the pending invitations and gives every row an unusable token."""
         import uuid
 
-        from app.core import api_keys
-        from app.core.config import settings
+        from app.repositories.invitation import token_hash
 
         org, pending, accepted = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         sent = f"sent-{uuid.uuid4().hex}"
@@ -433,7 +432,7 @@ class TestMigrations:
             self._alembic("upgrade", "head")
 
             assert self._sql("SELECT token_hash, status FROM invitations WHERE id = :i", i=pending) == [
-                (api_keys.hash_secret(sent, settings.SECRET_KEY), "pending")
+                (token_hash(sent), "pending")
             ]
             assert self._sql(
                 "SELECT count(*) FROM information_schema.columns WHERE table_name = 'invitations'"
@@ -446,6 +445,8 @@ class TestMigrations:
             assert rows == {pending: "revoked", accepted: "accepted"}
             tokens = [token for (token,) in self._sql("SELECT token FROM invitations WHERE organization_id = :o", o=org)]
             assert len(tokens) == 2 and sent not in tokens and all(tokens)
+            # Not derivable from the row.
+            assert all(token.removeprefix("void-") not in (str(pending).replace("-", ""), str(accepted).replace("-", "")) for token in tokens)
         finally:
             self._alembic("upgrade", "head")
             self._sql("DELETE FROM organizations WHERE id = :o", o=org)

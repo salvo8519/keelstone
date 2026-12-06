@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 844603ed830d -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 70218691bfd7 -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -121,9 +121,12 @@ Solo l'e-mail all'indirizzo invitato porta il token. Nessuna route lo riceve nel
 nessuna risposta lo restituisce: l'elenco e la creazione degli inviti per i proprietari e gli
 amministratori di un'organizzazione (`InvitationRead`) mostrano indirizzo, ruolo, stato e
 scadenza, non il token. Il database conserva solo l'HMAC-SHA256 del token con la `SECRET_KEY`,
-come per i segreti delle chiavi API, così una copia della tabella o di un backup non fornisce
-inviti utilizzabili; un link viene verificato tramite il suo hash, in tempo costante. Ruotare la
-`SECRET_KEY` invalida i link già inviati: gli inviti vanno inviati di nuovo. Le route:
+la funzione dei segreti delle chiavi API con un'etichetta propria, così un hash di un tipo non
+vale mai per l'altro, e una copia della tabella o di un backup non fornisce inviti utilizzabili;
+un link viene trovato tramite il suo hash. Ruotare la `SECRET_KEY` invalida i link già inviati,
+mentre i loro inviti restano in attesa, e un nuovo invito allo stesso indirizzo viene rifiutato
+finché uno è in attesa: un proprietario o un amministratore revoca il vecchio invito tramite il
+suo id, poi invita di nuovo. Le route:
 
 | Route | Chi | Cosa |
 | --- | --- | --- |

@@ -13,21 +13,25 @@ from app.core.config import settings
 from app.db.models.organization import Invitation, InvitationStatus, OrgRole
 
 _INVITE_TTL_DAYS = 7
+# Keelstone: random bytes of an invitation token, and the label that separates the hashes of
+# invitation tokens from those of API key secrets (the same HMAC under the same key): a value
+# never hashes alike as both, so one set of hashes cannot stand for the other.
+TOKEN_BYTES = 32
+INVITATION_HASH_CONTEXT = "keelstone/invitation-token"
 
 
 def token_hash(token: str) -> str:
-    """Keelstone: what the database keeps of a token, the HMAC of API keys' secrets
-    (``app/core/api_keys.py``): a copy of the table or of a backup yields no usable invitation."""
-    return api_keys.hash_secret(token, settings.SECRET_KEY)
+    """Keelstone: what the database keeps of a token, the HMAC-SHA256 under ``SECRET_KEY`` of the
+    helper of API keys (``app/core/api_keys.py``), in the context of invitations: a copy of the
+    table or of a backup yields no usable invitation. Migration k0014 hashes with it too."""
+    return api_keys.hash_secret(f"{INVITATION_HASH_CONTEXT}:{token}", settings.SECRET_KEY)
 
 
 async def get_by_token(db: AsyncSession, token: str) -> Invitation | None:
+    """The invitation of ``token``, found by the hash of the token: the equality of the hashes
+    is the match (an attacker cannot choose a hash, so its comparison leaks nothing)."""
     result = await db.execute(select(Invitation).where(Invitation.token_hash == token_hash(token)))
-    invite = result.scalar_one_or_none()
-    # The lookup is by hash; the match is confirmed in constant time, as for API keys.
-    if invite is None or not api_keys.secret_matches(token, invite.token_hash, settings.SECRET_KEY):
-        return None
-    return invite
+    return result.scalar_one_or_none()
 
 
 async def get_by_id(db: AsyncSession, invitation_id: UUID) -> Invitation | None:
@@ -82,7 +86,7 @@ async def create(
 ) -> tuple[Invitation, str]:
     """A pending invitation and its token: the token is for the e-mail only, the row keeps its
     hash."""
-    token = secrets.token_urlsafe(api_keys.SECRET_BYTES)
+    token = secrets.token_urlsafe(TOKEN_BYTES)
     invite = Invitation(
         organization_id=organization_id,
         email=email.lower(),

@@ -37,7 +37,7 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `SECRET_KEY` | **required in prod** | (generated) | Signs the session tokens and keys the HMAC of the secrets of API keys and of invitation tokens. Rotating it ends every session and invalidates every API key and every invitation link already sent |
+| `SECRET_KEY` | **required in prod** | (generated) | Signs the session tokens and keys the HMAC of the secrets of API keys and of invitation tokens. Rotating it ends every session and invalidates every API key and every invitation link already sent (the pending invitations stay pending: revoke them by id, then invite again) |
 | `AUDIT_PSEUDONYM_KEY` | **required in prod** | (generated) | Key of the pseudonyms (HMAC-SHA256) that replace a deleted account in the audit log and in the invitations it received. Never rotate it: a new key gives the same person a new pseudonym. See `docs/en/concepts/data-lifecycle.md` |
 | `API_KEY` | **required in prod** | (generated) | Static admin/service-to-service key for `X-API-Key` header |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | optional | `30` | JWT access token lifetime |

@@ -7,9 +7,9 @@ Create Date: 2026-12-06T00:00:00+00:00
 
 invitations.token held the token of every invitation in clear: a read of the table or of a
 backup yielded usable invitations. It is replaced by invitations.token_hash, the HMAC-SHA256 of
-the token under SECRET_KEY, as for the secrets of API keys (app/core/api_keys.py). The upgrade
-hashes the existing tokens, so the links already sent keep working (with the SECRET_KEY of the
-deployment that runs it).
+the token under SECRET_KEY in the context of invitations, with the function of the application
+(app/repositories/invitation.py, token_hash). The upgrade hashes the existing tokens, so the links
+already sent keep working (with the SECRET_KEY of the deployment that runs it).
 
 The downgrade cannot restore a token from its hash: it revokes every pending invitation, whose
 link could no longer be redeemed, and gives each row an unusable token of its own (the column is
@@ -19,8 +19,7 @@ unique and not null). The invitations must be sent again.
 import sqlalchemy as sa
 from alembic import op
 
-from app.core import api_keys
-from app.core.config import settings
+from app.repositories.invitation import token_hash
 
 revision = "k0014_invitation_token_hash"
 down_revision = "k0013_organization_lock"
@@ -45,7 +44,7 @@ def upgrade() -> None:
         batch = rows[start : start + BATCH]
         connection.execute(
             update,
-            [{"id": row.id, "hash": api_keys.hash_secret(row.token, settings.SECRET_KEY)} for row in batch],
+            [{"id": row.id, "hash": token_hash(row.token)} for row in batch],
         )
     op.alter_column("invitations", "token_hash", nullable=False)
     op.create_index(HASH_INDEX, "invitations", ["token_hash"], unique=True)
@@ -56,8 +55,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.add_column("invitations", sa.Column("token", sa.String(64), nullable=True))
     op.execute("UPDATE invitations SET status = 'revoked' WHERE status = 'pending'")
-    # Unusable: nobody was ever sent it, and its value is no secret.
-    op.execute("UPDATE invitations SET token = 'void-' || replace(id::text, '-', '')")
+    # Unusable: random, nobody was ever sent it, and it cannot be derived from the row.
+    op.execute("UPDATE invitations SET token = 'void-' || md5(random()::text || id::text)")
     op.alter_column("invitations", "token", nullable=False)
     op.create_unique_constraint(CLEAR_UNIQUE, "invitations", ["token"])
     op.create_index(CLEAR_INDEX, "invitations", ["token"], unique=True)
