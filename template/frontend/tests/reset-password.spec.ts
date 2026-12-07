@@ -48,7 +48,8 @@ test("User can reset password successfully using the link", async ({
 
   const emailHtml = await waitForEmailHtml({
     request,
-    query: `to:${email}`,
+    // The welcome e-mail of the registration goes to the same address.
+    query: `to:${email} subject:"Reset your"`,
   })
 
   expect(emailHtml).toContain(resetPath)
@@ -100,7 +101,8 @@ test("Weak new password validation", async ({ page, request }) => {
 
   const emailHtml = await waitForEmailHtml({
     request,
-    query: `to:${email}`,
+    // The welcome e-mail of the registration goes to the same address.
+    query: `to:${email} subject:"Reset your"`,
   })
 
   expect(emailHtml).toContain(resetPath)

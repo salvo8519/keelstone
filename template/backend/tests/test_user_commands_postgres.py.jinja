@@ -1,0 +1,170 @@
+{%- if use_jwt %}
+"""The user commands of the command line work under row level security (Keelstone, issue 24).
+
+``make seed`` creates the development administrator with ``user create --superuser``, and the
+end-to-end tests sign in with it. The commands opened a session of the application login, which
+row level security refuses outside a request, so the creation failed and ``user list`` showed
+nobody. They now act in a declared system session, as ``cmd create-app-admin`` does.
+"""
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+from unittest.mock import patch
+
+import click
+import pytest
+
+from app.commands import create_app_admin
+from app.core.config import settings
+from app.core.secret_rules import PUBLISHED_DEVELOPMENT_ADMIN_PASSWORD
+from app.core.exceptions import ConflictError
+from app.db.models.user import UserRole
+from app.main import app
+from app.repositories import user_repo
+{%- if enable_teams and use_postgresql %}
+from app.services import account_deletion
+{%- endif %}
+from cli import commands
+from tests.postgres import SegregatedDatabase, require_postgres, segregated_database, serving
+
+pytestmark = pytest.mark.anyio
+
+EMAIL = "admin@example.com"
+PASSWORD = "admin-password-1"
+
+
+@pytest.fixture
+async def database() -> AsyncIterator[SegregatedDatabase]:
+    await require_postgres("user commands")
+    async with segregated_database() as database:
+        with serving(app, database):
+            yield database
+
+
+async def _user(database: SegregatedDatabase, email: str = EMAIL):
+    async with database.system() as db:
+        return await user_repo.get_by_email(db, email)
+
+
+async def test_user_create_superuser_makes_a_platform_administrator(database) -> None:
+    created = await commands.create_user(EMAIL, PASSWORD, "user", superuser=True)
+
+    assert created is not None
+    user = await _user(database)
+    assert user is not None and user.has_role(UserRole.ADMIN)
+
+
+async def test_user_create_twice_reports_the_existing_account(database) -> None:
+    await commands.create_user(EMAIL, PASSWORD, "user", superuser=False)
+
+    assert await commands.create_user(EMAIL, PASSWORD, "user", superuser=False) is None
+
+
+async def test_user_list_shows_every_account(database) -> None:
+    await commands.create_user(EMAIL, PASSWORD, "user", superuser=True)
+    await commands.create_user("ada@example.com", PASSWORD, "user", superuser=False)
+
+    listed = {user.email for user in await commands.list_users()}
+
+    assert listed == {EMAIL, "ada@example.com"}
+
+
+async def test_user_set_role_changes_the_platform_role(database) -> None:
+    await commands.create_user(EMAIL, PASSWORD, "user", superuser=True)
+    await commands.create_user("ada@example.com", PASSWORD, "user", superuser=False)
+
+    await commands.set_user_role("ada@example.com", "admin")
+    await commands.set_user_role(EMAIL, "user")
+
+    assert (await _user(database, "ada@example.com")).has_role(UserRole.ADMIN)
+    assert not (await _user(database)).has_role(UserRole.ADMIN)
+    assert await commands.set_user_role("nobody@example.com", "admin") is None
+
+
+async def test_user_set_role_reads_the_address_as_user_create_writes_it(database) -> None:
+    await commands.create_user(EMAIL, PASSWORD, "user", superuser=True)
+    await commands.create_user("Ada@Example.com", PASSWORD, "user", superuser=False)
+    assert not (await _user(database, "ada@example.com")).has_role(UserRole.ADMIN)
+
+    assert await commands.set_user_role("ADA@example.COM", "admin") is not None
+    assert (await _user(database, "ada@example.com")).has_role(UserRole.ADMIN)
+
+
+async def test_a_role_change_names_the_account_and_the_role_in_the_log(database) -> None:
+    """The command line has no authenticated actor: the reason of the system session, which is
+    logged, says what it changed."""
+    await commands.create_user(EMAIL, PASSWORD, "user", superuser=True)
+    await commands.create_user("ada@example.com", PASSWORD, "user", superuser=False)
+    ada = await _user(database, "ada@example.com")
+    reasons: list[str] = []
+    with _recording(commands, reasons):
+        await commands.set_user_role("ada@example.com", "admin")
+
+    assert any(str(ada.id) in reason and "admin" in reason for reason in reasons), reasons
+
+
+def _recording(module: Any, reasons: list[str]) -> Any:
+    """``module.system_session``, recording the reason of each session it opens.
+
+    A context manager used inside the test, not monkeypatch: its undo would run after the
+    database fixture's and leave the next tests on this test's session factory.
+    """
+    opened = module.system_session
+
+    @asynccontextmanager
+    async def recording(reason: str) -> AsyncIterator[Any]:
+        reasons.append(reason)
+        async with opened(reason) as session:
+            yield session
+
+    return patch.object(module, "system_session", recording)
+
+
+async def test_the_command_line_names_accounts_by_id_not_by_address(database, caplog) -> None:
+    """The logs redact e-mail addresses (PiiRedactionFilter): a reason that names an account by
+    its address identifies nobody. The writes name the account id."""
+    reasons: list[str] = []
+    with caplog.at_level(logging.INFO, logger="app.db.system"), _recording(commands, reasons):
+        created = await commands.create_user(EMAIL, PASSWORD, "user", superuser=True)
+        ada = await commands.create_user("ada@example.com", PASSWORD, "user", superuser=False)
+    assert created is not None and ada is not None
+    with _recording(create_app_admin, reasons):
+        await create_app_admin._run("ada@example.com", revoke=False)
+
+    logged = [record.getMessage() for record in caplog.records if record.name == "app.db.system"]
+    assert any(str(created.id) in line and "admin" in line for line in logged), logged
+    assert any(str(ada.id) in reason and "grant" in reason for reason in reasons), reasons
+    assert not any("@" in text for text in [*reasons, *logged]), [*reasons, *logged]
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+async def test_the_published_development_password_is_refused_when_deployed(
+    database, monkeypatch, environment: str
+) -> None:
+    monkeypatch.setattr(settings, "ENVIRONMENT", environment)
+
+    with pytest.raises(click.ClickException, match="development"):
+        await commands.create_user(EMAIL, PUBLISHED_DEVELOPMENT_ADMIN_PASSWORD, "user", superuser=True)
+    assert await _user(database) is None
+
+
+async def test_the_published_development_password_is_accepted_locally(database) -> None:
+    assert await commands.create_user(EMAIL, PUBLISHED_DEVELOPMENT_ADMIN_PASSWORD, "user", superuser=True)
+{%- if enable_teams and use_postgresql %}
+
+
+async def test_a_scheduled_account_is_not_promoted_from_the_command_line(database) -> None:
+    await commands.create_user(EMAIL, PASSWORD, "user", superuser=True)  # the first account administers
+    await commands.create_user("ada@example.com", PASSWORD, "user", superuser=False)
+    ada = await _user(database, "ada@example.com")
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+
+    with pytest.raises(ConflictError) as refused:
+        await commands.set_user_role("ada@example.com", "admin")
+    assert refused.value.details["reason"] == "deletion_scheduled"
+    await create_app_admin._run("ada@example.com", revoke=False)  # reports the refusal
+    assert not (await _user(database, "ada@example.com")).has_role(UserRole.ADMIN)
+{%- endif %}
+{%- endif %}

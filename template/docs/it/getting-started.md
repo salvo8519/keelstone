@@ -1,4 +1,4 @@
-<!-- i18n source: getting-started.md source_hash: 6b148d33c7c1 -->
+<!-- i18n source: getting-started.md source_hash: 8d02b92aa680 -->
 # Per iniziare
 
 ## Requisiti
@@ -16,6 +16,19 @@ make dev
 
 `make dev` costruisce l'immagine del backend e avvia i servizi con Docker Compose. `make help`
 elenca tutti i comandi.
+
+Lo stack non recapita email: Mailpit le riceve tutte (reimpostazione della password, link di
+accesso, inviti, conferme di indirizzo) e le mostra su <http://localhost:8025>. Le impostazioni
+che le inviano a Mailpit sono in `mailpit/development.env`, letto dopo `backend/.env` dall'API e
+dai worker: in questi stack sostituiscono le impostazioni email di `backend/.env`
+(`EMAIL_PROVIDER` e le impostazioni `SMTP_`). Mailpit non ha autenticazione: chiunque su questa
+macchina, e ogni container dello stack, può leggere le email, link compresi. Usare lo stack solo
+con account di prova.
+
+Fuori da questi stack l'API invia tramite `SMTP_HOST` sulla porta 587 con STARTTLS, i valori
+predefiniti (`SMTP_PORT=587`, `SMTP_TLS=false`); con `SMTP_USER` impostato, un server che non
+offre STARTTLS non riceve alcuna credenziale e il messaggio non viene inviato. `SMTP_TLS=true`
+sceglie il TLS dall'inizio della connessione, di solito sulla porta 465.
 
 ## Raggiungere lo stack da un'altra macchina
 
@@ -58,8 +71,27 @@ bun run test:unit   # test unitari, eseguiti anche in CI
 bun run lint        # Biome
 ```
 
-`bun run test` esegue i test Playwright su uno stack in esecuzione; i test che leggono le email
-richiedono anche un server Mailpit (`MAILPIT_HOST`). Non fanno parte della CI.
+I test end-to-end (Playwright, `frontend/tests`) girano sullo stack di sviluppo, sul server
+Vite (avviato dai test sulla porta 3000, l'indirizzo del frontend che l'API consente) e su
+Mailpit, dove i test leggono i link inviati per email:
+
+```bash
+RATE_LIMITS_DISABLED=true make dev seed   # lo stack, senza limiti di frequenza, e il suo amministratore
+cd frontend && bunx playwright install chromium && cd ..
+make e2e
+```
+
+La suite accede e registra utenti più spesso di quanto consenta il limite di accesso (5
+richieste ogni 15 minuti per indirizzo): `RATE_LIMITS_DISABLED=true` disattiva i limiti per
+l'esecuzione, e un avvio in staging o produzione lo rifiuta. Al termine eseguire di nuovo
+`make dev` senza la variabile. Il job `e2e` del workflow GitHub esegue gli stessi comandi a ogni
+push sul ramo principale e a ogni pull request (circa 15 minuti) e conserva il report di
+Playwright quando un test fallisce.
+
+Gli interruttori di sviluppo, `RATE_LIMITS_DISABLED` e la password pubblicata
+dell'amministratore di sviluppo (rifiutata da `user create` in un ambiente di rilascio), sono
+accettati con `ENVIRONMENT` impostato a `local` o `development`. Un server di sviluppo
+raggiungibile da una rete gira con `ENVIRONMENT=staging` e i suoi controlli, oppure non li usa.
 
 ## Traduzioni
 

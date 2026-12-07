@@ -4,13 +4,13 @@ import { tanstackRouter } from "@tanstack/router-plugin/vite"
 import react from "@vitejs/plugin-react-swc"
 import { defineConfig } from "vite"
 
+import { DEV_SERVER_PORT } from "./dev-server"
 import pkg from "./package.json"
 
 // https://vitejs.dev/config/
 export default defineConfig({
   // Keelstone: the backend does not serve the frontend; it is built to dist/ and served by its
-  // own container (frontend/Dockerfile). Port 3000 is the origin the backend allows by default
-  // (CORS_ORIGINS, FRONTEND_URL).
+  // own container (frontend/Dockerfile). The port of the development server is in dev-server.ts.
   // Keelstone: the version shown in the sidebar, from package.json, which scripts/version.py
   // keeps equal to VERSION at the root of the project.
   define: {
@@ -21,7 +21,9 @@ export default defineConfig({
     emptyOutDir: true,
   },
   server: {
-    port: 3000,
+    port: DEV_SERVER_PORT,
+    // Keelstone: another free port would be an origin the backend does not allow.
+    strictPort: true,
   },
   resolve: {
     alias: {

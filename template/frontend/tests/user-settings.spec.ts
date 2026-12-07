@@ -5,7 +5,9 @@ import { createUser } from "./utils/privateApi.ts"
 import { randomEmail, randomPassword } from "./utils/random"
 import { logInUser, logOutUser } from "./utils/user"
 
-const tabs = ["My profile", "Password", "Danger zone"]
+// Keelstone: these tests run as the administrator, who does not delete their own account from
+// the settings: the danger zone tab is not shown to them.
+const tabs = ["My profile", "Password"]
 
 test("My profile tab is active by default", async ({ page }) => {
   await page.goto("/settings")
@@ -20,6 +22,7 @@ test("All tabs are visible", async ({ page }) => {
   for (const tab of tabs) {
     await expect(page.getByRole("tab", { name: tab })).toBeVisible()
   }
+  await expect(page.getByRole("tab", { name: "Danger zone" })).toHaveCount(0)
 })
 
 test.describe("Edit user profile", () => {
@@ -56,7 +59,7 @@ test.describe("Edit user profile", () => {
     page,
   }) => {
     await page.getByRole("button", { name: "Edit" }).click()
-    await page.getByLabel("Email").fill("")
+    await page.getByLabel("Email", { exact: true }).fill("")
     await page.locator("body").click()
 
     await expect(page.getByText("Invalid email address")).toBeVisible()
@@ -77,7 +80,7 @@ test.describe("Edit user email", () => {
     await page.getByRole("tab", { name: "My profile" }).click()
 
     await page.getByRole("button", { name: "Edit" }).click()
-    await page.getByLabel("Email").fill(updatedEmail)
+    await page.getByLabel("Email", { exact: true }).fill(updatedEmail)
     // The current password proves the change is made by the account's user.
     await page.getByTestId("email-current-password-input").fill(password)
     await page.getByRole("button", { name: "Save" }).click()
@@ -137,7 +140,7 @@ test.describe("Cancel edit actions", () => {
     await page.goto("/settings")
     await page.getByRole("tab", { name: "My profile" }).click()
     await page.getByRole("button", { name: "Edit" }).click()
-    await page.getByLabel("Email").fill(randomEmail())
+    await page.getByLabel("Email", { exact: true }).fill(randomEmail())
     await page.getByRole("button", { name: "Cancel" }).first().click()
 
     await expect(
@@ -253,15 +256,18 @@ test.describe("Delete account", () => {
 
     await field.fill(password)
     await page.getByRole("button", { name: "Delete", exact: true }).click()
+    // Keelstone: the deletion is scheduled (#13); the account cannot sign in meanwhile.
     await expect(
-      page.getByText("Your account has been successfully deleted"),
+      page.getByText(/The account is deactivated and will be deleted from/),
     ).toBeVisible()
 
     await page.goto("/login")
     await page.getByTestId("email-input").fill(email)
     await page.getByTestId("password-input").fill(password)
     await page.getByRole("button", { name: "Log In" }).click()
-    await expect(page.getByText("Incorrect email or password")).toBeVisible()
+    await expect(
+      page.getByText(/This account is scheduled for deletion/),
+    ).toBeVisible()
   })
 })
 

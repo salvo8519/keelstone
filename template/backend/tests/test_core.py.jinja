@@ -152,6 +152,26 @@ class TestRateLimit:
         assert "Retry-After" in exc_info.value.headers
 
     @pytest.mark.anyio
+    async def test_limits_can_be_switched_off_for_end_to_end_runs(self, monkeypatch):
+        """Keelstone, issue 24: RATE_LIMITS_DISABLED (refused when deployed) lets the Playwright
+        suite sign in more often than the per-address limit; nothing is counted."""
+        from app.services.rate_limit import service as rate_limit_service
+
+        class Untouched:
+            async def increment_and_check(self, key, limit, period_seconds):
+                raise AssertionError(f"counted {key} with the limits switched off")
+
+        monkeypatch.setattr(rate_limit_service, "_storage", Untouched())
+        monkeypatch.setattr(settings, "RATE_LIMITS_DISABLED", True)
+        limit = DEFAULT_RATE_LIMITS[RateLimitCategory.AUTH].per_ip
+        assert limit is not None
+        for _ in range(limit + 5):
+            await check_rate_limit(category=RateLimitCategory.AUTH, client_ip="203.0.113.7")
+
+    def test_limits_are_on_by_default(self):
+        assert settings.RATE_LIMITS_DISABLED is False
+
+    @pytest.mark.anyio
     async def test_limits_are_scoped_per_ip(self):
         """One IP exhausting its budget must not lock out another."""
         limit = DEFAULT_RATE_LIMITS[RateLimitCategory.AUTH].per_ip

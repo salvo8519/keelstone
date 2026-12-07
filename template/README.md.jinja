@@ -60,7 +60,7 @@ Then:
 
 - API: <http://localhost:{{ backend_port }}>, reference at <http://localhost:{{ backend_port }}/docs>
 {%- if use_jwt %}
-- Development administrator: `admin@example.com` / `admin123` (created by `make seed`, for development only)
+- Development administrator: `{{ development_admin_email }}` / `{{ development_admin_password }}` (created by `make seed`, for development only; refused by the command line in staging and production)
 {%- endif %}
 {%- if use_frontend %}
 - Frontend: `make dev-frontend` serves it on <http://localhost:{{ frontend_port }}>, or `cd frontend && bun install && bun dev`

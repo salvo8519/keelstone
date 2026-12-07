@@ -1,7 +1,10 @@
 import { defineConfig, devices } from '@playwright/test';
 import 'dotenv/config'
+import { DEV_SERVER_PORT } from './dev-server'
 
-const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:5173'
+// Keelstone: the Vite development server of vite.config.ts (dev-server.ts); upstream expected
+// Vite's default port, 5173, which this project does not serve.
+const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? `http://localhost:${DEV_SERVER_PORT}`
 
 /**
  * Read environment variables from file.
@@ -22,7 +25,9 @@ export default defineConfig({
   /* Opt out of parallel tests on CI. */
   workers: process.env.CI ? 1 : undefined,
   /* Reporter to use. See https://playwright.dev/docs/test-reporters */
-  reporter: process.env.CI ? 'blob' : 'html',
+  // Keelstone: on CI, the progress in the log and an HTML report kept when a run fails (job
+  // e2e); upstream wrote blob reports, to merge across shards this project does not use.
+  reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'html',
   /* Shared settings for all the projects below. See https://playwright.dev/docs/api/class-testoptions. */
   use: {
     /* Base URL to use in actions like `await page.goto('/')`. */

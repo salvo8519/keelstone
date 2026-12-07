@@ -117,15 +117,19 @@ test.describe("Admin user management", () => {
 
     await page.getByRole("menuitem", { name: "Delete User" }).click()
 
+    // Keelstone: the administrator proves their identity, and the deletion is scheduled (#13):
+    // the account stays listed, deactivated, until the purge.
+    await page
+      .getByTestId("delete-user-current-password-input")
+      .fill(firstSuperuserPassword)
     await page.getByRole("button", { name: "Delete" }).click()
 
     await expect(
-      page.getByText("The user was deleted successfully"),
+      page.getByText(/The account is deactivated and will be deleted from/),
     ).toBeVisible()
-
     await expect(
       page.getByRole("row").filter({ hasText: email }),
-    ).not.toBeVisible()
+    ).toContainText("Deletion scheduled")
   })
 
   test("Cancel user creation", async ({ page }) => {

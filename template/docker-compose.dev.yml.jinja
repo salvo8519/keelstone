@@ -32,9 +32,17 @@ services:
       - ./garage/storage.env
       - ./garage/development.env
 {%- endif %}
+{%- if enable_email %}
+      # Keelstone: every e-mail goes to the Mailpit service below (mailpit/development.env).
+      - ./mailpit/development.env
+{%- endif %}
     environment:
       - DEBUG=true
       - ENVIRONMENT=local
+{%- if enable_rate_limiting %}
+      # Keelstone: true only for an end-to-end run (RATE_LIMITS_DISABLED=true make dev; make e2e).
+      - RATE_LIMITS_DISABLED=${RATE_LIMITS_DISABLED:-false}
+{%- endif %}
       - POSTGRES_HOST=db
 {%- if enable_redis %}
       - REDIS_HOST=redis
@@ -134,6 +142,24 @@ services:
     restart: unless-stopped
 {%- endif %}
 
+{%- if enable_email %}
+
+  # Keelstone: Mailpit receives every e-mail of the stack and shows it on
+  # http://localhost:{{ mailpit_http_port }}; the end-to-end tests read the links there (MAILPIT_HOST).
+  mailpit:
+    image: {{ mailpit_image }}
+    container_name: {{ project_slug }}_mailpit
+    environment:
+      - MP_SMTP_BIND_ADDR=0.0.0.0:{{ mailpit_smtp_port }}
+      - MP_UI_BIND_ADDR=0.0.0.0:{{ mailpit_http_port }}
+    ports:
+      # The web interface and its API; SMTP for an API run on the host (make run).
+      - "{{ local_bind_address }}:{{ mailpit_http_port }}:{{ mailpit_http_port }}"
+      - "{{ local_bind_address }}:{{ mailpit_smtp_port }}:{{ mailpit_smtp_port }}"
+    networks:
+      - backend
+    restart: unless-stopped
+{%- endif %}
 {%- if use_milvus %}
 
   etcd:
@@ -247,6 +273,10 @@ services:
       - ./garage/storage.env
       - ./garage/development.env
 {%- endif %}
+{%- if enable_email %}
+      # Keelstone: every e-mail goes to the Mailpit service below (mailpit/development.env).
+      - ./mailpit/development.env
+{%- endif %}
     environment:
       - DEBUG=true
       - POSTGRES_HOST=db
@@ -344,6 +374,10 @@ services:
       - ./garage/storage.env
       - ./garage/development.env
 {%- endif %}
+{%- if enable_email %}
+      # Keelstone: every e-mail goes to the Mailpit service below (mailpit/development.env).
+      - ./mailpit/development.env
+{%- endif %}
     environment:
       - DEBUG=true
       - POSTGRES_HOST=db
@@ -427,6 +461,10 @@ services:
       # Keelstone: documents in the Garage service below (settings in garage/).
       - ./garage/storage.env
       - ./garage/development.env
+{%- endif %}
+{%- if enable_email %}
+      # Keelstone: every e-mail goes to the Mailpit service below (mailpit/development.env).
+      - ./mailpit/development.env
 {%- endif %}
     environment:
       - DEBUG=true

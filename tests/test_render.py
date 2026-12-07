@@ -986,3 +986,97 @@ def test_production_qdrant_reads_its_key_from_a_secret_and_runs_unprivileged(
     for stack in ("docker-compose.yml", "docker-compose.dev.yml"):
         dev = yaml.safe_load((project / stack).read_text(encoding="utf-8"))["services"]["qdrant"]
         assert dev["image"] == f"qdrant/qdrant:{version}", stack
+
+
+@pytest.mark.parametrize("case", list(CASES))
+@pytest.mark.parametrize("stack", ["docker-compose.yml", "docker-compose.dev.yml"])
+def test_development_mail_goes_to_mailpit(render: Render, case: str, stack: str) -> None:
+    """Issue 24: the development stacks keep every e-mail in Mailpit, where the developer and
+    the end-to-end tests read it; the API and every worker send to it."""
+    project = render(answers(case))
+    services = yaml.safe_load((project / stack).read_text(encoding="utf-8"))["services"]
+    http, smtp = _template_default("mailpit_http_port"), _template_default("mailpit_smtp_port")
+    mailpit = services["mailpit"]
+    assert mailpit["image"] == _template_default("mailpit_image")
+    assert re.fullmatch(r"axllent/mailpit:v\d+\.\d+\.\d+", mailpit["image"]), "pinned to a release"
+    assert f"127.0.0.1:{http}:{http}" in mailpit["ports"]
+    assert _environment(mailpit)["MP_SMTP_BIND_ADDR"] == f"0.0.0.0:{smtp}"
+    settings = dict(
+        line.split("=", 1)
+        for line in (project / "mailpit" / "development.env")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line and not line.startswith("#")
+    )
+    assert settings == {
+        "EMAIL_PROVIDER": "smtp",
+        "SMTP_HOST": "mailpit",
+        "SMTP_PORT": smtp,
+        "SMTP_TLS": "false",
+        "SMTP_USER": "",
+        "SMTP_PASSWORD": "",
+    }
+    senders = {name for name in services if name == "app" or name.endswith("_worker")}
+    assert "app" in senders and len(senders) >= 2, senders
+    for name in senders:
+        env_files = services[name]["env_file"]
+        # After backend/.env, which it overrides.
+        assert env_files.index("./mailpit/development.env") > env_files.index("./backend/.env"), (
+            name
+        )
+    assert _environment(services["app"])["RATE_LIMITS_DISABLED"] == "${RATE_LIMITS_DISABLED:-false}"
+    if (project / "frontend").is_dir():
+        frontend_env = (project / "frontend" / ".env").read_text(encoding="utf-8")
+        assert f"MAILPIT_HOST=http://localhost:{http}" in frontend_env.splitlines()
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_the_end_to_end_suite_runs_in_ci_against_the_development_stack(
+    render: Render, case: str
+) -> None:
+    """Issue 24: a job of the generated GitHub workflow starts the stack of `make dev` with its
+    administrator and runs the Playwright suite against the Vite server the backend allows."""
+    project = render(answers(case))
+    workflow_path = project / ".github" / "workflows" / "ci.yml"
+    has_frontend = (project / "frontend").is_dir()
+    if not workflow_path.is_file() or not has_frontend:
+        if workflow_path.is_file():
+            assert "e2e" not in yaml.safe_load(workflow_path.read_text(encoding="utf-8"))["jobs"]
+        return
+    job = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))["jobs"]["e2e"]
+    assert job["timeout-minutes"] <= 30
+    steps = {step.get("name", ""): step for step in job["steps"]}
+    start = steps["Start the development stack with its administrator"]
+    assert start["run"] == "make dev seed"
+    assert start["env"]["RATE_LIMITS_DISABLED"] == "true"
+    assert (
+        "bunx playwright install --with-deps chromium"
+        in steps["Install dependencies and the browser"]["run"]
+    )
+    assert steps["Run the end-to-end tests"]["run"] == "make e2e"
+    report = steps["Upload the report"]
+    assert report["if"] == "failure()"
+    assert "frontend/playwright-report" in report["with"]["path"]
+    assert steps["Logs of the stack"]["if"] == "failure()"
+    # The logs of the same stack as make dev, its profiles included.
+    assert steps["Logs of the stack"]["run"] == "make dev-logs"
+    assert "\t$(DEV) logs $(if $(CI),--no-color,-f)" in (project / "Makefile").read_text(
+        encoding="utf-8"
+    )
+    makefile = (project / "Makefile").read_text(encoding="utf-8")
+    e2e = re.search(r"^e2e:.*\n\t(.+)$", makefile, re.MULTILINE)
+    assert e2e is not None
+    assert "FIRST_SUPERUSER=$(SEED_EMAIL) FIRST_SUPERUSER_PASSWORD=$(SEED_PASSWORD)" in e2e.group(1)
+    assert "bunx playwright test" in e2e.group(1)
+    assert "--email $(SEED_EMAIL) --password $(SEED_PASSWORD) --superuser" in makefile
+    # One port for Vite and Playwright, the frontend origin the backend allows by default.
+    frontend = project / "frontend"
+    port = re.search(
+        r"DEV_SERVER_PORT = (\d+)", (frontend / "dev-server.ts").read_text(encoding="utf-8")
+    )
+    assert port is not None
+    config = (project / "backend" / "app" / "core" / "config.py").read_text(encoding="utf-8")
+    assert f'FRONTEND_URL: str = "http://localhost:{port.group(1)}"' in config
+    for name in ("vite.config.ts", "playwright.config.ts"):
+        text = (frontend / name).read_text(encoding="utf-8")
+        assert re.search(r"""import \{ DEV_SERVER_PORT \} from ["']\./dev-server["']""", text), name

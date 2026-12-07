@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy import delete as sql_delete, func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.security import ensure_can_be_promoted
 from app.db.models.user import User, UserRole
 {%- if use_ai %}
 from app.db.models.conversation import Conversation
@@ -150,7 +151,12 @@ async def has_password(db: AsyncSession, user_id: UUID) -> bool:
 
 async def set_platform_admin(db: AsyncSession, user: User, admin: bool) -> User:
     """Keelstone: grant or revoke platform administration. The role and the flag are written
-    together, because ``User.has_role`` requires both."""
+    together, because ``User.has_role`` requires both. An account scheduled for deletion is not
+    promoted (``ensure_can_be_promoted``)."""
+    if admin:
+        # Read again under the lock a deletion request takes, so a request in progress is seen.
+        user = await get_by_id_for_update(db, user.id) or user
+        ensure_can_be_promoted(user)
     user.role = UserRole.ADMIN.value if admin else UserRole.USER.value
     user.is_app_admin = admin
     await db.flush()

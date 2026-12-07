@@ -5,7 +5,7 @@
 .DEFAULT_GOAL := help
 SHELL := /bin/bash
 
-.PHONY: help quickstart install bootstrap dev seed dev-down dev-logs dev-rebuild docker-clean \
+.PHONY: help quickstart install bootstrap dev seed e2e dev-down dev-logs dev-rebuild docker-clean \
 	dev-frontend prod-local prod-local-down prod-local-logs prod prod-down prod-logs \
 	run run-prod routes test test-cov lint format openapi openapi-check client \
 	db-init db-migrate db-upgrade db-downgrade db-current db-history \
@@ -84,14 +84,23 @@ dev: backend/.env ## Build and start the development stack, apply migrations (id
 {%- endif %}
 {%- if use_jwt %}
 
-seed: ## Create the development administrator (admin@example.com / admin123), once
-	@if $(DEV) exec -T app {{ project_slug }} user list 2>/dev/null | grep -q "admin@example.com"; then \
-		echo "admin@example.com already exists"; \
+# The development administrator of make seed, with which the end-to-end tests sign in (make e2e).
+SEED_EMAIL := {{ development_admin_email }}
+SEED_PASSWORD := {{ development_admin_password }}
+
+seed: ## Create the development administrator ({{ development_admin_email }} / {{ development_admin_password }}), once
+	@if $(DEV) exec -T app {{ project_slug }} user list 2>/dev/null | grep -q "$(SEED_EMAIL)"; then \
+		echo "$(SEED_EMAIL) already exists"; \
 	else \
 		$(DEV) exec -T app {{ project_slug }} user create \
-			--email admin@example.com --password admin123 --superuser \
-		&& echo "Created admin@example.com / admin123 (development only: never in production)"; \
+			--email $(SEED_EMAIL) --password $(SEED_PASSWORD) --superuser \
+		&& echo "Created $(SEED_EMAIL) / $(SEED_PASSWORD) (development only: never in production)"; \
 	fi
+{%- if use_frontend %}
+
+e2e: ## End-to-end tests (Playwright) against the stack of: RATE_LIMITS_DISABLED=true make dev seed
+	cd frontend && FIRST_SUPERUSER=$(SEED_EMAIL) FIRST_SUPERUSER_PASSWORD=$(SEED_PASSWORD) bunx playwright test
+{%- endif %}
 
 bootstrap: dev seed ## Same as quickstart, without creating backend/.env
 {%- else %}
@@ -102,8 +111,8 @@ bootstrap: dev ## Same as quickstart, without creating backend/.env
 dev-down: ## Stop the development stack
 	$(DEV) down
 
-dev-logs: ## Follow the logs of the development stack
-	$(DEV) logs -f
+dev-logs: ## Follow the logs of the development stack (on CI: print them once)
+	$(DEV) logs $(if $(CI),--no-color,-f)
 
 dev-rebuild: ## Rebuild the backend image from scratch and restart it
 	$(DEV) build --no-cache app
