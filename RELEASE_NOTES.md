@@ -56,6 +56,7 @@ What changed for the people who generate projects with Keelstone.
 - `make help` lists every command of a generated project from the Makefile itself; `make quickstart` starts a fresh clone in one step.
 - The READMEs and the home pages of the documentation show a project generated with the default answers: an animated tour and six screens, in English and in Italian. `just screenshots` regenerates them from a running project (`scripts/screenshots.py`), with fictional demo data.
 - The README and the documentation home page now state on the first screen what a generated project provides: tenancy, identity and governance already built, a choice of LLM provider, agent framework and vector store, security evidence and the tests behind it.
+- The README, in English and Italian, opens with a banner in the Keelstone identity, the badges of the stack, the tour of a generated project and its six screens, and a summary of the problems Keelstone solves, before the quick start.
 
 ### Fixed
 

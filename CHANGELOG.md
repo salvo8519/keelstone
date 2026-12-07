@@ -3,19 +3,6 @@
 All notable changes to Keelstone. Generated from Conventional Commits; do not edit by hand.
 ## [0.1.0] - 2026-12-07
 
-### Fixed
-
-- **frontend**: Keep the screens on the organization they show, and fix the admin list (#51)
-- **template**: Defects found by the first end-to-end run of the release (#53)
-- **template**: Choose the model at run time with every agent framework (#56)
-
-### Documentation
-
-- **readme**: Add screenshots and a tour of a generated project (#52)
-- **readme**: State the value proposition on the first screen (#55)
-
-## [0.1.0] - 2026-12-07
-
 ### Added
 
 - **template**: Assemble the template from the two upstream sources
@@ -75,6 +62,9 @@ All notable changes to Keelstone. Generated from Conventional Commits; do not ed
 - **invitations**: Keep the invitation token out of routes, responses and the database (#43)
 - **compose**: Give each production container only the secrets it uses (#44)
 - **config**: Stop refusing generated access key ids by chance (#45)
+- **frontend**: Keep the screens on the organization they show, and fix the admin list (#51)
+- **template**: Defects found by the first end-to-end run of the release (#53)
+- **template**: Choose the model at run time with every agent framework (#56)
 
 ### Performance
 
@@ -96,6 +86,10 @@ All notable changes to Keelstone. Generated from Conventional Commits; do not ed
 - **readme**: Stamp the Italian README after the name history was removed (#30)
 - **readme**: State what the template provides for personal data (#32)
 - **release**: Align the documentation, the READMEs and the visual identity for the release (#49)
+- **readme**: Add screenshots and a tour of a generated project (#52)
+- **readme**: State the value proposition on the first screen (#55)
+- **readme**: Open with a branded header and the platform showcase
+- **readme**: Shorten the provider and framework badges for narrow screens
 
 ### Build and CI
 
