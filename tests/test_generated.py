@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 from conftest import ROOT, Render
+from test_docs_site import assert_inter_is_served, google_font_references
 
 pytestmark = pytest.mark.generated
 
@@ -148,6 +149,8 @@ def test_default_project_documentation_builds(render: Render) -> None:
         assert "/api/v1/api-keys" in api
         settings = (site / "reference" / "settings" / "index.html").read_text(encoding="utf-8")
         assert "SECRET_KEY" in settings
+        assert_inter_is_served(site)
+    assert google_font_references(project / "site") == [], "the site loads no Google Fonts"
 
 
 def test_default_project_api_contract(render: Render) -> None:

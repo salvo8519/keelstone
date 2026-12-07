@@ -64,3 +64,15 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Inter
+
+Source: https://github.com/rsms/inter, as packaged by Fontsource (npm package
+`@fontsource-variable/inter` 5.3.1): the latin and latin-ext subsets of the variable font.
+
+Included in: `template/docs/_shared/assets/fonts/inter/`, the type of the documentation
+sites of Keelstone and of generated projects.
+
+Copyright 2016 The Inter Project Authors. Licensed under the SIL Open Font License, Version 1.1;
+the full licence text is distributed with the font files, in
+`template/docs/_shared/assets/fonts/inter/OFL.txt`.

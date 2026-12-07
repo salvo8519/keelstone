@@ -13,7 +13,7 @@ repo_url = "https://github.com/salvo8519/keelstone"
 repo_name = "salvo8519/keelstone"
 edit_uri = "edit/main/docs/en/"
 copyright = "Copyright &copy; 2026 Salvatore Miseo and the Keelstone contributors &middot; Apache License 2.0 &middot; Built with <a href=\"https://zensical.org/\">Zensical</a>"
-extra_css = ["stylesheets/extra.css"]
+extra_css = ["stylesheets/fonts.css", "stylesheets/extra.css"]
 
 nav = [
   { "Home" = "index.md" },
@@ -44,6 +44,8 @@ nav = [
 
 [project.theme]
 language = "en"
+# Inter is served by the site (stylesheets/fonts.css): no font is loaded from Google.
+font = false
 icon.repo = "fontawesome/brands/github"
 logo = "assets/brand/mark-inverted.svg"
 favicon = "assets/brand/mark.svg"
