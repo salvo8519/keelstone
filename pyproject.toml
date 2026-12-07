@@ -2,7 +2,7 @@
 # The template itself is rendered by Copier (copier.yml); this file ships nothing to users.
 [project]
 name = "keelstone-dev"
-version = "0.0.0"
+version = "0.1.0"
 description = "Development tooling of Keelstone. Not published."
 requires-python = ">=3.12"
 dependencies = []
