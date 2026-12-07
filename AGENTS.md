@@ -73,6 +73,31 @@ gaps: tenant isolation, API key governance, internationalisation, operations. Re
 - Every user-facing change adds a fragment in `changes/` (`<issue>.<type>.md`, types: breaking,
   feature, improvement, fix).
 
+## Showcase image
+
+Every public project keeps ONE main screenshot at a fixed path, used by the
+profile README, the portfolio site and the LinkedIn carousels.
+
+- **Path**: `docs/assets/showcase.png`. This path never changes. Do not move
+  or rename the file when the docs are reorganised: other sites link to it.
+- **To update it**, overwrite the same file. Never create `showcase-v2.png`
+  or similar.
+- **What it shows**: the product in use, at the moment that explains what it
+  does (live data, a result, a dashboard). Not a logo, a banner or a diagram.
+- **Format**: PNG, 16:10, 1920 × 1200 pixels, under 1 MB. English interface.
+  The important part sits in the top-left area, which stays visible when the
+  image is cropped.
+- **Content**: realistic demo data only. No personal data, real customer
+  names, credentials, tokens or internal hostnames.
+- **README**: the first screenshot of the README is this same file, with a
+  relative path (`docs/assets/showcase.png`).
+- **No product screen yet** (a library, a CLI at an early stage): leave the
+  file out. The portfolio shows the project without an image. Never add a
+  placeholder.
+- **Optional animation**: `docs/assets/showcase.gif`, 8 to 15 seconds,
+  under 5 MB, the same moment as the screenshot, no idle cursor or loading
+  screens. Used only in the README.
+
 ## Review effort proportional to risk
 
 | Tier | Pull requests | Gate before merge |
