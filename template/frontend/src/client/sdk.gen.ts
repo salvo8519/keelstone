@@ -1927,7 +1927,7 @@ export class ApiKeysService {
     /**
      * List Scopes
      *
-     * The scopes a key can be granted.
+     * The scopes a key can be granted, described in the language of the request.
      */
     public static listScopes<ThrowOnError extends boolean = true>(options?: Options<apiKeysListScopesData, ThrowOnError>): RequestResult<apiKeysListScopesResponses, unknown, ThrowOnError> {
         return (options?.client ?? client).get<apiKeysListScopesResponses, unknown, ThrowOnError>({

@@ -13,10 +13,16 @@ import { t } from "@/i18n"
 
 interface ShowTokenProps {
   token: string | null
+  /** The organization the key acts on, named because it may no longer be the active one. */
+  organizationName?: string
   onClose: () => void
 }
 
-export function ShowToken({ token, onClose }: ShowTokenProps) {
+export function ShowToken({
+  token,
+  organizationName,
+  onClose,
+}: ShowTokenProps) {
   const [copied, copy] = useCopyToClipboard()
   return (
     <Dialog open={token !== null} onOpenChange={(open) => !open && onClose()}>
@@ -27,6 +33,8 @@ export function ShowToken({ token, onClose }: ShowTokenProps) {
             {t(
               "This is the only time the key is shown. Send it in the X-API-Key header.",
             )}
+            {organizationName &&
+              ` ${t("The key acts on {{name}}.", { name: organizationName })}`}
           </DialogDescription>
         </DialogHeader>
         <code

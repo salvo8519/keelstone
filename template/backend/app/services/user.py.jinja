@@ -7,7 +7,7 @@ from fastapi import BackgroundTasks
 
 {%- if enable_pagination %}
 from fastapi_pagination import Page
-from fastapi_pagination.ext.sqlalchemy import paginate
+from fastapi_pagination.ext.sqlalchemy import apaginate
 {%- endif %}
 from sqlalchemy import func, select
 from starlette.concurrency import run_in_threadpool
@@ -178,7 +178,9 @@ class UserService:
 
 {%- if enable_pagination %}
     async def list_paginated(self) -> Page[UserRead]:
-        return await paginate(self.db, user_repo.list_query())
+        # Keelstone: apaginate, the asynchronous form since fastapi-pagination 0.16 (paginate
+        # became synchronous and failed on the AsyncSession: GET /users answered 500).
+        return await apaginate(self.db, user_repo.list_query())
 {%- endif %}
 
     async def delete_non_admins(self) -> int:

@@ -15,6 +15,8 @@ import hmac
 import secrets
 from datetime import timedelta
 
+from app.core.i18n import N_
+
 PREFIX_TAG = "key_"
 PREFIX_RANDOM_LENGTH = 12
 SECRET_BYTES = 32
@@ -28,13 +30,14 @@ MAX_ROTATION_GRACE = timedelta(days=7)
 LAST_USED_RESOLUTION = timedelta(minutes=1)
 
 # Scopes an organization can grant to a key. Extend this mapping when you protect a new area
-# with ``require_api_scopes``; the descriptions are shown in the interface.
+# with ``require_api_scopes``; the descriptions are shown in the interface, translated
+# (``N_`` puts them in the message catalogs).
 SCOPES: dict[str, str] = {
-    "conversations:read": "Read conversations and messages",
-    "conversations:write": "Create conversations and send messages",
-    "knowledge:read": "Search and read knowledge bases",
-    "knowledge:write": "Upload documents to knowledge bases",
-    "agent:run": "Run the agent",
+    "conversations:read": N_("Read conversations and messages"),
+    "conversations:write": N_("Create conversations and send messages"),
+    "knowledge:read": N_("Search and read knowledge bases"),
+    "knowledge:write": N_("Upload documents to knowledge bases"),
+    "agent:run": N_("Run the agent"),
 }
 
 

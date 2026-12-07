@@ -11,6 +11,8 @@ import useAuth from "@/hooks/useAuth"
 import { t } from "@/i18n"
 import { isAdmin } from "@/lib/session"
 
+// Keelstone: the list is the platform's: its answer does not depend on the organization, so its
+// key has none (queries whose answer depends on it use tenantQueryOptions, src/lib/session.ts).
 function getUsersQueryOptions() {
   return {
     queryFn: async () =>

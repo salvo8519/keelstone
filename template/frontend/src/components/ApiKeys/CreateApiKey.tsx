@@ -31,6 +31,7 @@ import { Input } from "@/components/ui/input"
 import { LoadingButton } from "@/components/ui/loading-button"
 import useCustomToast from "@/hooks/useCustomToast"
 import { t } from "@/i18n"
+import { onOrganization } from "@/lib/session"
 import { handleError } from "@/utils"
 
 const formSchema = z.object({
@@ -49,8 +50,11 @@ type FormData = z.infer<typeof formSchema>
 export const apiKeysQueryKey = ["api-keys"]
 
 const CreateApiKey = ({
+  organizationId,
   onCreated,
 }: {
+  /** The organization of the page: the key is created for it, even during a switch. */
+  organizationId: string | null
   onCreated: (token: string) => void
 }) => {
   const [isOpen, setIsOpen] = useState(false)
@@ -67,7 +71,8 @@ const CreateApiKey = ({
   })
 
   const mutation = useMutation({
-    mutationFn: (body: ApiKeyCreate) => ApiKeysService.createApiKey({ body }),
+    mutationFn: (body: ApiKeyCreate) =>
+      ApiKeysService.createApiKey({ ...onOrganization(organizationId), body }),
     onSuccess: (response) => {
       form.reset()
       setIsOpen(false)

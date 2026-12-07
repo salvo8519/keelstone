@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import useOrganizations from "@/hooks/useOrganizations"
 import { t } from "@/i18n"
+import { roleLabel } from "@/lib/roles"
 
 export const Route = createFileRoute("/_layout/organizations")({
   component: Organizations,
@@ -56,7 +57,7 @@ function Organizations() {
               {org.is_personal && (
                 <Badge variant="outline">{t("Personal")}</Badge>
               )}
-              <Badge variant="secondary">{org.role}</Badge>
+              <Badge variant="secondary">{roleLabel(org.role)}</Badge>
             </div>
             {org.id === active?.id ? (
               <Badge>{t("Active")}</Badge>

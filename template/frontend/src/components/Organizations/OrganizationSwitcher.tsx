@@ -28,7 +28,9 @@ export function OrganizationSwitcher() {
         <SelectContent>
           {organizations.map((org) => (
             <SelectItem key={org.id} value={org.id}>
-              {org.is_personal ? `${org.name} (personal)` : org.name}
+              {org.is_personal
+                ? t("{{name}} (personal)", { name: org.name })
+                : org.name}
             </SelectItem>
           ))}
         </SelectContent>
