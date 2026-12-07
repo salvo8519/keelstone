@@ -3,16 +3,17 @@
 queries span the tables of every tenant an account touched (``app/services/account_deletion.py``,
 ``app/services/organization_deletion.py``)."""
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, delete, exists, func, not_, or_, select, text, update
+from sqlalchemy import ARRAY, Text, and_, cast, delete, exists, func, not_, or_, select, text, update
+from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.api_key import ApiKey
-from app.db.models.audit_log import AppAdminAuditLog
+from app.db.models.audit_log import DETAIL_STRING_MAX_BYTES, DETAIL_STRINGS_FUNCTION, AppAdminAuditLog
 from app.db.models.conversation import Conversation
 from app.db.models.conversation_share import ConversationShare
 {%- if enable_rag %}
@@ -324,31 +325,83 @@ async def pseudonymise_invitations_received(
     )
 
 
-def _details_naming(*values: str) -> Any:
-    """The details of an audit entry hold, at any depth, a string value equal to one of
-    ``values``, without case. Whole values only: another person's address that contains one of
-    them (``lad@example.com``, ``bad@example.com.evil.org``) does not match."""
-    return text(
-        "EXISTS (SELECT 1 FROM jsonb_path_query(app_admin_audit_logs.details, 'lax $.**') AS v(value)"
-        " WHERE jsonb_typeof(v.value) = 'string' AND lower(v.value #>> '{}') = ANY(:names))"
-    ).bindparams(names=[value.lower() for value in values])
+def _details_naming(names: Sequence[str]) -> Any:
+    """The details of an audit entry hold, at any depth, a string value whose ``lower()`` is one of
+    ``names`` (values already lowered by the database, ``lowered``). Whole values only: another
+    person's address that contains one of them (``lad@example.com``, ``bad@example.com.evil.org``)
+    does not match. Keelstone (issue #28): an overlap with the lowered strings of the details,
+    which their GIN index answers (``audit_detail_strings``, app/db/models/audit_log.py); a
+    subquery over the details of each row read the whole table for every page. The index holds
+    the strings of at most ``DETAIL_STRING_MAX_BYTES`` once lowered; a name longer than that
+    (lowering can lengthen a string, by how much depends on the collation) is matched over the
+    details themselves, so it is found too, without the index."""
+    indexed = [name for name in names if len(name.encode()) <= DETAIL_STRING_MAX_BYTES]
+    beyond = [name for name in names if name not in indexed]
+    conditions = []
+    if indexed:
+        strings = getattr(func, DETAIL_STRINGS_FUNCTION)(AppAdminAuditLog.details)
+        conditions.append(strings.op("&&")(cast(array(indexed), ARRAY(Text))))
+    if beyond:
+        conditions.append(
+            text(
+                "EXISTS (SELECT 1 FROM jsonb_path_query(app_admin_audit_logs.details, 'lax $.**') AS v(value)"
+                " WHERE jsonb_typeof(v.value) = 'string' AND lower(v.value #>> '{}') = ANY(:long_names))"
+            ).bindparams(long_names=beyond)
+        )
+    return or_(*conditions)
 
 
-async def audit_entries_naming(
-    db: AsyncSession, user_id: UUID, email: str, *, after: UUID | None = None, limit: int | None = None
-) -> list[AppAdminAuditLog]:
-    """The audit entries that name the user: as actor, as target, or in their details; in the
-    order of their ids, from ``after`` on and at most ``limit`` of them (a page)."""
+async def lowered(db: AsyncSession, values: Iterable[str]) -> dict[str, str]:
+    """Each of ``values`` lowered by the database's ``lower()``, the function of the search: under
+    the database's collation, which may lengthen a value (``I`` to a dotless i, U+0131, in Turkish)."""
+    distinct = sorted(set(values))
+    if not distinct:
+        return {}
+    result = await db.execute(
+        text("SELECT v, lower(v) FROM unnest(CAST(:values AS text[])) AS v").bindparams(values=distinct)
+    )
+    return {str(value): str(lower) for value, lower in result}
+
+
+async def search_names(db: AsyncSession, user_id: UUID, email: str) -> dict[str, str]:
+    """The values the search looks for (the account's id and address), each with its
+    ``lower()``: computed once per account (``app/services/account_deletion.py``)."""
+    return await lowered(db, [str(user_id), email])
+
+
+def audit_search(
+    user_id: UUID, names: dict[str, str], *, after: UUID | None = None, limit: int | None = None
+) -> Any:
+    """The query of ``audit_entries_naming``; ``names`` from ``search_names``. Each condition has
+    an index (actor, target, details), so the planner combines three index scans instead of
+    reading the table."""
     query = select(AppAdminAuditLog).where(
         or_(
             AppAdminAuditLog.actor_user_id == user_id,
             AppAdminAuditLog.target_id == str(user_id),
-            _details_naming(str(user_id), email),
+            _details_naming(sorted(set(names.values()))),
         )
     )
     if after is not None:
         query = query.where(AppAdminAuditLog.id > after)
-    result = await db.execute(query.order_by(AppAdminAuditLog.id).limit(limit))
+    return query.order_by(AppAdminAuditLog.id).limit(limit)
+
+
+async def audit_entries_naming(
+    db: AsyncSession,
+    user_id: UUID,
+    email: str,
+    *,
+    names: dict[str, str] | None = None,
+    after: UUID | None = None,
+    limit: int | None = None,
+) -> list[AppAdminAuditLog]:
+    """The audit entries that name the user: as actor, as target, or in their details; in the
+    order of their ids, from ``after`` on and at most ``limit`` of them (a page). ``names``: the
+    ``search_names`` of the account, computed here when not given."""
+    if names is None:
+        names = await search_names(db, user_id, email)
+    result = await db.execute(audit_search(user_id, names, after=after, limit=limit))
     return list(result.scalars())
 
 

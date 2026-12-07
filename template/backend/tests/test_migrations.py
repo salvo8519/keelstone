@@ -450,3 +450,38 @@ class TestMigrations:
         finally:
             self._alembic("upgrade", "head")
             self._sql("DELETE FROM organizations WHERE id = :o", o=org)
+
+    def test_audit_search_indexes_migration_and_its_downgrade(self):
+        """Keelstone (issue #28, k0015): the indexes of the search of the entries about an
+        account, and the function the details index uses, come and go with the migration."""
+        from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION, DETAIL_STRINGS_INDEX, TARGET_INDEX
+
+        def state() -> tuple[set[str], int]:
+            indexes = {
+                name
+                for (name,) in self._sql(
+                    "SELECT indexname FROM pg_indexes WHERE tablename = 'app_admin_audit_logs'"
+                    " AND indexname IN (:a, :b)",
+                    a=DETAIL_STRINGS_INDEX,
+                    b=TARGET_INDEX,
+                )
+            }
+            functions = self._sql("SELECT count(*) FROM pg_proc WHERE proname = :f", f=DETAIL_STRINGS_FUNCTION)[0][0]
+            return indexes, functions
+
+        self._alembic("upgrade", "head")
+        assert state() == ({DETAIL_STRINGS_INDEX, TARGET_INDEX}, 1)
+        try:
+            self._alembic("downgrade", "k0014_invitation_token_hash")
+            assert state() == (set(), 0)
+            # An index an interrupted CONCURRENTLY build left INVALID is built again.
+            self._sql(f'CREATE INDEX "{TARGET_INDEX}" ON app_admin_audit_logs (target_id)')
+            self._sql("UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(:i)", i=TARGET_INDEX)
+        finally:
+            self._alembic("upgrade", "head")
+        assert state() == ({DETAIL_STRINGS_INDEX, TARGET_INDEX}, 1)
+        assert self._sql(
+            "SELECT bool_and(i.indisvalid) FROM pg_index i WHERE i.indexrelid IN (to_regclass(:a), to_regclass(:b))",
+            a=DETAIL_STRINGS_INDEX,
+            b=TARGET_INDEX,
+        ) == [(True,)]

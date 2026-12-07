@@ -1,0 +1,226 @@
+{%- if enable_teams and use_postgresql %}
+"""The search of the audit entries about an account (Keelstone, issue #28).
+
+The purge of an account pseudonymises every audit entry that names it: as actor, as target, or
+as a value of its details at any depth. The search matched the details with a subquery over
+``jsonb_path_query`` on every row, so each page and the final pass read the whole table. It now
+reads indexes only: the actor and the target by their B-tree indexes, the details through a GIN
+index on the lowered strings they hold (``audit_detail_strings``, migration k0015).
+"""
+
+import secrets
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any
+
+import pytest
+from sqlalchemy import text
+
+from app.db.models.audit_log import DETAIL_STRING_MAX_BYTES, DETAIL_STRINGS_FUNCTION, DETAIL_STRINGS_INDEX, TARGET_INDEX
+from app.db.tenancy import TENANT_ROLE, Principal
+from app.repositories import account_deletion_repo
+from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
+
+pytestmark = pytest.mark.anyio
+
+ADA = uuid.uuid4()
+ADA_MAIL = "Ada@Example.com"
+BOB = uuid.uuid4()
+
+
+@pytest.fixture
+async def database() -> AsyncIterator[SegregatedDatabase]:
+    await require_postgres("audit search")
+    async with segregated_database() as database:
+        yield database
+
+
+async def _entry(database: SegregatedDatabase, **values: Any) -> uuid.UUID:
+    values.setdefault("actor_user_id", BOB)
+    values.setdefault("action", "test.action")
+    async with database.system() as s:
+        entry = await insert_row(s, "app_admin_audit_logs", **values)
+        await s.commit()
+    return entry
+
+
+@pytest.fixture
+async def entries(database: SegregatedDatabase) -> dict[str, uuid.UUID]:
+    """Entries about Ada in every place a name can be, and entries that only look like her."""
+    about = {
+        "actor": await _entry(database, actor_user_id=ADA),
+        "target": await _entry(database, target_type="user", target_id=str(ADA)),
+        "address": await _entry(database, details={"email": "ADA@example.COM"}),
+        "id_in_details": await _entry(database, details={"acting_admin_id": str(ADA)}),
+        "nested": await _entry(database, details={"changes": {"to": [{"cc": "ada@example.com"}]}}),
+    }
+    others = {
+        "bob": await _entry(database, target_type="user", target_id=str(BOB), details={"email": "bob@example.com"}),
+        "containing": await _entry(database, details={"email": "lada@example.com", "note": "ada@example.com.evil.org"}),
+        "free_text": await _entry(database, details={"note": "moved ada@example.com away"}),
+        "number": await _entry(database, details={"count": 3}),
+        "empty": await _entry(database, details=None),
+    }
+    return {**{f"about:{k}": v for k, v in about.items()}, **{f"other:{k}": v for k, v in others.items()}}
+
+
+async def test_the_search_finds_every_entry_about_the_account_and_no_other(database, entries) -> None:
+    async with database.system() as db:
+        found = {entry.id for entry in await account_deletion_repo.audit_entries_naming(db, ADA, ADA_MAIL)}
+
+    assert found == {entry for name, entry in entries.items() if name.startswith("about:")}
+
+
+async def test_the_search_pages_in_the_order_of_the_ids(database, entries) -> None:
+    about = sorted(entry for name, entry in entries.items() if name.startswith("about:"))
+    pages: list[list[uuid.UUID]] = []
+    after = None
+    async with database.system() as db:
+        while True:
+            page = await account_deletion_repo.audit_entries_naming(db, ADA, ADA_MAIL, after=after, limit=2)
+            pages.append([entry.id for entry in page])
+            if len(page) < 2:
+                break
+            after = page[-1].id
+
+    assert [entry for page in pages for entry in page] == about
+    assert [len(page) for page in pages] == [2, 2, 1]
+
+
+async def test_the_search_reads_indexes_only(database, entries) -> None:
+    """With sequential scans priced out, the plan of the search still reads no table scan: each
+    of its three conditions has an index the planner can use."""
+    async with database.system() as db:
+        await db.execute(text("SET LOCAL enable_seqscan = off"))
+        names = await account_deletion_repo.search_names(db, ADA, ADA_MAIL)
+        query = account_deletion_repo.audit_search(ADA, names)
+        compiled = query.compile(dialect=db.bind.dialect, compile_kwargs={"literal_binds": True})
+        plan = "\n".join(row[0] for row in await db.execute(text(f"EXPLAIN {compiled}")))
+
+    assert "Seq Scan" not in plan, plan
+    assert DETAIL_STRINGS_INDEX in plan and TARGET_INDEX in plan, plan
+
+
+async def _write_as_the_application(database: SegregatedDatabase, details: Any) -> uuid.UUID:
+    """An entry written as the application writes it: the application login, its own actor."""
+    with acting_as(Principal(user_id=ADA)):
+        async with database.app() as session:
+            entry = await insert_row(session, "app_admin_audit_logs", actor_user_id=ADA, action="test.long", details=details)
+            await session.commit()
+    return entry
+
+
+async def test_a_long_detail_does_not_fail_the_audited_action(database) -> None:
+    """A GIN key cannot exceed about 2700 bytes: a long string of the details (here 10 KB that do
+    not compress) is left out of the index instead of failing the INSERT, and the action with it."""
+    long_value = secrets.token_urlsafe(7500)
+
+    entry = await _write_as_the_application(database, {"note": long_value, "email": "ada@example.com"})
+
+    async with database.system() as db:
+        strings = (await db.execute(
+            text(f"SELECT {DETAIL_STRINGS_FUNCTION}(details) FROM app_admin_audit_logs WHERE id = :e"), {"e": entry}
+        )).scalar_one()
+        found = {e.id for e in await account_deletion_repo.audit_entries_naming(db, BOB, "ada@example.com")}
+    assert strings == ["ada@example.com"]
+    assert entry in found
+
+
+async def test_a_value_longer_than_the_index_holds_is_still_found(database) -> None:
+    """The search never misses a value the index leaves out: a longer one is matched over the
+    details themselves."""
+    address = "a" * (DETAIL_STRING_MAX_BYTES + 1 - len("@example.com")) + "@example.com"
+    assert len(address.encode()) > DETAIL_STRING_MAX_BYTES
+    entry = await _entry(database, details={"email": address.upper()})
+    other = await _entry(database, details={"email": "b" + address})
+
+    async with database.system() as db:
+        found = {e.id for e in await account_deletion_repo.audit_entries_naming(db, ADA, address)}
+
+    assert entry in found and other not in found
+
+
+async def test_the_application_login_writes_entries_without_the_right_of_public(database) -> None:
+    """The function of the index is granted to the application login itself: taking the default
+    right of PUBLIC away does not stop the audited actions."""
+    async with database.system() as db:
+        await db.execute(text(f"REVOKE EXECUTE ON FUNCTION {DETAIL_STRINGS_FUNCTION}(jsonb) FROM PUBLIC"))
+        granted = (await db.execute(
+            text(f"SELECT has_function_privilege(:role, '{DETAIL_STRINGS_FUNCTION}(jsonb)', 'EXECUTE')"),
+            {"role": TENANT_ROLE},
+        )).scalar_one()
+        await db.commit()
+
+    assert granted
+    assert await _write_as_the_application(database, {"email": "ada@example.com"})
+
+
+@pytest.mark.parametrize(
+    ("email", "lookalikes"),
+    [
+        # Python's casefold made "strasse" the same as "straße"; the database's lower() does not.
+        ("straße@example.com", ["STRAẞE@EXAMPLE.COM", "strasse@example.com", "STRASSE@example.com"]),
+        # Python's lower() gives "i̇" (two characters) for "İ"; the database's lower() may give "i".
+        ("ida@example.com", ["İDA@example.com", "IDA@example.com"]),
+    ],
+)
+async def test_the_rewrite_replaces_exactly_what_the_search_matched(database, email: str, lookalikes: list[str]) -> None:
+    """The search compares with the database's lower(); the rewrite compares the same way, so a
+    value is pseudonymised if and only if the search took it for the account's address."""
+    from app.services import account_deletion
+
+    user = uuid.uuid4()
+    mentions = {value: await _entry(database, details={"email": value}) for value in lookalikes}
+    acted = await _entry(database, actor_user_id=user, details={"cc": lookalikes})
+
+    async with database.system() as db:
+        matches = dict((await db.execute(
+            text("SELECT v, lower(v) = lower(:email) FROM unnest(CAST(:values AS text[])) AS v"),
+            {"email": email, "values": lookalikes},
+        )).all())
+        found = await account_deletion_repo.audit_entries_naming(db, user, email)
+        await account_deletion._rewrite_audit(db, user, email, found)
+        await db.commit()
+        rows = dict((await db.execute(text("SELECT id, details FROM app_admin_audit_logs"))).all())
+
+    alias = str(account_deletion.pseudonym(user))
+    assert {entry.id for entry in found} == {mentions[v] for v in lookalikes if matches[v]} | {acted}
+    for value in lookalikes:
+        assert rows[mentions[value]]["email"] == (alias if matches[value] else value), value
+    assert rows[acted]["cc"] == [alias if matches[value] else value for value in lookalikes]
+
+
+async def test_a_value_the_index_holds_once_lowered_is_found_through_it(database) -> None:
+    """Between two thirds of the bound and the bound itself (here 212 bytes), a value is looked
+    up through the index, not over the details of every entry."""
+    address = "a" * 200 + "@example.com"
+    assert 171 <= len(address.encode()) <= DETAIL_STRING_MAX_BYTES
+    entry = await _entry(database, details={"email": address.upper()})
+
+    async with database.system() as db:
+        found = {e.id for e in await account_deletion_repo.audit_entries_naming(db, ADA, address)}
+        names = await account_deletion_repo.search_names(db, ADA, address)
+        query = account_deletion_repo.audit_search(ADA, names)
+        compiled = str(query.compile(dialect=db.bind.dialect, compile_kwargs={"literal_binds": True}))
+
+    assert entry in found
+    assert "jsonb_path_query" not in compiled, "an indexable value takes the index"
+
+
+async def test_a_value_the_collation_lengthens_beyond_the_bound_is_still_found(database) -> None:
+    """Lowering can lengthen a value: under a Turkish collation each "I" becomes a dotless i, U+0131
+    (one byte to two), so 140 of them and a domain (152 bytes) lower to 292 bytes, which the index does not
+    hold. The route is decided on the database's lowering of the value, never on its length
+    before it. The lowering is given here as such a collation would return it, so the test does
+    not depend on the collation of the server."""
+    address = "I" * 140 + "@example.com"
+    lowered = "\u0131" * 140 + "@example.com"
+    assert len(address.encode()) <= DETAIL_STRING_MAX_BYTES < len(lowered.encode())
+    entry = await _entry(database, details={"email": lowered})
+
+    async with database.system() as db:
+        names = {str(ADA): str(ADA), address: lowered}
+        found = {e.id for e in await account_deletion_repo.audit_entries_naming(db, ADA, address, names=names)}
+
+    assert entry in found
+{%- endif %}

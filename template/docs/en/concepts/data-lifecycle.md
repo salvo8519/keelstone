@@ -60,7 +60,14 @@ A scheduled job of the worker (every hour, on Taskiq, Celery and ARQ alike) purg
 whose grace period has passed, in batches, each account in a transaction of its own. The audit
 entries of the account are pseudonymised first, a page per transaction, so that a long history
 never makes one transaction outlast the job: a run that runs out of time stops there, and the
-next one continues where it stopped. A failure leaves the account whole (its audit entries
+next one continues where it stopped. The search of the entries about the account reads indexes
+only (the actor, the target, and a GIN index on the strings of the details up to 256 bytes; a
+longer value is matched over the details themselves), so its time follows the entries about the
+account, not the size of the audit log. Migration `k0015_audit_subject_search` builds the indexes
+without blocking the writing of audit entries. The search and the pseudonymisation compare
+without case through the database's `lower()`, so they agree on every address; like any index on
+`lower()`, the GIN index needs a `REINDEX` after an upgrade of the operating system's collation
+library. A failure leaves the account whole (its audit entries
 already pseudonymised stay so) and the next run tries again; an interrupted run (a crash, a
 deploy) loses only the transaction in progress. The organizations of the account are locked at
 the start of its transaction, so the purges of two members of one organization decide one after
