@@ -19,8 +19,10 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import useCustomToast from "@/hooks/useCustomToast"
+import { useActiveOrganizationId } from "@/hooks/useOrganizations"
 import { N_, t } from "@/i18n"
 import { formatDateTime } from "@/lib/dates"
+import { tenantQueryKey } from "@/lib/session"
 import { handleError } from "@/utils"
 
 export const Route = createFileRoute("/_layout/api-keys")({
@@ -42,8 +44,9 @@ function ApiKeys() {
   const queryClient = useQueryClient()
   const { showErrorToast, showSuccessToast } = useCustomToast()
   const [token, setToken] = useState<string | null>(null)
+  const organizationId = useActiveOrganizationId()
   const { data: keys, error } = useQuery({
-    queryKey: apiKeysQueryKey,
+    queryKey: tenantQueryKey(apiKeysQueryKey, organizationId),
     queryFn: async () => (await ApiKeysService.listApiKeys()).data,
   })
   const refresh = () =>
@@ -104,7 +107,8 @@ function ApiKeys() {
                 <TableRow key={key.id}>
                   <TableCell className="font-medium">{key.name}</TableCell>
                   <TableCell className="font-mono">{key.prefix}</TableCell>
-                  <TableCell>{key.scopes.join(", ")}</TableCell>
+                  {/* Keelstone: the scopes wrap, so the actions stay in view on a laptop screen. */}
+                  <TableCell wrap>{key.scopes.join(", ")}</TableCell>
                   <TableCell>{formatDateTime(key.last_used_at)}</TableCell>
                   <TableCell>{formatDateTime(key.expires_at)}</TableCell>
                   <TableCell>
@@ -114,9 +118,11 @@ function ApiKeys() {
                       {t(state)}
                     </Badge>
                   </TableCell>
-                  <TableCell className="flex gap-2">
+                  <TableCell>
+                    {/* Keelstone: the flex box is inside the cell; a flex cell lost its
+                        vertical alignment with the rest of the row. */}
                     {state === "Active" && (
-                      <>
+                      <div className="flex gap-2">
                         <Button
                           size="sm"
                           variant="outline"
@@ -131,7 +137,7 @@ function ApiKeys() {
                         >
                           {t("Revoke")}
                         </Button>
-                      </>
+                      </div>
                     )}
                   </TableCell>
                 </TableRow>

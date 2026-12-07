@@ -3,15 +3,8 @@ import type { ColumnDef } from "@tanstack/react-table"
 import type { OrganizationMemberRead } from "@/client"
 import type { DataTableFeatures } from "@/components/Common/DataTable"
 import { Badge } from "@/components/ui/badge"
-import { N_, t } from "@/i18n"
-
-// Roles of a member in an organization (OrgRole in the backend).
-const ROLE_LABELS: Record<string, string> = {
-  owner: N_("Owner"),
-  admin: N_("Admin"),
-  member: N_("Member"),
-  viewer: N_("Viewer"),
-}
+import { t } from "@/i18n"
+import { roleLabel } from "@/lib/roles"
 
 export const memberColumns: ColumnDef<
   DataTableFeatures,
@@ -36,7 +29,7 @@ export const memberColumns: ColumnDef<
     header: t("Role"),
     cell: ({ row }) => (
       <Badge variant={row.original.role === "owner" ? "default" : "secondary"}>
-        {t(ROLE_LABELS[row.original.role] ?? row.original.role)}
+        {roleLabel(row.original.role)}
       </Badge>
     ),
   },

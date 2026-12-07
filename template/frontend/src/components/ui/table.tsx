@@ -76,12 +76,19 @@ function TableHead({ className, ...props }: React.ComponentProps<"th">) {
   )
 }
 
-function TableCell({ className, ...props }: React.ComponentProps<"td">) {
+// Keelstone: `wrap` lets a cell with long content (a list of scopes) wrap, so the row keeps its
+// actions in view; cells stay on one line otherwise.
+function TableCell({
+  className,
+  wrap = false,
+  ...props
+}: React.ComponentProps<"td"> & { wrap?: boolean }) {
   return (
     <td
       data-slot="table-cell"
       className={cn(
-        "px-4 py-3 align-middle whitespace-nowrap [&:has([role=checkbox])]:pr-0 [&>[role=checkbox]]:translate-y-[2px]",
+        "px-4 py-3 align-middle [&:has([role=checkbox])]:pr-0 [&>[role=checkbox]]:translate-y-[2px]",
+        wrap ? "whitespace-normal" : "whitespace-nowrap",
         className
       )}
       {...props}
