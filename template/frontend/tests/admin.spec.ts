@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, type Response, test } from "@playwright/test"
 import { firstSuperuser, firstSuperuserPassword } from "./config.ts"
 import { createUser } from "./utils/privateApi"
 import { randomEmail, randomPassword } from "./utils/random"
@@ -181,6 +181,49 @@ test.describe("Admin user management", () => {
 
     await expect(page.getByText("The passwords don't match")).toBeVisible()
   })
+})
+
+// Keelstone: the admin page reads one page of users at a time from the API. Upstream read the
+// first 100 and paged them in the browser, so the other users were never listed. The setup
+// project creates more users than a page holds (auth.setup.ts), so this test creates none and
+// does not push the users of the tests running beside it off the first page.
+/** A page of users, answered; `page` "last" is any page after the first. */
+function usersPage(response: Response, page: number | "last"): boolean {
+  const url = new URL(response.url())
+  const asked = Number(url.searchParams.get("page"))
+  return (
+    url.pathname.endsWith("/users") &&
+    (page === "last" ? asked > 1 : asked === page) &&
+    url.searchParams.get("size") === "10" &&
+    response.ok()
+  )
+}
+
+test("Pages of users are read from the API", async ({ page }) => {
+  await page.goto("/admin")
+  await expect(page.getByText(/^Showing 1 to 10 of \d+ entries$/)).toBeVisible()
+
+  const second = page.waitForResponse((response) => usersPage(response, 2))
+  await page.getByRole("button", { name: "Go to next page" }).click()
+  await second
+  await expect(
+    page.getByText(/^Showing 11 to \d+ of \d+ entries$/),
+  ).toBeVisible()
+
+  // The oldest account, the administrator of make seed, is on the last page. Tests running
+  // beside this one create users, which can add a page after the count was read: each attempt
+  // reads the count again (a new load of the page) and goes to the last page it gives.
+  const superuser = page.getByRole("row").filter({ hasText: firstSuperuser })
+  await expect(async () => {
+    await page.reload()
+    await expect(
+      page.getByText(/^Showing 1 to 10 of \d+ entries$/),
+    ).toBeVisible()
+    const last = page.waitForResponse((response) => usersPage(response, "last"))
+    await page.getByRole("button", { name: "Go to last page" }).click()
+    await last
+    await expect(superuser).toBeVisible({ timeout: 2_000 })
+  }).toPass({ timeout: 20_000 })
 })
 
 test.describe("Admin page access control", () => {

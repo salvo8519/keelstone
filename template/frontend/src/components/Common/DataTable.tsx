@@ -13,7 +13,8 @@ import {
   ChevronsLeft,
   ChevronsRight,
 } from "lucide-react"
-
+import { useEffect } from "react"
+import { Trans } from "@/components/Common/Trans"
 import { Button } from "@/components/ui/button"
 import {
   Select,
@@ -22,6 +23,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { Skeleton } from "@/components/ui/skeleton"
 import {
   Table,
   TableBody,
@@ -30,7 +32,15 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { t } from "@/i18n"
+import { N_, t } from "@/i18n"
+import {
+  clampedPage,
+  firstPage,
+  PAGE_SIZES,
+  type PaginationState,
+  shownRange,
+} from "@/lib/pagination"
+import { cn } from "@/lib/utils"
 
 const dataTableFeatures = tableFeatures({
   rowPaginationFeature,
@@ -39,24 +49,68 @@ const dataTableFeatures = tableFeatures({
 
 export type DataTableFeatures = typeof dataTableFeatures
 
+/** Keelstone: pages served by the API. `data` is then the page shown, `rowCount` all the rows. */
+export interface ServerPagination {
+  pagination: PaginationState
+  onPaginationChange: (pagination: PaginationState) => void
+  rowCount: number
+  /** The rows are still those of the previous page: the next one is loading. */
+  loading?: boolean
+  /** No page has arrived yet: the table shows placeholder rows. */
+  pending?: boolean
+}
+
 interface DataTableProps<TData extends RowData> {
   columns: ColumnDef<DataTableFeatures, TData>[]
   data: TData[]
+  /** Without it, the table pages `data` in the browser. */
+  serverPagination?: ServerPagination
 }
 
 export function DataTable<TData extends RowData>({
   columns,
   data,
+  serverPagination,
 }: DataTableProps<TData>) {
   const table = useTable({
     features: dataTableFeatures,
     data,
     columns,
+    initialState: { pagination: firstPage() },
+    ...(serverPagination && {
+      manualPagination: true,
+      rowCount: serverPagination.rowCount,
+      state: { pagination: serverPagination.pagination },
+      onPaginationChange: (updater) =>
+        serverPagination.onPaginationChange(
+          typeof updater === "function"
+            ? updater(serverPagination.pagination)
+            : updater,
+        ),
+    }),
   })
+  const rowCount = serverPagination?.rowCount ?? data.length
+  const range = shownRange(table.state.pagination, rowCount)
+  const loading = serverPagination?.loading ?? false
+  const pending = serverPagination?.pending ?? false
+
+  // A page past the end (after deletions): ask for the last page instead. Only on a count
+  // that belongs to the page asked for, not on the previous page kept while it loads.
+  const clamped =
+    serverPagination && !pending && !loading
+      ? clampedPage(serverPagination.pagination, rowCount)
+      : undefined
+  const onPaginationChange = serverPagination?.onPaginationChange
+  useEffect(() => {
+    if (clamped && onPaginationChange) onPaginationChange(clamped)
+  }, [clamped, onPaginationChange])
 
   return (
     <div className="flex flex-col gap-4">
-      <Table>
+      <Table
+        aria-busy={loading}
+        className={cn("transition-opacity", loading && "opacity-60")}
+      >
         <TableHeader>
           {table.getHeaderGroups().map((headerGroup) => (
             <TableRow key={headerGroup.id} className="hover:bg-transparent">
@@ -76,7 +130,9 @@ export function DataTable<TData extends RowData>({
           ))}
         </TableHeader>
         <TableBody>
-          {table.getRowModel().rows.length ? (
+          {pending ? (
+            <PendingRows columns={columns.length} />
+          ) : table.getRowModel().rows.length ? (
             table.getRowModel().rows.map((row) => (
               <TableRow key={row.id}>
                 {row.getAllCells().map((cell) => (
@@ -99,23 +155,22 @@ export function DataTable<TData extends RowData>({
         </TableBody>
       </Table>
 
-      {table.getPageCount() > 1 && (
+      {/* The footer stays while a reader can still choose a smaller page. */}
+      {rowCount > PAGE_SIZES[0] && (
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 p-4 border-t bg-muted/20">
           <div className="flex flex-col sm:flex-row sm:items-center gap-4">
             <div className="text-sm text-muted-foreground">
-              Showing{" "}
-              {table.state.pagination.pageIndex *
-                table.state.pagination.pageSize +
-                1}{" "}
-              to{" "}
-              {Math.min(
-                (table.state.pagination.pageIndex + 1) *
-                  table.state.pagination.pageSize,
-                data.length,
-              )}{" "}
-              of{" "}
-              <span className="font-medium text-foreground">{data.length}</span>{" "}
-              entries
+              <Trans
+                text={N_("Showing {{from}} to {{to}} of {{total}} entries")}
+                values={{ from: range.from, to: range.to }}
+                elements={{
+                  total: (
+                    <span className="font-medium text-foreground">
+                      {rowCount}
+                    </span>
+                  ),
+                }}
+              />
             </div>
             <div className="flex items-center gap-x-2">
               <p className="text-sm text-muted-foreground">
@@ -131,7 +186,7 @@ export function DataTable<TData extends RowData>({
                   <SelectValue placeholder={table.state.pagination.pageSize} />
                 </SelectTrigger>
                 <SelectContent side="top">
-                  {[5, 10, 25, 50].map((pageSize) => (
+                  {PAGE_SIZES.map((pageSize) => (
                     <SelectItem key={pageSize} value={`${pageSize}`}>
                       {pageSize}
                     </SelectItem>
@@ -196,4 +251,23 @@ export function DataTable<TData extends RowData>({
       )}
     </div>
   )
+}
+
+const PENDING_ROWS = ["first", "second", "third"]
+
+/** Placeholder rows, one bar per column, until the first page arrives. */
+function PendingRows({ columns }: { columns: number }) {
+  const cells = Array.from(
+    { length: columns },
+    (_, column) => `column-${column}`,
+  )
+  return PENDING_ROWS.map((row) => (
+    <TableRow key={row} className="hover:bg-transparent">
+      {cells.map((cell) => (
+        <TableCell key={cell}>
+          <Skeleton className="h-4 w-24" />
+        </TableCell>
+      ))}
+    </TableRow>
+  ))
 }

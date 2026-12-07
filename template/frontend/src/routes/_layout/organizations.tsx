@@ -1,15 +1,17 @@
 // Keelstone: organizations of the user (tenants) and the members of the active one.
-import { useQuery } from "@tanstack/react-query"
+import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { createFileRoute } from "@tanstack/react-router"
+import { useState } from "react"
 
-import { MembersService } from "@/client"
 import { DataTable } from "@/components/Common/DataTable"
 import AddOrganization from "@/components/Organizations/AddOrganization"
 import { memberColumns } from "@/components/Organizations/columns"
+import { membersQueryOptions } from "@/components/Organizations/membersQuery"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import useOrganizations from "@/hooks/useOrganizations"
 import { t } from "@/i18n"
+import { firstPage, offsetQuery } from "@/lib/pagination"
 import { roleLabel } from "@/lib/roles"
 
 export const Route = createFileRoute("/_layout/organizations")({
@@ -19,14 +21,31 @@ export const Route = createFileRoute("/_layout/organizations")({
   }),
 })
 
+// Keelstone: one page of members at a time, paged by the API (skip and limit). The list read
+// the first 50 members, the default limit of the API, so the others were never listed.
 function Members({ organizationId }: { organizationId: string }) {
-  const { data } = useQuery({
-    queryKey: ["organizations", organizationId, "members"],
-    queryFn: async () =>
-      (await MembersService.listMembers({ path: { org_id: organizationId } }))
-        .data,
+  const [pagination, setPagination] = useState(firstPage)
+  const { data, isPlaceholderData } = useQuery({
+    // Tenant data: the organization is in the path and in the key.
+    ...membersQueryOptions(organizationId, offsetQuery(pagination)),
+    placeholderData: keepPreviousData,
+    // As the admin page: a failure with nothing to show reaches the error page of the route;
+    // a failed refetch keeps the page shown.
+    throwOnError: (_error, query) => query.state.data === undefined,
   })
-  return <DataTable columns={memberColumns} data={data?.items ?? []} />
+  return (
+    <DataTable
+      columns={memberColumns}
+      data={data?.items ?? []}
+      serverPagination={{
+        pagination,
+        onPaginationChange: setPagination,
+        rowCount: data?.total ?? 0,
+        loading: isPlaceholderData,
+        pending: data === undefined,
+      }}
+    />
+  )
 }
 
 function Organizations() {
@@ -79,7 +98,8 @@ function Organizations() {
           <h2 className="text-lg font-semibold">
             {t("Members of {{name}}", { name: active.name })}
           </h2>
-          <Members organizationId={active.id} />
+          {/* A new organization starts from its first page of members. */}
+          <Members key={active.id} organizationId={active.id} />
         </section>
       )}
     </div>

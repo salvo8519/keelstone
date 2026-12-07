@@ -697,80 +697,9 @@ if not generate_env:
         os.remove(backend_env)
         print("Removed backend/.env (generate_env disabled)")
 
-    frontend_env = os.path.join(os.getcwd(), "frontend", ".env.local")
-    if os.path.exists(frontend_env):
-        os.remove(frontend_env)
-        print("Removed frontend/.env.local (generate_env disabled)")
-else:
-    if use_frontend:
-        frontend_env_local = os.path.join(os.getcwd(), "frontend", ".env.local")
-        if not os.path.exists(frontend_env_local):
-            env_lines = [
-                "# Backend API URL (server-side only - not exposed to browser)",
-                "BACKEND_URL=http://localhost:{{ backend_port }}",
-                "",
-                "# Send the auth cookies with the Secure flag. Unset follows NODE_ENV,",
-                "# so production means Secure — and a browser discards a Secure cookie",
-                "# served over plain http://, which logs you in and then 401s every",
-                "# request after it. Only set false for http:// on a trusted network.",
-                "# COOKIE_SECURE=false",
-                "",
-                "# WebSocket URL for the chat stream. Read by the BROWSER, so it must",
-                "# be an address the browser can reach — and NEXT_PUBLIC_* is inlined",
-                "# at build time, so in Docker it has to be passed as a build arg.",
-                "NEXT_PUBLIC_WS_URL=ws://localhost:{{ backend_port }}",
-                "",
-                "# Public API URL, exposed to the browser (OAuth redirects, API docs",
-                "# links). Same build-time rule as NEXT_PUBLIC_WS_URL above.",
-                "NEXT_PUBLIC_API_URL=http://localhost:{{ backend_port }}",
-                "",
-                "# Canonical site URL — used for SEO metadata, OG tags, sitemap.xml,",
-                "# robots.txt, schema.org organization. Override in production with",
-                "# the real https origin.",
-                "NEXT_PUBLIC_SITE_URL=http://localhost:{{ frontend_port }}",
-            ]
-            if enable_oauth:
-                # Build the comma-separated provider list the OAuth buttons read.
-                # Currently only Google has full backend wiring; expand here when
-                # GitHub / Microsoft are added.
-                providers = []
-                if "{{ enable_oauth_google }}" == "True":
-                    providers.append("google")
-                env_lines.extend([
-                    "",
-                    "# OAuth providers shown on /login + /register (comma-separated).",
-                    "# Drives the <OAuthButtons> component — must include only providers",
-                    "# whose backend credentials are configured in backend/.env.",
-                    "NEXT_PUBLIC_OAUTH_PROVIDERS=" + ",".join(providers),
-                ])
-            if enable_rag:
-                env_lines.extend([
-                    "",
-                    "# RAG (Retrieval Augmented Generation)",
-                    "NEXT_PUBLIC_RAG_ENABLED=true",
-                ])
-            if enable_logfire:
-                env_lines.extend([
-                    "",
-                    "# Logfire/OpenTelemetry (server-side instrumentation)",
-                    "# Get your write token from: https://logfire.pydantic.dev",
-                    "OTEL_EXPORTER_OTLP_ENDPOINT=https://logfire-api.pydantic.dev",
-                    "OTEL_EXPORTER_OTLP_HEADERS=Authorization=your-logfire-write-token",
-                ])
-            if "{{ enable_brand_from_config }}" == "True":
-                env_lines.extend([
-                    "",
-                    "# Brand override (white-label). NEXT_PUBLIC_* is inlined at build",
-                    "# time, so changing these needs a rebuild — in Docker they are",
-                    "# passed as build args (see docker-compose.frontend.yml).",
-                    "# NEXT_PUBLIC_BRAND_COLOR: blue, green, red, violet or orange",
-                    "NEXT_PUBLIC_BRAND_COLOR={{ brand_color }}",
-                    "NEXT_PUBLIC_BRAND_LOGO_URL=",
-                ])
-
-            with open(frontend_env_local, "w") as f:
-                f.write("\n".join(env_lines) + "\n")
-            print("Generated frontend/.env.local")
+# Keelstone: upstream wrote frontend/.env.local here with the variables of its Next.js frontend
+# (NEXT_PUBLIC_*, BACKEND_URL), which nothing read. The React frontend (Vite) reads VITE_* from
+# frontend/.env, rendered by the template.
 
 _render_only = os.environ.get("FASTAPI_FULLSTACK_RENDER_ONLY") == "1"
 

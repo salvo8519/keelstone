@@ -1,0 +1,52 @@
+{%- if use_jwt and enable_teams and use_postgresql %}
+"""The users of the administration are listed newest first, in a stable order (Keelstone).
+
+Upstream listed them with no ORDER BY: PostgreSQL returned them in an unspecified order, pages
+could repeat or skip a user, and a user just created by an administrator was on the last page,
+out of sight.
+"""
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import update
+
+from app.db.models.user import User
+from app.repositories import user_repo
+from app.schemas.user import UserRegister
+from app.services.user import UserService
+from tests.postgres import require_postgres, segregated_database
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+async def db():
+    await require_postgres("user list")
+    async with segregated_database() as database, database.system() as session:
+        yield session
+
+
+async def test_the_list_shows_the_newest_user_first(db) -> None:
+    service = UserService(db)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    for day, email in enumerate(("owner@example.com", "ada@example.com", "bob@example.com")):
+        user = await service.register(UserRegister(email=email, password="password123"))
+        await db.execute(update(User).where(User.id == user.id).values(created_at=start + timedelta(days=day)))
+
+    listed = (await db.execute(user_repo.list_query())).scalars().all()
+
+    assert [user.email for user in listed] == ["bob@example.com", "ada@example.com", "owner@example.com"]
+
+
+async def test_users_created_together_keep_one_order(db) -> None:
+    # Rows of one transaction share created_at (now() is the time the transaction started).
+    service = UserService(db)
+    for email in ("owner@example.com", "ada@example.com", "bob@example.com", "eve@example.com"):
+        await service.register(UserRegister(email=email, password="password123"))
+
+    first = (await db.execute(user_repo.list_query())).scalars().all()
+    by_id = sorted(first, key=lambda user: user.id, reverse=True)
+
+    assert [user.id for user in first] == [user.id for user in by_id]
+{%- endif %}
