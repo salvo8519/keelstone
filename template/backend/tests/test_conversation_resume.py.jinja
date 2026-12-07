@@ -24,12 +24,17 @@ pytestmark = pytest.mark.anyio
 
 
 def _prompts(messages: list[ModelMessage]) -> list[str]:
+    """What the user typed, in order.
+
+    Pydantic AI renders the parts a capability adds (pydantic-deep's memory) as user
+    prompts framed in tags (``<system>...``, ``<memory>...``); they are not turns.
+    """
     return [
         part.content
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str) and not part.content.startswith("<")
     ]
 
 
@@ -75,7 +80,7 @@ async def _turn(
         patch("app.agents.assistant._build_model", lambda _name: model.model()),
 {%- else %}
         patch(
-            "app.agents.pydantic_deep_assistant.PydanticDeepAssistant._get_model_string",
+            "app.agents.pydantic_deep_assistant.PydanticDeepAssistant._build_model",
             lambda self: model.model(),
         ),
 {%- endif %}

@@ -102,6 +102,10 @@ SECRETS_WHEN_DEPLOYED = (
 # (the user's token version) on every request, but a revoked session keeps a token already
 # held by a browser or a program until it expires; refresh tokens carry the long sessions.
 MAX_DEPLOYED_ACCESS_TOKEN_MINUTES = 60
+{%- if use_openrouter %}
+# Keelstone: OpenRouter's OpenAI-compatible API, for chat models and embeddings.
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+{%- endif %}
 {%- if enable_email %}
 # Keelstone: providers that deliver e-mail. Any other EMAIL_PROVIDER selects the development log
 # provider (app/services/email/__init__.py), which a deployed environment refuses.

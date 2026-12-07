@@ -10,6 +10,7 @@ provider (``openai/gpt-5.5``, ``anthropic/claude-opus-4-7``,
 {%- endif %}
 """
 
+import logging
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
@@ -26,17 +27,23 @@ from langchain_openai import ChatOpenAI
 {%- if use_all_providers %}
 
 from app.agents.model_ref import parse_model_ref
-{%- endif %}
-from app.core.config import settings
-{%- if use_all_providers %}
+from app.core.config import OPENROUTER_BASE_URL, settings
+{%- else %}
 
-# OpenRouter speaks the OpenAI Chat Completions API at this address.
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+from app.core.config import settings
 {%- endif %}
+
+logger = logging.getLogger(__name__)
 {%- if use_anthropic %}
 
 # Extended-thinking token budget of Claude for each effort.
 _ANTHROPIC_THINKING_BUDGETS = {"low": 1024, "medium": 4096, "high": 16384}
+_DEFAULT_THINKING_BUDGET = 4096
+{%- endif %}
+{%- if use_google or use_all_providers %}
+
+# Providers whose ignored thinking effort has been logged by this process.
+_thinking_ignored_logged: set[str] = set()
 {%- endif %}
 
 
@@ -53,23 +60,29 @@ def build_chat_model(
         model_name: The model, as ``AI_MODEL`` and ``AI_AVAILABLE_MODELS`` name it.
         temperature: Sampling temperature; Claude forces 1.0 while thinking.
         thinking_effort: ``"low"``, ``"medium"`` or ``"high"`` to enable
-            reasoning, ``None`` for plain mode.
-        streaming: Ask the provider for a streamed response.
+            reasoning, ``None`` for plain mode. Applies to OpenAI and Claude;
+            Gemini decides by itself{% if use_all_providers %} and OpenRouter receives no reasoning
+            settings{% endif %}.
+        streaming: Ask the provider for a streamed response. ``False`` leaves the
+            choice to the caller (LangChain streams when a run is streamed);
+            only ``True`` is passed on, since an explicit ``streaming=False``
+            turns streaming off for every run of the model.
     """
 {%- if use_all_providers %}
     ref = parse_model_ref(model_name)
     if ref.provider == "anthropic":
         return _anthropic(ref.model, temperature, thinking_effort, streaming)
     if ref.provider == "google":
-        return _google(ref.model, temperature)
+        return _google(ref.model, temperature, thinking_effort, streaming)
     if ref.provider == "openrouter":
         # Reasoning settings are not sent: the Responses API is OpenAI's own.
+        _log_thinking_ignored("openrouter", thinking_effort)
         return ChatOpenAI(
             model=ref.model,
             temperature=temperature,
             api_key=settings.OPENROUTER_API_KEY,
             base_url=OPENROUTER_BASE_URL,
-            streaming=streaming,
+            **_streaming(streaming),
         )
     return _openai(ref.model, temperature, thinking_effort, streaming)
 {%- elif use_openai %}
@@ -77,24 +90,36 @@ def build_chat_model(
 {%- elif use_anthropic %}
     return _anthropic(model_name, temperature, thinking_effort, streaming)
 {%- elif use_google %}
-    return _google(model_name, temperature)
+    return _google(model_name, temperature, thinking_effort, streaming)
+{%- endif %}
+
+
+def _streaming(streaming: bool) -> dict[str, Any]:
+    return {"streaming": True} if streaming else {}
+{%- if use_google or use_all_providers %}
+
+
+def _log_thinking_ignored(provider: str, thinking_effort: str | None) -> None:
+    """Say once per process that ``provider`` gets no thinking effort."""
+    if thinking_effort and provider not in _thinking_ignored_logged:
+        _thinking_ignored_logged.add(provider)
+        logger.debug("Thinking effort %r does not apply to %s models: ignored", thinking_effort, provider)
 {%- endif %}
 {%- if use_openai %}
 
 
 def _openai(model: str, temperature: float, thinking_effort: str | None, streaming: bool) -> BaseChatModel:
-    # OpenAI: ``reasoning`` is honored only by the Responses API. Summary
-    # blocks stream through as content; the model never returns raw CoT.
-    openai_kwargs: dict[str, Any] = {}
+    # OpenAI: ``reasoning`` is honored only by the Responses API, which
+    # langchain-openai selects whenever ``reasoning`` is set. Summary blocks
+    # stream through as content; the model never returns raw CoT.
+    openai_kwargs: dict[str, Any] = _streaming(streaming)
     if thinking_effort:
         openai_kwargs["reasoning"] = {"effort": thinking_effort, "summary": "auto"}
-        openai_kwargs["use_responses_api"] = True
         openai_kwargs["output_version"] = "responses/v1"
     return ChatOpenAI(
         model=model,
         temperature=temperature,
         api_key=settings.OPENAI_API_KEY,
-        streaming=streaming,
         **openai_kwargs,
     )
 {%- endif %}
@@ -105,9 +130,9 @@ def _anthropic(model: str, temperature: float, thinking_effort: str | None, stre
     # Claude: extended thinking needs an explicit token budget. ``max_tokens``
     # must exceed the budget so the answer still has room. Anthropic also
     # forces ``temperature=1`` whenever thinking is enabled.
-    anthropic_kwargs: dict[str, Any] = {}
+    anthropic_kwargs: dict[str, Any] = _streaming(streaming)
     if thinking_effort:
-        budget = _ANTHROPIC_THINKING_BUDGETS.get(thinking_effort, 4096)
+        budget = _ANTHROPIC_THINKING_BUDGETS.get(thinking_effort, _DEFAULT_THINKING_BUDGET)
         anthropic_kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
         anthropic_kwargs["max_tokens"] = budget + 4096
         temperature = 1.0
@@ -115,20 +140,21 @@ def _anthropic(model: str, temperature: float, thinking_effort: str | None, stre
         model=model,
         temperature=temperature,
         api_key=settings.ANTHROPIC_API_KEY,
-        streaming=streaming,
         **anthropic_kwargs,
     )
 {%- endif %}
 {%- if use_google %}
 
 
-def _google(model: str, temperature: float) -> BaseChatModel:
+def _google(model: str, temperature: float, thinking_effort: str | None, streaming: bool) -> BaseChatModel:
     # Gemini 2.5+ has thinking enabled by default for thinking-capable
     # models. The streaming code surfaces any ``thought`` blocks emitted.
+    _log_thinking_ignored("google", thinking_effort)
     return ChatGoogleGenerativeAI(
         model=model,
         temperature=temperature,
         google_api_key=settings.GOOGLE_API_KEY,
+        **_streaming(streaming),
     )
 {%- endif %}
 {%- endif %}

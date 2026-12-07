@@ -23,13 +23,39 @@ def test_each_input_gets_its_vector() -> None:
     provider = provider_answering([0.1, 0.2], [0.3, 0.4])
 
     assert provider.embed_queries(["a", "b"]) == [[0.1, 0.2], [0.3, 0.4]]
-    assert provider.embed_image(b"png") == [0.1, 0.2]
 
 
-@pytest.mark.parametrize("values", [(), ([0.1], None)])
-def test_a_missing_vector_is_an_error(values: tuple[list[float] | None, ...]) -> None:
-    with pytest.raises(ValueError, match="no embedding"):
+@pytest.mark.parametrize("inputs", [1, 3])
+def test_one_vector_per_query(inputs: int) -> None:
+    provider = provider_answering(*[[0.5]] * inputs)
+
+    assert provider.embed_queries(["q"] * inputs) == [[0.5]] * inputs
+    with pytest.raises(ValueError, match=f"{inputs} embeddings for {inputs + 1} inputs"):
+        provider.embed_queries(["q"] * (inputs + 1))
+
+
+def test_one_vector_per_chunk_of_a_document() -> None:
+    document = MagicMock()
+    document.chunked_pages = [MagicMock(chunk_content="a"), MagicMock(chunk_content="b")]
+
+    assert provider_answering([0.1], [0.2]).embed_document(document) == [[0.1], [0.2]]
+    with pytest.raises(ValueError, match="1 embeddings for 2 inputs"):
+        provider_answering([0.1]).embed_document(document)
+
+
+def test_an_image_gets_its_vector() -> None:
+    assert provider_answering([0.1, 0.2]).embed_image(b"png") == [0.1, 0.2]
+
+
+@pytest.mark.parametrize("values", [(), ([0.1],), ([0.1], [0.2], [0.3])])
+def test_a_count_other_than_the_inputs_is_an_error(values: tuple[list[float], ...]) -> None:
+    with pytest.raises(ValueError, match=f"{len(values)} embeddings for 2 inputs"):
         provider_answering(*values).embed_queries(["a", "b"])
+
+
+def test_a_missing_vector_is_an_error() -> None:
+    with pytest.raises(ValueError, match="no embedding"):
+        provider_answering([0.1], None).embed_queries(["a", "b"])
 {%- else %}
 """Gemini embedding tests - not configured (another embedding provider)."""
 {%- endif %}

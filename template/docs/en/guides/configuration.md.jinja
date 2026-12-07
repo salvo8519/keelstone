@@ -233,9 +233,19 @@ Computed properties:
 | `AI_MODEL` | `anthropic/claude-opus-4-7` | Default LLM model for chat |
 {%- endif %}
 | `AI_TEMPERATURE` | `0.7` | LLM temperature (0.0 = deterministic, 1.0 = creative) |
+| `AI_THINKING_ENABLED` | `false` | Ask the model to reason before it answers |
+| `AI_THINKING_EFFORT` | `medium` | Reasoning effort: `low`, `medium` or `high` |
 | `AI_AVAILABLE_MODELS` | (auto-configured) | JSON list of models shown in the UI model selector |
 | `AI_FRAMEWORK` | `{{ ai_framework }}` | AI framework (informational) |
 | `LLM_PROVIDER` | `{{ llm_provider }}` | LLM provider (informational) |
+
+{%- if (use_langchain or use_langgraph or use_deepagents) and (use_google or use_all_providers) %}
+
+The reasoning effort applies to OpenAI and Anthropic models. {% if use_google %}Gemini models decide
+by themselves whether to reason{% endif %}{% if use_google and use_all_providers %}, and {% endif %}{% if use_all_providers %}models reached through OpenRouter
+receive no reasoning settings{% endif %}: for them the effort is ignored, and the backend logs it once
+at debug level.
+{%- endif %}
 
 ### Customizing Available Models
 

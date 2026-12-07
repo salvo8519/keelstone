@@ -139,10 +139,12 @@ if not use_deepagents:
     remove_file(os.path.join(backend_app, "agents", "deepagents_assistant.py"))
 if not use_pydantic_deep:
     remove_file(os.path.join(backend_app, "agents", "pydantic_deep_assistant.py"))
-# Keelstone: the LangChain chat model builder and the model name parser of
-# multi-provider projects exist only where something imports them.
+# Keelstone: the model builders of each framework family and the model name
+# parser of multi-provider projects exist only where something imports them.
 if not (use_langchain or use_langgraph or use_deepagents):
     remove_file(os.path.join(backend_app, "agents", "chat_models.py"))
+if not (use_pydantic_ai or use_pydantic_deep):
+    remove_file(os.path.join(backend_app, "agents", "pydantic_ai_models.py"))
 if "{{ use_all_providers }}" != "True":
     remove_file(os.path.join(backend_app, "agents", "model_ref.py"))
 if not enable_web_search:

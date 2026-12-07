@@ -1,0 +1,96 @@
+{%- if use_pydantic_ai or use_pydantic_deep %}
+"""The Pydantic AI model for a model name (Keelstone).
+
+Pydantic AI and Pydantic Deep build their model here. Every provider is built
+with its key from the settings: a model string such as ``anthropic:...`` would
+make Pydantic AI read the key from the process environment only, which a run
+configured through ``.env`` does not have.
+"""
+
+from pydantic_ai.models import Model
+{%- if use_openai %}
+from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.providers.openai import OpenAIProvider
+{%- endif %}
+{%- if use_anthropic %}
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.providers.anthropic import AnthropicProvider
+{%- endif %}
+{%- if use_google %}
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.providers.google import GoogleProvider
+{%- endif %}
+{%- if use_openrouter %}
+from pydantic_ai.models.openrouter import OpenRouterModel
+from pydantic_ai.providers.openrouter import OpenRouterProvider
+{%- endif %}
+
+{%- if use_all_providers %}
+
+from app.agents.model_ref import parse_model_ref
+{%- elif use_openai_compatible %}
+
+from app.agents.openai_compatible import build_openai_compatible_model
+{%- endif %}
+from app.core.config import settings
+
+
+def build_model(model_name: str) -> Model:
+    """The Pydantic AI model for ``model_name``, or ``AI_MODEL`` when it is empty.
+{%- if use_all_providers %}
+
+    With every provider installed the name carries the provider, read by
+    ``app/agents/model_ref.py``, the reader every agent framework shares:
+      - openai/gpt-*                  -> OpenAI (Responses API)
+      - anthropic/claude-*            -> Anthropic
+      - google/gemini-*               -> Google
+      - openrouter/<provider>/<model> -> OpenRouter
+      - names without a prefix: claude-* to Anthropic, gemini* to Google, others to OpenAI.
+{%- endif %}
+    """
+    name = model_name or settings.AI_MODEL
+{%- if use_all_providers %}
+    ref = parse_model_ref(name)
+    if ref.provider == "anthropic":
+        return _anthropic(ref.model)
+    if ref.provider == "google":
+        return _google(ref.model)
+    if ref.provider == "openrouter":
+        return _openrouter(ref.model)
+    return _openai(ref.model)
+{%- elif use_openai %}
+    return _openai(name)
+{%- elif use_anthropic %}
+    return _anthropic(name)
+{%- elif use_google %}
+    return _google(name)
+{%- elif use_openrouter %}
+    return _openrouter(name)
+{%- elif use_openai_compatible %}
+    return build_openai_compatible_model(name)
+{%- endif %}
+{%- if use_openai %}
+
+
+def _openai(model: str) -> Model:
+    return OpenAIResponsesModel(model, provider=OpenAIProvider(api_key=settings.OPENAI_API_KEY))
+{%- endif %}
+{%- if use_anthropic %}
+
+
+def _anthropic(model: str) -> Model:
+    return AnthropicModel(model, provider=AnthropicProvider(api_key=settings.ANTHROPIC_API_KEY))
+{%- endif %}
+{%- if use_google %}
+
+
+def _google(model: str) -> Model:
+    return GoogleModel(model, provider=GoogleProvider(api_key=settings.GOOGLE_API_KEY))
+{%- endif %}
+{%- if use_openrouter %}
+
+
+def _openrouter(model: str) -> Model:
+    return OpenRouterModel(model, provider=OpenRouterProvider(api_key=settings.OPENROUTER_API_KEY))
+{%- endif %}
+{%- endif %}

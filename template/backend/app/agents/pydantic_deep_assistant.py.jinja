@@ -41,15 +41,10 @@ from pydantic_ai.messages import (
     TextPart,
     UserPromptPart,
 )
+from pydantic_ai.models import Model
 from pydantic_ai_backends import StateBackend, StateWorkspace
 from pydantic_deep import DeepAgentDeps, create_deep_agent
 
-{%- if use_all_providers %}
-from app.agents.model_ref import parse_model_ref
-{%- endif %}
-{%- if use_openai_compatible %}
-from app.agents.openai_compatible import build_openai_compatible_model
-{%- endif %}
 from app.agents.prompts import DEFAULT_SYSTEM_PROMPT
 {%- if enable_rag %}
 from app.agents.prompts import get_system_prompt_with_rag
@@ -62,18 +57,25 @@ from app.agents.tools.rag_tool import search_knowledge_base
 {%- if enable_charts %}
 from app.agents.tools.chart_tool import create_chart_tool
 {%- endif %}
+# Keelstone: one model builder for Pydantic AI and Pydantic Deep, keys from the settings.
+from app.agents.pydantic_ai_models import build_model
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-_PROVIDER_PREFIXES: dict[str, str] = {
-    "openai": "openai-responses",
+{%- if not use_openai_compatible %}
+# Providers named by a Pydantic AI model string (``provider:model``), as the
+# project names them. Keelstone: any other text before a ':' is part of the
+# model name (``ft:gpt-4.1-mini:acme::id``, ``qwen2.5:7b``).
+_MODEL_STRING_PROVIDERS: dict[str, str] = {
+    "openai": "openai",
+    "openai-responses": "openai",
     "anthropic": "anthropic",
-    # Google AI (Gemini) via GOOGLE_API_KEY. Keelstone: Pydantic AI 2 dropped the
-    # ``google-gla`` name and answers it with "Unknown model".
     "google": "google",
+    "google-gla": "google",
     "openrouter": "openrouter",
 }
+{%- endif %}
 
 
 class PydanticDeepContext(TypedDict, total=False):
@@ -157,45 +159,33 @@ class PydanticDeepAssistant:
         self._agent: Agent | None = None
         self._deps: DeepAgentDeps | None = None
 
-    def _get_model_string(self) -> str:
-        """Build pydantic-ai model string with provider prefix.
+    def _build_model(self) -> Model:
+        """The model of this assistant, built with its provider's key from the settings.
 
-        If the model name already contains ':', it is used as-is — except a bare
-        ``openai:`` prefix, which is rewritten to ``openai-responses:`` so it hits
-        the Responses API (tools + reasoning models). Otherwise the prefix from the
-        LLM_PROVIDER setting is prepended.
-{%- if use_all_providers %} With every provider installed the provider comes
-        from the name instead (``<provider>/<model>``, ``app/agents/model_ref.py``).
+        Keelstone: a model object, not a model string, so the key comes from the
+        settings (``.env``) and not only from the process environment.
+{%- if not use_openai_compatible %} A Pydantic AI
+        model string (``anthropic:claude-opus-4-7``, ``openai:gpt-5.5``) is still
+        accepted when its prefix names a provider.
 {%- endif %}
-
-        Examples:
-            "gpt-5.5"             → "openai-responses:gpt-5.5"
-            "claude-opus-4-7"     → "anthropic:claude-opus-4-7"
-            "gemini-2.5-flash"    → "google:gemini-2.5-flash"
-{%- if use_all_providers %}
-            "openrouter/deepseek/deepseek-r1" → "openrouter:deepseek/deepseek-r1"
-{%- endif %}
-            "openai:gpt-5.5"      → "openai-responses:gpt-5.5"  (rewritten)
-            "openai-responses:gpt-5.5" → "openai-responses:gpt-5.5"  (unchanged)
         """
-{%- if use_all_providers %}
-        # A pydantic-ai string names its provider before the first ':'; a
-        # ``<provider>/<model>`` name may hold a ':' only after the slash
-        # (``openai/ft:gpt-4.1-mini:acme::id``).
-        head, colon, _ = self.model_name.partition(":")
-        if colon and "/" not in head:
+{%- if use_openai_compatible %}
+        return build_model(self.model_name)
 {%- else %}
-        if ":" in self.model_name:
+        head, colon, rest = self.model_name.partition(":")
+        provider = _MODEL_STRING_PROVIDERS.get(head) if colon else None
+        if provider is None:
+            return build_model(self.model_name)
+{%- if use_all_providers %}
+        return build_model(f"{provider}/{rest}")
+{%- else %}
+        if provider != "{{ llm_provider }}":
+            raise ValueError(
+                f"Model {self.model_name!r} is served by {provider}; "
+                "this project was generated for {{ llm_provider }}"
+            )
+        return build_model(rest)
 {%- endif %}
-            if self.model_name.startswith("openai:"):
-                return f"openai-responses:{self.model_name.removeprefix('openai:')}"
-            return self.model_name
-{%- if use_all_providers %}
-        ref = parse_model_ref(self.model_name)
-        return f"{_PROVIDER_PREFIXES[ref.provider]}:{ref.model}"
-{%- else %}
-        prefix = _PROVIDER_PREFIXES.get(settings.LLM_PROVIDER, settings.LLM_PROVIDER)
-        return f"{prefix}:{self.model_name}"
 {%- endif %}
 
     @property
@@ -228,14 +218,8 @@ class PydanticDeepAssistant:
     def _build_agent_and_deps(self) -> tuple[Agent[DeepAgentDeps, str], DeepAgentDeps]:
         """Instantiate the pydantic-deep agent and its dependencies."""
         workspace = self._create_workspace()
-{%- if use_openai_compatible %}
-        # A Model instance: the endpoint is a base URL no model string can carry.
-        model = build_openai_compatible_model(self.model_name)
+        model = self._build_model()
         model_str = f"{model.system}:{model.model_name}"
-{%- else %}
-        model_str = self._get_model_string()
-        model = model_str
-{%- endif %}
         history_path = (
             self._history_messages_path
             if self._history_messages_path is not None
@@ -285,6 +269,9 @@ class PydanticDeepAssistant:
             web_fetch=True,
             # Context management: auto-compress history at token budget
             context_manager=True,
+            # Keelstone: summaries use this model; pydantic-deep's default is an
+            # Anthropic model, which a project without Anthropic cannot call.
+            summarization_model=model,
             # Cost tracking
             cost_tracking=True,
             # Thinking effort — "auto" lets pydantic-ai resolve per-provider

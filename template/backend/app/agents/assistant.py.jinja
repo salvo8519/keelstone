@@ -24,33 +24,11 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-{%- if use_openai %}
-from pydantic_ai.models.openai import OpenAIResponsesModel
-from pydantic_ai.providers.openai import OpenAIProvider
-{%- endif %}
-{%- if use_anthropic %}
-from pydantic_ai.models.anthropic import AnthropicModel
-{%- endif %}
-{%- if use_google %}
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.providers.google import GoogleProvider
-{%- endif %}
-{%- if use_openrouter %}
-from pydantic_ai.models.openrouter import OpenRouterModel
-from pydantic_ai.providers.openrouter import OpenRouterProvider
-{%- endif %}
-{%- if use_openai_compatible %}
-from pydantic_ai.models.openai import OpenAIChatModel
-{%- endif %}
 from pydantic_ai.settings import ModelSettings
 
-{%- if use_all_providers %}
-from app.agents.model_ref import parse_model_ref
-{%- endif %}
-{%- if use_openai_compatible %}
-from app.agents.openai_compatible import build_openai_compatible_model
-{%- endif %}
 from app.agents.prompts import DEFAULT_SYSTEM_PROMPT
+# Keelstone: one model builder for Pydantic AI and Pydantic Deep, keys from the settings.
+from app.agents.pydantic_ai_models import build_model as _build_model
 {%- if enable_rag %}
 from app.agents.prompts import get_system_prompt_with_rag
 {%- endif %}
@@ -88,70 +66,6 @@ from pydantic_ai_skills import SkillsCapability
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
-
-{%- if use_all_providers %}
-
-
-def _build_model(model_name: str) -> "OpenAIResponsesModel | AnthropicModel | GoogleModel | OpenRouterModel":
-    """Dispatch to the right pydantic-ai Model for ``model_name``.
-
-    Multi-provider deployments accept any model name from any installed SDK,
-    routed by its ``<provider>/`` prefix (Keelstone: ``app/agents/model_ref.py``,
-    shared by every agent framework):
-      - openai/gpt-*, openai/o*, openai/text-* -> OpenAI
-      - anthropic/claude-*                      -> Anthropic
-      - google/gemini-*                         -> Google
-      - openrouter/<provider>/<model>           -> OpenRouter
-      - bare names: claude-* to Anthropic, gemini* to Google, others to OpenAI.
-    """
-    ref = parse_model_ref(model_name or settings.AI_MODEL)
-    if ref.provider == "anthropic":
-        return AnthropicModel(ref.model)
-    if ref.provider == "google":
-        return GoogleModel(ref.model, provider=GoogleProvider(api_key=settings.GOOGLE_API_KEY))
-    if ref.provider == "openrouter":
-        return OpenRouterModel(
-            ref.model, provider=OpenRouterProvider(api_key=settings.OPENROUTER_API_KEY)
-        )
-    return OpenAIResponsesModel(
-        ref.model, provider=OpenAIProvider(api_key=settings.OPENAI_API_KEY)
-    )
-{%- elif use_openai %}
-
-
-def _build_model(model_name: str) -> OpenAIResponsesModel:
-    """OpenAI-only deployment."""
-    return OpenAIResponsesModel(
-        model_name or settings.AI_MODEL,
-        provider=OpenAIProvider(api_key=settings.OPENAI_API_KEY),
-    )
-{%- elif use_anthropic %}
-
-
-def _build_model(model_name: str) -> AnthropicModel:
-    return AnthropicModel(model_name or settings.AI_MODEL)
-{%- elif use_google %}
-
-
-def _build_model(model_name: str) -> GoogleModel:
-    return GoogleModel(
-        model_name or settings.AI_MODEL,
-        provider=GoogleProvider(api_key=settings.GOOGLE_API_KEY),
-    )
-{%- elif use_openrouter %}
-
-
-def _build_model(model_name: str) -> OpenRouterModel:
-    return OpenRouterModel(
-        model_name or settings.AI_MODEL,
-        provider=OpenRouterProvider(api_key=settings.OPENROUTER_API_KEY),
-    )
-{%- elif use_openai_compatible %}
-
-
-def _build_model(model_name: str) -> OpenAIChatModel:
-    return build_openai_compatible_model(model_name)
-{%- endif %}
 
 
 AskUserCallback = Callable[[list[dict[str, Any]]], Awaitable[list[dict[str, Any]]]]
