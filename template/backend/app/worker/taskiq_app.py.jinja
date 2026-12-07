@@ -4,6 +4,7 @@
 import asyncio
 import logging
 from collections.abc import AsyncGenerator
+from typing import Any
 
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -16,11 +17,19 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-# Seconds a BRPOP waits for a task before it asks again: below the read timeout of the
-# connections (redis-py 8: 5 seconds by default), so an idle queue never reaches it.
-BRPOP_TIMEOUT_SECONDS = 2
+# Seconds a BRPOP waits for a task before it asks again when the connections have no read
+# timeout. With one (redis-py 8: 5 seconds by default, or socket_timeout in TASKIQ_BROKER_URL)
+# the wait is a second shorter, so an idle queue never reaches it: see brpop_wait.
+DEFAULT_BRPOP_TIMEOUT_SECONDS = 2
 # Seconds before the worker asks Redis again after a connection error or a read timeout.
 RECONNECT_DELAY_SECONDS = 1
+
+
+def brpop_wait(socket_timeout: float | None) -> float:
+    """Seconds a BRPOP waits: one less than the read timeout, at least one."""
+    if socket_timeout is None:
+        return DEFAULT_BRPOP_TIMEOUT_SECONDS
+    return max(1, socket_timeout - 1)
 
 
 class PollingListQueueBroker(ListQueueBroker):
@@ -38,13 +47,18 @@ class PollingListQueueBroker(ListQueueBroker):
     and an error waits ``RECONNECT_DELAY_SECONDS`` and asks again.
     """
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        pool = self.connection_pool
+        # The read timeout the connections will have: the URL's, the argument's or redis-py's.
+        socket_timeout = pool.connection_class(**pool.connection_kwargs).socket_timeout
+        self.brpop_timeout = brpop_wait(socket_timeout)
+
     async def listen(self) -> AsyncGenerator[bytes, None]:
         while True:
             try:
                 async with Redis(connection_pool=self.connection_pool) as redis_conn:
-                    result = await redis_conn.brpop(
-                        [self.queue_name], timeout=BRPOP_TIMEOUT_SECONDS
-                    )
+                    result = await redis_conn.brpop([self.queue_name], timeout=self.brpop_timeout)
             except (RedisConnectionError, RedisTimeoutError) as exc:
                 logger.warning("Redis unavailable to the worker, retrying: %s", exc)
                 await asyncio.sleep(RECONNECT_DELAY_SECONDS)

@@ -59,3 +59,29 @@ export const inviteToNewOrganization = async ({
   })
   return organization
 }
+
+// Keelstone: an organization of `owner` named `name`, created once: later runs on the same
+// database find it (organizations.spec.ts switches to it).
+export const ensureOrganization = async ({
+  owner,
+  name,
+}: {
+  owner: { email: string; password: string }
+  name: string
+}) => {
+  const { data: tokens } = await AuthService.login({
+    body: { username: owner.email, password: owner.password },
+    throwOnError: true,
+  })
+  const headers = { Authorization: `Bearer ${tokens.access_token}` }
+  const { data: list } = await OrganizationsService.listOrganizations({
+    headers,
+    throwOnError: true,
+  })
+  if (list.items.some((organization) => organization.name === name)) return
+  await OrganizationsService.createOrganization({
+    body: { name },
+    headers,
+    throwOnError: true,
+  })
+}

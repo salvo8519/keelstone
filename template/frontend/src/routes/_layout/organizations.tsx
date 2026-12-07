@@ -3,10 +3,10 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { createFileRoute } from "@tanstack/react-router"
 import { useState } from "react"
 
-import { MembersService } from "@/client"
 import { DataTable } from "@/components/Common/DataTable"
 import AddOrganization from "@/components/Organizations/AddOrganization"
 import { memberColumns } from "@/components/Organizations/columns"
+import { membersQueryOptions } from "@/components/Organizations/membersQuery"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import useOrganizations from "@/hooks/useOrganizations"
@@ -25,18 +25,13 @@ export const Route = createFileRoute("/_layout/organizations")({
 // the first 50 members, the default limit of the API, so the others were never listed.
 function Members({ organizationId }: { organizationId: string }) {
   const [pagination, setPagination] = useState(firstPage)
-  const query = offsetQuery(pagination)
   const { data, isPlaceholderData } = useQuery({
     // Tenant data: the organization is in the path and in the key.
-    queryKey: ["organizations", organizationId, "members", query],
-    queryFn: async () =>
-      (
-        await MembersService.listMembers({
-          path: { org_id: organizationId },
-          query,
-        })
-      ).data,
+    ...membersQueryOptions(organizationId, offsetQuery(pagination)),
     placeholderData: keepPreviousData,
+    // As the admin page: a failure with nothing to show reaches the error page of the route;
+    // a failed refetch keeps the page shown.
+    throwOnError: (_error, query) => query.state.data === undefined,
   })
   return (
     <DataTable
@@ -47,6 +42,7 @@ function Members({ organizationId }: { organizationId: string }) {
         onPaginationChange: setPagination,
         rowCount: data?.total ?? 0,
         loading: isPlaceholderData,
+        pending: data === undefined,
       }}
     />
   )

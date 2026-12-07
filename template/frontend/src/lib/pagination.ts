@@ -37,12 +37,35 @@ export function offsetQuery({
   return { skip: pageIndex * pageSize, limit: pageSize }
 }
 
-/** The positions, counted from 1, of the first and the last row of the page among `total`. */
+/** The index of the last page of `total` rows: 0 when there is none. */
+export function lastPageIndex(total: number, pageSize: number): number {
+  return Math.max(Math.ceil(total / pageSize) - 1, 0)
+}
+
+/**
+ * The page to show instead of `pagination` when it is past the end of `total` rows (after
+ * deletions, or another organization): the last page. `undefined` when it is within them.
+ */
+export function clampedPage(
+  pagination: PaginationState,
+  total: number,
+): PaginationState | undefined {
+  const last = lastPageIndex(total, pagination.pageSize)
+  return pagination.pageIndex > last
+    ? { ...pagination, pageIndex: last }
+    : undefined
+}
+
+/**
+ * The positions, counted from 1, of the first and the last row of the page among `total`. A
+ * page past the end counts as the last page, so the range never runs backwards.
+ */
 export function shownRange(
-  { pageIndex, pageSize }: PaginationState,
+  pagination: PaginationState,
   total: number,
 ): { from: number; to: number } {
   if (total === 0) return { from: 0, to: 0 }
+  const { pageIndex, pageSize } = clampedPage(pagination, total) ?? pagination
   return {
     from: pageIndex * pageSize + 1,
     to: Math.min((pageIndex + 1) * pageSize, total),

@@ -10,6 +10,21 @@ export function slotMarker(name: string): string {
 }
 
 /** A piece of the sentence: text, or the place of a slot. `key` is its position. */
+/**
+ * The plain values of the sentence, without the marker character: a value holding it (text a
+ * user typed, say) would otherwise split the sentence where no slot is.
+ */
+export function plainValues(
+  values: Record<string, string | number> = {},
+): Record<string, string | number> {
+  return Object.fromEntries(
+    Object.entries(values).map(([name, value]) => [
+      name,
+      typeof value === "string" ? value.split(MARK).join("") : value,
+    ]),
+  )
+}
+
 export type Part = { key: string; text: string } | { key: string; slot: string }
 
 /** The text between the markers, and the slots in their place, in reading order. */

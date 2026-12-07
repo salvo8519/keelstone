@@ -4,7 +4,7 @@
 import { Fragment, type ReactNode } from "react"
 
 import { t } from "@/i18n"
-import { slotMarker, splitSlots } from "@/lib/slots"
+import { plainValues, slotMarker, splitSlots } from "@/lib/slots"
 
 interface TransProps {
   /** The English text, the key of the translation, with {{name}} placeholders. */
@@ -19,7 +19,7 @@ export function Trans({ text, values, elements }: TransProps) {
   const markers = Object.fromEntries(
     Object.keys(elements).map((name) => [name, slotMarker(name)]),
   )
-  const parts = splitSlots(t(text, { ...values, ...markers }))
+  const parts = splitSlots(t(text, { ...plainValues(values), ...markers }))
   return (
     <>
       {parts.map((part) => (

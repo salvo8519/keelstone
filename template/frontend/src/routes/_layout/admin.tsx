@@ -1,6 +1,6 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { createFileRoute, redirect } from "@tanstack/react-router"
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { BRAND_NAME } from "@/brand"
 import { type UserRead, UsersService } from "@/client"
 import AddUser from "@/components/Admin/AddUser"
@@ -53,13 +53,6 @@ function UsersTable() {
     // page of the route; a failed refetch keeps the page shown.
     throwOnError: (_error, query) => query.state.data === undefined,
   })
-
-  // A page past the end, after users were deleted: show the last page instead.
-  const pages = users?.pages ?? 0
-  useEffect(() => {
-    if (pages > 0 && pagination.pageIndex >= pages)
-      setPagination((current) => ({ ...current, pageIndex: pages - 1 }))
-  }, [pages, pagination.pageIndex])
 
   if (!users) return <PendingUsers />
 

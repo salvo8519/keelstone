@@ -17,3 +17,7 @@ function getEnvVar(name: string): string {
 
 export const firstSuperuser = getEnvVar("FIRST_SUPERUSER")
 export const firstSuperuserPassword = getEnvVar("FIRST_SUPERUSER_PASSWORD")
+
+// Keelstone: the second organization of the administrator, created by the setup project
+// (auth.setup.ts) for the switch of organizations.spec.ts.
+export const SECOND_ORGANIZATION = "Second organization (end-to-end)"

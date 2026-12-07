@@ -13,6 +13,7 @@ import {
   ChevronsLeft,
   ChevronsRight,
 } from "lucide-react"
+import { useEffect } from "react"
 import { Trans } from "@/components/Common/Trans"
 import { Button } from "@/components/ui/button"
 import {
@@ -22,6 +23,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { Skeleton } from "@/components/ui/skeleton"
 import {
   Table,
   TableBody,
@@ -32,6 +34,7 @@ import {
 } from "@/components/ui/table"
 import { N_, t } from "@/i18n"
 import {
+  clampedPage,
   firstPage,
   PAGE_SIZES,
   type PaginationState,
@@ -53,6 +56,8 @@ export interface ServerPagination {
   rowCount: number
   /** The rows are still those of the previous page: the next one is loading. */
   loading?: boolean
+  /** No page has arrived yet: the table shows placeholder rows. */
+  pending?: boolean
 }
 
 interface DataTableProps<TData extends RowData> {
@@ -87,6 +92,18 @@ export function DataTable<TData extends RowData>({
   const rowCount = serverPagination?.rowCount ?? data.length
   const range = shownRange(table.state.pagination, rowCount)
   const loading = serverPagination?.loading ?? false
+  const pending = serverPagination?.pending ?? false
+
+  // A page past the end (after deletions): ask for the last page instead. Only on a count
+  // that belongs to the page asked for, not on the previous page kept while it loads.
+  const clamped =
+    serverPagination && !pending && !loading
+      ? clampedPage(serverPagination.pagination, rowCount)
+      : undefined
+  const onPaginationChange = serverPagination?.onPaginationChange
+  useEffect(() => {
+    if (clamped && onPaginationChange) onPaginationChange(clamped)
+  }, [clamped, onPaginationChange])
 
   return (
     <div className="flex flex-col gap-4">
@@ -113,7 +130,9 @@ export function DataTable<TData extends RowData>({
           ))}
         </TableHeader>
         <TableBody>
-          {table.getRowModel().rows.length ? (
+          {pending ? (
+            <PendingRows columns={columns.length} />
+          ) : table.getRowModel().rows.length ? (
             table.getRowModel().rows.map((row) => (
               <TableRow key={row.id}>
                 {row.getAllCells().map((cell) => (
@@ -232,4 +251,23 @@ export function DataTable<TData extends RowData>({
       )}
     </div>
   )
+}
+
+const PENDING_ROWS = ["first", "second", "third"]
+
+/** Placeholder rows, one bar per column, until the first page arrives. */
+function PendingRows({ columns }: { columns: number }) {
+  const cells = Array.from(
+    { length: columns },
+    (_, column) => `column-${column}`,
+  )
+  return PENDING_ROWS.map((row) => (
+    <TableRow key={row} className="hover:bg-transparent">
+      {cells.map((cell) => (
+        <TableCell key={cell}>
+          <Skeleton className="h-4 w-24" />
+        </TableCell>
+      ))}
+    </TableRow>
+  ))
 }
