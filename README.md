@@ -27,8 +27,8 @@ governed API keys and an agent layer with retrieval, so your team starts from th
   <a href="https://salvo8519.github.io/keelstone/concepts/tenancy-and-api-keys/"><img src="https://img.shields.io/badge/PostgreSQL-16%20%C2%B7%20row%20level%20security-12325C?style=flat-square&labelColor=0B1F3A" alt="PostgreSQL 16 with row level security" /></a>
   <a href="https://salvo8519.github.io/keelstone/getting-started/"><img src="https://img.shields.io/badge/deploy-Docker%20Compose%20%C2%B7%20Kubernetes-12325C?style=flat-square&labelColor=0B1F3A" alt="Deploy Docker Compose and Kubernetes" /></a>
   <br />
-  <a href="https://salvo8519.github.io/keelstone/reference/questions/"><img src="https://img.shields.io/badge/LLM%20providers-OpenAI%20%C2%B7%20Anthropic%20%C2%B7%20Gemini%20%C2%B7%20OpenRouter%20%C2%B7%20OpenAI--compatible-12325C?style=flat-square&labelColor=0B1F3A" alt="LLM providers" /></a>
-  <a href="https://salvo8519.github.io/keelstone/reference/questions/"><img src="https://img.shields.io/badge/agents-Pydantic%20AI%20%C2%B7%20LangGraph%20%C2%B7%20LangChain%20%C2%B7%20Deep%20Agents%20%C2%B7%20Pydantic%20Deep-12325C?style=flat-square&labelColor=0B1F3A" alt="Agent frameworks" /></a>
+  <a href="https://salvo8519.github.io/keelstone/reference/questions/"><img src="https://img.shields.io/badge/LLM-OpenAI%20%C2%B7%20Anthropic%20%C2%B7%20Gemini%20%C2%B7%20OpenRouter%20%C2%B7%20on--premise-12325C?style=flat-square&labelColor=0B1F3A" alt="LLM providers" /></a>
+  <a href="https://salvo8519.github.io/keelstone/reference/questions/"><img src="https://img.shields.io/badge/agents-Pydantic%20AI%20%C2%B7%20LangGraph%20%C2%B7%20%2B3%20experimental-12325C?style=flat-square&labelColor=0B1F3A" alt="Agent frameworks" /></a>
   <a href="https://salvo8519.github.io/keelstone/reference/questions/"><img src="https://img.shields.io/badge/vector%20stores-Qdrant%20%C2%B7%20pgvector-12325C?style=flat-square&labelColor=0B1F3A" alt="Vector stores" /></a>
   <a href="https://salvo8519.github.io/keelstone/"><img src="https://img.shields.io/badge/docs-English%20%C2%B7%20Italiano-12325C?style=flat-square&labelColor=0B1F3A" alt="Documentation in English and Italian" /></a>
 </p>

@@ -1,4 +1,4 @@
-<!-- i18n source: README.md source_hash: 27143a390ed3 -->
+<!-- i18n source: README.md source_hash: b62d0d43ba98 -->
 <div align="center">
 
 <a href="https://salvo8519.github.io/keelstone/it/">
@@ -28,8 +28,8 @@ API key governate e un livello agentico con retrieval: il vostro team parte da c
   <a href="https://salvo8519.github.io/keelstone/it/concepts/tenancy-and-api-keys/"><img src="https://img.shields.io/badge/PostgreSQL-16%20%C2%B7%20row%20level%20security-12325C?style=flat-square&labelColor=0B1F3A" alt="PostgreSQL 16 con row level security" /></a>
   <a href="https://salvo8519.github.io/keelstone/it/getting-started/"><img src="https://img.shields.io/badge/deploy-Docker%20Compose%20%C2%B7%20Kubernetes-12325C?style=flat-square&labelColor=0B1F3A" alt="Deploy con Docker Compose e Kubernetes" /></a>
   <br />
-  <a href="https://salvo8519.github.io/keelstone/it/reference/questions/"><img src="https://img.shields.io/badge/provider%20LLM-OpenAI%20%C2%B7%20Anthropic%20%C2%B7%20Gemini%20%C2%B7%20OpenRouter%20%C2%B7%20compatibili%20OpenAI-12325C?style=flat-square&labelColor=0B1F3A" alt="Provider LLM" /></a>
-  <a href="https://salvo8519.github.io/keelstone/it/reference/questions/"><img src="https://img.shields.io/badge/agenti-Pydantic%20AI%20%C2%B7%20LangGraph%20%C2%B7%20LangChain%20%C2%B7%20Deep%20Agents%20%C2%B7%20Pydantic%20Deep-12325C?style=flat-square&labelColor=0B1F3A" alt="Framework agentici" /></a>
+  <a href="https://salvo8519.github.io/keelstone/it/reference/questions/"><img src="https://img.shields.io/badge/LLM-OpenAI%20%C2%B7%20Anthropic%20%C2%B7%20Gemini%20%C2%B7%20OpenRouter%20%C2%B7%20on--premise-12325C?style=flat-square&labelColor=0B1F3A" alt="Provider LLM" /></a>
+  <a href="https://salvo8519.github.io/keelstone/it/reference/questions/"><img src="https://img.shields.io/badge/agenti-Pydantic%20AI%20%C2%B7%20LangGraph%20%C2%B7%20%2B3%20sperimentali-12325C?style=flat-square&labelColor=0B1F3A" alt="Framework agentici" /></a>
   <a href="https://salvo8519.github.io/keelstone/it/reference/questions/"><img src="https://img.shields.io/badge/database%20vettoriali-Qdrant%20%C2%B7%20pgvector-12325C?style=flat-square&labelColor=0B1F3A" alt="Database vettoriali" /></a>
   <a href="https://salvo8519.github.io/keelstone/it/"><img src="https://img.shields.io/badge/docs-English%20%C2%B7%20Italiano-12325C?style=flat-square&labelColor=0B1F3A" alt="Documentazione in inglese e in italiano" /></a>
 </p>
