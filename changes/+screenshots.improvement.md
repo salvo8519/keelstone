@@ -1,1 +1,0 @@
-The READMEs and the home pages of the documentation show a project generated with the default answers: an animated tour and six screens, in English and in Italian. `just screenshots` regenerates them from a running project (`scripts/screenshots.py`), with fictional demo data.
