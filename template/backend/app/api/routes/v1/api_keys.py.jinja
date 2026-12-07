@@ -13,6 +13,7 @@ from fastapi import APIRouter, status
 
 from app.api.deps import ApiKeySvc, CurrentApiKey, CurrentUser, RequireAdminPlus
 from app.core.api_keys import SCOPES
+from app.core.i18n import gettext
 from app.schemas.api_key import (
     ApiKeyCreate,
     ApiKeyCreated,
@@ -27,8 +28,8 @@ router = APIRouter()
 
 @router.get("/scopes", response_model=list[ApiKeyScope])
 async def list_scopes(_: CurrentUser) -> Any:
-    """The scopes a key can be granted."""
-    return [ApiKeyScope(name=name, description=text) for name, text in SCOPES.items()]
+    """The scopes a key can be granted, described in the language of the request."""
+    return [ApiKeyScope(name=name, description=gettext(text)) for name, text in SCOPES.items()]
 
 
 @router.get("", response_model=list[ApiKeyRead])

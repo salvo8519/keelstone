@@ -7,6 +7,9 @@ the admin role and the ``is_app_admin`` flag, written together and only by admin
 """
 
 import pytest
+{%- if enable_pagination %}
+from fastapi_pagination import Params, set_params
+{%- endif %}
 
 from app.db.models.user import User, UserRole
 from app.repositories import user_repo
@@ -60,4 +63,18 @@ async def test_administrators_grant_and_revoke_the_role_and_the_flag_together(db
     assert (demoted.role, demoted.is_app_admin) == ("user", False)
     promoted = await user_repo.set_platform_admin(db, demoted, admin=True)
     assert (promoted.role, promoted.is_app_admin) == ("admin", True)
+
+{%- if enable_pagination %}
+
+
+async def test_the_user_list_of_the_administration_is_paginated_on_the_database(db) -> None:
+    # fastapi-pagination 0.16 made paginate() synchronous: awaiting it on an AsyncSession
+    # failed with a TypeError, and the Admin screen got a 500 for GET /users.
+    service = UserService(db)
+    for name in ("owner", "ops", "dev"):
+        await service.register(UserRegister(email=f"{name}@example.com", password="password123"))
+    with set_params(Params(page=1, size=2)):
+        page = await service.list_paginated()
+    assert (page.total, page.pages, len(page.items)) == (3, 2, 2)
+{%- endif %}
 {%- endif %}

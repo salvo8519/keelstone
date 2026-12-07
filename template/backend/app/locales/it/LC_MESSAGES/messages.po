@@ -553,3 +553,18 @@ msgid ""
 msgstr ""
 "La cancellazione definitiva di questo account è iniziata: l'eliminazione "
 "non può più essere annullata"
+
+msgid "Read conversations and messages"
+msgstr "Leggere conversazioni e messaggi"
+
+msgid "Create conversations and send messages"
+msgstr "Creare conversazioni e inviare messaggi"
+
+msgid "Search and read knowledge bases"
+msgstr "Cercare e leggere le knowledge base"
+
+msgid "Upload documents to knowledge bases"
+msgstr "Caricare documenti nelle knowledge base"
+
+msgid "Run the agent"
+msgstr "Eseguire l'agente"

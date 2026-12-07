@@ -10,7 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
 from app.api import deps
-from app.core import api_keys
+from app.core import api_keys, i18n
 from app.core.config import settings
 from app.main import app
 from app.schemas.api_key import ApiKeyCreate
@@ -119,6 +119,18 @@ async def test_token_is_returned_once_at_creation(admin_client) -> None:
     assert listed.status_code == 200
     body = listed.text
     assert "token" not in body and "secret" not in body
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("language", [code for code in i18n.SUPPORTED_LANGUAGES if code != "en"])
+async def test_the_scopes_are_described_in_the_language_of_the_request(admin_client, language: str) -> None:
+    # The descriptions are shown in the dialog that creates a key; they stayed in English.
+    client, *_ = admin_client
+    answer = await client.get(f"{settings.API_V1_STR}/api-keys/scopes", headers={"Accept-Language": language})
+    assert answer.status_code == 200
+    described = {scope["name"]: scope["description"] for scope in answer.json()}
+    assert described.keys() == api_keys.SCOPES.keys()
+    assert all(described[name] != english for name, english in api_keys.SCOPES.items())
 
 
 @pytest.mark.anyio
