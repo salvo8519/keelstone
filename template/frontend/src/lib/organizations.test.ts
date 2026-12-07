@@ -2,7 +2,11 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 
-import { organizationName, resolveActiveOrganization } from "./organizations.ts"
+import {
+  organizationName,
+  resolveActiveOrganization,
+  shouldAdopt,
+} from "./organizations.ts"
 
 const personal = { id: "p", name: "Personal", is_personal: true }
 const team = { id: "t", name: "Northwind Labs", is_personal: false }
@@ -42,5 +46,12 @@ describe("the organization the screens show", () => {
     assert.equal(organizationName([personal, team], "t"), "Northwind Labs")
     assert.equal(organizationName([personal, team], null), "Personal")
     assert.equal(organizationName([team], "gone"), undefined)
+  })
+
+  test("is stored only for a signed-in user without a choice, read when written", () => {
+    assert.equal(shouldAdopt("t", true, null), true)
+    assert.equal(shouldAdopt(null, true, null), false, "nothing to store")
+    assert.equal(shouldAdopt("t", false, null), false, "signed out meanwhile")
+    assert.equal(shouldAdopt("t", true, "chosen"), false, "a choice stands")
   })
 })

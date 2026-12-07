@@ -63,6 +63,19 @@ export const session = {
 export const ORGANIZATION_HEADER = "X-Organization-Id"
 
 /**
+ * Drops every cached answer when another tab signs in or out (`signed_in` changes there, or the
+ * storage is cleared): nothing loaded for the previous account is used, or written back, by
+ * this tab. Returns the function that stops it.
+ */
+export function clearOnAccountChange(cache: { clear: () => void }): () => void {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === SIGNED_IN || event.key === null) cache.clear()
+  }
+  globalThis.addEventListener?.("storage", onStorage)
+  return () => globalThis.removeEventListener?.("storage", onStorage)
+}
+
+/**
  * The query key of data whose answer depends on the organization: `base` followed by the
  * organization, so the cache never mixes organizations, and an invalidation of `base` still
  * reaches every organization.

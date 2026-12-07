@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useEffect, useSyncExternalStore } from "react"
 
 import { type OrganizationRead, OrganizationsService } from "@/client"
-import { resolveActiveOrganization } from "@/lib/organizations"
+import { resolveActiveOrganization, shouldAdopt } from "@/lib/organizations"
 import { session, settleActiveOrganization } from "@/lib/session"
 
 export const organizationsQueryKey = ["organizations"]
@@ -26,7 +26,8 @@ const useOrganizations = () => {
   const { active, adopt } = resolveActiveOrganization(organizations, storedId)
 
   useEffect(() => {
-    if (adopt) session.setActiveOrganization(adopt)
+    if (shouldAdopt(adopt, session.isSignedIn(), session.activeOrganization()))
+      session.setActiveOrganization(adopt)
   }, [adopt])
 
   // Keyed on the time of the list, not its content: a list loaded again with the same content

@@ -46,6 +46,7 @@ after(() => {
 const { QueryClient, QueryObserver } = await import("@tanstack/react-query")
 const {
   ORGANIZATION_HEADER,
+  clearOnAccountChange,
   onOrganization,
   requestOrganization,
   session,
@@ -173,6 +174,28 @@ describe("the active organization", () => {
     session.setActiveOrganization("gone")
     assert.equal(await settleActiveOrganization([], reload, () => {}), false)
     assert.equal(session.activeOrganization(), "chosen-meanwhile")
+  })
+})
+
+describe("a sign-in or sign-out in another tab", () => {
+  test("empties this tab's cache, and nothing else does", () => {
+    const client = new QueryClient()
+    const stop = clearOnAccountChange(client)
+    client.setQueryData(["organizations"], ["of the previous account"])
+    fromAnotherTab("language")
+    fromAnotherTab("active_organization_id")
+    assert.deepEqual(client.getQueryData(["organizations"]), [
+      "of the previous account",
+    ])
+    fromAnotherTab("signed_in")
+    assert.equal(client.getQueryData(["organizations"]), undefined)
+    client.setQueryData(["organizations"], ["again"])
+    fromAnotherTab(null)
+    assert.equal(client.getQueryData(["organizations"]), undefined)
+    stop()
+    client.setQueryData(["organizations"], ["kept"])
+    fromAnotherTab("signed_in")
+    assert.deepEqual(client.getQueryData(["organizations"]), ["kept"])
   })
 })
 

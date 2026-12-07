@@ -14,7 +14,7 @@ import { ThemeProvider } from "./components/theme-provider"
 import { Toaster } from "./components/ui/sonner"
 import { currentLanguage } from "./i18n"
 import { API_URL, presentsCredential } from "./lib/api"
-import { session, withOrganization } from "./lib/session"
+import { clearOnAccountChange, session, withOrganization } from "./lib/session"
 import "./index.css"
 import "./brand.css"
 import { routeTree } from "./routeTree.gen"
@@ -85,6 +85,9 @@ const queryClient = new QueryClient({
     onError: handleApiError,
   }),
 })
+
+// Keelstone: a sign-in or sign-out in another tab empties this tab's cache (src/lib/session.ts).
+clearOnAccountChange(queryClient)
 
 document.documentElement.lang = currentLanguage()
 

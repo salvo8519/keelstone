@@ -1,7 +1,7 @@
 // Keelstone: API keys of the active organization (owners and administrators).
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { createFileRoute } from "@tanstack/react-router"
-import { useState } from "react"
+import { useEffect, useState, useSyncExternalStore } from "react"
 
 import { type ApiKeyRead, ApiKeysService } from "@/client"
 import CreateApiKey, {
@@ -25,7 +25,7 @@ import useOrganizations, {
 import { N_, t } from "@/i18n"
 import { formatDateTime } from "@/lib/dates"
 import { organizationName } from "@/lib/organizations"
-import { onOrganization, tenantQueryOptions } from "@/lib/session"
+import { onOrganization, session, tenantQueryOptions } from "@/lib/session"
 import { handleError } from "@/utils"
 
 export const Route = createFileRoute("/_layout/api-keys")({
@@ -54,6 +54,11 @@ function ApiKeys() {
     token: string
     organizationId: string | null
   } | null>(null)
+  // A sign-out, here or in another tab, takes the secret off the screen.
+  const signedIn = useSyncExternalStore(session.subscribe, session.isSignedIn)
+  useEffect(() => {
+    if (!signedIn) setShown(null)
+  }, [signedIn])
   return (
     <>
       <OrganizationApiKeys

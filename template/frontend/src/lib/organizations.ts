@@ -38,3 +38,14 @@ export function organizationName(
     organizationId === null ? org.is_personal : org.id === organizationId,
   )?.name
 }
+
+/**
+ * Whether the organization `adopt` (resolveActiveOrganization) is stored now, read at the time
+ * of writing: only for a signed-in user who has no choice stored. A list cached for a previous
+ * account, or a choice made meanwhile in another tab, never overwrites the session.
+ */
+export const shouldAdopt = (
+  adopt: string | null,
+  signedIn: boolean,
+  storedId: string | null,
+): adopt is string => adopt !== null && signedIn && storedId === null
