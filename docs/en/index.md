@@ -23,6 +23,10 @@ deployment on Docker and Kubernetes, and a development process for coding agents
 
 </div>
 
+[![Six screens of a generated project: sign-in, organizations, API keys, a new key, administration, API reference](images/screenshots.png)](images/screenshots.png)
+
+A project generated with the default answers, with fictional data.
+
 !!! note "Status"
     Pre-release. The template renders and the generated backend passes its test suite. The
     pages state what exists today; the release notes list what changes.

@@ -24,6 +24,30 @@ systems controlled access, publishing an API that does not break its clients, an
 security review. Keelstone generates a FastAPI project where these are already done, verified by
 tests that run in its pipeline, and leaves your team the part that is specific to you.
 
+## Screenshots
+
+A project generated with the default answers, with fictional data: the organization Northwind Labs,
+its members and its API keys. The agent layer is shown through the scopes of the keys and the API
+reference; no model answers in these images.
+
+<p align="center"><a href="assets/screenshots/tour-en.gif"><img src="assets/screenshots/tour-en.gif" alt="Tour of a generated project: sign-in, organizations, API keys, administration, API reference" width="900"></a></p>
+
+<table>
+  <tr>
+    <td align="center" width="33%"><a href="assets/screenshots/sign-in-en.png"><img src="assets/screenshots/sign-in-en.png" alt="Sign-in"></a><br>Sign-in</td>
+    <td align="center" width="33%"><a href="assets/screenshots/organizations-en.png"><img src="assets/screenshots/organizations-en.png" alt="Organizations and members"></a><br>Organizations and members</td>
+    <td align="center" width="33%"><a href="assets/screenshots/api-keys-en.png"><img src="assets/screenshots/api-keys-en.png" alt="API keys with scopes, expiry and rotation"></a><br>API keys with scopes, expiry and rotation</td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><a href="assets/screenshots/new-api-key-en.png"><img src="assets/screenshots/new-api-key-en.png" alt="A new key, limited to its scopes"></a><br>A new key, limited to its scopes</td>
+    <td align="center" width="33%"><a href="assets/screenshots/admin-users-en.png"><img src="assets/screenshots/admin-users-en.png" alt="Platform administration"></a><br>Platform administration</td>
+    <td align="center" width="33%"><a href="assets/screenshots/api-reference.png"><img src="assets/screenshots/api-reference.png" alt="API reference of the agent layer"></a><br>API reference of the agent layer</td>
+  </tr>
+</table>
+
+The interface follows the theme of the system: the
+[API keys in the dark theme](assets/screenshots/api-keys-dark-en.png).
+
 ## What is already done
 
 - **Each company's data stays its own, enforced by the database.** Row level security on every

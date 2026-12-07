@@ -3,7 +3,7 @@ hide:
 - navigation
 - toc
 source: index.md
-source_hash: 4c8974a4a3fa
+source_hash: 0ea4955fa800
 ---
 <div class="kl-hero" markdown>
 
@@ -24,6 +24,10 @@ programmazione.
 [Come è assemblato Keelstone](concepts/assembly.md){ .md-button }
 
 </div>
+
+[![Sei schermate di un progetto generato: accesso, organizzazioni, chiavi API, una nuova chiave, amministrazione, riferimento delle API](images/screenshots.png)](images/screenshots.png)
+
+Un progetto generato con le risposte predefinite, con dati di fantasia.
 
 !!! note "Stato"
     Pre-release. Il template viene generato correttamente e il backend generato supera la sua

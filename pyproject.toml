@@ -28,6 +28,11 @@ dev = [
 docs = [
   "zensical>=0.0.25",
 ]
+# The capture of the screenshots and the tour of the READMEs (scripts/screenshots.py).
+screenshots = [
+  "pillow>=11",
+  "playwright>=1.49",
+]
 
 [tool.ruff]
 line-length = 100
