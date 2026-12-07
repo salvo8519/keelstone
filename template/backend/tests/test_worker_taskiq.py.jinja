@@ -34,6 +34,19 @@ class TestTaskiqScheduler:
             assert isinstance(schedules, list)
 
 
+class TestBrokerConnection:
+    """Keelstone regression: the worker waits on an idle queue without a read timeout."""
+
+    def test_blocking_pop_has_no_read_timeout(self):
+        """redis-py 8 reads with a 5-second socket timeout by default. The broker waits with BRPOP
+        and no timeout of its own, so on an idle queue the read timed out, the receiver failed
+        and the worker process restarted every few seconds, cancelling the tasks it was running.
+        """
+        pool = broker.connection_pool
+        connection = pool.connection_class(**pool.connection_kwargs)
+        assert connection.socket_timeout is None
+
+
 class TestTaskRegistration:
     """The worker entry point registers every task; the API can import task modules first."""
 

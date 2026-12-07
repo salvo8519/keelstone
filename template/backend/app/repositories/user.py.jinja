@@ -71,8 +71,12 @@ async def get_multi(
 
 
 def list_query() -> Any:
-    """Return the SQL Select for listing users (used by paginate)."""
-    return select(User)
+    """Return the SQL Select for listing users (used by paginate).
+
+    Keelstone: newest first, the id breaking ties (users created in one transaction share
+    created_at), so pages neither repeat nor skip a user and a new user is on the first page.
+    """
+    return select(User).order_by(User.created_at.desc(), User.id.desc())
 
 
 async def create(

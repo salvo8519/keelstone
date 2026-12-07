@@ -7,8 +7,13 @@ from taskiq_redis import ListQueueBroker, RedisAsyncResultBackend
 
 from app.core.config import settings
 
+# Keelstone: no read timeout on the broker's connections. The worker waits with BRPOP, which
+# blocks until a task arrives; redis-py 8 reads with a 5-second timeout by default, so on an idle
+# queue the receiver failed and the worker restarted, cancelling the tasks it was running. Dead
+# connections are still detected by the TCP keepalive that redis-py 8 enables by default.
 broker = ListQueueBroker(
     url=settings.TASKIQ_BROKER_URL,
+    socket_timeout=None,
 ).with_result_backend(
     RedisAsyncResultBackend(
         redis_url=settings.TASKIQ_RESULT_BACKEND,
