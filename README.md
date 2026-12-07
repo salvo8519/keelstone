@@ -52,7 +52,11 @@ governed API keys and an agent layer with retrieval, so your team starts from th
 ## Platform showcase
 
 <p align="center">
-  <a href="assets/screenshots/tour-en.gif"><img src="assets/screenshots/tour-en.gif" alt="Tour of a generated project: sign-in, organizations, API keys, administration, API reference" width="100%" /></a>
+  <a href="docs/assets/showcase.png"><img src="docs/assets/showcase.png" alt="API keys of the organization Northwind Labs, each with its scopes, last use, expiry and status, and the actions to rotate and revoke it" width="100%" /></a>
+</p>
+
+<p align="center">
+  <a href="docs/assets/showcase.gif"><img src="docs/assets/showcase.gif" alt="Tour of a generated project: organizations and members, API keys, a new key limited to its scopes, the API reference of the agent layer" width="100%" /></a>
 </p>
 
 <p align="center">

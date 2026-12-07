@@ -76,3 +76,51 @@ def test_the_backend_snippet_refuses_a_deployed_environment(
 def test_the_backend_snippet_runs_on_a_development_stack(tmp_path: Path, environment: str) -> None:
     _fake_backend(tmp_path, environment)
     assert "system session reached" in _join(tmp_path).stderr
+
+
+def test_the_showcase_has_the_fixed_path_of_agents_md() -> None:
+    assert screenshots.SHOWCASE_PNG == ROOT / "docs" / "assets" / "showcase.png"
+    assert screenshots.SHOWCASE_GIF == ROOT / "docs" / "assets" / "showcase.gif"
+    assert "`docs/assets/showcase.png`" in (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+
+
+def test_the_showcase_png_is_written_in_the_format_of_the_rule(tmp_path: Path) -> None:
+    from PIL import Image
+
+    shot = tmp_path / "shot.png"
+    Image.new("RGB", (2880, 1800), (250, 250, 250)).save(shot)
+    target = tmp_path / "docs" / "assets" / "showcase.png"
+    assert screenshots.showcase_png(shot, target) == target
+    with Image.open(target) as image:
+        assert image.format == "PNG"
+        assert image.size == screenshots.SHOWCASE_SIZE == (1920, 1200)
+    assert target.stat().st_size < screenshots.SHOWCASE_PNG_BUDGET
+    # Overwritten in place on the next run: no versioned name appears.
+    screenshots.showcase_png(shot, target)
+    assert [p.name for p in target.parent.iterdir()] == ["showcase.png"]
+
+
+def test_a_screen_that_is_not_16_10_is_refused(tmp_path: Path) -> None:
+    from PIL import Image
+
+    shot = tmp_path / "shot.png"
+    Image.new("RGB", (1600, 1200), (250, 250, 250)).save(shot)
+    with pytest.raises(SystemExit, match="16:10"):
+        screenshots.showcase_png(shot, tmp_path / "showcase.png")
+
+
+@pytest.mark.parametrize(
+    ("seconds", "size", "problem"),
+    [
+        (10.0, 2_000_000, None),
+        (7.9, 2_000_000, "seconds"),
+        (15.1, 2_000_000, "seconds"),
+        (10.0, 5_000_001, "bytes"),
+    ],
+)
+def test_the_showcase_gif_limits(seconds: float, size: int, problem: str | None) -> None:
+    problems = screenshots.showcase_gif_problems(seconds, size)
+    if problem is None:
+        assert problems == []
+    else:
+        assert len(problems) == 1 and problem in problems[0]

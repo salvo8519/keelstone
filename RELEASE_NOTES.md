@@ -57,6 +57,7 @@ What changed for the people who generate projects with Keelstone.
 - The READMEs and the home pages of the documentation show a project generated with the default answers: an animated tour and six screens, in English and in Italian. `just screenshots` regenerates them from a running project (`scripts/screenshots.py`), with fictional demo data.
 - The README and the documentation home page now state on the first screen what a generated project provides: tenancy, identity and governance already built, a choice of LLM provider, agent framework and vector store, security evidence and the tests behind it.
 - The README, in English and Italian, opens with a banner in the Keelstone identity, the badges of the stack, the tour of a generated project and its six screens, and a summary of the problems Keelstone solves, before the quick start.
+- The repository keeps its main screenshot at a fixed path, `docs/assets/showcase.png` (1920 x 1200, under 1 MB), with the tour beside it as `docs/assets/showcase.gif` (about 10 seconds, without the sign-in or loading screens), so that other sites can link to them; `just screenshots` overwrites both in that format and the rule is in `AGENTS.md`.
 
 ### Fixed
 

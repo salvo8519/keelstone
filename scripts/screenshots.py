@@ -3,8 +3,12 @@
 The script seeds fictional demo data through the API of a running project, signs in with a
 browser, captures the main screens in every language of the README and writes them, optimised:
 to ``assets/screenshots/`` for the READMEs (one PNG per screen and language, a dark variant of
-one screen, a GIF tour), and to ``docs/<lang>/images/screenshots.png`` for the home page of each
-edition of the documentation (a grid of the six). Run it again after a change to the interface.
+one screen, the Italian GIF tour), to ``docs/<lang>/images/screenshots.png`` for the home page of
+each edition of the documentation (a grid of the six), and to the showcase of the repository
+(``docs/assets/showcase.png`` and ``showcase.gif``, the English screen of the API keys and the
+English tour, in the format of the "Showcase image" rule of AGENTS.md). The showcase is always
+overwritten at its fixed path, never written under another name: other sites link to it. Run the
+script again after a change to the interface.
 
 Bring the project up first (development stack, administrator of ``make seed``, production build
 of the frontend, so that no development overlay is captured):
@@ -80,6 +84,16 @@ GRID_GUTTER = 16
 GRID_BACKGROUND = (229, 231, 235)
 GIF_WIDTH = 1200
 GIF_FPS = 10
+# The showcase of the repository: path, screen and format of the "Showcase image" rule of
+# AGENTS.md. The path is a public contract (other sites link to it): never change or version it.
+SHOWCASE_DIR = ROOT / "docs" / "assets"
+SHOWCASE_PNG = SHOWCASE_DIR / "showcase.png"
+SHOWCASE_GIF = SHOWCASE_DIR / "showcase.gif"
+SHOWCASE_SCREEN = "api-keys"
+SHOWCASE_SIZE = (1920, 1200)
+SHOWCASE_PNG_BUDGET = 1_000_000
+SHOWCASE_GIF_BUDGET = 5_000_000
+SHOWCASE_GIF_SECONDS = (8.0, 15.0)
 # Seconds by which the frames of a Playwright recording trail the page (measured on the tour).
 VIDEO_LAG = 0.8
 
@@ -354,14 +368,79 @@ def open_screen(page: Page, stack: Stack, screen: str, tr: Callable[[str], str])
         page.wait_for_timeout(400)
 
 
-def optimise(path: Path) -> None:
+def optimise(path: Path, budget: int = PNG_BUDGET) -> None:
     """Reduce a PNG to a palette when it exceeds the budget."""
-    if path.stat().st_size <= PNG_BUDGET:
+    if path.stat().st_size <= budget:
         return
     image = Image.open(path).convert("RGB")
     image.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).save(
         path, optimize=True
     )
+
+
+def showcase_png(shot: Path, target: Path = SHOWCASE_PNG) -> Path:
+    """Overwrite the showcase with ``shot``, scaled to the size and budget of the rule."""
+    image = Image.open(shot).convert("RGB")
+    width, height = SHOWCASE_SIZE
+    if image.width * height != image.height * width:
+        sys.exit(f"{shot} is {image.width}x{image.height}, not 16:10 like the showcase.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    image.resize(SHOWCASE_SIZE, Image.Resampling.LANCZOS).save(target, optimize=True)
+    optimise(target, SHOWCASE_PNG_BUDGET)
+    if target.stat().st_size >= SHOWCASE_PNG_BUDGET:
+        sys.exit(f"{target} is {target.stat().st_size} bytes, over {SHOWCASE_PNG_BUDGET}.")
+    return target
+
+
+def showcase_gif_problems(seconds: float, size: int) -> list[str]:
+    """What keeps an animation of ``seconds`` and ``size`` bytes from being the showcase."""
+    shortest, longest = SHOWCASE_GIF_SECONDS
+    problems = []
+    if not shortest <= seconds <= longest:
+        problems.append(f"lasts {seconds:.1f} seconds, not {shortest:g} to {longest:g}")
+    if size >= SHOWCASE_GIF_BUDGET:
+        problems.append(f"is {size} bytes, over {SHOWCASE_GIF_BUDGET}")
+    return problems
+
+
+def check_showcase_gif(path: Path = SHOWCASE_GIF) -> None:
+    """Exit when the animation of the showcase breaks the limits of the rule."""
+    seconds = float(
+        subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+            ],
+            check=True, capture_output=True, text=True,
+        ).stdout
+    )  # fmt: skip
+    problems = showcase_gif_problems(seconds, path.stat().st_size)
+    if problems:
+        sys.exit(f"{path} " + "; ".join(problems) + ": adjust the waits of the tour.")
+
+
+def gif(source: Path, target: Path, keep: tuple[tuple[float, float], ...]) -> Path:
+    """The parts ``keep`` (start, stop in seconds) of a video, joined into a GIF."""
+    parts = "".join(
+        f"[0:v]trim=start={start:.2f}:end={stop:.2f},setpts=PTS-STARTPTS[s{index}];"
+        for index, (start, stop) in enumerate(keep)
+    )
+    joined = "".join(f"[s{index}]" for index in range(len(keep)))
+    graph = (
+        f"{parts}{joined}concat=n={len(keep)}:v=1:a=0,"
+        f"fps={GIF_FPS},scale={GIF_WIDTH}:-1:flags=lanczos,split[a][b];"
+        "[a]palettegen=max_colors=128:stats_mode=diff[p];"
+        "[b][p]paletteuse=dither=none:diff_mode=rectangle"
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-loglevel", "error", "-y", "-i", str(source),
+            "-filter_complex", graph, "-loop", "0", str(target),
+        ],
+        check=True,
+    )  # fmt: skip
+    return target
 
 
 def capture(browser: Browser, stack: Stack, language: str, org_id: str, out: Path) -> list[Path]:
@@ -395,6 +474,8 @@ def capture(browser: Browser, stack: Stack, language: str, org_id: str, out: Pat
         context.close()
 
     optimise(shots[0])
+    if language == LANGUAGES[0]:
+        showcase_png(shot_path(out, SHOWCASE_SCREEN, language))
     grid(shots, ROOT / "docs" / language / DOCS_GRID)
     return shots
 
@@ -433,14 +514,11 @@ def tour(browser: Browser, stack: Stack, language: str, org_id: str, out: Path) 
         context = new_context(browser, language, "light", None, video_dir=Path(tmp))
         page = context.new_page()
         started = time.monotonic()
-        page.goto(f"{stack.web}/login")
-        settle(page)
-        offset = time.monotonic() - started
-        page.wait_for_timeout(500)
-        sign_in(page, stack, typing_delay=25)
-        page.wait_for_timeout(1000)
+        # The sign-in and the dashboard are cut: the tour opens on the organizations.
+        sign_in(page, stack)
         page.locator('a[href="/organizations"]').first.click()
         settle(page)
+        offset = time.monotonic() - started
         page.wait_for_timeout(500)
         row = page.locator("li", has_text=ORGANIZATION)
         row.get_by_role("button").click()
@@ -458,9 +536,6 @@ def tour(browser: Browser, stack: Stack, language: str, org_id: str, out: Path) 
         page.wait_for_timeout(900)
         page.keyboard.press("Escape")
         page.wait_for_timeout(400)
-        page.locator('a[href="/admin"]').first.click()
-        settle(page)
-        page.wait_for_timeout(1800)
         # The API reference draws itself for a few seconds: that part is cut from the tour.
         cut_from = time.monotonic() - started
         open_screen(page, stack, "api-reference", tr)
@@ -474,31 +549,16 @@ def tour(browser: Browser, stack: Stack, language: str, org_id: str, out: Path) 
         video = page.video
         context.close()
         assert video is not None
-        source = video.path()
-        target = out / f"tour-{language}.gif"
         keep = tuple(
             (start + VIDEO_LAG, stop + VIDEO_LAG)
             for start, stop in ((offset, cut_from), (cut_to, end))
         )
-        parts = "".join(
-            f"[0:v]trim=start={start:.2f}:end={stop:.2f},setpts=PTS-STARTPTS[s{index}];"
-            for index, (start, stop) in enumerate(keep)
-        )
-        joined = "".join(f"[s{index}]" for index in range(len(keep)))
-        graph = (
-            f"{parts}{joined}concat=n={len(keep)}:v=1:a=0,"
-            f"fps={GIF_FPS},scale={GIF_WIDTH}:-1:flags=lanczos,split[a][b];"
-            "[a]palettegen=max_colors=128:stats_mode=diff[p];"
-            "[b][p]paletteuse=dither=none:diff_mode=rectangle"
-        )
-        subprocess.run(
-            [
-                "ffmpeg", "-loglevel", "error", "-y", "-i", str(source),
-                "-filter_complex", graph, "-loop", "0", str(target),
-            ],
-            check=True,
-        )  # fmt: skip
-    return target
+        # The English tour is the animation of the showcase; the others stay with the READMEs.
+        if language == LANGUAGES[0]:
+            gif(Path(video.path()), SHOWCASE_GIF, keep)
+            check_showcase_gif()
+            return SHOWCASE_GIF
+        return gif(Path(video.path()), out / f"tour-{language}.gif", keep)
 
 
 @contextmanager
@@ -569,7 +629,8 @@ def main() -> None:
             if args.only != "png":
                 tour(browser, stack, language, org_id, args.out)
     grids = [ROOT / "docs" / language / DOCS_GRID for language in args.languages]
-    for path in [*sorted(args.out.iterdir()), *(g for g in grids if g.exists())]:
+    showcase = [SHOWCASE_PNG, SHOWCASE_GIF]
+    for path in [*sorted(args.out.iterdir()), *(p for p in [*grids, *showcase] if p.exists())]:
         print(f"{path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}"
               f"  {path.stat().st_size // 1024} KB")  # fmt: skip
 
