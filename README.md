@@ -4,9 +4,7 @@
 
 <h1 align="center">Keelstone</h1>
 
-<p align="center"><strong>A FastAPI service for companies, ready on day one.</strong><br>
-Tenants segregated by the database, single sign-on, an API contract and an agent layer,
-each guarded by tests.</p>
+<p align="center"><strong>A tested foundation for multi-tenant AI services on FastAPI.</strong></p>
 
 <p align="center">
   <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-0B1F3A">
@@ -18,11 +16,40 @@ each guarded by tests.</p>
 
 English | [Italiano](README.it.md)
 
-Starting a service for companies means solving the same problems before the first feature:
-keeping each customer's data apart, signing in through their identity provider, giving other
-systems controlled access, publishing an API that does not break its clients, and passing a
-security review. Keelstone generates a FastAPI project where these are already done, verified by
-tests that run in its pipeline, and leaves your team the part that is specific to you.
+Keelstone is a Copier template. It generates a FastAPI service in which the work a business
+service needs before its first feature is already built and covered by tests: customer data
+kept apart by the database, sign-in through the customer's identity provider, governed access
+for other systems, and an agent layer with retrieval. Your team starts from the part that is
+specific to your product, and keeps the choice of model provider, agent framework and vector
+store.
+
+## What you get
+
+- **A multi-tenant AI service without building tenancy, identity and governance first.**
+  PostgreSQL row level security for an application login that cannot bypass it; OpenID Connect
+  single sign-on; API keys with scopes, expiry, rotation and audit; CI jobs that authenticate
+  without stored secrets.
+- **An AI stack you can change.** Three answers at generation: the LLM provider (OpenAI,
+  Anthropic, Google Gemini, OpenRouter, or an OpenAI-compatible server such as Ollama, vLLM or
+  an on-premise gateway), the agent framework (Pydantic AI or LangGraph; LangChain, Deep
+  Agents and Pydantic Deep as experimental; one per project) and the vector store (Qdrant or
+  pgvector, behind one interface). With Pydantic AI and the answer `all`, OpenAI, Anthropic,
+  Google and OpenRouter are installed together, and each turn picks a model, by provider
+  prefix, from the list the deployment allows. Every search a request makes is filtered by
+  tenant.
+- **Evidence for a security review.** ISO/IEC 27001 and SOC 2 controls mapped to code and
+  tests; secrets kept out of logs and encrypted at rest; an append-only audit trail; account
+  deletion with pseudonymised audit records.
+- **An API that does not break its clients.** A versioned OpenAPI contract, checked in the
+  pipeline for drift and breaking changes, and a generated frontend client.
+- **English and Italian end to end.** API errors, e-mails, the interface and the documentation.
+- **Ready to deploy and maintain.** Docker Compose with Traefik and Kubernetes manifests; logs,
+  traces and metrics; account e-mails through a transactional outbox; instructions and pinned
+  skills for coding agents.
+- **Quality you can inspect.** Every template change renders projects and runs their backend
+  suite on a real PostgreSQL; mutation testing of the security modules; a browser end-to-end
+  suite that opens the e-mails it sends; defects found in security reviews fixed with
+  regression tests.
 
 ## Screenshots
 
@@ -48,22 +75,6 @@ reference; no model answers in these images.
 The interface follows the theme of the system: the
 [API keys in the dark theme](assets/screenshots/api-keys-dark-en.png).
 
-## What is already done
-
-- **Each company's data stays its own, enforced by the database.** Row level security on every
-  table, for an application login that cannot bypass it; the vector store filters by tenant too.
-- **People and systems sign in the way companies expect.** Single sign-on with any OpenID
-  Connect provider, API keys per organization, and CI jobs that authenticate without stored
-  secrets.
-- **An API contract that does not break its clients.** The OpenAPI document is versioned, and
-  the pipeline stops drift and breaking changes.
-- **Ready for a security review.** Secrets kept out of logs and encrypted at rest, an audit
-  trail, scans of dependencies, images and history, and a map of ISO 27001 and SOC 2 controls.
-- **Observable and deployable.** Logs, traces and metrics from the first start; Docker Compose
-  with Traefik, Kubernetes, and a rehearsal of production on your own machine.
-- **Built to be maintained with coding agents.** Instructions, roles and the official skills of
-  the components, pinned and scanned.
-
 ## Quick start
 
 ```bash
@@ -86,7 +97,7 @@ version it was generated from. The questions and their defaults are in the
 | Frontend | React (Vite, TanStack, shadcn/ui), none |
 | Task queue | Taskiq, Celery, ARQ |
 | Agent framework | Pydantic AI, LangGraph; LangChain, Deep Agents and Pydantic Deep as experimental |
-| LLM provider | OpenAI, Anthropic, Google, OpenRouter, OpenAI-compatible (on-premise), all |
+| LLM provider | OpenAI, Anthropic, Google, OpenRouter, OpenAI-compatible (on-premise), all; OpenRouter and OpenAI-compatible need Pydantic AI or Pydantic Deep |
 | Vector database | Qdrant, pgvector, none |
 | CI | GitHub Actions, GitLab CI |
 | Kubernetes | yes, no |

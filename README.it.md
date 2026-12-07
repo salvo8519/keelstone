@@ -1,13 +1,11 @@
-<!-- i18n source: README.md source_hash: c7097fe42455 -->
+<!-- i18n source: README.md source_hash: e583c7ba6293 -->
 <p align="center">
   <img src="docs/_shared/assets/brand/mark.svg" alt="Keelstone" width="96">
 </p>
 
 <h1 align="center">Keelstone</h1>
 
-<p align="center"><strong>Un servizio FastAPI per le aziende, pronto dal primo giorno.</strong><br>
-Tenant separati dal database, single sign-on, un contratto API e un livello agentico,
-ognuno presidiato da test.</p>
+<p align="center"><strong>Una base collaudata per servizi AI multi-tenant su FastAPI.</strong></p>
 
 <p align="center">
   <img alt="Stato: pre-release" src="https://img.shields.io/badge/status-pre--release-0B1F3A">
@@ -19,12 +17,41 @@ ognuno presidiato da test.</p>
 
 [English](README.md) | Italiano
 
-Avviare un servizio per le aziende significa risolvere gli stessi problemi prima della prima
-funzionalità: tenere separati i dati di ogni cliente, far accedere gli utenti con il loro
-provider di identità, dare agli altri sistemi un accesso controllato, pubblicare API che non
-rompono i client e superare una revisione di sicurezza. Keelstone genera un progetto FastAPI in
-cui tutto questo è già fatto, verificato da test che girano nella sua pipeline, e lascia al
-vostro team la parte che è solo vostra.
+Keelstone è un template Copier. Genera un servizio FastAPI in cui il lavoro che un servizio
+per le aziende richiede prima della sua prima funzionalità è già fatto e coperto da test: dati
+di ogni cliente separati dal database, accesso tramite il provider di identità del cliente,
+accesso governato per gli altri sistemi e un livello agentico con retrieval. Il vostro team
+parte da ciò che è specifico del prodotto, e resta libero di scegliere provider dei modelli,
+framework agentico e database vettoriale.
+
+## Cosa ottenete
+
+- **Un servizio AI multi-tenant senza dover prima costruire tenancy, identità e governance.**
+  Row level security di PostgreSQL per un login applicativo che non può aggirarla; single
+  sign-on OpenID Connect; API key con scope, scadenza, rotazione e audit; job di CI che si
+  autenticano senza segreti salvati.
+- **Uno stack AI che potete cambiare.** Tre risposte alla generazione: il provider LLM
+  (OpenAI, Anthropic, Google Gemini, OpenRouter, oppure un server compatibile OpenAI come
+  Ollama, vLLM o un gateway on-premise), il framework agentico (Pydantic AI o LangGraph;
+  LangChain, Deep Agents e Pydantic Deep come sperimentali; uno per progetto) e il database
+  vettoriale (Qdrant o pgvector, dietro un'unica interfaccia). Con Pydantic AI e la risposta
+  `all`, OpenAI, Anthropic, Google e OpenRouter sono installati insieme, e ogni turno sceglie
+  un modello, tramite il prefisso del provider, tra quelli che il deployment consente. Ogni
+  ricerca fatta da una richiesta è filtrata per tenant.
+- **Evidenze per una revisione di sicurezza.** Controlli ISO/IEC 27001 e SOC 2 ricondotti a
+  codice e test; segreti tenuti fuori dai log e cifrati a riposo; una traccia di audit in sola
+  aggiunta; cancellazione dell'account con record di audit pseudonimizzati.
+- **API che non rompono i client.** Un contratto OpenAPI versionato, controllato nella
+  pipeline contro disallineamenti e modifiche incompatibili, e un client del frontend generato.
+- **Inglese e italiano in ogni livello.** Errori delle API, e-mail, interfaccia e
+  documentazione.
+- **Pronto per il deploy e la manutenzione.** Docker Compose con Traefik e manifest
+  Kubernetes; log, trace e metriche; e-mail dell'account consegnate tramite una outbox
+  transazionale; istruzioni e skill vincolate per gli agenti di programmazione.
+- **Una qualità che si può verificare.** Ogni modifica al template genera progetti ed esegue
+  la loro suite del backend su un PostgreSQL reale; mutation testing dei moduli di sicurezza;
+  una suite end-to-end nel browser che apre le e-mail che invia; difetti emersi dalle
+  revisioni di sicurezza, corretti con test di regressione.
 
 ## Schermate
 
@@ -51,24 +78,6 @@ L'interfaccia segue il tema del sistema: le
 [chiavi API nel tema scuro](assets/screenshots/api-keys-dark-en.png) (schermata in
 inglese).
 
-## Cosa è già fatto
-
-- **I dati di ogni azienda restano suoi, e lo impone il database.** Row level security su ogni
-  tabella, per un login applicativo che non può aggirarla; anche il database vettoriale filtra
-  per tenant.
-- **Persone e sistemi accedono come le aziende si aspettano.** Single sign-on con qualsiasi
-  provider OpenID Connect, API key per organizzazione, e job di CI che si autenticano senza
-  segreti salvati.
-- **Un contratto API che non rompe i client.** Il documento OpenAPI è versionato, e la pipeline
-  blocca disallineamenti e modifiche incompatibili.
-- **Pronto per una revisione di sicurezza.** Segreti tenuti fuori dai log e cifrati a riposo,
-  una traccia di audit, scansioni di dipendenze, immagini e storia, e una mappa dei controlli
-  ISO 27001 e SOC 2.
-- **Osservabile e pronto al deploy.** Log, trace e metriche dal primo avvio; Docker Compose con
-  Traefik, Kubernetes, e una prova generale della produzione sulla propria macchina.
-- **Pensato per essere mantenuto con gli agenti di programmazione.** Istruzioni, ruoli e le
-  skill ufficiali dei componenti, vincolate e scansionate.
-
 ## Avvio rapido
 
 ```bash
@@ -91,7 +100,7 @@ cui è stato generato. Le domande e i loro valori predefiniti sono nel
 | Frontend | React (Vite, TanStack, shadcn/ui), nessuno |
 | Coda dei task | Taskiq, Celery, ARQ |
 | Framework agentico | Pydantic AI, LangGraph; LangChain, Deep Agents e Pydantic Deep come sperimentali |
-| Provider LLM | OpenAI, Anthropic, Google, OpenRouter, compatibile OpenAI (on-premise), tutti |
+| Provider LLM | OpenAI, Anthropic, Google, OpenRouter, compatibile OpenAI (on-premise), tutti; OpenRouter e compatibile OpenAI richiedono Pydantic AI o Pydantic Deep |
 | Database vettoriale | Qdrant, pgvector, nessuno |
 | CI | GitHub Actions, GitLab CI |
 | Kubernetes | sì, no |

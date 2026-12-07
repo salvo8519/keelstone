@@ -3,7 +3,7 @@ hide:
 - navigation
 - toc
 source: index.md
-source_hash: 0ea4955fa800
+source_hash: 0f0fd1303371
 ---
 <div class="kl-hero" markdown>
 
@@ -11,19 +11,45 @@ source_hash: 0ea4955fa800
 
 # Keelstone
 
-<p class="kl-tagline">Template FastAPI enterprise con livello agentico.</p>
+<p class="kl-tagline">Una base collaudata per servizi AI multi-tenant su FastAPI.</p>
 
-<p class="kl-promise">Assemblato da due template open source collaudati, e migliorato dove si fermano.</p>
+<p class="kl-promise">Tenancy, identità e governance già costruite, così il vostro team parte dal prodotto.</p>
 
-Keelstone genera un servizio FastAPI pronto per le aziende: organizzazioni come tenant, utenti
-che appartengono a più organizzazioni, lavoro asincrono e schedulato, un livello agentico con
-retrieval, deploy su Docker e Kubernetes, e un processo di sviluppo pensato per gli agenti di
-programmazione.
+Keelstone è un template Copier. Genera un servizio FastAPI con i dati di ogni cliente separati
+dal database, accesso tramite il provider di identità del cliente, accesso governato per gli
+altri sistemi e un livello agentico con retrieval. Provider dei modelli, framework agentico e
+database vettoriale restano una vostra scelta.
 
 [Genera un progetto](getting-started/index.md){ .md-button .md-button--primary }
 [Come è assemblato Keelstone](concepts/assembly.md){ .md-button }
 
 </div>
+
+## Cosa ottenete
+
+- **Un servizio AI multi-tenant senza dover prima costruire tenancy, identità e governance.**
+  Row level security di PostgreSQL per un login applicativo che non può aggirarla; single
+  sign-on OpenID Connect; API key con scope, scadenza, rotazione e audit; job di CI che si
+  autenticano senza segreti salvati. [Tenancy e API key](concepts/tenancy-and-api-keys.md)
+- **Uno stack AI che potete cambiare.** Il provider LLM (OpenAI, Anthropic, Google Gemini,
+  OpenRouter, oppure un server compatibile OpenAI come Ollama, vLLM o un gateway on-premise),
+  il framework agentico (Pydantic AI o LangGraph; LangChain, Deep Agents e Pydantic Deep come
+  sperimentali; uno per progetto) e il database vettoriale (Qdrant o pgvector, dietro
+  un'unica interfaccia) si scelgono alla generazione. Con Pydantic AI e la risposta `all`,
+  ogni turno sceglie un modello tra quelli che il deployment consente.
+  [Domande](reference/questions.md)
+- **Evidenze per una revisione di sicurezza.** Controlli ISO/IEC 27001 e SOC 2 ricondotti a
+  codice e test, segreti tenuti fuori dai log e cifrati a riposo, una traccia di audit in sola
+  aggiunta. [Controlli di sicurezza](concepts/security-controls.md)
+- **API che non rompono i client.** Un contratto OpenAPI versionato, controllato nella
+  pipeline contro disallineamenti e modifiche incompatibili.
+- **Inglese e italiano in ogni livello.** Errori delle API, e-mail, interfaccia e
+  documentazione. [Lingue](concepts/languages.md)
+- **Una qualità che si può verificare.** Progetti generati e testati su un PostgreSQL reale a
+  ogni modifica del template, mutation testing dei moduli di sicurezza e una suite end-to-end
+  nel browser che apre le e-mail che invia.
+  [Mutation testing](https://salvo8519.github.io/keelstone/project/mutation-testing/) (in
+  inglese)
 
 [![Sei schermate di un progetto generato: accesso, organizzazioni, chiavi API, una nuova chiave, amministrazione, riferimento delle API](images/screenshots.png)](images/screenshots.png)
 
@@ -50,9 +76,9 @@ Un progetto generato con le risposte predefinite, con dati di fantasia.
 
     ---
 
-    Scegli la coda dei task (Taskiq, Celery, ARQ), il framework agentico (Pydantic AI,
-    LangGraph e altri), il provider LLM, il database vettoriale e il sistema di CI. Le risposte
-    restano nel progetto, quindi `copier update` porta le versioni successive del template.
+    Oltre allo stack AI, scegli la coda dei task (Taskiq, Celery, ARQ), il frontend e il
+    sistema di CI. Le risposte restano nel progetto, quindi `copier update` porta le versioni
+    successive del template.
 
     [Domande](reference/questions.md)
 
