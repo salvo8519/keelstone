@@ -1,0 +1,40 @@
+{%- if enable_teams and use_postgresql %}
+"""The members of an organization keep one order from page to page (Keelstone).
+
+The list is paged by the frontend (skip and limit) and ordered by join date only: members who
+joined in one transaction share it, and PostgreSQL may return them in a different order for
+each page, repeating one member and skipping another.
+"""
+
+import pytest
+
+from app.repositories import member_repo, organization_repo
+from app.schemas.user import UserRegister
+from app.services.user import UserService
+from tests.postgres import require_postgres, segregated_database
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+async def db():
+    await require_postgres("member list")
+    async with segregated_database() as database, database.system() as session:
+        yield session
+
+
+async def test_members_who_joined_together_keep_one_order(db) -> None:
+    service = UserService(db)
+    owner = await service.register(UserRegister(email="owner@example.com", password="password123"))
+    organization = await organization_repo.get_personal_for_user(db, owner.id)
+    for email in ("ada@example.com", "bob@example.com", "eve@example.com", "max@example.com"):
+        user = await service.register(UserRegister(email=email, password="password123"))
+        await member_repo.create(db, organization_id=organization.id, user_id=user.id)
+
+    listed = await member_repo.list_for_org(db, organization.id)
+    expected = sorted(listed, key=lambda row: (row[0].joined_at, row[0].id))
+    assert [row[0].id for row in listed] == [row[0].id for row in expected]
+
+    pages = [await member_repo.list_for_org(db, organization.id, skip=skip, limit=2) for skip in (0, 2, 4)]
+    assert [row[0].id for page in pages for row in page] == [row[0].id for row in listed]
+{%- endif %}

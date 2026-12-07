@@ -34,17 +34,72 @@ class TestTaskiqScheduler:
             assert isinstance(schedules, list)
 
 
-class TestBrokerConnection:
-    """Keelstone regression: the worker waits on an idle queue without a read timeout."""
+class _FakeRedis:
+    """Stands for ``redis.asyncio.Redis`` in the broker: answers BRPOP from a script."""
 
-    def test_blocking_pop_has_no_read_timeout(self):
-        """redis-py 8 reads with a 5-second socket timeout by default. The broker waits with BRPOP
-        and no timeout of its own, so on an idle queue the read timed out, the receiver failed
-        and the worker process restarted every few seconds, cancelling the tasks it was running.
-        """
+    def __init__(self, script: list, calls: list) -> None:
+        self.script = script
+        self.calls = calls
+
+    async def __aenter__(self) -> "_FakeRedis":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def brpop(self, keys, timeout=0):
+        self.calls.append(timeout)
+        step = self.script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+def _fake_redis(monkeypatch, script: list) -> list:
+    import app.worker.taskiq_app as taskiq_app
+
+    calls: list = []
+    monkeypatch.setattr(taskiq_app, "Redis", lambda **_: _FakeRedis(script, calls))
+    monkeypatch.setattr(taskiq_app, "RECONNECT_DELAY_SECONDS", 0)
+    return calls
+
+
+class TestBrokerConnection:
+    """Keelstone regression: the worker survives an idle queue and a Redis restart.
+
+    redis-py 8 reads with a 5-second socket timeout by default. taskiq-redis waited with BRPOP
+    and no timeout, so on an idle queue the read timed out, the receiver failed and the worker
+    restarted every few seconds, cancelling the tasks it was running.
+    """
+
+    @pytest.mark.anyio
+    async def test_an_empty_queue_does_not_raise(self, monkeypatch):
+        calls = _fake_redis(monkeypatch, [None, None, ("taskiq", b"task")])
+        message = await anext(broker.listen())
+        assert message == b"task"
+        from app.worker.taskiq_app import BRPOP_TIMEOUT_SECONDS
+
+        assert calls == [BRPOP_TIMEOUT_SECONDS] * 3
+        assert BRPOP_TIMEOUT_SECONDS > 0
+
+    @pytest.mark.anyio
+    async def test_a_redis_error_is_retried(self, monkeypatch):
+        from redis.exceptions import ConnectionError, TimeoutError
+
+        script = [ConnectionError("restart"), TimeoutError("stuck"), ("taskiq", b"task")]
+        calls = _fake_redis(monkeypatch, script)
+        assert await anext(broker.listen()) == b"task"
+        assert len(calls) == 3
+
+    def test_the_wait_ends_before_the_socket_timeout(self):
+        """The enqueue path (API requests, scheduler) keeps a finite read timeout, longer than
+        the wait of BRPOP, so a stuck Redis fails a request instead of holding it forever."""
+        from app.worker.taskiq_app import BRPOP_TIMEOUT_SECONDS
+
         pool = broker.connection_pool
-        connection = pool.connection_class(**pool.connection_kwargs)
-        assert connection.socket_timeout is None
+        timeout = pool.connection_class(**pool.connection_kwargs).socket_timeout
+        assert timeout is not None
+        assert timeout > BRPOP_TIMEOUT_SECONDS
 
 
 class TestTaskRegistration:

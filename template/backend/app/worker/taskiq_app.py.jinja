@@ -1,19 +1,61 @@
 {%- if use_taskiq %}
 """Taskiq application configuration."""
 
+import asyncio
+import logging
+from collections.abc import AsyncGenerator
+
+from redis.asyncio import Redis
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 from taskiq import TaskiqScheduler
 from taskiq.schedule_sources import LabelScheduleSource
 from taskiq_redis import ListQueueBroker, RedisAsyncResultBackend
 
 from app.core.config import settings
 
-# Keelstone: no read timeout on the broker's connections. The worker waits with BRPOP, which
-# blocks until a task arrives; redis-py 8 reads with a 5-second timeout by default, so on an idle
-# queue the receiver failed and the worker restarted, cancelling the tasks it was running. Dead
-# connections are still detected by the TCP keepalive that redis-py 8 enables by default.
-broker = ListQueueBroker(
+logger = logging.getLogger(__name__)
+
+# Seconds a BRPOP waits for a task before it asks again: below the read timeout of the
+# connections (redis-py 8: 5 seconds by default), so an idle queue never reaches it.
+BRPOP_TIMEOUT_SECONDS = 2
+# Seconds before the worker asks Redis again after a connection error or a read timeout.
+RECONNECT_DELAY_SECONDS = 1
+
+
+class PollingListQueueBroker(ListQueueBroker):
+    """Keelstone: the list broker of taskiq-redis, with a bounded wait and retried errors.
+
+    taskiq-redis 1.2.4 (``ListQueueBroker.listen``) waits with BRPOP and no timeout, so with the
+    5-second read timeout of redis-py 8 an idle queue raised ``redis.exceptions.TimeoutError``:
+    the receiver failed and the worker restarted every few seconds, cancelling the tasks it was
+    running. Its ``except ConnectionError`` names the built-in exception, which redis-py's
+    ``ConnectionError`` does not subclass, so a Redis restart restarted the worker too.
+
+    The read timeout is kept: a dead server is found by TCP keepalive, but a stuck one (alive,
+    not answering) only by the timeout, which ends the enqueue of a task by an API request or
+    the scheduler instead of holding it forever. The wait is bounded instead, as kombu does,
+    and an error waits ``RECONNECT_DELAY_SECONDS`` and asks again.
+    """
+
+    async def listen(self) -> AsyncGenerator[bytes, None]:
+        while True:
+            try:
+                async with Redis(connection_pool=self.connection_pool) as redis_conn:
+                    result = await redis_conn.brpop(
+                        [self.queue_name], timeout=BRPOP_TIMEOUT_SECONDS
+                    )
+            except (RedisConnectionError, RedisTimeoutError) as exc:
+                logger.warning("Redis unavailable to the worker, retrying: %s", exc)
+                await asyncio.sleep(RECONNECT_DELAY_SECONDS)
+                continue
+            if result is None:  # no task within the wait
+                continue
+            yield result[1]
+
+
+broker = PollingListQueueBroker(
     url=settings.TASKIQ_BROKER_URL,
-    socket_timeout=None,
 ).with_result_backend(
     RedisAsyncResultBackend(
         redis_url=settings.TASKIQ_RESULT_BACKEND,
@@ -34,6 +76,7 @@ async def startup() -> None:
 @broker.on_event("shutdown")
 async def shutdown() -> None:
     pass
+
 
 # Keelstone: task modules are not imported here. They import `broker` from this module, and the
 # API process imports them first (for `.kiq()`), so an import here closed a cycle that stopped
