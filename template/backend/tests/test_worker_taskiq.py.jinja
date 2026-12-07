@@ -89,6 +89,16 @@ class TestBrokerConnection:
         assert await anext(broker.listen()) == b"task"
         assert len(calls) == 3
 
+    @pytest.mark.anyio
+    async def test_a_decoded_reply_is_handed_on_as_bytes(self, monkeypatch):
+        """A connection that decodes replies answers str; the receiver still gets bytes."""
+        _fake_redis(monkeypatch, [("taskiq", "tâche")])
+        monkeypatch.setattr(broker, "encoding", "latin-1")
+        assert await anext(broker.listen()) == "tâche".encode("latin-1")
+
+    def test_the_encoding_is_the_connection_s(self):
+        assert broker.encoding == broker.connection_pool.connection_kwargs.get("encoding", "utf-8")
+
     def test_the_wait_ends_before_the_socket_timeout(self):
         """The enqueue path (API requests, scheduler) keeps a finite read timeout, longer than
         the wait of BRPOP, so a stuck Redis fails a request instead of holding it forever."""

@@ -2,8 +2,9 @@
 import logging
 from typing import Annotated, Any, Literal, TypedDict
 
-from langchain_core.language_models import BaseChatModel
+from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
+from langchain_core.runnables import Runnable
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -11,16 +12,8 @@ from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.managed import RemainingSteps
 from langgraph.prebuilt import ToolNode
-{%- if use_openai %}
-from langchain_openai import ChatOpenAI
-{%- endif %}
-{%- if use_anthropic %}
-from langchain_anthropic import ChatAnthropic
-{%- endif %}
-{%- if use_google %}
-from langchain_google_genai import ChatGoogleGenerativeAI
-{%- endif %}
 
+from app.agents.chat_models import build_chat_model
 from app.agents.prompts import DEFAULT_SYSTEM_PROMPT
 {%- if enable_rag %}
 from app.agents.prompts import get_system_prompt_with_rag
@@ -176,88 +169,11 @@ class LangGraphAssistant:
         self._graph = None
         self._checkpointer = MemorySaver()
 
-    def _create_model(self) -> BaseChatModel:
-{%- if use_all_providers %}
-        lowered = self.model_name.lower()
-        if lowered.startswith(("claude-", "claude/")):
-            anthropic_kwargs: dict[str, Any] = {}
-            if self.thinking_effort:
-                budget = {"low": 1024, "medium": 4096, "high": 16384}.get(self.thinking_effort, 4096)
-                anthropic_kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
-                anthropic_kwargs["max_tokens"] = budget + 4096
-                anthropic_kwargs["temperature"] = 1.0
-            model = ChatAnthropic(
-                model=self.model_name,
-                temperature=anthropic_kwargs.pop("temperature", self.temperature),
-                api_key=settings.ANTHROPIC_API_KEY,
-                **anthropic_kwargs,
-            )
-        elif lowered.startswith("gemini"):
-            model = ChatGoogleGenerativeAI(
-                model=self.model_name,
-                temperature=self.temperature,
-                google_api_key=settings.GOOGLE_API_KEY,
-            )
-        else:
-            openai_kwargs: dict[str, Any] = {}
-            if self.thinking_effort:
-                openai_kwargs["reasoning"] = {"effort": self.thinking_effort, "summary": "auto"}
-                openai_kwargs["use_responses_api"] = True
-                openai_kwargs["output_version"] = "responses/v1"
-            model = ChatOpenAI(
-                model=self.model_name,
-                temperature=self.temperature,
-                api_key=settings.OPENAI_API_KEY,
-                **openai_kwargs,
-            )
-{%- elif use_openai %}
-        # OpenAI: ``reasoning`` is honored only by the Responses API. Summary
-        # blocks stream through as content; the model never returns raw CoT.
-        openai_kwargs: dict[str, Any] = {}
-        if self.thinking_effort:
-            openai_kwargs["reasoning"] = {
-                "effort": self.thinking_effort,
-                "summary": "auto",
-            }
-            openai_kwargs["use_responses_api"] = True
-            openai_kwargs["output_version"] = "responses/v1"
-        model = ChatOpenAI(
-            model=self.model_name,
-            temperature=self.temperature,
-            api_key=settings.OPENAI_API_KEY,
-            **openai_kwargs,
+    def _create_model(self) -> Runnable[LanguageModelInput, AIMessage]:
+        # Keelstone: one builder for every provider (app/agents/chat_models.py).
+        model = build_chat_model(
+            self.model_name, temperature=self.temperature, thinking_effort=self.thinking_effort
         )
-{%- elif use_anthropic %}
-        # Claude: extended thinking needs an explicit token budget. ``max_tokens``
-        # must exceed the budget so the answer still has room. Anthropic also
-        # forces ``temperature=1`` whenever thinking is enabled.
-        anthropic_kwargs: dict[str, Any] = {}
-        if self.thinking_effort:
-            budget = {"low": 1024, "medium": 4096, "high": 16384}.get(
-                self.thinking_effort, 4096
-            )
-            anthropic_kwargs["thinking"] = {
-                "type": "enabled",
-                "budget_tokens": budget,
-            }
-            anthropic_kwargs["max_tokens"] = budget + 4096
-            anthropic_kwargs["temperature"] = 1.0
-        model = ChatAnthropic(
-            model=self.model_name,
-            temperature=anthropic_kwargs.pop("temperature", self.temperature),
-            api_key=settings.ANTHROPIC_API_KEY,
-            **anthropic_kwargs,
-        )
-{%- elif use_google %}
-        # Gemini 2.5+ has thinking enabled by default for thinking-capable
-        # models. The streaming code surfaces any ``thought`` blocks emitted.
-        model = ChatGoogleGenerativeAI(
-            model=self.model_name,
-            temperature=self.temperature,
-            google_api_key=settings.GOOGLE_API_KEY,
-        )
-{%- endif %}
-
         return model.bind_tools(ALL_TOOLS)
 
     async def _agent_node(self, state: AgentState) -> dict[str, list[AnyMessage]]:

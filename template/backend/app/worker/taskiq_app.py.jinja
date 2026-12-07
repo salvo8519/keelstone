@@ -53,6 +53,8 @@ class PollingListQueueBroker(ListQueueBroker):
         # The read timeout the connections will have: the URL's, the argument's or redis-py's.
         socket_timeout = pool.connection_class(**pool.connection_kwargs).socket_timeout
         self.brpop_timeout = brpop_wait(socket_timeout)
+        # A connection that decodes replies returns str; the receiver takes bytes back.
+        self.encoding: str = pool.connection_kwargs.get("encoding", "utf-8")
 
     async def listen(self) -> AsyncGenerator[bytes, None]:
         while True:
@@ -65,7 +67,8 @@ class PollingListQueueBroker(ListQueueBroker):
                 continue
             if result is None:  # no task within the wait
                 continue
-            yield result[1]
+            message = result[1]
+            yield message if isinstance(message, bytes) else message.encode(self.encoding)
 
 
 broker = PollingListQueueBroker(

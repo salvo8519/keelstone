@@ -75,22 +75,26 @@ EMBEDDING_DIMENSIONS: dict[str, int] = {
 class EmbeddingsConfig(BaseModel):
     """Embeddings configuration. Dimension is auto-derived from model name."""
 
+    # Keelstone: the default model has one source, template/_includes/embedding_model_default.jinja.
+    model: str = "{% include "template/_includes/embedding_model_default.jinja" %}"
 {%- if use_openai_embeddings %}
-    model: str = "text-embedding-3-large"
     dim: int = 3072
 {%- elif use_voyage_embeddings %}
-    model: str = "voyage-3"
     dim: int = 1024
 {%- elif use_gemini_embeddings %}
-    model: str = "gemini-embedding-exp-03-07"
     dim: int = 3072
 {%- elif use_sentence_transformers %}
-    model: str = "all-MiniLM-L6-v2"
     dim: int = 384
 {%- endif %}
 
     @model_validator(mode="after")
     def set_dim_from_model(self) -> "EmbeddingsConfig":
+{%- if use_openai_embeddings and use_openrouter %}
+        # Keelstone: the model is named as OpenAI names it; OpenRouter's "openai/" prefix
+        # is added only for calls to OpenRouter (app/services/rag/embeddings.py).
+        if self.model.lower().startswith("openai/"):
+            self.model = self.model[len("openai/") :]
+{%- endif %}
         if self.model in EMBEDDING_DIMENSIONS:
             self.dim = EMBEDDING_DIMENSIONS[self.model]
         return self

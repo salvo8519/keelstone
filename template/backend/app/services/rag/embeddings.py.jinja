@@ -4,6 +4,9 @@ from abc import ABC, abstractmethod
 {%- if use_openai_embeddings %}
 from openai import OpenAI
 
+{%- if use_openrouter %}
+from app.core.config import OPENROUTER_BASE_URL
+{%- endif %}
 from app.core.config import settings as app_settings
 {%- endif %}
 
@@ -58,9 +61,16 @@ class OpenAIEmbeddingProvider(BaseEmbeddingProvider):
 
         Args:
             model: The OpenAI embedding model name (e.g., 'text-embedding-3-small').
-            api_key: API key; falls back to OPENAI_API_KEY env var when empty.
+            api_key: API key; falls back to OPENAI_API_KEY env var when empty,
+                for OpenAI itself only.
             base_url: Override base URL (e.g. OpenRouter-compatible endpoint).
+
+        Raises:
+            ValueError: Another base URL and no key (Keelstone: the OpenAI key of
+                the environment is never sent to another endpoint).
         """
+        if base_url is not None and not api_key:
+            raise ValueError(f"No API key for the embeddings at {base_url}")
         self.model = model
         self.client = OpenAI(api_key=api_key or None, base_url=base_url)
 
@@ -73,6 +83,30 @@ class OpenAIEmbeddingProvider(BaseEmbeddingProvider):
 
     def warmup(self) -> None:
         pass
+{%- if use_openrouter %}
+
+
+def _openrouter_embeddings(model: str) -> OpenAIEmbeddingProvider:
+    """``model`` at OpenRouter, which names OpenAI's embedding models ``openai/<model>`` (Keelstone).
+
+    Raises:
+        ValueError: No key to call it with; the message names the variable to set.
+    """
+    if not app_settings.OPENROUTER_API_KEY:
+        raise ValueError(
+{%- if use_all_providers %}
+            "Embeddings need a key: set OPENAI_API_KEY (OpenAI serves them) "
+            "or OPENROUTER_API_KEY (OpenRouter serves them)"
+{%- else %}
+            "Embeddings need a key: set OPENROUTER_API_KEY"
+{%- endif %}
+        )
+    return OpenAIEmbeddingProvider(
+        model=model if "/" in model else f"openai/{model}",
+        api_key=app_settings.OPENROUTER_API_KEY,
+        base_url=OPENROUTER_BASE_URL,
+    )
+{%- endif %}
 {%- endif %}
 
 {%- if use_voyage_embeddings %}
@@ -92,6 +126,17 @@ class VoyageEmbeddingProvider(BaseEmbeddingProvider):
 {%- endif %}
 
 {%- if use_gemini_embeddings %}
+def _gemini_vectors(result: genai_types.EmbedContentResponse, inputs: int) -> list[list[float]]:
+    """One vector per input from a Gemini response, whose SDK types every part as optional (Keelstone)."""
+    vectors = [e.values for e in result.embeddings or []]
+    if len(vectors) != inputs:
+        raise ValueError(f"Gemini returned {len(vectors)} embeddings for {inputs} inputs")
+    present = [v for v in vectors if v is not None]
+    if len(present) != inputs:
+        raise ValueError("Gemini returned no embedding for an input")
+    return present
+
+
 class GeminiEmbeddingProvider(BaseEmbeddingProvider):
     """Multimodal: text, images, and documents share the same embedding space."""
 
@@ -104,7 +149,7 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
             model=self.model,
             contents=texts,
         )
-        return [e.values for e in result.embeddings]
+        return _gemini_vectors(result, len(texts))
 
     def embed_document(self, document: Document) -> list[list[float]]:
         contents = [chunk.chunk_content or "" for chunk in (document.chunked_pages or [])]
@@ -112,7 +157,7 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
             model=self.model,
             contents=contents,
         )
-        return [e.values for e in result.embeddings]
+        return _gemini_vectors(result, len(contents))
 
     def embed_image(self, image_bytes: bytes, mime_type: str = "image/png") -> list[float]:
         """Returns a vector in the same embedding space as text — enables cross-modal search."""
@@ -122,7 +167,7 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
                 genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
             ],
         )
-        return result.embeddings[0].values
+        return _gemini_vectors(result, 1)[0]
 
     def warmup(self) -> None:
         pass
@@ -167,12 +212,15 @@ class EmbeddingService:
         config = settings.embeddings_config
         self.expected_dim = config.dim
         {%- if use_openai_embeddings %}
-        {%- if use_openrouter %}
-        self.provider = OpenAIEmbeddingProvider(
-            model=config.model,
-            api_key=app_settings.OPENROUTER_API_KEY,
-            base_url="https://openrouter.ai/api/v1",
-        )
+        {%- if use_all_providers %}
+        # Keelstone: OpenAI's embedding models go to OpenAI when its key is set, else
+        # through OpenRouter under their OpenRouter name.
+        if app_settings.OPENAI_API_KEY:
+            self.provider = OpenAIEmbeddingProvider(model=config.model, api_key=app_settings.OPENAI_API_KEY)
+        else:
+            self.provider = _openrouter_embeddings(config.model)
+        {%- elif use_openrouter %}
+        self.provider = _openrouter_embeddings(config.model)
         {%- elif use_openai_compatible %}
         self.provider = OpenAIEmbeddingProvider(
             model=config.model,

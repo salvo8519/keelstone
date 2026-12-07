@@ -24,13 +24,22 @@ pytestmark = pytest.mark.anyio
 
 
 def _prompts(messages: list[ModelMessage]) -> list[str]:
+    """What the user typed, in order.
+
+    Pydantic AI 2.79 renders the memory pydantic-deep adds with a note of its own,
+    a user prompt ``<system>The accompanying <memory> ...</system>``: it is not a turn.
+    """
     return [
         part.content
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str) and not _is_memory_note(part.content)
     ]
+
+
+def _is_memory_note(text: str) -> bool:
+    return text.startswith("<system>") and "<memory>" in text
 
 
 class _Recorder:
@@ -75,7 +84,7 @@ async def _turn(
         patch("app.agents.assistant._build_model", lambda _name: model.model()),
 {%- else %}
         patch(
-            "app.agents.pydantic_deep_assistant.PydanticDeepAssistant._get_model_string",
+            "app.agents.pydantic_deep_assistant.PydanticDeepAssistant._build_model",
             lambda self: model.model(),
         ),
 {%- endif %}

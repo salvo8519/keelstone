@@ -1,4 +1,4 @@
-<!-- i18n source: README.md source_hash: e583c7ba6293 -->
+<!-- i18n source: README.md source_hash: 08ad5bab7fc2 -->
 <p align="center">
   <img src="docs/_shared/assets/brand/mark.svg" alt="Keelstone" width="96">
 </p>
@@ -34,9 +34,9 @@ framework agentico e database vettoriale.
   (OpenAI, Anthropic, Google Gemini, OpenRouter, oppure un server compatibile OpenAI come
   Ollama, vLLM o un gateway on-premise), il framework agentico (Pydantic AI o LangGraph;
   LangChain, Deep Agents e Pydantic Deep come sperimentali; uno per progetto) e il database
-  vettoriale (Qdrant o pgvector, dietro un'unica interfaccia). Con Pydantic AI e la risposta
-  `all`, OpenAI, Anthropic, Google e OpenRouter sono installati insieme, e ogni turno sceglie
-  un modello, tramite il prefisso del provider, tra quelli che il deployment consente. Ogni
+  vettoriale (Qdrant o pgvector, dietro un'unica interfaccia). Con la risposta `all`, OpenAI,
+  Anthropic, Google e OpenRouter sono installati insieme, e con ogni framework ogni turno
+  sceglie un modello, tramite il prefisso del provider, tra quelli che il deployment consente. Ogni
   ricerca fatta da una richiesta è filtrata per tenant.
 - **Evidenze per una revisione di sicurezza.** Controlli ISO/IEC 27001 e SOC 2 ricondotti a
   codice e test; segreti tenuti fuori dai log e cifrati a riposo; una traccia di audit in sola

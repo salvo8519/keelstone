@@ -25,6 +25,11 @@ The questions Copier asks, with their default. Answers are recorded in `.copier-
 `openrouter` and `openai_compatible` require `pydantic_ai` or `pydantic_deep`; Copier refuses
 other combinations. `openai_compatible` covers on-premise servers such as Ollama and vLLM.
 
+`all` installs every provider, and the model is chosen at run time, conversation by conversation,
+with every agent framework. Models are named `<provider>/<model>` (`openai/gpt-5.5`,
+`anthropic/claude-opus-4-7`, `google/gemini-2.5-flash`, `openrouter/deepseek/deepseek-r1`) in
+`AI_MODEL` and `AI_AVAILABLE_MODELS`.
+
 `langchain`, `deepagents` and `pydantic_deep` render and are covered by the render tests, but
 the end-to-end test runs on the defaults only.
 

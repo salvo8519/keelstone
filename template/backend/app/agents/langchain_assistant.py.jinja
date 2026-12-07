@@ -7,16 +7,8 @@ from langchain.agents.middleware import ModelRetryMiddleware, ToolCallLimitMiddl
 from langchain.tools import tool
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.graph.state import CompiledStateGraph
-{%- if use_openai %}
-from langchain_openai import ChatOpenAI
-{%- endif %}
-{%- if use_anthropic %}
-from langchain_anthropic import ChatAnthropic
-{%- endif %}
-{%- if use_google %}
-from langchain_google_genai import ChatGoogleGenerativeAI
-{%- endif %}
 
+from app.agents.chat_models import build_chat_model
 from app.agents.prompts import DEFAULT_SYSTEM_PROMPT
 {%- if enable_rag %}
 from app.agents.prompts import get_system_prompt_with_rag
@@ -165,81 +157,10 @@ class LangChainAssistant:
 {%- endif %}
 
     def _create_agent(self) -> CompiledStateGraph:
-{%- if use_all_providers %}
-        lowered = self.model_name.lower()
-        if lowered.startswith(("claude-", "claude/")):
-            anthropic_kwargs: dict[str, Any] = {}
-            if self.thinking_effort:
-                budget = {"low": 1024, "medium": 4096, "high": 16384}.get(self.thinking_effort, 4096)
-                anthropic_kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
-                anthropic_kwargs["max_tokens"] = budget + 4096
-                anthropic_kwargs["temperature"] = 1.0
-            model = ChatAnthropic(
-                model=self.model_name,
-                temperature=anthropic_kwargs.pop("temperature", self.temperature),
-                api_key=settings.ANTHROPIC_API_KEY,
-                **anthropic_kwargs,
-            )
-        elif lowered.startswith("gemini"):
-            model = ChatGoogleGenerativeAI(
-                model=self.model_name,
-                temperature=self.temperature,
-                google_api_key=settings.GOOGLE_API_KEY,
-            )
-        else:
-            openai_kwargs: dict[str, Any] = {}
-            if self.thinking_effort:
-                openai_kwargs["reasoning"] = {"effort": self.thinking_effort, "summary": "auto"}
-                openai_kwargs["use_responses_api"] = True
-                openai_kwargs["output_version"] = "responses/v1"
-            model = ChatOpenAI(
-                model=self.model_name,
-                temperature=self.temperature,
-                api_key=settings.OPENAI_API_KEY,
-                **openai_kwargs,
-            )
-{%- elif use_openai %}
-        # OpenAI: ``reasoning`` is honored only by the Responses API.
-        openai_kwargs: dict[str, Any] = {}
-        if self.thinking_effort:
-            openai_kwargs["reasoning"] = {
-                "effort": self.thinking_effort,
-                "summary": "auto",
-            }
-            openai_kwargs["use_responses_api"] = True
-            openai_kwargs["output_version"] = "responses/v1"
-        model = ChatOpenAI(
-            model=self.model_name,
-            temperature=self.temperature,
-            api_key=settings.OPENAI_API_KEY,
-            **openai_kwargs,
+        # Keelstone: one builder for every provider (app/agents/chat_models.py).
+        model = build_chat_model(
+            self.model_name, temperature=self.temperature, thinking_effort=self.thinking_effort
         )
-{%- elif use_anthropic %}
-        # Claude: extended thinking needs an explicit token budget.
-        anthropic_kwargs: dict[str, Any] = {}
-        if self.thinking_effort:
-            budget = {"low": 1024, "medium": 4096, "high": 16384}.get(
-                self.thinking_effort, 4096
-            )
-            anthropic_kwargs["thinking"] = {
-                "type": "enabled",
-                "budget_tokens": budget,
-            }
-            anthropic_kwargs["max_tokens"] = budget + 4096
-            anthropic_kwargs["temperature"] = 1.0
-        model = ChatAnthropic(
-            model=self.model_name,
-            temperature=anthropic_kwargs.pop("temperature", self.temperature),
-            api_key=settings.ANTHROPIC_API_KEY,
-            **anthropic_kwargs,
-        )
-{%- elif use_google %}
-        model = ChatGoogleGenerativeAI(
-            model=self.model_name,
-            temperature=self.temperature,
-            google_api_key=settings.GOOGLE_API_KEY,
-        )
-{%- endif %}
 
         return create_agent(
             model=model,
