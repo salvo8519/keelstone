@@ -54,6 +54,7 @@ What changed for the people who generate projects with Keelstone.
 - Generated projects start on current dependency releases: FastAPI and fastapi-pagination are no longer capped at old releases (FastAPI 0.165, fastapi-pagination 0.16), the frontend packages are updated within their ranges, and a vulnerable `cross-spawn` pulled in by the API client generator is replaced (three advisories, Windows only).
 - Passwords are hashed with Argon2id; existing bcrypt hashes keep working and are upgraded at the next sign-in.
 - `make help` lists every command of a generated project from the Makefile itself; `make quickstart` starts a fresh clone in one step.
+- The READMEs and the home pages of the documentation show a project generated with the default answers: an animated tour and six screens, in English and in Italian. `just screenshots` regenerates them from a running project (`scripts/screenshots.py`), with fictional demo data.
 
 ### Fixed
 
@@ -103,3 +104,7 @@ What changed for the people who generate projects with Keelstone.
 - The imported backend no longer lets a user change their password without the current one, or change their own account status, through PATCH /users/me.
 - The production Compose stack builds the React frontend with its API address, runs the workers on the production image and passes the Redis password to the API.
 - The secret scan of a generated project no longer fails on its first commit: the log trap test builds its fake secrets at run time instead of writing them as literals.
+- Generated projects: the Admin screen no longer fails with an error when it lists the users. Switching the active organization, in this tab or another, updates every screen, and the API keys screen shows, creates, rotates and revokes keys of the organization it displays, never cached under another one; the secret of a new key is shown once even if the organization changes meanwhile, and a sign-out takes it off the screen. An organization the user left is no longer kept as active; without a personal organization the screens and the requests use the same one; a sign-in or sign-out in another tab empties the cache of this one. The API keys table fits a laptop screen, and the descriptions of the key scopes and the organization roles are translated.
+- The administration page and the members of an organization are read page by page from the API. They read the first 100 users and the first 50 members only, so the others were never listed.
+- The Taskiq worker of generated projects no longer restarts every few seconds on an idle queue, cancelling the tasks it was running, nor when Redis restarts (redis-py 8 read timeout). The administration lists users newest first in a stable order, so a new user appears on the first page.
+- Generated projects no longer contain `frontend/.env.local` with variables of the upstream Next.js frontend, which nothing read.

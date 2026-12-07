@@ -3,6 +3,17 @@
 All notable changes to Keelstone. Generated from Conventional Commits; do not edit by hand.
 ## [0.1.0] - 2026-12-07
 
+### Fixed
+
+- **frontend**: Keep the screens on the organization they show, and fix the admin list (#51)
+- **template**: Defects found by the first end-to-end run of the release (#53)
+
+### Documentation
+
+- **readme**: Add screenshots and a tour of a generated project (#52)
+
+## [0.1.0] - 2026-12-07
+
 ### Added
 
 - **template**: Assemble the template from the two upstream sources
