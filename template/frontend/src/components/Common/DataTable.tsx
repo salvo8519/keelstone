@@ -13,7 +13,7 @@ import {
   ChevronsLeft,
   ChevronsRight,
 } from "lucide-react"
-
+import { Trans } from "@/components/Common/Trans"
 import { Button } from "@/components/ui/button"
 import {
   Select,
@@ -30,13 +30,14 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { t } from "@/i18n"
+import { N_, t } from "@/i18n"
 import {
   firstPage,
   PAGE_SIZES,
   type PaginationState,
   shownRange,
 } from "@/lib/pagination"
+import { cn } from "@/lib/utils"
 
 const dataTableFeatures = tableFeatures({
   rowPaginationFeature,
@@ -50,6 +51,8 @@ export interface ServerPagination {
   pagination: PaginationState
   onPaginationChange: (pagination: PaginationState) => void
   rowCount: number
+  /** The rows are still those of the previous page: the next one is loading. */
+  loading?: boolean
 }
 
 interface DataTableProps<TData extends RowData> {
@@ -83,10 +86,14 @@ export function DataTable<TData extends RowData>({
   })
   const rowCount = serverPagination?.rowCount ?? data.length
   const range = shownRange(table.state.pagination, rowCount)
+  const loading = serverPagination?.loading ?? false
 
   return (
     <div className="flex flex-col gap-4">
-      <Table>
+      <Table
+        aria-busy={loading}
+        className={cn("transition-opacity", loading && "opacity-60")}
+      >
         <TableHeader>
           {table.getHeaderGroups().map((headerGroup) => (
             <TableRow key={headerGroup.id} className="hover:bg-transparent">
@@ -129,15 +136,22 @@ export function DataTable<TData extends RowData>({
         </TableBody>
       </Table>
 
-      {table.getPageCount() > 1 && (
+      {/* The footer stays while a reader can still choose a smaller page. */}
+      {rowCount > PAGE_SIZES[0] && (
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 p-4 border-t bg-muted/20">
           <div className="flex flex-col sm:flex-row sm:items-center gap-4">
             <div className="text-sm text-muted-foreground">
-              {t("Showing {{from}} to {{to}} of {{total}} entries", {
-                from: range.from,
-                to: range.to,
-                total: rowCount,
-              })}
+              <Trans
+                text={N_("Showing {{from}} to {{to}} of {{total}} entries")}
+                values={{ from: range.from, to: range.to }}
+                elements={{
+                  total: (
+                    <span className="font-medium text-foreground">
+                      {rowCount}
+                    </span>
+                  ),
+                }}
+              />
             </div>
             <div className="flex items-center gap-x-2">
               <p className="text-sm text-muted-foreground">

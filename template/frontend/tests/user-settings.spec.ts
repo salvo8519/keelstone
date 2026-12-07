@@ -304,6 +304,7 @@ test("Selected mode is preserved across sessions", async ({ page }) => {
   await page.getByTestId("theme-button").click()
   await page.getByTestId("dark-mode").click()
   await expect(page.locator("html")).toHaveClass(/dark/)
+  await expect(page.getByTestId("dark-mode")).not.toBeVisible()
 
   await logOutUser(page)
   await logInUser(page, firstSuperuser, firstSuperuserPassword)

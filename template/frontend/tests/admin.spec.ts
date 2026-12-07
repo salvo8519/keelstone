@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, type Response, test } from "@playwright/test"
 import { firstSuperuser, firstSuperuserPassword } from "./config.ts"
 import { createUser } from "./utils/privateApi"
 import { randomEmail, randomPassword } from "./utils/random"
@@ -184,33 +184,36 @@ test.describe("Admin user management", () => {
 })
 
 // Keelstone: the admin page reads one page of users at a time from the API. Upstream read the
-// first 100 and paged them in the browser, so the other users were never listed.
+// first 100 and paged them in the browser, so the other users were never listed. The setup
+// project creates more users than a page holds (auth.setup.ts), so this test creates none and
+// does not push the users of the tests running beside it off the first page.
+function usersPage(response: Response, page: number): boolean {
+  const url = new URL(response.url())
+  return (
+    url.pathname.endsWith("/users") &&
+    url.searchParams.get("page") === String(page) &&
+    url.searchParams.get("size") === "10" &&
+    response.ok()
+  )
+}
+
 test("Pages of users are read from the API", async ({ page }) => {
-  // More users than a page holds, whatever the database already has.
-  for (let i = 0; i < 11; i++) {
-    await createUser({ email: randomEmail(), password: randomPassword() })
-  }
   await page.goto("/admin")
   await expect(page.getByText(/^Showing 1 to 10 of \d+ entries$/)).toBeVisible()
 
-  const secondPage = page.waitForRequest((request) => {
-    const url = new URL(request.url())
-    return (
-      url.pathname.endsWith("/users") &&
-      url.searchParams.get("page") === "2" &&
-      url.searchParams.get("size") === "10"
-    )
-  })
+  const second = page.waitForResponse((response) => usersPage(response, 2))
   await page.getByRole("button", { name: "Go to next page" }).click()
-  await secondPage
+  const { pages } = await (await second).json()
   await expect(
     page.getByText(/^Showing 11 to \d+ of \d+ entries$/),
   ).toBeVisible()
 
   // The oldest account, the administrator of make seed, is on the last page.
-  // The second page is the last one when the database holds 20 users or fewer.
-  const lastPage = page.getByRole("button", { name: "Go to last page" })
-  if (await lastPage.isEnabled()) await lastPage.click()
+  if (pages > 2) {
+    const last = page.waitForResponse((response) => usersPage(response, pages))
+    await page.getByRole("button", { name: "Go to last page" }).click()
+    await last
+  }
   await expect(
     page.getByRole("row").filter({ hasText: firstSuperuser }),
   ).toBeVisible()

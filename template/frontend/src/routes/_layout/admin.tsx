@@ -45,12 +45,13 @@ export const Route = createFileRoute("/_layout/admin")({
 function UsersTable() {
   const { user: currentUser } = useAuth()
   const [pagination, setPagination] = useState(firstPage)
-  const { data: users } = useQuery({
+  const { data: users, isPlaceholderData } = useQuery({
     ...getUsersQueryOptions(pageQuery(pagination)),
     // The page shown stays until the next one arrives, instead of a blank table.
     placeholderData: keepPreviousData,
-    // As the suspense query it replaces: a failure reaches the error page of the route.
-    throwOnError: true,
+    // As useSuspenseQuery, which it replaces: a failure with nothing to show reaches the error
+    // page of the route; a failed refetch keeps the page shown.
+    throwOnError: (_error, query) => query.state.data === undefined,
   })
 
   // A page past the end, after users were deleted: show the last page instead.
@@ -75,6 +76,7 @@ function UsersTable() {
         pagination,
         onPaginationChange: setPagination,
         rowCount: users.total,
+        loading: isPlaceholderData,
       }}
     />
   )

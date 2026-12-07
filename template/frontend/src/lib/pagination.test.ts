@@ -5,6 +5,7 @@ import { describe, test } from "node:test"
 import {
   DEFAULT_PAGE_SIZE,
   firstPage,
+  offsetQuery,
   PAGE_SIZES,
   pageQuery,
   shownRange,
@@ -24,6 +25,19 @@ describe("pageQuery", () => {
 
   test("never asks for more than the API serves in a page", () => {
     for (const size of PAGE_SIZES) assert.ok(size <= 100)
+  })
+})
+
+describe("offsetQuery", () => {
+  test("skips the rows of the pages before the one shown", () => {
+    assert.deepEqual(offsetQuery({ pageIndex: 0, pageSize: 10 }), {
+      skip: 0,
+      limit: 10,
+    })
+    assert.deepEqual(offsetQuery({ pageIndex: 2, pageSize: 25 }), {
+      skip: 50,
+      limit: 25,
+    })
   })
 })
 

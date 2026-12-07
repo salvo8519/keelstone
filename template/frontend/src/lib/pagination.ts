@@ -1,5 +1,6 @@
 // Keelstone: the pages of a table, shared by tables paginated in the browser and by the API.
-// The API pages with fastapi-pagination: `page` counts from 1, `size` is at most 100.
+// The API pages in two ways: fastapi-pagination (`page` from 1, `size`), as GET /users, and
+// `skip` and `limit`, as the members of an organization; both serve at most 100 rows a page.
 import type { PaginationState } from "@tanstack/react-table"
 
 export type { PaginationState }
@@ -21,6 +22,19 @@ export function firstPage(): PaginationState {
 /** The query parameters of the page shown (the table counts pages from 0, the API from 1). */
 export function pageQuery({ pageIndex, pageSize }: PaginationState): PageQuery {
   return { page: pageIndex + 1, size: pageSize }
+}
+
+export interface OffsetQuery {
+  skip: number
+  limit: number
+}
+
+/** The query parameters of the page shown, for an API paged by `skip` and `limit`. */
+export function offsetQuery({
+  pageIndex,
+  pageSize,
+}: PaginationState): OffsetQuery {
+  return { skip: pageIndex * pageSize, limit: pageSize }
 }
 
 /** The positions, counted from 1, of the first and the last row of the page among `total`. */
