@@ -52,7 +52,11 @@ const {
   settleActiveOrganization,
   tenantQueryKey,
   tenantQueryOptions,
+  withOrganization,
 } = await import("./session.ts")
+type OrganizationOptions = import("./session.ts").OrganizationOptions
+const { client: apiClient } = await import("../client/client.gen.ts")
+const { ApiKeysService } = await import("../client/sdk.gen.ts")
 
 /** A change made by another tab: the browser fires "storage" with the key. */
 const fromAnotherTab = (key: string | null) =>
@@ -137,6 +141,21 @@ describe("the active organization", () => {
     assert.deepEqual([reloads, invalidated], [1, 0])
   })
 
+  test("keeps the choice when the fresh list cannot be loaded", async () => {
+    let invalidated = 0
+    session.setActiveOrganization("unknown-yet")
+    const forgotten = await settleActiveOrganization(
+      ["org-1"],
+      async () => {
+        throw new Error("network")
+      },
+      () => invalidated++,
+    )
+    assert.equal(forgotten, false)
+    assert.equal(session.activeOrganization(), "unknown-yet")
+    assert.equal(invalidated, 0)
+  })
+
   test("keeps a current organization, no choice, or a choice made meanwhile", async () => {
     let reloads = 0
     const reload = async () => {
@@ -169,7 +188,7 @@ describe("requests of an organization", () => {
     assert.equal(requestOrganization(undefined, undefined, "org-y"), "org-y")
   })
 
-  test("stop after a sign-out, when a request would only answer 401", () => {
+  test("are disabled after a sign-out in this tab, when a request would only answer 401", () => {
     session.markSignedIn()
     const fetch = async () => []
     assert.equal(tenantQueryOptions(["k"], "org-x", fetch).enabled, true)
@@ -177,60 +196,64 @@ describe("requests of an organization", () => {
     assert.equal(tenantQueryOptions(["k"], "org-x", fetch).enabled, false)
   })
 
-  // The backend answers with the data of the organization its header names; the header is
-  // chosen as the interceptor of src/main.tsx chooses it.
-  const backend = async (options: {
-    organization?: string | null
-    headers?: Record<string, string>
-  }) => {
-    const organization = requestOrganization(
-      options.headers?.[ORGANIZATION_HEADER],
-      options.organization,
-      session.activeOrganization(),
-    )
-    return [`key of ${organization}`]
-  }
+  // The requests go through the generated client and the interceptor of src/main.tsx; the
+  // backend, an axios adapter, answers with the keys of the organization its header names
+  // (none: the personal organization).
+  apiClient.setConfig({
+    baseURL: "http://api.test",
+    adapter: async (config) => ({
+      data: [`key of ${config.headers.get(ORGANIZATION_HEADER) ?? "personal"}`],
+      status: 200,
+      statusText: "OK",
+      headers: {},
+      config,
+    }),
+  })
+  apiClient.instance.interceptors.request.use(withOrganization)
+  const listKeys = async (options: OrganizationOptions) =>
+    (await ApiKeysService.listApiKeys(options)).data as unknown as string[]
 
-  for (const [where, switchTo] of [
-    ["in this tab", (id: string) => session.setActiveOrganization(id)],
-    [
-      "in another tab",
-      (id: string) => {
-        stored.set("active_organization_id", id)
-        fromAnotherTab("active_organization_id")
-      },
-    ],
+  const switches = {
+    "in this tab": (id: string) => session.setActiveOrganization(id),
+    "in another tab": (id: string) => {
+      stored.set("active_organization_id", id)
+      fromAnotherTab("active_organization_id")
+    },
+  }
+  for (const [from, label] of [
+    ["org-x", "key of org-x"],
+    [null, "key of personal"],
   ] as const) {
-    test(`never cache another organization's data, after a switch ${where}`, async () => {
-      session.markSignedIn()
-      session.setActiveOrganization("org-x")
-      const client = new QueryClient()
-      const options = (organizationId: string) =>
-        tenantQueryOptions(["api-keys"], organizationId, backend)
-      // The screen shows org-x; its query is active.
-      let shown = "org-x"
-      const observer = new QueryObserver(client, options(shown))
-      const unsubscribe = observer.subscribe(() => {})
-      await client.fetchQuery(options(shown))
-      // The switch invalidates at once (switchTo, a focus refetch in the other case); the
-      // screen renders the new organization a microtask later.
-      switchTo("org-y")
-      const refetch = client.invalidateQueries()
-      await Promise.resolve()
-      shown = "org-y"
-      observer.setOptions(options(shown))
-      await refetch
-      await client.fetchQuery(options(shown))
-      assert.deepEqual(
-        client.getQueryData(tenantQueryKey(["api-keys"], "org-x")),
-        ["key of org-x"],
-      )
-      assert.deepEqual(
-        client.getQueryData(tenantQueryKey(["api-keys"], "org-y")),
-        ["key of org-y"],
-      )
-      unsubscribe()
-      client.clear()
-    })
+    for (const [where, switchTo] of Object.entries(switches)) {
+      test(`never cache another organization's data, from ${from ?? "the personal one"} ${where}`, async () => {
+        session.markSignedIn()
+        if (from) session.setActiveOrganization(from)
+        const client = new QueryClient()
+        const options = (organizationId: string | null) =>
+          tenantQueryOptions(["api-keys"], organizationId, listKeys)
+        // The screen shows `from`; its query is active.
+        const observer = new QueryObserver(client, options(from))
+        const unsubscribe = observer.subscribe(() => {})
+        await client.fetchQuery(options(from))
+        // The switch invalidates at once (switchTo, a focus refetch in the other case); the
+        // screen renders the new organization a microtask later.
+        switchTo("org-y")
+        const refetch = client.invalidateQueries()
+        await Promise.resolve()
+        observer.setOptions(options("org-y"))
+        await refetch
+        await client.fetchQuery(options("org-y"))
+        assert.deepEqual(
+          client.getQueryData(tenantQueryKey(["api-keys"], from)),
+          [label],
+        )
+        assert.deepEqual(
+          client.getQueryData(tenantQueryKey(["api-keys"], "org-y")),
+          ["key of org-y"],
+        )
+        unsubscribe()
+        client.clear()
+      })
+    }
   }
 })

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useEffect, useSyncExternalStore } from "react"
 
 import { type OrganizationRead, OrganizationsService } from "@/client"
+import { resolveActiveOrganization } from "@/lib/organizations"
 import { session, settleActiveOrganization } from "@/lib/session"
 
 export const organizationsQueryKey = ["organizations"]
@@ -16,23 +17,27 @@ export const useActiveOrganizationId = () =>
 
 const useOrganizations = () => {
   const queryClient = useQueryClient()
-  const { data, isLoading } = useQuery({
+  const { data, dataUpdatedAt, isLoading } = useQuery({
     queryKey: organizationsQueryKey,
     queryFn: async () => (await OrganizationsService.listOrganizations()).data,
   })
   const organizations: OrganizationRead[] = data?.items ?? []
   const storedId = useActiveOrganizationId()
-  // Without a stored choice the backend uses the personal organization; show the same. A stored
-  // choice missing from the list shows nothing until the list is loaded again (below).
-  const active =
-    storedId === null
-      ? (organizations.find((org) => org.is_personal) ?? organizations[0])
-      : organizations.find((org) => org.id === storedId)
+  const { active, adopt } = resolveActiveOrganization(organizations, storedId)
 
   useEffect(() => {
-    if (!data) return
+    if (adopt) session.setActiveOrganization(adopt)
+  }, [adopt])
+
+  // Keyed on the time of the list, not its content: a list loaded again with the same content
+  // settles the choice again (the content is shared between equal answers).
+  useEffect(() => {
+    if (!dataUpdatedAt) return
+    const ids = (
+      queryClient.getQueryData<typeof data>(organizationsQueryKey)?.items ?? []
+    ).map((org) => org.id)
     void settleActiveOrganization(
-      data.items.map((org) => org.id),
+      ids,
       async () =>
         (
           await queryClient.fetchQuery({
@@ -46,7 +51,7 @@ const useOrganizations = () => {
         ).items.map((org) => org.id),
       () => queryClient.invalidateQueries(),
     )
-  }, [data, queryClient])
+  }, [dataUpdatedAt, queryClient])
 
   const switchTo = (organizationId: string) => {
     session.setActiveOrganization(organizationId)

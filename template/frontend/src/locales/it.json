@@ -172,6 +172,7 @@
   "Your account is deactivated at once and signed out everywhere. Its data is deleted after the grace period; until then an administrator can cancel the deletion.": "Il tuo account viene disattivato subito e disconnesso ovunque. I suoi dati vengono eliminati dopo il periodo di tolleranza; fino ad allora un amministratore può annullare l'eliminazione.",
   "{{detail}} Organizations: {{names}}.": "{{detail}} Organizzazioni: {{names}}.",
   "{{name}} (personal)": "{{name}} (personale)",
+  "The key acts on {{name}}.": "La chiave agisce su {{name}}.",
   "Your own password, required to delete a user.": "La tua password, necessaria per eliminare un utente.",
   "Your account signs in through single sign-on: if you signed in more than 5 minutes ago, sign out and sign in again before deleting a user.": "Il tuo account accede tramite single sign-on: se hai effettuato l'accesso più di 5 minuti fa, esci e accedi di nuovo prima di eliminare un utente.",
   "This link has been withdrawn by whoever sent it.": "Questo link è stato ritirato da chi lo ha inviato.",

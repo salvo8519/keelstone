@@ -14,11 +14,7 @@ import { ThemeProvider } from "./components/theme-provider"
 import { Toaster } from "./components/ui/sonner"
 import { currentLanguage } from "./i18n"
 import { API_URL, presentsCredential } from "./lib/api"
-import {
-  ORGANIZATION_HEADER,
-  requestOrganization,
-  session,
-} from "./lib/session"
+import { session, withOrganization } from "./lib/session"
 import "./index.css"
 import "./brand.css"
 import { routeTree } from "./routeTree.gen"
@@ -34,15 +30,7 @@ client.setConfig({
 // one it captured with onOrganization, otherwise the active one; and the language of the
 // interface (used when the user has no saved preference).
 client.instance.interceptors.request.use((config) => {
-  const header = config.headers.get(ORGANIZATION_HEADER)
-  const organizationId = requestOrganization(
-    typeof header === "string" ? header : undefined,
-    config.organization,
-    session.activeOrganization(),
-  )
-  if (organizationId) {
-    config.headers.set(ORGANIZATION_HEADER, organizationId)
-  }
+  withOrganization(config)
   config.headers.set("Accept-Language", currentLanguage())
   return config
 })

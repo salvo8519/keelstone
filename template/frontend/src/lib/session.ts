@@ -1,3 +1,5 @@
+import type { InternalAxiosRequestConfig } from "axios"
+
 import type { UserRead } from "@/client"
 
 // Keelstone: the signed-in session in the browser. The access and refresh tokens are HttpOnly
@@ -97,8 +99,26 @@ export const requestOrganization = (
 ): string | null => header ?? (captured === undefined ? active : captured)
 
 /**
+ * The request interceptor of the API client (src/main.tsx): sets the organization header from
+ * requestOrganization, so a request keeps the organization it captured.
+ */
+export function withOrganization<C extends InternalAxiosRequestConfig>(
+  config: C,
+): C {
+  const header = config.headers.get(ORGANIZATION_HEADER)
+  const organizationId = requestOrganization(
+    typeof header === "string" ? header : undefined,
+    config.organization,
+    session.activeOrganization(),
+  )
+  if (organizationId) config.headers.set(ORGANIZATION_HEADER, organizationId)
+  return config
+}
+
+/**
  * A query whose answer depends on the organization: keyed and requested with the same one.
- * Disabled after a sign-out, when its key changes and a request would only answer 401.
+ * Disabled on the render that follows a sign-out in this tab, whose request would only answer
+ * 401 (a sign-out in another tab still ends in a 401 and the sign-in page).
  */
 export const tenantQueryOptions = <T>(
   base: readonly unknown[],
@@ -115,7 +135,7 @@ export const tenantQueryOptions = <T>(
  * created in another tab after the list was loaded, so the list is loaded again first
  * (`reload`); only an organization still absent is forgotten (the user left it, was removed or
  * it was deleted), and the answers cached for it are dropped (`invalidate`). Returns whether it
- * was forgotten.
+ * was forgotten; a failed reload keeps the choice.
  */
 export async function settleActiveOrganization(
   organizationIds: readonly string[],
@@ -124,7 +144,13 @@ export async function settleActiveOrganization(
 ): Promise<boolean> {
   const stored = session.activeOrganization()
   if (stored === null || organizationIds.includes(stored)) return false
-  const fresh = await reload()
+  let fresh: readonly string[]
+  try {
+    fresh = await reload()
+  } catch {
+    // Without a fresh list nothing is known: the choice stays, the next list settles it.
+    return false
+  }
   // Another choice made during the reload stands.
   if (session.activeOrganization() !== stored || fresh.includes(stored))
     return false

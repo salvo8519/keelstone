@@ -19,9 +19,12 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import useCustomToast from "@/hooks/useCustomToast"
-import { useActiveOrganizationId } from "@/hooks/useOrganizations"
+import useOrganizations, {
+  useActiveOrganizationId,
+} from "@/hooks/useOrganizations"
 import { N_, t } from "@/i18n"
 import { formatDateTime } from "@/lib/dates"
+import { organizationName } from "@/lib/organizations"
 import { onOrganization, tenantQueryOptions } from "@/lib/session"
 import { handleError } from "@/utils"
 
@@ -41,26 +44,45 @@ function status(key: ApiKeyRead) {
 }
 
 // Keelstone: the page belongs to one organization. A switch mounts it again (key), which closes
-// an open dialog and forgets a token shown for the previous organization; every request of the
-// page carries the organization it shows (onOrganization), even one sent during the switch.
+// an open dialog; every request of the page carries the organization it shows (onOrganization),
+// even one sent during the switch. The secret of a key is shown once, so it is kept above the
+// keyed page, with the organization of the key: a key created during a switch still shows it.
 function ApiKeys() {
   const organizationId = useActiveOrganizationId()
+  const { organizations } = useOrganizations()
+  const [shown, setShown] = useState<{
+    token: string
+    organizationId: string | null
+  } | null>(null)
   return (
-    <OrganizationApiKeys
-      key={organizationId ?? "personal"}
-      organizationId={organizationId}
-    />
+    <>
+      <OrganizationApiKeys
+        key={organizationId ?? "personal"}
+        organizationId={organizationId}
+        onToken={(token) => setShown({ token, organizationId })}
+      />
+      <ShowToken
+        token={shown?.token ?? null}
+        organizationName={
+          shown
+            ? organizationName(organizations, shown.organizationId)
+            : undefined
+        }
+        onClose={() => setShown(null)}
+      />
+    </>
   )
 }
 
 function OrganizationApiKeys({
   organizationId,
+  onToken,
 }: {
   organizationId: string | null
+  onToken: (token: string) => void
 }) {
   const queryClient = useQueryClient()
   const { showErrorToast, showSuccessToast } = useCustomToast()
-  const [token, setToken] = useState<string | null>(null)
   const { data: keys, error } = useQuery(
     tenantQueryOptions(
       apiKeysQueryKey,
@@ -78,7 +100,7 @@ function OrganizationApiKeys({
         path: { key_id: keyId },
         body: { grace_minutes: 60 },
       }),
-    onSuccess: (response) => setToken(response.data.token),
+    onSuccess: (response) => onToken(response.data.token),
     onError: handleError.bind(showErrorToast),
     onSettled: refresh,
   })
@@ -102,7 +124,7 @@ function OrganizationApiKeys({
             {t("Keys let other systems act on the active organization.")}
           </p>
         </div>
-        <CreateApiKey organizationId={organizationId} onCreated={setToken} />
+        <CreateApiKey organizationId={organizationId} onCreated={onToken} />
       </div>
       {error ? (
         <p className="text-muted-foreground">
@@ -169,7 +191,6 @@ function OrganizationApiKeys({
           </TableBody>
         </Table>
       )}
-      <ShowToken token={token} onClose={() => setToken(null)} />
     </div>
   )
 }
