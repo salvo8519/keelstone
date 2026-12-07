@@ -34,8 +34,8 @@ vector store remain your choice.
   OpenRouter, or an OpenAI-compatible server such as Ollama, vLLM or an on-premise gateway),
   the agent framework (Pydantic AI or LangGraph; LangChain, Deep Agents and Pydantic Deep as
   experimental; one per project) and the vector store (Qdrant or pgvector, behind one
-  interface) are answers at generation. With Pydantic AI and the answer `all`, each turn picks
-  a model from the list the deployment allows. [Questions](reference/questions.md)
+  interface) are answers at generation. With the answer `all`, each turn picks a model from
+  the list the deployment allows, with every framework. [Questions](reference/questions.md)
 - **Evidence for a security review.** ISO/IEC 27001 and SOC 2 controls mapped to code and
   tests, secrets kept out of logs and encrypted at rest, an append-only audit trail.
   [Security controls](concepts/security-controls.md)

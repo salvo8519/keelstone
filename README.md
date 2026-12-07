@@ -33,9 +33,9 @@ store.
   Anthropic, Google Gemini, OpenRouter, or an OpenAI-compatible server such as Ollama, vLLM or
   an on-premise gateway), the agent framework (Pydantic AI or LangGraph; LangChain, Deep
   Agents and Pydantic Deep as experimental; one per project) and the vector store (Qdrant or
-  pgvector, behind one interface). With Pydantic AI and the answer `all`, OpenAI, Anthropic,
-  Google and OpenRouter are installed together, and each turn picks a model, by provider
-  prefix, from the list the deployment allows. Every search a request makes is filtered by
+  pgvector, behind one interface). With the answer `all`, OpenAI, Anthropic, Google and
+  OpenRouter are installed together, and with every framework each turn picks a model, by
+  provider prefix, from the list the deployment allows. Every search a request makes is filtered by
   tenant.
 - **Evidence for a security review.** ISO/IEC 27001 and SOC 2 controls mapped to code and
   tests; secrets kept out of logs and encrypted at rest; an append-only audit trail; account

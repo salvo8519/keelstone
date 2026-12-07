@@ -3,7 +3,7 @@ hide:
 - navigation
 - toc
 source: index.md
-source_hash: 0f0fd1303371
+source_hash: f0ffad96c3df
 ---
 <div class="kl-hero" markdown>
 
@@ -35,8 +35,8 @@ database vettoriale restano una vostra scelta.
   OpenRouter, oppure un server compatibile OpenAI come Ollama, vLLM o un gateway on-premise),
   il framework agentico (Pydantic AI o LangGraph; LangChain, Deep Agents e Pydantic Deep come
   sperimentali; uno per progetto) e il database vettoriale (Qdrant o pgvector, dietro
-  un'unica interfaccia) si scelgono alla generazione. Con Pydantic AI e la risposta `all`,
-  ogni turno sceglie un modello tra quelli che il deployment consente.
+  un'unica interfaccia) si scelgono alla generazione. Con la risposta `all`, ogni turno
+  sceglie un modello tra quelli che il deployment consente, con ogni framework.
   [Domande](reference/questions.md)
 - **Evidenze per una revisione di sicurezza.** Controlli ISO/IEC 27001 e SOC 2 ricondotti a
   codice e test, segreti tenuti fuori dai log e cifrati a riposo, una traccia di audit in sola
