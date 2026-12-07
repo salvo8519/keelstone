@@ -396,8 +396,8 @@ async def test_no_response_returns_the_token_and_the_database_keeps_its_hash(cli
 
 
 def test_no_invitation_route_takes_a_token_in_its_path() -> None:
-    paths = [getattr(route, "path", "") for route in app.routes]
-    invitation_paths = [path for path in paths if "invitation" in path]
+    # The paths of the API contract: FastAPI keeps included routers out of app.routes.
+    invitation_paths = [path for path in app.openapi()["paths"] if "invitation" in path]
     assert invitation_paths
     for path in invitation_paths:
         assert "token" not in path, path
