@@ -7,10 +7,12 @@ All notable changes to Keelstone. Generated from Conventional Commits; do not ed
 
 - **frontend**: Keep the screens on the organization they show, and fix the admin list (#51)
 - **template**: Defects found by the first end-to-end run of the release (#53)
+- **template**: Choose the model at run time with every agent framework (#56)
 
 ### Documentation
 
 - **readme**: Add screenshots and a tour of a generated project (#52)
+- **readme**: State the value proposition on the first screen (#55)
 
 ## [0.1.0] - 2026-12-07
 

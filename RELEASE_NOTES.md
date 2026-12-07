@@ -55,6 +55,7 @@ What changed for the people who generate projects with Keelstone.
 - Passwords are hashed with Argon2id; existing bcrypt hashes keep working and are upgraded at the next sign-in.
 - `make help` lists every command of a generated project from the Makefile itself; `make quickstart` starts a fresh clone in one step.
 - The READMEs and the home pages of the documentation show a project generated with the default answers: an animated tour and six screens, in English and in Italian. `just screenshots` regenerates them from a running project (`scripts/screenshots.py`), with fictional demo data.
+- The README and the documentation home page now state on the first screen what a generated project provides: tenancy, identity and governance already built, a choice of LLM provider, agent framework and vector store, security evidence and the tests behind it.
 
 ### Fixed
 
@@ -108,3 +109,4 @@ What changed for the people who generate projects with Keelstone.
 - The administration page and the members of an organization are read page by page from the API. They read the first 100 users and the first 50 members only, so the others were never listed.
 - The Taskiq worker of generated projects no longer restarts every few seconds on an idle queue, cancelling the tasks it was running, nor when Redis restarts (redis-py 8 read timeout). The administration lists users newest first in a stable order, so a new user appears on the first page.
 - Generated projects no longer contain `frontend/.env.local` with variables of the upstream Next.js frontend, which nothing read.
+- With `llm_provider=all`, choosing the model at run time works with every agent framework: LangGraph, LangChain and Deep Agents send `<provider>/<model>` names to the right provider without the prefix (`openrouter/` models to OpenRouter), and Pydantic Deep passes the model Pydantic AI builds. Every provider takes its key from the settings, so a run configured through `.env` no longer fails with a missing Anthropic key or with Pydantic Deep. Pydantic Deep with `google` no longer fails with "Unknown model", embeddings with OpenRouter use the model name OpenRouter serves (or OpenAI directly with `all` and an OpenAI key), and the generated project passes `ty check` again. A missing Anthropic or OpenRouter key is reported with the name of the variable to set, and `.env.example` and the generated guides give the embedding model the settings actually use.
