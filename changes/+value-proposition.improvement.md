@@ -1,1 +1,0 @@
-The README and the documentation home page now state on the first screen what a generated project provides: tenancy, identity and governance already built, a choice of LLM provider, agent framework and vector store, security evidence and the tests behind it.
