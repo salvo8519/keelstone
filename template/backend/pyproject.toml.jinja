@@ -8,8 +8,9 @@ authors = [
 ]
 
 dependencies = [
-    # TODO: unpin once FastAPI fixes empty-path routes (regression in 0.137).
-    "fastapi>=0.135.3,<0.137",
+    # Keelstone: upstream capped FastAPI below 0.137 (a regression of empty-path routes); the
+    # floor is the release the template is tested with, empty-path routes included.
+    "fastapi>=0.165.2",
     "uvicorn[standard]>=0.43.0",
     "pydantic[email]>=2.12.0",
     "pydantic-settings>=2.14.2",
@@ -69,13 +70,9 @@ dependencies = [
     "aiosmtplib>=3.0.0",
 {%- endif %}
 {%- if enable_pagination %}
-    # 0.15.16 is broken against every FastAPI without the private _get_body_field
-    # helpers (i.e. anything below 0.140.5, which includes the pin above): its
-    # ImportError fallback binds the public get_body_field but still sets
-    # _get_body_field_new_signature = True, so add_pagination() calls it with a
-    # body_params kwarg it does not accept and the app dies on import. Lift the
-    # cap once upstream fixes the fallback or the FastAPI pin moves past 0.140.5.
-    "fastapi-pagination>=0.12.31,<0.15.16",
+    # Keelstone: 0.15.16 and later need FastAPI 0.140.5 or later (its body helpers), which the
+    # floor of FastAPI above guarantees; the floor is the release the template is tested with.
+    "fastapi-pagination>=0.16.4",
 {%- endif %}
 {%- if enable_sentry %}
     "sentry-sdk[fastapi]>=2.53.0",

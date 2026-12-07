@@ -1,0 +1,1 @@
+Generated projects start on current dependency releases: FastAPI and fastapi-pagination are no longer capped at old releases (FastAPI 0.165, fastapi-pagination 0.16), the frontend packages are updated within their ranges, and a vulnerable `cross-spawn` pulled in by the API client generator is replaced (three advisories, Windows only).
