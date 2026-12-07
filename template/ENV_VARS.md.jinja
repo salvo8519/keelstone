@@ -16,7 +16,6 @@ group is for and which are required vs optional.
 | `ENVIRONMENT` | optional | `local` | `local`, `development`, `staging` or `production`; the last two refuse development secrets and debug |
 | `FORWARDED_ALLOW_IPS` | optional | `127.0.0.1` | Addresses whose `X-Forwarded-*` headers Uvicorn trusts; the production Compose stack sets it to the proxy network (`PROXY_NETWORK_SUBNET`, default `{{ proxy_network_subnet }}`) |
 | `TIMEZONE` | optional | `{{ timezone }}` | IANA TZ name (e.g. `Europe/Warsaw`) |
-| `BACKEND_URL` | optional | `http://localhost:{{ backend_port }}` | Used by frontend BFF + email link generation |
 | `FRONTEND_URL` | optional | `http://localhost:{{ frontend_port }}` | Used by password-reset / magic-link emails |
 
 ## Secrets in staging and production

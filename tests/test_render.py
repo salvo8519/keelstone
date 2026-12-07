@@ -102,6 +102,21 @@ def test_frontend_follows_the_answer(render: Render, case: str) -> None:
 
 
 @pytest.mark.parametrize("case", list(CASES))
+def test_no_variable_of_the_upstream_nextjs_frontend(render: Render, case: str) -> None:
+    """The upstream hook wrote frontend/.env.local with NEXT_PUBLIC_* and BACKEND_URL for its
+    Next.js frontend; the React frontend (Vite) reads VITE_* from frontend/.env, and nothing
+    read them."""
+    project = render(answers(case))
+    assert not (project / "frontend" / ".env.local").exists()
+    skipped = {"node_modules", ".venv", ".git", ".ruff_cache"}
+    for path in project.rglob("*"):
+        if path.is_file() and not skipped & set(path.parts):
+            text = path.read_bytes().decode("utf-8", errors="ignore")
+            assert "NEXT_PUBLIC_" not in text, path.relative_to(project)
+            assert "BACKEND_URL" not in text, path.relative_to(project)
+
+
+@pytest.mark.parametrize("case", list(CASES))
 def test_translations_follow_the_languages(render: Render, case: str) -> None:
     """Catalogs, emails and the frontend language list exist only for the chosen languages."""
     project = render(answers(case))
