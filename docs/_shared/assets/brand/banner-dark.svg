@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="Keelstone. Multi-tenant AI services on FastAPI.">
+  <title>Keelstone. Multi-tenant AI services on FastAPI.</title>
+  <rect width="1280" height="320" rx="16" fill="#0B1F3A"/>
+  <rect y="312" width="1280" height="8" fill="#C8A24A"/>
+  <!-- The Keelstone mark (mark.svg), scaled: three posts on a gold keel. -->
+  <g transform="translate(250 80) scale(2.5)">
+    <rect width="64" height="64" rx="12" fill="#12325C"/>
+    <rect x="14" y="18" width="6" height="26" rx="2" fill="#FFFFFF"/>
+    <rect x="29" y="14" width="6" height="30" rx="2" fill="#FFFFFF"/>
+    <rect x="44" y="18" width="6" height="26" rx="2" fill="#FFFFFF"/>
+    <rect x="10" y="42" width="44" height="7" rx="2" fill="#C8A24A"/>
+  </g>
+  <text x="458" y="170" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="88" font-weight="700" fill="#FFFFFF" letter-spacing="-0.01em">Keelstone</text>
+  <text x="462" y="222" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="34" font-weight="500" fill="#E6EBF2" letter-spacing="-0.01em">Multi-tenant AI services on FastAPI</text>
+</svg>

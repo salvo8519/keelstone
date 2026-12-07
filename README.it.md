@@ -1,21 +1,118 @@
-<!-- i18n source: README.md source_hash: 08ad5bab7fc2 -->
+<!-- i18n source: README.md source_hash: 27143a390ed3 -->
+<div align="center">
+
+<a href="https://salvo8519.github.io/keelstone/it/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/_shared/assets/brand/banner-dark.svg">
+    <img alt="Keelstone. Multi-tenant AI services on FastAPI." src="docs/_shared/assets/brand/banner-light.svg" width="100%">
+  </picture>
+</a>
+
+[English](README.md) · **Italiano**
+
+<h3>Una base collaudata per servizi AI multi-tenant su FastAPI.</h3>
+
+Un template Copier che genera un servizio FastAPI con isolamento dei tenant nel database, single sign-on,
+API key governate e un livello agentico con retrieval: il vostro team parte da ciò che è specifico del prodotto.
+
+<!-- BADGES:START -->
 <p align="center">
-  <img src="docs/_shared/assets/brand/mark.svg" alt="Keelstone" width="96">
+  <a href="https://github.com/salvo8519/keelstone/actions/workflows/ci.yml"><img src="https://github.com/salvo8519/keelstone/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://salvo8519.github.io/keelstone/it/"><img src="https://img.shields.io/github/deployments/salvo8519/keelstone/github-pages?label=docs&style=flat-square&labelColor=0B1F3A" alt="Documentazione" /></a>
+  <a href="https://salvo8519.github.io/keelstone/project/release-notes/"><img src="https://img.shields.io/badge/versione-v0.1.0-C8A24A?style=flat-square&labelColor=0B1F3A" alt="Versione v0.1.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licenza-Apache--2.0-C8A24A?style=flat-square&labelColor=0B1F3A" alt="Licenza Apache-2.0" /></a>
+  <br />
+  <a href="https://copier.readthedocs.io"><img src="https://img.shields.io/badge/generatore-Copier-12325C?style=flat-square&labelColor=0B1F3A" alt="Generatore Copier" /></a>
+  <a href="https://salvo8519.github.io/keelstone/it/getting-started/"><img src="https://img.shields.io/badge/Python-3.13-12325C?style=flat-square&labelColor=0B1F3A" alt="Python 3.13" /></a>
+  <a href="https://salvo8519.github.io/keelstone/it/concepts/api-reference-and-observability/"><img src="https://img.shields.io/badge/API-FastAPI-12325C?style=flat-square&labelColor=0B1F3A" alt="FastAPI" /></a>
+  <a href="https://salvo8519.github.io/keelstone/it/concepts/tenancy-and-api-keys/"><img src="https://img.shields.io/badge/PostgreSQL-16%20%C2%B7%20row%20level%20security-12325C?style=flat-square&labelColor=0B1F3A" alt="PostgreSQL 16 con row level security" /></a>
+  <a href="https://salvo8519.github.io/keelstone/it/getting-started/"><img src="https://img.shields.io/badge/deploy-Docker%20Compose%20%C2%B7%20Kubernetes-12325C?style=flat-square&labelColor=0B1F3A" alt="Deploy con Docker Compose e Kubernetes" /></a>
+  <br />
+  <a href="https://salvo8519.github.io/keelstone/it/reference/questions/"><img src="https://img.shields.io/badge/provider%20LLM-OpenAI%20%C2%B7%20Anthropic%20%C2%B7%20Gemini%20%C2%B7%20OpenRouter%20%C2%B7%20compatibili%20OpenAI-12325C?style=flat-square&labelColor=0B1F3A" alt="Provider LLM" /></a>
+  <a href="https://salvo8519.github.io/keelstone/it/reference/questions/"><img src="https://img.shields.io/badge/agenti-Pydantic%20AI%20%C2%B7%20LangGraph%20%C2%B7%20LangChain%20%C2%B7%20Deep%20Agents%20%C2%B7%20Pydantic%20Deep-12325C?style=flat-square&labelColor=0B1F3A" alt="Framework agentici" /></a>
+  <a href="https://salvo8519.github.io/keelstone/it/reference/questions/"><img src="https://img.shields.io/badge/database%20vettoriali-Qdrant%20%C2%B7%20pgvector-12325C?style=flat-square&labelColor=0B1F3A" alt="Database vettoriali" /></a>
+  <a href="https://salvo8519.github.io/keelstone/it/"><img src="https://img.shields.io/badge/docs-English%20%C2%B7%20Italiano-12325C?style=flat-square&labelColor=0B1F3A" alt="Documentazione in inglese e in italiano" /></a>
+</p>
+<!-- BADGES:END -->
+
+**[Documentazione](https://salvo8519.github.io/keelstone/it/)** ·
+**[Architettura](https://salvo8519.github.io/keelstone/it/concepts/architecture/)** ·
+**[Note di rilascio](https://salvo8519.github.io/keelstone/project/release-notes/)** ·
+**[Avvio rapido](#avvio-rapido)** ·
+**[Schermate](#panoramica-della-piattaforma)**
+
+</div>
+
+> **Stato e ambito:** Keelstone 0.1.0 è il primo rilascio, precedente alla 1.0. È un template per i
+> team che costruiscono servizi AI multi-tenant su FastAPI: genera il progetto e la sua pipeline,
+> non è un servizio ospitato. Ciò che non è ancora verificato o non ancora costruito è elencato in
+> [Stato e limiti](#stato-e-limiti); la cronologia è in [RELEASE_NOTES.md](RELEASE_NOTES.md) (in
+> inglese).
+
+---
+
+## Panoramica della piattaforma
+
+<p align="center">
+  <a href="assets/screenshots/tour-it.gif"><img src="assets/screenshots/tour-it.gif" alt="Giro di un progetto generato: accesso, organizzazioni, chiavi API, amministrazione, riferimento delle API" width="100%" /></a>
 </p>
 
-<h1 align="center">Keelstone</h1>
-
-<p align="center"><strong>Una base collaudata per servizi AI multi-tenant su FastAPI.</strong></p>
-
 <p align="center">
-  <img alt="Stato: pre-release" src="https://img.shields.io/badge/status-pre--release-0B1F3A">
-  <img alt="Licenza: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-0B1F3A">
-  <img alt="Copier" src="https://img.shields.io/badge/generator-Copier-C8A24A">
-  <img alt="Python 3.13" src="https://img.shields.io/badge/python-3.13-0B1F3A">
-  <img alt="Documentazione: inglese e italiano" src="https://img.shields.io/badge/docs-EN%20%7C%20IT-0B1F3A">
+  <em>Un progetto generato con le risposte predefinite, con dati di fantasia: l'organizzazione Northwind Labs, i suoi membri e le sue chiavi API. Il livello agentico è mostrato dai permessi delle chiavi e dal riferimento delle API; in queste immagini nessun modello risponde.</em>
 </p>
 
-[English](README.md) | Italiano
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="assets/screenshots/sign-in-it.png"><img src="assets/screenshots/sign-in-it.png" alt="Accesso" width="100%" /></a>
+      <br />
+      <strong>1. Accesso</strong><br />
+      <sub>La pagina di accesso porta il nome e il colore del progetto generato, scelti con le risposte alla generazione. Il single sign-on aggiunge un pulsante per ogni provider OpenID Connect elencato in <code>OIDC_PROVIDERS</code>; in questa immagine non ne è configurato nessuno.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="assets/screenshots/organizations-it.png"><img src="assets/screenshots/organizations-it.png" alt="Organizzazioni e membri" width="100%" /></a>
+      <br />
+      <strong>2. Organizzazioni e membri</strong><br />
+      <sub>Ogni richiesta agisce sull'organizzazione attiva, e i suoi membri hanno i ruoli di proprietario, amministratore, membro o lettore. La row level security di PostgreSQL tiene separati i dati di ogni organizzazione.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="assets/screenshots/api-keys-it.png"><img src="assets/screenshots/api-keys-it.png" alt="Chiavi API con permessi, scadenza e rotazione" width="100%" /></a>
+      <br />
+      <strong>3. Chiavi API con permessi, scadenza e rotazione</strong><br />
+      <sub>Ogni chiave mostra permessi, ultimo uso, scadenza e stato. La rotazione emette una sostituta con gli stessi permessi e chiude la vecchia chiave dopo un periodo di tolleranza, così i sistemi che la usano possono passare alla nuova; ogni chiave può essere revocata.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="assets/screenshots/new-api-key-it.png"><img src="assets/screenshots/new-api-key-it.png" alt="Una nuova chiave, limitata ai suoi permessi" width="100%" /></a>
+      <br />
+      <strong>4. Una nuova chiave, limitata ai suoi permessi</strong><br />
+      <sub>Una nuova chiave agisce solo sull'organizzazione attiva, entro i permessi scelti: conversazioni, knowledge base o agente. Una data di scadenza facoltativa la chiude senza interventi manuali.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="assets/screenshots/admin-users-it.png"><img src="assets/screenshots/admin-users-it.png" alt="Amministrazione della piattaforma" width="100%" /></a>
+      <br />
+      <strong>5. Amministrazione della piattaforma</strong><br />
+      <sub>Gli amministratori della piattaforma gestiscono ogni account, in tutte le organizzazioni. Accesso, ricerche per token e amministrazione passano da sessioni di sistema registrate, ognuna con la sua motivazione.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="assets/screenshots/api-reference.png"><img src="assets/screenshots/api-reference.png" alt="Riferimento delle API del livello agentico" width="100%" /></a>
+      <br />
+      <strong>6. Riferimento delle API del livello agentico</strong><br />
+      <sub>Un riferimento Scalar con il marchio del progetto e nessuna chiamata a terze parti, generato dal contratto OpenAPI versionato. Documenta agente, conversazioni, knowledge base e il resto delle API (schermata in inglese).</sub>
+    </td>
+  </tr>
+</table>
+
+L'interfaccia segue il tema del sistema: le
+[chiavi API nel tema scuro](assets/screenshots/api-keys-dark-en.png) (schermata in
+inglese).
+
+---
+
+## Sintesi
 
 Keelstone è un template Copier. Genera un servizio FastAPI in cui il lavoro che un servizio
 per le aziende richiede prima della sua prima funzionalità è già fatto e coperto da test: dati
@@ -24,59 +121,25 @@ accesso governato per gli altri sistemi e un livello agentico con retrieval. Il 
 parte da ciò che è specifico del prodotto, e resta libero di scegliere provider dei modelli,
 framework agentico e database vettoriale.
 
-## Cosa ottenete
+### Impatto per l'azienda
 
-- **Un servizio AI multi-tenant senza dover prima costruire tenancy, identità e governance.**
-  Row level security di PostgreSQL per un login applicativo che non può aggirarla; single
-  sign-on OpenID Connect; API key con scope, scadenza, rotazione e audit; job di CI che si
-  autenticano senza segreti salvati.
-- **Uno stack AI che potete cambiare.** Tre risposte alla generazione: il provider LLM
-  (OpenAI, Anthropic, Google Gemini, OpenRouter, oppure un server compatibile OpenAI come
-  Ollama, vLLM o un gateway on-premise), il framework agentico (Pydantic AI o LangGraph;
-  LangChain, Deep Agents e Pydantic Deep come sperimentali; uno per progetto) e il database
-  vettoriale (Qdrant o pgvector, dietro un'unica interfaccia). Con la risposta `all`, OpenAI,
-  Anthropic, Google e OpenRouter sono installati insieme, e con ogni framework ogni turno
-  sceglie un modello, tramite il prefisso del provider, tra quelli che il deployment consente. Ogni
-  ricerca fatta da una richiesta è filtrata per tenant.
-- **Evidenze per una revisione di sicurezza.** Controlli ISO/IEC 27001 e SOC 2 ricondotti a
-  codice e test; segreti tenuti fuori dai log e cifrati a riposo; una traccia di audit in sola
-  aggiunta; cancellazione dell'account con record di audit pseudonimizzati.
-- **API che non rompono i client.** Un contratto OpenAPI versionato, controllato nella
-  pipeline contro disallineamenti e modifiche incompatibili, e un client del frontend generato.
-- **Inglese e italiano in ogni livello.** Errori delle API, e-mail, interfaccia e
-  documentazione.
-- **Pronto per il deploy e la manutenzione.** Docker Compose con Traefik e manifest
-  Kubernetes; log, trace e metriche; e-mail dell'account consegnate tramite una outbox
-  transazionale; istruzioni e skill vincolate per gli agenti di programmazione.
-- **Una qualità che si può verificare.** Ogni modifica al template genera progetti ed esegue
-  la loro suite del backend su un PostgreSQL reale; mutation testing dei moduli di sicurezza;
-  una suite end-to-end nel browser che apre le e-mail che invia; difetti emersi dalle
-  revisioni di sicurezza, corretti con test di regressione.
+| Problema | Come lo risolve Keelstone | Risultato |
+| --- | --- | --- |
+| **Dati dei clienti in un servizio condiviso.** Un filtro dimenticato in una query espone i dati di un altro cliente. | Row level security di PostgreSQL su ogni tabella, per un login applicativo che non può aggirarla; ogni ricerca che una richiesta fa nel database vettoriale è filtrata per tenant. | L'isolamento è imposto dal database e verificato con test di attacco su un PostgreSQL reale, non affidato a ogni singola query. |
+| **Identità e accesso per persone e sistemi.** I clienti si aspettano il proprio provider di identità; le integrazioni tendono a condividere credenziali di lunga durata. | Single sign-on OpenID Connect (Entra ID, Google, Keycloak o qualsiasi issuer); API key con scope, scadenza, rotazione e audit; job di CI che si autenticano senza segreti salvati. | Ogni persona accede tramite la propria organizzazione, e ogni integrazione ha una chiave limitata a ciò che le serve, tracciabile e revocabile. |
+| **Uno stack AI che cambia più in fretta del servizio.** Provider, modelli e framework vengono sostituiti durante la vita di un prodotto. | Tre risposte alla generazione: il provider LLM (OpenAI, Anthropic, Google Gemini, OpenRouter, oppure un server compatibile OpenAI come Ollama, vLLM o un gateway on-premise), il framework agentico (Pydantic AI o LangGraph; LangChain, Deep Agents e Pydantic Deep come sperimentali; uno per progetto) e il database vettoriale (Qdrant o pgvector, dietro un'unica interfaccia). Con la risposta `all`, OpenAI, Anthropic, Google e OpenRouter sono installati insieme, e con ogni framework ogni turno sceglie un modello, tramite il prefisso del provider, tra quelli che il deployment consente. | La scelta di provider, framework e database vettoriale resta al vostro team. |
+| **Revisioni di sicurezza e audit.** Clienti e auditor chiedono evidenze, non dichiarazioni. | Controlli ISO/IEC 27001 e SOC 2 ricondotti a codice e test; segreti tenuti fuori dai log e cifrati a riposo; una traccia di audit in sola aggiunta; cancellazione dell'account con record di audit pseudonimizzati. | Una [mappa dei controlli](docs/it/concepts/security-controls.md) con un file o un test per ogni controllo, a supporto dell'audit dell'organizzazione. |
+| **Dal prototipo a un servizio in esercizio.** Deploy, osservabilità e compatibilità delle API arrivano di solito tardi. | Docker Compose con Traefik e manifest Kubernetes; log, trace e metriche; e-mail dell'account consegnate tramite una outbox transazionale; un contratto OpenAPI versionato, controllato nella pipeline contro disallineamenti e modifiche incompatibili, e un client del frontend generato; inglese e italiano in errori delle API, e-mail, interfaccia e documentazione; istruzioni e skill vincolate per gli agenti di programmazione. | Il servizio è pronto per il deploy e la manutenzione, e le sue API non rompono i client. |
+| **Difetti ereditati da un template.** Un difetto nel template arriva in ogni progetto generato. | Ogni modifica al template genera progetti ed esegue la loro suite del backend su un PostgreSQL reale; mutation testing dei moduli di sicurezza; una suite end-to-end nel browser che apre le e-mail che invia; difetti emersi dalle revisioni di sicurezza, corretti con test di regressione. | Una qualità che si può verificare: [Come è verificato](#come-è-verificato) e [PROVENANCE.md](PROVENANCE.md) registrano i controlli e ogni correzione. |
 
-## Schermate
+### A chi è rivolto
 
-Un progetto generato con le risposte predefinite, con dati di fantasia: l'organizzazione Northwind
-Labs, i suoi membri e le sue chiavi API. Il livello agentico è mostrato dai permessi delle chiavi e
-dal riferimento delle API; in queste immagini nessun modello risponde.
-
-<p align="center"><a href="assets/screenshots/tour-it.gif"><img src="assets/screenshots/tour-it.gif" alt="Giro di un progetto generato: accesso, organizzazioni, chiavi API, amministrazione, riferimento delle API" width="900"></a></p>
-
-<table>
-  <tr>
-    <td align="center" width="33%"><a href="assets/screenshots/sign-in-it.png"><img src="assets/screenshots/sign-in-it.png" alt="Accesso"></a><br>Accesso</td>
-    <td align="center" width="33%"><a href="assets/screenshots/organizations-it.png"><img src="assets/screenshots/organizations-it.png" alt="Organizzazioni e membri"></a><br>Organizzazioni e membri</td>
-    <td align="center" width="33%"><a href="assets/screenshots/api-keys-it.png"><img src="assets/screenshots/api-keys-it.png" alt="Chiavi API con permessi, scadenza e rotazione"></a><br>Chiavi API con permessi, scadenza e rotazione</td>
-  </tr>
-  <tr>
-    <td align="center" width="33%"><a href="assets/screenshots/new-api-key-it.png"><img src="assets/screenshots/new-api-key-it.png" alt="Una nuova chiave, limitata ai suoi permessi"></a><br>Una nuova chiave, limitata ai suoi permessi</td>
-    <td align="center" width="33%"><a href="assets/screenshots/admin-users-it.png"><img src="assets/screenshots/admin-users-it.png" alt="Amministrazione della piattaforma"></a><br>Amministrazione della piattaforma</td>
-    <td align="center" width="33%"><a href="assets/screenshots/api-reference.png"><img src="assets/screenshots/api-reference.png" alt="Riferimento delle API del livello agentico"></a><br>Riferimento delle API del livello agentico</td>
-  </tr>
-</table>
-
-L'interfaccia segue il tema del sistema: le
-[chiavi API nel tema scuro](assets/screenshots/api-keys-dark-en.png) (schermata in
-inglese).
+- **Team di sviluppo** che costruiscono un servizio per le aziende con un livello agentico e
+  vogliono tenancy, identità e operatività pronte dal primo commit.
+- **Responsabili tecnici e CTO** che hanno bisogno di un'architettura che si possa esaminare e
+  di evidenze per le revisioni di sicurezza.
+- **Consulenti e system integrator** che consegnano servizi a più clienti partendo da una base
+  mantenuta, con licenza Apache-2.0, che `copier update` tiene aggiornata.
 
 ## Avvio rapido
 
@@ -184,7 +247,7 @@ organizzazione, e worker di produzione che giravano sull'immagine di sviluppo.
 
 ## Stato e limiti
 
-Keelstone è in pre-release. Cosa non è ancora verificato, o non ancora costruito:
+Cosa non è ancora verificato, o non ancora costruito, in Keelstone 0.1.0:
 
 - Le immagini Docker e gli stack Compose non sono ancora stati avviati nella pipeline di
   Keelstone; la loro configurazione è risolta e controllata dai test.

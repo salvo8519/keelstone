@@ -1,0 +1,1 @@
+The README, in English and Italian, opens with a banner in the Keelstone identity, the badges of the stack, the tour of a generated project and its six screens, and a summary of the problems Keelstone solves, before the quick start.
