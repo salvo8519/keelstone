@@ -14,7 +14,11 @@ import { ThemeProvider } from "./components/theme-provider"
 import { Toaster } from "./components/ui/sonner"
 import { currentLanguage } from "./i18n"
 import { API_URL, presentsCredential } from "./lib/api"
-import { ORGANIZATION_HEADER, session } from "./lib/session"
+import {
+  ORGANIZATION_HEADER,
+  requestOrganization,
+  session,
+} from "./lib/session"
 import "./index.css"
 import "./brand.css"
 import { routeTree } from "./routeTree.gen"
@@ -26,10 +30,16 @@ client.setConfig({
   withCredentials: true,
 })
 
-// Keelstone: every request carries the active organization (the backend checks the membership)
-// and the language of the interface (used when the user has no saved preference).
+// Keelstone: every request carries its organization (the backend checks the membership): the
+// one it captured with onOrganization, otherwise the active one; and the language of the
+// interface (used when the user has no saved preference).
 client.instance.interceptors.request.use((config) => {
-  const organizationId = session.activeOrganization()
+  const header = config.headers.get(ORGANIZATION_HEADER)
+  const organizationId = requestOrganization(
+    typeof header === "string" ? header : undefined,
+    config.organization,
+    session.activeOrganization(),
+  )
   if (organizationId) {
     config.headers.set(ORGANIZATION_HEADER, organizationId)
   }

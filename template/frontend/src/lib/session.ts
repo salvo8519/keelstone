@@ -57,10 +57,13 @@ export const session = {
   },
 }
 
+// The backend header that selects the organization of a request.
+export const ORGANIZATION_HEADER = "X-Organization-Id"
+
 /**
- * The query key of data that belongs to the active organization: `base` followed by the
- * organization, so the cache never answers with another organization's data, and an
- * invalidation of `base` still reaches every organization.
+ * The query key of data whose answer depends on the organization: `base` followed by the
+ * organization, so the cache never mixes organizations, and an invalidation of `base` still
+ * reaches every organization.
  */
 export const tenantQueryKey = (
   base: readonly unknown[],
@@ -68,22 +71,66 @@ export const tenantQueryKey = (
 ) => [...base, { organization: organizationId }] as const
 
 /**
- * Forgets a stored organization the user no longer belongs to (left, removed, deleted), so the
- * screens and the requests fall back to the personal organization together, and drops the
- * answers cached for it. `organizationIds` are the user's organizations, once loaded.
+ * Options of a request that acts on `organizationId`, the organization the screen shows. It is
+ * captured with the request, so the request does not follow a switch made meanwhile (in this
+ * tab or another): its answer is cached under the key of that same organization. null is the
+ * personal organization, which the backend uses when the header is absent.
  */
-export function forgetStaleOrganization(
+export const onOrganization = (organizationId: string | null) =>
+  organizationId === null
+    ? { organization: null }
+    : {
+        organization: organizationId,
+        headers: { [ORGANIZATION_HEADER]: organizationId },
+      }
+
+export type OrganizationOptions = ReturnType<typeof onOrganization>
+
+/**
+ * The organization a request acts on (src/main.tsx): its own header when it has one, else the
+ * organization it captured (onOrganization), else the active one.
+ */
+export const requestOrganization = (
+  header: string | null | undefined,
+  captured: string | null | undefined,
+  active: string | null,
+): string | null => header ?? (captured === undefined ? active : captured)
+
+/**
+ * A query whose answer depends on the organization: keyed and requested with the same one.
+ * Disabled after a sign-out, when its key changes and a request would only answer 401.
+ */
+export const tenantQueryOptions = <T>(
+  base: readonly unknown[],
+  organizationId: string | null,
+  fetch: (options: OrganizationOptions) => Promise<T>,
+) => ({
+  queryKey: tenantQueryKey(base, organizationId),
+  queryFn: () => fetch(onOrganization(organizationId)),
+  enabled: session.isSignedIn(),
+})
+
+/**
+ * Settles a stored organization that is not among the user's organizations. It may have been
+ * created in another tab after the list was loaded, so the list is loaded again first
+ * (`reload`); only an organization still absent is forgotten (the user left it, was removed or
+ * it was deleted), and the answers cached for it are dropped (`invalidate`). Returns whether it
+ * was forgotten.
+ */
+export async function settleActiveOrganization(
   organizationIds: readonly string[],
+  reload: () => Promise<readonly string[]>,
   invalidate: () => void,
-): boolean {
+): Promise<boolean> {
   const stored = session.activeOrganization()
   if (stored === null || organizationIds.includes(stored)) return false
+  const fresh = await reload()
+  // Another choice made during the reload stands.
+  if (session.activeOrganization() !== stored || fresh.includes(stored))
+    return false
   session.clearActiveOrganization()
   invalidate()
   return true
 }
-
-// The backend header that selects the active organization of a request.
-export const ORGANIZATION_HEADER = "X-Organization-Id"
 
 export const isAdmin = (user?: UserRead | null) => user?.role === "admin"

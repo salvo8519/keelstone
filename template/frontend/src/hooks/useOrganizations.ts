@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useEffect, useSyncExternalStore } from "react"
 
 import { type OrganizationRead, OrganizationsService } from "@/client"
-import { forgetStaleOrganization, session } from "@/lib/session"
+import { session, settleActiveOrganization } from "@/lib/session"
 
 export const organizationsQueryKey = ["organizations"]
 
@@ -22,16 +22,28 @@ const useOrganizations = () => {
   })
   const organizations: OrganizationRead[] = data?.items ?? []
   const storedId = useActiveOrganizationId()
-  // Without a stored choice the backend uses the personal organization; show the same.
+  // Without a stored choice the backend uses the personal organization; show the same. A stored
+  // choice missing from the list shows nothing until the list is loaded again (below).
   const active =
-    organizations.find((org) => org.id === storedId) ??
-    organizations.find((org) => org.is_personal) ??
-    organizations[0]
+    storedId === null
+      ? (organizations.find((org) => org.is_personal) ?? organizations[0])
+      : organizations.find((org) => org.id === storedId)
 
   useEffect(() => {
     if (!data) return
-    forgetStaleOrganization(
+    void settleActiveOrganization(
       data.items.map((org) => org.id),
+      async () =>
+        (
+          await queryClient.fetchQuery({
+            queryKey: organizationsQueryKey,
+            queryFn: async () =>
+              (
+                await OrganizationsService.listOrganizations()
+              ).data,
+            staleTime: 0,
+          })
+        ).items.map((org) => org.id),
       () => queryClient.invalidateQueries(),
     )
   }, [data, queryClient])

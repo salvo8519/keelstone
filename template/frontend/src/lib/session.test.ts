@@ -43,9 +43,16 @@ after(() => {
   }
 })
 
-const { forgetStaleOrganization, session, tenantQueryKey } = await import(
-  "./session.ts"
-)
+const { QueryClient, QueryObserver } = await import("@tanstack/react-query")
+const {
+  ORGANIZATION_HEADER,
+  onOrganization,
+  requestOrganization,
+  session,
+  settleActiveOrganization,
+  tenantQueryKey,
+  tenantQueryOptions,
+} = await import("./session.ts")
 
 /** A change made by another tab: the browser fires "storage" with the key. */
 const fromAnotherTab = (key: string | null) =>
@@ -97,32 +104,133 @@ describe("the active organization", () => {
     ])
   })
 
-  test("forgets an organization the user no longer belongs to", () => {
+  test("forgets an organization still absent from a fresh list", async () => {
     let calls = 0
     let invalidated = 0
     const unsubscribe = session.subscribe(() => calls++)
     session.setActiveOrganization("gone")
-    assert.equal(
-      forgetStaleOrganization(["org-1"], () => invalidated++),
-      true,
+    const forgotten = await settleActiveOrganization(
+      ["org-1"],
+      async () => ["org-1"],
+      () => invalidated++,
     )
+    assert.equal(forgotten, true)
     assert.equal(session.activeOrganization(), null)
     assert.deepEqual([calls, invalidated], [2, 1])
     unsubscribe()
   })
 
-  test("keeps a current organization, or no choice at all", () => {
+  test("keeps an organization created in another tab, found by a fresh list", async () => {
+    let reloads = 0
     let invalidated = 0
-    assert.equal(
-      forgetStaleOrganization([], () => invalidated++),
-      false,
+    session.setActiveOrganization("new-in-other-tab")
+    const forgotten = await settleActiveOrganization(
+      ["org-1"],
+      async () => {
+        reloads++
+        return ["org-1", "new-in-other-tab"]
+      },
+      () => invalidated++,
     )
+    assert.equal(forgotten, false)
+    assert.equal(session.activeOrganization(), "new-in-other-tab")
+    assert.deepEqual([reloads, invalidated], [1, 0])
+  })
+
+  test("keeps a current organization, no choice, or a choice made meanwhile", async () => {
+    let reloads = 0
+    const reload = async () => {
+      reloads++
+      session.setActiveOrganization("chosen-meanwhile")
+      return [] as string[]
+    }
+    assert.equal(await settleActiveOrganization([], reload, () => {}), false)
     session.setActiveOrganization("org-1")
     assert.equal(
-      forgetStaleOrganization(["org-1", "org-2"], () => invalidated++),
+      await settleActiveOrganization(["org-1"], reload, () => {}),
       false,
     )
-    assert.equal(session.activeOrganization(), "org-1")
-    assert.equal(invalidated, 0)
+    assert.equal(reloads, 0, "nothing to reload")
+    session.setActiveOrganization("gone")
+    assert.equal(await settleActiveOrganization([], reload, () => {}), false)
+    assert.equal(session.activeOrganization(), "chosen-meanwhile")
   })
+})
+
+describe("requests of an organization", () => {
+  beforeEach(() => stored.clear())
+
+  test("carry the organization they captured, not the active one", () => {
+    const options = onOrganization("org-x")
+    assert.deepEqual(options.headers, { [ORGANIZATION_HEADER]: "org-x" })
+    assert.equal(requestOrganization(undefined, "org-x", "org-y"), "org-x")
+    assert.equal(requestOrganization(undefined, null, "org-y"), null)
+    assert.equal(requestOrganization("org-h", "org-x", "org-y"), "org-h")
+    assert.equal(requestOrganization(undefined, undefined, "org-y"), "org-y")
+  })
+
+  test("stop after a sign-out, when a request would only answer 401", () => {
+    session.markSignedIn()
+    const fetch = async () => []
+    assert.equal(tenantQueryOptions(["k"], "org-x", fetch).enabled, true)
+    session.signOut()
+    assert.equal(tenantQueryOptions(["k"], "org-x", fetch).enabled, false)
+  })
+
+  // The backend answers with the data of the organization its header names; the header is
+  // chosen as the interceptor of src/main.tsx chooses it.
+  const backend = async (options: {
+    organization?: string | null
+    headers?: Record<string, string>
+  }) => {
+    const organization = requestOrganization(
+      options.headers?.[ORGANIZATION_HEADER],
+      options.organization,
+      session.activeOrganization(),
+    )
+    return [`key of ${organization}`]
+  }
+
+  for (const [where, switchTo] of [
+    ["in this tab", (id: string) => session.setActiveOrganization(id)],
+    [
+      "in another tab",
+      (id: string) => {
+        stored.set("active_organization_id", id)
+        fromAnotherTab("active_organization_id")
+      },
+    ],
+  ] as const) {
+    test(`never cache another organization's data, after a switch ${where}`, async () => {
+      session.markSignedIn()
+      session.setActiveOrganization("org-x")
+      const client = new QueryClient()
+      const options = (organizationId: string) =>
+        tenantQueryOptions(["api-keys"], organizationId, backend)
+      // The screen shows org-x; its query is active.
+      let shown = "org-x"
+      const observer = new QueryObserver(client, options(shown))
+      const unsubscribe = observer.subscribe(() => {})
+      await client.fetchQuery(options(shown))
+      // The switch invalidates at once (switchTo, a focus refetch in the other case); the
+      // screen renders the new organization a microtask later.
+      switchTo("org-y")
+      const refetch = client.invalidateQueries()
+      await Promise.resolve()
+      shown = "org-y"
+      observer.setOptions(options(shown))
+      await refetch
+      await client.fetchQuery(options(shown))
+      assert.deepEqual(
+        client.getQueryData(tenantQueryKey(["api-keys"], "org-x")),
+        ["key of org-x"],
+      )
+      assert.deepEqual(
+        client.getQueryData(tenantQueryKey(["api-keys"], "org-y")),
+        ["key of org-y"],
+      )
+      unsubscribe()
+      client.clear()
+    })
+  }
 })

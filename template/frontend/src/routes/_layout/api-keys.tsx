@@ -22,7 +22,7 @@ import useCustomToast from "@/hooks/useCustomToast"
 import { useActiveOrganizationId } from "@/hooks/useOrganizations"
 import { N_, t } from "@/i18n"
 import { formatDateTime } from "@/lib/dates"
-import { tenantQueryKey } from "@/lib/session"
+import { onOrganization, tenantQueryOptions } from "@/lib/session"
 import { handleError } from "@/utils"
 
 export const Route = createFileRoute("/_layout/api-keys")({
@@ -40,21 +40,41 @@ function status(key: ApiKeyRead) {
   return N_("Active")
 }
 
+// Keelstone: the page belongs to one organization. A switch mounts it again (key), which closes
+// an open dialog and forgets a token shown for the previous organization; every request of the
+// page carries the organization it shows (onOrganization), even one sent during the switch.
 function ApiKeys() {
+  const organizationId = useActiveOrganizationId()
+  return (
+    <OrganizationApiKeys
+      key={organizationId ?? "personal"}
+      organizationId={organizationId}
+    />
+  )
+}
+
+function OrganizationApiKeys({
+  organizationId,
+}: {
+  organizationId: string | null
+}) {
   const queryClient = useQueryClient()
   const { showErrorToast, showSuccessToast } = useCustomToast()
   const [token, setToken] = useState<string | null>(null)
-  const organizationId = useActiveOrganizationId()
-  const { data: keys, error } = useQuery({
-    queryKey: tenantQueryKey(apiKeysQueryKey, organizationId),
-    queryFn: async () => (await ApiKeysService.listApiKeys()).data,
-  })
+  const { data: keys, error } = useQuery(
+    tenantQueryOptions(
+      apiKeysQueryKey,
+      organizationId,
+      async (options) => (await ApiKeysService.listApiKeys(options)).data,
+    ),
+  )
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: apiKeysQueryKey })
 
   const rotate = useMutation({
     mutationFn: (keyId: string) =>
       ApiKeysService.rotateApiKey({
+        ...onOrganization(organizationId),
         path: { key_id: keyId },
         body: { grace_minutes: 60 },
       }),
@@ -64,7 +84,10 @@ function ApiKeys() {
   })
   const revoke = useMutation({
     mutationFn: (keyId: string) =>
-      ApiKeysService.revokeApiKey({ path: { key_id: keyId } }),
+      ApiKeysService.revokeApiKey({
+        ...onOrganization(organizationId),
+        path: { key_id: keyId },
+      }),
     onSuccess: () => showSuccessToast(t("API key revoked")),
     onError: handleError.bind(showErrorToast),
     onSettled: refresh,
@@ -79,7 +102,7 @@ function ApiKeys() {
             {t("Keys let other systems act on the active organization.")}
           </p>
         </div>
-        <CreateApiKey onCreated={setToken} />
+        <CreateApiKey organizationId={organizationId} onCreated={setToken} />
       </div>
       {error ? (
         <p className="text-muted-foreground">

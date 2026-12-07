@@ -15,6 +15,8 @@ declare module "axios" {
     sessionRenewal?: boolean
     /** Sent again once after a renewal (src/main.tsx). */
     _renewed?: boolean
+    /** The organization the request acts on, captured by onOrganization (src/lib/session.ts). */
+    organization?: string | null
   }
 }
 

@@ -8,17 +8,16 @@ import { columns, type UserTableData } from "@/components/Admin/columns"
 import { DataTable } from "@/components/Common/DataTable"
 import PendingUsers from "@/components/Pending/PendingUsers"
 import useAuth from "@/hooks/useAuth"
-import { useActiveOrganizationId } from "@/hooks/useOrganizations"
 import { t } from "@/i18n"
-import { isAdmin, tenantQueryKey } from "@/lib/session"
+import { isAdmin } from "@/lib/session"
 
-// Keelstone: the list is the platform's, not the organization's, but it is requested with the
-// organization header like every other one: keyed by it, as every query sent with that header.
-function getUsersQueryOptions(organizationId: string | null) {
+// Keelstone: the list is the platform's: its answer does not depend on the organization, so its
+// key has none (queries whose answer depends on it use tenantQueryOptions, src/lib/session.ts).
+function getUsersQueryOptions() {
   return {
     queryFn: async () =>
       (await UsersService.readUsers({ query: { page: 1, size: 100 } })).data,
-    queryKey: tenantQueryKey(["users"], organizationId),
+    queryKey: ["users"],
   }
 }
 
@@ -43,8 +42,7 @@ export const Route = createFileRoute("/_layout/admin")({
 
 function UsersTableContent() {
   const { user: currentUser } = useAuth()
-  const organizationId = useActiveOrganizationId()
-  const { data: users } = useSuspenseQuery(getUsersQueryOptions(organizationId))
+  const { data: users } = useSuspenseQuery(getUsersQueryOptions())
 
   const tableData: UserTableData[] = users.items.map((user: UserRead) => ({
     ...user,
