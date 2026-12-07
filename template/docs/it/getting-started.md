@@ -1,4 +1,4 @@
-<!-- i18n source: getting-started.md source_hash: 8d02b92aa680 -->
+<!-- i18n source: getting-started.md source_hash: dbaafd639647 -->
 # Per iniziare
 
 ## Requisiti
@@ -116,3 +116,9 @@ possono restare indietro. Una pagina tradotta registra la versione della pagina 
 stata tradotta: dopo aver tradotto si esegue
 `python scripts/i18n.py stamp docs/<lingua>/<pagina>.md`. La CI costruisce il sito, fallisce su
 link rotti e traduzioni non aggiornate e lo pubblica dal ramo principale.
+
+Per i caratteri il sito non carica nulla da terze parti: il caricamento di Google Fonts del tema
+è disattivato (`font = false` in `zensical.toml`) e il sito serve Inter da sé, da
+`docs/_shared/assets/fonts/inter` (SIL Open Font License 1.1, con il testo della licenza
+accanto) e da `docs/_shared/stylesheets/fonts.css`. I blocchi di codice usano il carattere
+monospaziato di sistema del lettore.

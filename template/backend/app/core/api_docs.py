@@ -30,6 +30,10 @@ BRAND_CSS = f"""
   --scalar-font: Inter, system-ui, sans-serif;
   --scalar-font-code: ui-monospace, SFMono-Regular, Menlo, monospace;
 }}
+/* On the dark background a dark brand colour is unreadable: the accent is lightened there. */
+.dark-mode {{
+  --scalar-color-accent: color-mix(in srgb, {BRAND_PRIMARY_COLOR} 40%, #ffffff);
+}}
 /* White label: the vendor link is hidden (Scalar is MIT licensed; the link is a courtesy). */
 a[href*="scalar.com"] {{
   display: none;

@@ -1,4 +1,4 @@
-<!-- i18n source: README.md source_hash: 61a3b2bf26d3 -->
+<!-- i18n source: README.md source_hash: b837f23159b6 -->
 <p align="center">
   <img src="docs/_shared/assets/brand/mark.svg" alt="Keelstone" width="96">
 </p>
@@ -65,7 +65,7 @@ cui è stato generato. Le domande e i loro valori predefiniti sono nel
 | --- | --- |
 | Frontend | React (Vite, TanStack, shadcn/ui), nessuno |
 | Coda dei task | Taskiq, Celery, ARQ |
-| Framework agentico | Pydantic AI, LangGraph, LangChain, Deep Agents, Pydantic Deep |
+| Framework agentico | Pydantic AI, LangGraph; LangChain, Deep Agents e Pydantic Deep come sperimentali |
 | Provider LLM | OpenAI, Anthropic, Google, OpenRouter, compatibile OpenAI (on-premise), tutti |
 | Database vettoriale | Qdrant, pgvector, nessuno |
 | CI | GitHub Actions, GitLab CI |
@@ -95,10 +95,10 @@ registrata con la sua motivazione.
 | --- | --- | --- |
 | Tenancy | Row level security su ogni tabella, per comando; login applicativo separato che non possiede nulla; conversazioni dei membri private anche per i loro amministratori; ruoli verificati nel database | test di copertura delle tabelle e di attacco su un PostgreSQL reale |
 | Identità | Single sign-on OpenID Connect (Entra ID, Google, Keycloak o qualsiasi issuer) con PKCE e nessun token negli URL; password Argon2id; API key con scope, scadenza, rotazione e audit; identità dei workload di CI per GitHub Actions e GitLab CI | test di accesso, password, API key e identità dei workload |
-| Dati e retrieval | Ingestione dei documenti nei worker in background (PDF, Word, testo), embedding e reranking facoltativo, sorgenti sincronizzate, un tenant su ogni vettore, migrazioni Alembic | test di tenancy del retrieval e di ambito della ricerca, migrazioni in avanti e indietro |
+| Dati e retrieval | Ingestione dei documenti nei worker in background (PDF, Word, testo), embedding e reranking facoltativo, sorgenti sincronizzate, un tenant su ogni vettore, documenti in uno storage a oggetti compatibile S3 (Garage negli stack Compose), migrazioni Alembic | test di tenancy del retrieval e di ambito della ricerca, migrazioni in avanti e indietro |
 | API | Contratto OpenAPI versionato, controllo delle modifiche incompatibili rispetto al branch di destinazione, client del frontend generato, riferimento Scalar white label, errori RFC 9457 nella lingua dell'utente | controlli di disallineamento del contratto e del client nella pipeline |
 | Sicurezza | Oscuramento di messaggi, campi ed eccezioni nei log; chiavi ruotabili per i segreti a riposo; traccia di audit in sola aggiunta; la produzione rifiuta i segreti di sviluppo; gitleaks, scansioni di dipendenze e immagini, lint di sicurezza, SBOM | test-trappola sui log e test delle impostazioni di produzione, controlli della pipeline |
-| Operatività | Log JSON con request id e trace id, OpenTelemetry, Prometheus, sonde di salute; `make dev` e `make prod-local`; un solo file `VERSION`, aggiornato con `make bump-version` e mostrato nell'interfaccia; Compose con Traefik e Let's Encrypt; manifest Kubernetes | ogni stack Compose risolto nei test; copie della versione verificate da `make lint` |
+| Operatività | Log JSON con request id e trace id, OpenTelemetry, Prometheus, sonde di salute; `make dev` e `make prod-local`; un solo file `VERSION`, aggiornato con `make bump-version` e mostrato nell'interfaccia; Compose con Traefik e Let's Encrypt, ogni container solo con i segreti che usa; manifest Kubernetes con network policy | ogni stack Compose risolto nei test; copie della versione verificate da `make lint` |
 | Lingue | Inglese e italiano in errori delle API, e-mail, interfaccia e documentazione | controlli dei cataloghi nella pipeline |
 
 | Livello | Stack |
@@ -108,7 +108,7 @@ registrata con la sua motivazione.
 | Agenti e retrieval | Pydantic AI, LangGraph, LangChain, Deep Agents o Pydantic Deep; Qdrant o pgvector |
 | Frontend | React, TypeScript, Vite, TanStack Router e Query, Tailwind CSS, shadcn/ui |
 | Rilascio | Docker Compose, Traefik con Let's Encrypt, manifest Kubernetes, GitHub Actions o GitLab CI |
-| Documentazione | Zensical, inglese e italiano, riferimento di API e impostazioni generato dal codice |
+| Documentazione | Un sito in inglese e in italiano, con il riferimento di API e impostazioni generato dal codice |
 
 ## Controlli di sicurezza
 
@@ -156,7 +156,9 @@ Keelstone è in pre-release. Cosa non è ancora verificato, o non ancora costrui
   Keelstone; la loro configurazione è risolta e controllata dai test.
 - Il single sign-on è testato con un provider simulato, non ancora con un tenant reale di
   Entra ID o Keycloak.
-- I test end-to-end nel browser (Playwright) del frontend non girano nella pipeline.
+- I test end-to-end nel browser (Playwright) di un progetto generato girano nel suo workflow
+  GitHub Actions (job `e2e`, sullo stack di sviluppo con Mailpit, circa 15 minuti); la pipeline
+  GitLab CI non ha ancora un job equivalente, e la pipeline di Keelstone non li esegue.
 - Il frontend copre accesso, organizzazioni, membri, API key e amministrazione. La chat
   dell'agente e le knowledge base sono servite dalle API (REST e WebSocket) ma non hanno ancora
   un'interfaccia; è pianificato il porting dei componenti di chat del frontend Next.js di
@@ -165,12 +167,11 @@ Keelstone è in pre-release. Cosa non è ancora verificato, o non ancora costrui
   connessione: un'SQL injection nel login applicativo potrebbe cambiarlo. Il codice usa solo
   parametri vincolati; un contesto firmato dall'applicazione e verificato nel database è un
   possibile passo successivo.
-- Pianificati: storage a oggetti compatibile S3 per i documenti (Garage come predefinito),
-  mutation testing dei moduli di sicurezza, chart Helm.
+- Pianificati: chart Helm.
 
 ## Documentazione
 
-Il sito della documentazione è costruito con Zensical in inglese e italiano: primi passi,
+Il sito della documentazione è in inglese e in italiano: primi passi,
 concetti (tenancy, accesso e identità dei workload, controlli di sicurezza, lingue,
 osservabilità), il riferimento di API e impostazioni generato dal codice, e come Keelstone è
 assemblato.
@@ -182,6 +183,7 @@ uv sync --all-groups
 uv run just check            # stile, YAML, strumenti, traduzioni, test di rendering
 uv run just test-generated   # genera i default ed esegue i controlli del progetto generato
 uv run just skills           # installa le skill ufficiali dei componenti per gli agenti
+uv run just docs             # costruisce il sito della documentazione con Zensical, due edizioni, strict
 ```
 
 Vedi [AGENTS.md](AGENTS.md) e [CONTRIBUTING.md](CONTRIBUTING.md).

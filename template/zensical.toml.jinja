@@ -20,7 +20,8 @@ site_dir = "site"
 repo_url = "{{ repository_url }}"
 repo_name = "{{ repo_parts[3] }}/{{ repo_parts[4] }}"
 edit_uri = "{% if repo_parts[2] == 'gitlab.com' %}-/{% endif %}edit/main/docs/en/"
-extra_css = ["stylesheets/extra.css"]
+copyright = {{ ("Copyright &copy; " ~ author_name ~ " &middot; Built with <a href=\"https://zensical.org/\">Zensical</a>") | tojson }}
+extra_css = ["stylesheets/fonts.css", "stylesheets/extra.css"]
 
 nav = [
   { "Home" = "index.md" },
@@ -68,6 +69,8 @@ nav = [
 
 [project.theme]
 language = "en"
+# Inter is served by the site (stylesheets/fonts.css): no font is loaded from Google.
+font = false
 icon.repo = "fontawesome/brands/{% if repo_parts[2] == 'gitlab.com' %}gitlab{% else %}github{% endif %}"
 logo = "assets/brand/mark.svg"
 favicon = "assets/brand/mark.svg"
@@ -100,9 +103,11 @@ primary = "custom"
 accent = "custom"
 toggle.icon = "lucide/moon"
 toggle.name = "Switch to light mode"
-{%- if languages | length > 1 %}
 
 [project.extra]
+# The credit to the site generator is in the copyright line, not the theme's own footer line.
+generator = false
+{%- if languages | length > 1 %}
 alternate = [
 {%- if 'en' in languages %}
   { name = "English", link = "{{ site_url }}", lang = "en" },

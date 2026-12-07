@@ -112,3 +112,8 @@ from the code at every build, so they cannot fall behind it. A translated page r
 version of the English page it was translated from: after translating, run
 `python scripts/i18n.py stamp docs/<language>/<page>.md`. CI builds the site, fails on broken
 links and stale translations, and publishes it from the main branch.
+
+The site loads nothing from third parties for its type: the theme's Google Fonts loading is off
+(`font = false` in `zensical.toml`) and the site serves Inter itself, from
+`docs/_shared/assets/fonts/inter` (SIL Open Font License 1.1, licence text alongside) and
+`docs/_shared/stylesheets/fonts.css`. Code blocks use the reader's system monospace font.

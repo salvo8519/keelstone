@@ -1,6 +1,6 @@
 ---
 source: reference/questions.md
-source_hash: 210f02d83318
+source_hash: 928fdd97bdc2
 ---
 # Domande
 
@@ -16,7 +16,7 @@ Le domande poste da Copier, con il valore predefinito. Le risposte sono registra
 | `timezone` | `UTC` | Fuso orario IANA per scheduler e log |
 | `repository_url` | `https://github.com/your-org/<progetto>` | URL HTTPS del repository: sito della documentazione e link di modifica |
 | `brand_name` | da `project_name` | Nome del prodotto nell'interfaccia e nella documentazione delle API |
-| `brand_primary_color` | `#1F3A5F` | Colore esadecimale a sei cifre |
+| `brand_primary_color` | `#0B1F3A` | Colore esadecimale a sei cifre |
 | `languages` | `en`, `it` | Lingue di API, email e interfaccia; `en` è obbligatoria |
 | `web_frontend` | `react` | `react`, `none` |
 | `task_backend` | `taskiq` | `taskiq`, `celery`, `arq` |

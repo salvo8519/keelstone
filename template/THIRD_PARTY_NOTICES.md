@@ -64,6 +64,17 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Inter
+
+Source: https://github.com/rsms/inter, as packaged by Fontsource (npm package
+`@fontsource-variable/inter` 5.3.1): the latin and latin-ext subsets of the variable font.
+
+Included in this project: `docs/_shared/assets/fonts/inter/`, the type of the documentation
+site.
+
+Copyright 2016 The Inter Project Authors. Licensed under the SIL Open Font License, Version 1.1;
+the full licence text is distributed with the font files, in `docs/_shared/assets/fonts/inter/OFL.txt`.
+
 ## Services run beside the project
 
 The Docker Compose stacks start the services below from their published images. Their code is

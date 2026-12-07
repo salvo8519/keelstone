@@ -2,7 +2,9 @@
 
 {{ project_description }}
 
-> Generated with [Full-Stack AI Agent Template](https://github.com/vstorm-co/full-stack-ai-agent-template).
+> Generated with [Keelstone]({{ keelstone_url }}), an enterprise FastAPI project template assembled from the
+> [Full-Stack AI Agent Template](https://github.com/vstorm-co/full-stack-ai-agent-template) and the official
+> [Full Stack FastAPI Template](https://github.com/fastapi/full-stack-fastapi-template) (see `NOTICE`).
 
 ---
 
@@ -12,7 +14,7 @@
 |-----------|-----------|
 | **Backend** | FastAPI + Pydantic v2 |
 | **Database** | PostgreSQL (async via asyncpg) |
-| **Auth** | JWT + refresh tokens{% if use_api_key %} + API keys{% endif %}{% if enable_oauth %} + OAuth{% endif %} |
+| **Auth** | Sessions in HttpOnly cookies (access and refresh tokens){% if use_api_key %}, API keys per organization{% endif %}{% if enable_oauth %}, OpenID Connect single sign-on{% endif %} |
 {%- if enable_redis %}
 | **Cache** | Redis |
 {%- endif %}
@@ -24,7 +26,7 @@
 | **Tasks** | {{ background_tasks }} |
 {%- endif %}
 {%- if use_frontend %}
-| **Frontend** | Next.js 15 + React 19 + Tailwind v4 |
+| **Frontend** | React 19, TypeScript, Vite, TanStack Router and Query, Tailwind CSS, shadcn/ui |
 {%- endif %}
 {%- if enable_billing %}
 | **Billing** | Stripe |
@@ -64,6 +66,9 @@ Then:
 {%- endif %}
 {%- if use_frontend %}
 - Frontend: `make dev-frontend` serves it on <http://localhost:{{ frontend_port }}>, or `cd frontend && bun install && bun dev`
+{%- endif %}
+{%- if enable_email %}
+- E-mails of the development stack: Mailpit receives them all and shows them on <http://localhost:{{ mailpit_http_port }}>; nothing is delivered
 {%- endif %}
 
 `make dev` is idempotent: it builds the backend image, starts the stack with the source
@@ -237,6 +242,9 @@ For production, **never** commit secrets — `backend/.env` is gitignored. Fill 
 | `make client` | The contract, then the frontend client generated from it |
 {%- endif %}
 | `make docs-serve` | Preview the documentation |
+{%- if use_frontend %}
+| `make e2e` | End-to-end tests (Playwright) against the stack of `RATE_LIMITS_DISABLED=true make dev seed`{% if ci_provider == 'github' and enable_docker and use_jwt %}; the `e2e` job of the CI workflow runs them (about 15 minutes){% endif %} |
+{%- endif %}
 | `make db-upgrade` / `make db-downgrade` | Apply pending migrations / roll back one |
 {%- if use_jwt %}
 | `make user-list` | List the users |
@@ -393,6 +401,14 @@ spec:
 
 ---
 
+## Documentation
+
+The documentation site is built from `docs/`, in English{% if 'it' in languages %} and Italian{% endif %}: getting started,
+concepts, the API and settings reference generated from the code, and the guides below.
+`make docs` builds it (strict), `make docs-serve` previews it.
+
+---
+
 ## Guides
 
 | Guide | What |
@@ -410,4 +426,4 @@ spec:
 
 ---
 
-*Generated with [Full-Stack AI Agent Template](https://github.com/vstorm-co/full-stack-ai-agent-template) v{{ generator_version }}.*
+*Generated with [Keelstone]({{ keelstone_url }}) at revision `{{ generator_version }}`.*
