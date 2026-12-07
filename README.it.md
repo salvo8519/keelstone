@@ -1,4 +1,4 @@
-<!-- i18n source: README.md source_hash: b62d0d43ba98 -->
+<!-- i18n source: README.md source_hash: f4cdc790ba1f -->
 <div align="center">
 
 <a href="https://salvo8519.github.io/keelstone/it/">
@@ -54,7 +54,11 @@ API key governate e un livello agentico con retrieval: il vostro team parte da c
 ## Panoramica della piattaforma
 
 <p align="center">
-  <a href="assets/screenshots/tour-it.gif"><img src="assets/screenshots/tour-it.gif" alt="Giro di un progetto generato: accesso, organizzazioni, chiavi API, amministrazione, riferimento delle API" width="100%" /></a>
+  <a href="assets/screenshots/api-keys-it.png"><img src="assets/screenshots/api-keys-it.png" alt="Chiavi API dell'organizzazione Northwind Labs, ciascuna con permessi, ultimo uso, scadenza e stato, e le azioni per ruotarla e revocarla" width="100%" /></a>
+</p>
+
+<p align="center">
+  <a href="assets/screenshots/tour-it.gif"><img src="assets/screenshots/tour-it.gif" alt="Giro di un progetto generato: organizzazioni e membri, chiavi API, una nuova chiave limitata ai suoi permessi, riferimento delle API del livello agentico" width="100%" /></a>
 </p>
 
 <p align="center">
