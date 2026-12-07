@@ -93,6 +93,10 @@ docs:
 docs-serve lang="en":
     python scripts/docs.py serve --lang {{lang}}
 
+# Screenshots and GIF tour of the READMEs, from a running generated project (scripts/screenshots.py).
+screenshots *args:
+    python scripts/screenshots.py {{args}}
+
 # Technical changelog from Conventional Commits.
 changelog:
     git-cliff -o CHANGELOG.md

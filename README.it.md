@@ -1,4 +1,4 @@
-<!-- i18n source: README.md source_hash: b837f23159b6 -->
+<!-- i18n source: README.md source_hash: c7097fe42455 -->
 <p align="center">
   <img src="docs/_shared/assets/brand/mark.svg" alt="Keelstone" width="96">
 </p>
@@ -25,6 +25,31 @@ provider di identità, dare agli altri sistemi un accesso controllato, pubblicar
 rompono i client e superare una revisione di sicurezza. Keelstone genera un progetto FastAPI in
 cui tutto questo è già fatto, verificato da test che girano nella sua pipeline, e lascia al
 vostro team la parte che è solo vostra.
+
+## Schermate
+
+Un progetto generato con le risposte predefinite, con dati di fantasia: l'organizzazione Northwind
+Labs, i suoi membri e le sue chiavi API. Il livello agentico è mostrato dai permessi delle chiavi e
+dal riferimento delle API; in queste immagini nessun modello risponde.
+
+<p align="center"><a href="assets/screenshots/tour-it.gif"><img src="assets/screenshots/tour-it.gif" alt="Giro di un progetto generato: accesso, organizzazioni, chiavi API, amministrazione, riferimento delle API" width="900"></a></p>
+
+<table>
+  <tr>
+    <td align="center" width="33%"><a href="assets/screenshots/sign-in-it.png"><img src="assets/screenshots/sign-in-it.png" alt="Accesso"></a><br>Accesso</td>
+    <td align="center" width="33%"><a href="assets/screenshots/organizations-it.png"><img src="assets/screenshots/organizations-it.png" alt="Organizzazioni e membri"></a><br>Organizzazioni e membri</td>
+    <td align="center" width="33%"><a href="assets/screenshots/api-keys-it.png"><img src="assets/screenshots/api-keys-it.png" alt="Chiavi API con permessi, scadenza e rotazione"></a><br>Chiavi API con permessi, scadenza e rotazione</td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><a href="assets/screenshots/new-api-key-it.png"><img src="assets/screenshots/new-api-key-it.png" alt="Una nuova chiave, limitata ai suoi permessi"></a><br>Una nuova chiave, limitata ai suoi permessi</td>
+    <td align="center" width="33%"><a href="assets/screenshots/admin-users-it.png"><img src="assets/screenshots/admin-users-it.png" alt="Amministrazione della piattaforma"></a><br>Amministrazione della piattaforma</td>
+    <td align="center" width="33%"><a href="assets/screenshots/api-reference.png"><img src="assets/screenshots/api-reference.png" alt="Riferimento delle API del livello agentico"></a><br>Riferimento delle API del livello agentico</td>
+  </tr>
+</table>
+
+L'interfaccia segue il tema del sistema: le
+[chiavi API nel tema scuro](assets/screenshots/api-keys-dark-en.png) (schermata in
+inglese).
 
 ## Cosa è già fatto
 
