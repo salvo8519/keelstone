@@ -11,6 +11,8 @@ sections:
   Guides: Guide
   How-to: Procedure
 english_only_suffix: "(in inglese)"
+# Replaces "Built with" in the copyright line of the English edition.
+credit: "Realizzato con"
 # Pages that must exist in Italian (glob patterns relative to docs/en)
 required:
   - index.md

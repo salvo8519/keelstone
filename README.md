@@ -61,7 +61,7 @@ version it was generated from. The questions and their defaults are in the
 | --- | --- |
 | Frontend | React (Vite, TanStack, shadcn/ui), none |
 | Task queue | Taskiq, Celery, ARQ |
-| Agent framework | Pydantic AI, LangGraph, LangChain, Deep Agents, Pydantic Deep |
+| Agent framework | Pydantic AI, LangGraph; LangChain, Deep Agents and Pydantic Deep as experimental |
 | LLM provider | OpenAI, Anthropic, Google, OpenRouter, OpenAI-compatible (on-premise), all |
 | Vector database | Qdrant, pgvector, none |
 | CI | GitHub Actions, GitLab CI |
@@ -90,10 +90,10 @@ line) uses the owner login through system sessions, each logged with its reason.
 | --- | --- | --- |
 | Tenancy | Row level security on every table, per command; separate application login that owns nothing; members' conversations private even to their administrators; roles checked in the database | table coverage and attack tests on a real PostgreSQL |
 | Identity | OpenID Connect single sign-on (Entra ID, Google, Keycloak or any issuer) with PKCE and no tokens in URLs; Argon2id passwords; API keys with scopes, expiry, rotation and audit; CI workload identity for GitHub Actions and GitLab CI | sign-in, password, API key and workload identity tests |
-| Data and retrieval | Document ingestion in background workers (PDF, Word, text), embeddings and optional reranking, sync sources, a tenant on every vector, Alembic migrations | retrieval tenancy and search scope tests, migrations up and down |
+| Data and retrieval | Document ingestion in background workers (PDF, Word, text), embeddings and optional reranking, sync sources, a tenant on every vector, documents in S3-compatible object storage (Garage in the Compose stacks), Alembic migrations | retrieval tenancy and search scope tests, migrations up and down |
 | API | Versioned OpenAPI contract, breaking-change check against the target branch, generated frontend client, white-label Scalar reference, RFC 9457 errors in the user's language | contract drift and client checks in the pipeline |
 | Security | Redaction of messages, fields and exceptions in logs; rotatable keys for secrets at rest; append-only audit trail; production refuses development secrets; gitleaks, dependency and image scans, security lint, SBOM | log trap and production settings tests, pipeline gates |
-| Operations | JSON logs with request and trace ids, OpenTelemetry, Prometheus, health probes; `make dev` and `make prod-local`; one `VERSION` file, bumped with `make bump-version` and shown in the interface; Compose with Traefik and Let's Encrypt; Kubernetes manifests | every Compose stack resolved in the tests; version copies checked by `make lint` |
+| Operations | JSON logs with request and trace ids, OpenTelemetry, Prometheus, health probes; `make dev` and `make prod-local`; one `VERSION` file, bumped with `make bump-version` and shown in the interface; Compose with Traefik and Let's Encrypt, each container with the secrets it uses only; Kubernetes manifests with network policies | every Compose stack resolved in the tests; version copies checked by `make lint` |
 | Languages | English and Italian in API errors, e-mails, the interface and the documentation | catalog checks in the pipeline |
 
 | Layer | Stack |
@@ -103,7 +103,7 @@ line) uses the owner login through system sessions, each logged with its reason.
 | Agents and retrieval | Pydantic AI, LangGraph, LangChain, Deep Agents or Pydantic Deep; Qdrant or pgvector |
 | Frontend | React, TypeScript, Vite, TanStack Router and Query, Tailwind CSS, shadcn/ui |
 | Delivery | Docker Compose, Traefik with Let's Encrypt, Kubernetes manifests, GitHub Actions or GitLab CI |
-| Documentation | Zensical, English and Italian, API and settings reference generated from the code |
+| Documentation | A site in English and Italian, with the API and settings reference generated from the code |
 
 ## Security controls
 
@@ -149,19 +149,20 @@ Keelstone is a pre-release. What is not yet verified, or not yet built:
   their configuration is resolved and checked by the tests.
 - Single sign-on is tested against a simulated provider, not yet against a live Entra ID or
   Keycloak tenant.
-- The end-to-end browser tests (Playwright) of the frontend are not run in the pipeline.
+- The end-to-end browser tests (Playwright) of a generated project run in its GitHub Actions
+  workflow (job `e2e`, against the development stack with Mailpit, about 15 minutes); the
+  GitLab CI pipeline has no such job yet, and Keelstone's own pipeline does not run them.
 - The frontend covers sign-in, organizations, members, API keys and administration. The agent
   chat and the knowledge bases are served by the API (REST and WebSocket) but have no
   interface yet; porting the chat components of the upstream Next.js frontend is planned.
 - Row level security trusts the principal the application states on its connection: SQL
   injected into the application login could change it. The code uses bound parameters only;
   a context signed by the application and verified in the database is a possible next step.
-- Planned: S3-compatible object storage for documents (Garage by default), mutation testing of
-  the security modules, Helm charts.
+- Planned: Helm charts.
 
 ## Documentation
 
-The documentation site is built with Zensical in English and Italian: getting started,
+The documentation site comes in English and Italian: getting started,
 concepts (tenancy, sign-in and workload identity, security controls, languages,
 observability), the API and settings reference generated from the code, and how Keelstone is
 assembled.
@@ -173,6 +174,7 @@ uv sync --all-groups
 uv run just check            # house style, YAML, tooling, translations, render tests
 uv run just test-generated   # render the defaults and run the generated project's checks
 uv run just skills           # install the official component skills for agents
+uv run just docs             # build the documentation site with Zensical, both editions, strict
 ```
 
 See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).

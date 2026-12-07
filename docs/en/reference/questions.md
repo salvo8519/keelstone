@@ -11,7 +11,7 @@ The questions Copier asks, with their default. Answers are recorded in `.copier-
 | `timezone` | `UTC` | IANA timezone for schedulers and logs |
 | `repository_url` | `https://github.com/your-org/<project>` | HTTPS URL of the repository: documentation site and edit links |
 | `brand_name` | from `project_name` | Product name in the UI and the API reference |
-| `brand_primary_color` | `#1F3A5F` | Six-digit hex color |
+| `brand_primary_color` | `#0B1F3A` | Six-digit hex color |
 | `languages` | `en`, `it` | Languages of the API, emails and interface; `en` is required |
 | `web_frontend` | `react` | `react`, `none` |
 | `task_backend` | `taskiq` | `taskiq`, `celery`, `arq` |

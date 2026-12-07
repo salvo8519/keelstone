@@ -101,10 +101,11 @@ brand_name:
 brand_primary_color:
   type: str
   help: Primary brand color (hex)
-  default: "#1F3A5F"
+  # Keelstone navy, the colour of the template's own identity; any colour can replace it.
+  default: "#0B1F3A"
   validator: >-
     {% if not (brand_primary_color | regex_search('^#[0-9A-Fa-f]{6}$')) %}
-    Use a 6-digit hex color such as #1F3A5F.
+    Use a 6-digit hex color such as #0B1F3A.
     {% endif %}
 
 languages:

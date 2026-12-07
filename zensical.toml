@@ -5,14 +5,14 @@
 
 [project]
 site_name = "Keelstone"
-site_description = "Enterprise FastAPI project template with an agent layer, assembled from two proven open source templates."
+site_description = "Enterprise FastAPI project template with an agent layer, assembled from two open source templates."
 site_url = "https://salvo8519.github.io/keelstone/"
 docs_dir = "docs/en"
 site_dir = "site"
 repo_url = "https://github.com/salvo8519/keelstone"
 repo_name = "salvo8519/keelstone"
 edit_uri = "edit/main/docs/en/"
-copyright = "Copyright &copy; 2026 Salvatore Miseo and the Keelstone contributors &middot; Apache License 2.0"
+copyright = "Copyright &copy; 2026 Salvatore Miseo and the Keelstone contributors &middot; Apache License 2.0 &middot; Built with <a href=\"https://zensical.org/\">Zensical</a>"
 extra_css = ["stylesheets/extra.css"]
 
 nav = [
@@ -78,6 +78,8 @@ toggle.icon = "lucide/moon"
 toggle.name = "Switch to light mode"
 
 [project.extra]
+# The credit to the site generator is in the copyright line, not the theme's own footer line.
+generator = false
 alternate = [
   { name = "English", link = "https://salvo8519.github.io/keelstone/", lang = "en" },
   { name = "Italiano", link = "https://salvo8519.github.io/keelstone/it/", lang = "it" },

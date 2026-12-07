@@ -2,8 +2,8 @@
 # docs/it holds tracked translations (see scripts/i18n.py).
 language: it
 name: Italiano
-site_description: "Template di progetto FastAPI enterprise con livello agentico, assemblato da due template open source collaudati."
-copyright: "Copyright &copy; 2026 Salvatore Miseo e i contributori di Keelstone &middot; Apache License 2.0"
+site_description: "Template di progetto FastAPI enterprise con livello agentico, assemblato da due template open source."
+copyright: "Copyright &copy; 2026 Salvatore Miseo e i contributori di Keelstone &middot; Apache License 2.0 &middot; Realizzato con <a href=\"https://zensical.org/\">Zensical</a>"
 sections:
   Home: Home
   Getting started: Per iniziare

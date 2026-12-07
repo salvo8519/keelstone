@@ -29,6 +29,8 @@ import yaml
 ROOT = Path(os.environ.get("DOCS_ROOT") or Path(__file__).resolve().parents[1]).resolve()
 DOCS = ROOT / "docs"
 SHARED = DOCS / "_shared"
+# The words before the generator's name in the copyright line of zensical.toml.
+CREDIT = "Built with"
 EDITIONS = sorted(p.stem for p in (ROOT / "i18n").glob("*.yaml") if p.stem != "glossary")
 LANGS = ["en", *EDITIONS]
 
@@ -97,6 +99,10 @@ def edition_config(lang: str) -> None:
     p["site_description"] = cfg["site_description"]
     if "copyright" in cfg:
         p["copyright"] = cfg["copyright"]
+    elif "credit" in cfg and "copyright" in p:
+        # The copyright line names its owner in the English configuration; only the credit to
+        # the site generator is translated.
+        p["copyright"] = p["copyright"].replace(CREDIT, cfg["credit"])
     p["docs_dir"] = f"docs/{lang}"
     p["site_dir"] = f"site/{lang}"
     if "edit_uri" in p:
