@@ -183,6 +183,39 @@ test.describe("Admin user management", () => {
   })
 })
 
+// Keelstone: the admin page reads one page of users at a time from the API. Upstream read the
+// first 100 and paged them in the browser, so the other users were never listed.
+test("Pages of users are read from the API", async ({ page }) => {
+  // More users than a page holds, whatever the database already has.
+  for (let i = 0; i < 11; i++) {
+    await createUser({ email: randomEmail(), password: randomPassword() })
+  }
+  await page.goto("/admin")
+  await expect(page.getByText(/^Showing 1 to 10 of \d+ entries$/)).toBeVisible()
+
+  const secondPage = page.waitForRequest((request) => {
+    const url = new URL(request.url())
+    return (
+      url.pathname.endsWith("/users") &&
+      url.searchParams.get("page") === "2" &&
+      url.searchParams.get("size") === "10"
+    )
+  })
+  await page.getByRole("button", { name: "Go to next page" }).click()
+  await secondPage
+  await expect(
+    page.getByText(/^Showing 11 to \d+ of \d+ entries$/),
+  ).toBeVisible()
+
+  // The oldest account, the administrator of make seed, is on the last page.
+  // The second page is the last one when the database holds 20 users or fewer.
+  const lastPage = page.getByRole("button", { name: "Go to last page" })
+  if (await lastPage.isEnabled()) await lastPage.click()
+  await expect(
+    page.getByRole("row").filter({ hasText: firstSuperuser }),
+  ).toBeVisible()
+})
+
 test.describe("Admin page access control", () => {
   test.use({ storageState: { cookies: [], origins: [] } })
 

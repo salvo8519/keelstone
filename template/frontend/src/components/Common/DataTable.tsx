@@ -31,6 +31,12 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { t } from "@/i18n"
+import {
+  firstPage,
+  PAGE_SIZES,
+  type PaginationState,
+  shownRange,
+} from "@/lib/pagination"
 
 const dataTableFeatures = tableFeatures({
   rowPaginationFeature,
@@ -39,20 +45,44 @@ const dataTableFeatures = tableFeatures({
 
 export type DataTableFeatures = typeof dataTableFeatures
 
+/** Keelstone: pages served by the API. `data` is then the page shown, `rowCount` all the rows. */
+export interface ServerPagination {
+  pagination: PaginationState
+  onPaginationChange: (pagination: PaginationState) => void
+  rowCount: number
+}
+
 interface DataTableProps<TData extends RowData> {
   columns: ColumnDef<DataTableFeatures, TData>[]
   data: TData[]
+  /** Without it, the table pages `data` in the browser. */
+  serverPagination?: ServerPagination
 }
 
 export function DataTable<TData extends RowData>({
   columns,
   data,
+  serverPagination,
 }: DataTableProps<TData>) {
   const table = useTable({
     features: dataTableFeatures,
     data,
     columns,
+    initialState: { pagination: firstPage() },
+    ...(serverPagination && {
+      manualPagination: true,
+      rowCount: serverPagination.rowCount,
+      state: { pagination: serverPagination.pagination },
+      onPaginationChange: (updater) =>
+        serverPagination.onPaginationChange(
+          typeof updater === "function"
+            ? updater(serverPagination.pagination)
+            : updater,
+        ),
+    }),
   })
+  const rowCount = serverPagination?.rowCount ?? data.length
+  const range = shownRange(table.state.pagination, rowCount)
 
   return (
     <div className="flex flex-col gap-4">
@@ -103,19 +133,11 @@ export function DataTable<TData extends RowData>({
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 p-4 border-t bg-muted/20">
           <div className="flex flex-col sm:flex-row sm:items-center gap-4">
             <div className="text-sm text-muted-foreground">
-              Showing{" "}
-              {table.state.pagination.pageIndex *
-                table.state.pagination.pageSize +
-                1}{" "}
-              to{" "}
-              {Math.min(
-                (table.state.pagination.pageIndex + 1) *
-                  table.state.pagination.pageSize,
-                data.length,
-              )}{" "}
-              of{" "}
-              <span className="font-medium text-foreground">{data.length}</span>{" "}
-              entries
+              {t("Showing {{from}} to {{to}} of {{total}} entries", {
+                from: range.from,
+                to: range.to,
+                total: rowCount,
+              })}
             </div>
             <div className="flex items-center gap-x-2">
               <p className="text-sm text-muted-foreground">
@@ -131,7 +153,7 @@ export function DataTable<TData extends RowData>({
                   <SelectValue placeholder={table.state.pagination.pageSize} />
                 </SelectTrigger>
                 <SelectContent side="top">
-                  {[5, 10, 25, 50].map((pageSize) => (
+                  {PAGE_SIZES.map((pageSize) => (
                     <SelectItem key={pageSize} value={`${pageSize}`}>
                       {pageSize}
                     </SelectItem>

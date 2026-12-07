@@ -1,6 +1,6 @@
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { createFileRoute, redirect } from "@tanstack/react-router"
-import { Suspense } from "react"
+import { useEffect, useState } from "react"
 import { BRAND_NAME } from "@/brand"
 import { type UserRead, UsersService } from "@/client"
 import AddUser from "@/components/Admin/AddUser"
@@ -9,15 +9,17 @@ import { DataTable } from "@/components/Common/DataTable"
 import PendingUsers from "@/components/Pending/PendingUsers"
 import useAuth from "@/hooks/useAuth"
 import { t } from "@/i18n"
+import { firstPage, type PageQuery, pageQuery } from "@/lib/pagination"
 import { isAdmin } from "@/lib/session"
 
 // Keelstone: the list is the platform's: its answer does not depend on the organization, so its
 // key has none (queries whose answer depends on it use tenantQueryOptions, src/lib/session.ts).
-function getUsersQueryOptions() {
+// Keelstone: one page of users at a time, paged by the API. Upstream read the first 100 users
+// and paged them in the browser, so the others were never listed, with no notice.
+function getUsersQueryOptions(query: PageQuery) {
   return {
-    queryFn: async () =>
-      (await UsersService.readUsers({ query: { page: 1, size: 100 } })).data,
-    queryKey: ["users"],
+    queryFn: async () => (await UsersService.readUsers({ query })).data,
+    queryKey: ["users", query],
   }
 }
 
@@ -40,23 +42,41 @@ export const Route = createFileRoute("/_layout/admin")({
   }),
 })
 
-function UsersTableContent() {
+function UsersTable() {
   const { user: currentUser } = useAuth()
-  const { data: users } = useSuspenseQuery(getUsersQueryOptions())
+  const [pagination, setPagination] = useState(firstPage)
+  const { data: users } = useQuery({
+    ...getUsersQueryOptions(pageQuery(pagination)),
+    // The page shown stays until the next one arrives, instead of a blank table.
+    placeholderData: keepPreviousData,
+    // As the suspense query it replaces: a failure reaches the error page of the route.
+    throwOnError: true,
+  })
+
+  // A page past the end, after users were deleted: show the last page instead.
+  const pages = users?.pages ?? 0
+  useEffect(() => {
+    if (pages > 0 && pagination.pageIndex >= pages)
+      setPagination((current) => ({ ...current, pageIndex: pages - 1 }))
+  }, [pages, pagination.pageIndex])
+
+  if (!users) return <PendingUsers />
 
   const tableData: UserTableData[] = users.items.map((user: UserRead) => ({
     ...user,
     isCurrentUser: currentUser?.id === user.id,
   }))
 
-  return <DataTable columns={columns} data={tableData} />
-}
-
-function UsersTable() {
   return (
-    <Suspense fallback={<PendingUsers />}>
-      <UsersTableContent />
-    </Suspense>
+    <DataTable
+      columns={columns}
+      data={tableData}
+      serverPagination={{
+        pagination,
+        onPaginationChange: setPagination,
+        rowCount: users.total,
+      }}
+    />
   )
 }
 
