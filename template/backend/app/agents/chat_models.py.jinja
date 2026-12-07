@@ -67,6 +67,9 @@ def build_chat_model(
             choice to the caller (LangChain streams when a run is streamed);
             only ``True`` is passed on, since an explicit ``streaming=False``
             turns streaming off for every run of the model.
+
+    Raises:
+        ValueError: The key of an Anthropic or OpenRouter model is not set.
     """
 {%- if use_all_providers %}
     ref = parse_model_ref(model_name)
@@ -77,6 +80,9 @@ def build_chat_model(
     if ref.provider == "openrouter":
         # Reasoning settings are not sent: the Responses API is OpenAI's own.
         _log_thinking_ignored("openrouter", thinking_effort)
+        if not settings.OPENROUTER_API_KEY:
+            # Without it the OpenAI SDK would ask for OPENAI_API_KEY, the wrong variable.
+            raise ValueError(f"Set OPENROUTER_API_KEY to use the OpenRouter model {ref.model!r}")
         return ChatOpenAI(
             model=ref.model,
             temperature=temperature,
@@ -130,6 +136,9 @@ def _anthropic(model: str, temperature: float, thinking_effort: str | None, stre
     # Claude: extended thinking needs an explicit token budget. ``max_tokens``
     # must exceed the budget so the answer still has room. Anthropic also
     # forces ``temperature=1`` whenever thinking is enabled.
+    if not settings.ANTHROPIC_API_KEY:
+        # ChatAnthropic accepts an empty key and fails only at the first call.
+        raise ValueError(f"Set ANTHROPIC_API_KEY to use the Anthropic model {model!r}")
     anthropic_kwargs: dict[str, Any] = _streaming(streaming)
     if thinking_effort:
         budget = _ANTHROPIC_THINKING_BUDGETS.get(thinking_effort, _DEFAULT_THINKING_BUDGET)

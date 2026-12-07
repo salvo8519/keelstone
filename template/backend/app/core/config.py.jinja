@@ -765,17 +765,10 @@ class Settings(BaseSettings):
     # Vector Database (pgvector) — uses existing PostgreSQL
 {%- endif %}
 
-    {%- if use_openai_embeddings %}
-    EMBEDDING_MODEL: str = "text-embedding-3-large"
-    {%- elif use_voyage_embeddings %}
-    EMBEDDING_MODEL: str = "voyage-3"
+    # Keelstone: the default model has one source, template/_includes/embedding_model_default.jinja.
+    EMBEDDING_MODEL: str = "{% include "template/_includes/embedding_model_default.jinja" %}"
+    {%- if use_voyage_embeddings %}
     VOYAGE_API_KEY: str = ""
-    {%- elif use_gemini_embeddings %}
-    EMBEDDING_MODEL: str = "gemini-embedding-exp-03-07"
-    {%- elif use_sentence_transformers %}
-    EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"
-    {%- else %}
-    EMBEDDING_MODEL: str = "text-embedding-3-large"
     {%- endif %}
 
     RAG_CHUNK_SIZE: int = 512

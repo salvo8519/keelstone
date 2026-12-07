@@ -87,7 +87,20 @@ class OpenAIEmbeddingProvider(BaseEmbeddingProvider):
 
 
 def _openrouter_embeddings(model: str) -> OpenAIEmbeddingProvider:
-    """``model`` at OpenRouter, which names OpenAI's embedding models ``openai/<model>`` (Keelstone)."""
+    """``model`` at OpenRouter, which names OpenAI's embedding models ``openai/<model>`` (Keelstone).
+
+    Raises:
+        ValueError: No key to call it with; the message names the variable to set.
+    """
+    if not app_settings.OPENROUTER_API_KEY:
+        raise ValueError(
+{%- if use_all_providers %}
+            "Embeddings need a key: set OPENAI_API_KEY (OpenAI serves them) "
+            "or OPENROUTER_API_KEY (OpenRouter serves them)"
+{%- else %}
+            "Embeddings need a key: set OPENROUTER_API_KEY"
+{%- endif %}
+        )
     return OpenAIEmbeddingProvider(
         model=model if "/" in model else f"openai/{model}",
         api_key=app_settings.OPENROUTER_API_KEY,

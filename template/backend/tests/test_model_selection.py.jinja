@@ -281,8 +281,8 @@ def test_a_pydantic_ai_model_string_is_accepted(name: str, provider: str, model_
     assert_routed(name, provider, model_name)
 
 
-def test_history_is_summarised_with_the_model_of_the_turn(monkeypatch: pytest.MonkeyPatch) -> None:
-    """pydantic-deep summarises with an Anthropic model by default, which not every project has."""
+def test_history_is_summarised_with_the_model_of_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The summarisation model is the model of the run, pinned rather than left to pydantic-deep."""
     from unittest.mock import MagicMock
 
     import app.agents.pydantic_deep_assistant as module
@@ -357,6 +357,14 @@ def test_claude_thinks_within_a_token_budget(effort: str, budget: int) -> None:
     assert model.temperature == 1.0
 
 
+def test_claude_without_a_key_names_the_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ChatAnthropic accepts an empty key and would fail only at the first call."""
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "")
+
+    with pytest.raises(ValueError, match="Set ANTHROPIC_API_KEY"):
+        chat_model(CLAUDE)
+
+
 def test_claude_without_thinking_keeps_its_temperature() -> None:
     model = chat_model(CLAUDE, temperature=0.3)
 
@@ -381,6 +389,16 @@ def test_openai_without_thinking_sends_no_reasoning() -> None:
 
     assert model.reasoning is None
     assert "output_version" not in model.model_fields_set
+{%- endif %}
+{%- if use_all_providers %}
+
+
+def test_openrouter_without_a_key_names_its_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The OpenAI SDK would ask for OPENAI_API_KEY, the wrong variable."""
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "")
+
+    with pytest.raises(ValueError, match="Set OPENROUTER_API_KEY"):
+        chat_model("openrouter/deepseek/deepseek-r1")
 {%- endif %}
 {%- if use_google or use_all_providers %}
 
@@ -420,11 +438,23 @@ def test_an_ignored_thinking_effort_is_logged_once(
 {%- if enable_rag and use_openai_embeddings and use_openrouter %}
 
 
-def embedding_provider() -> Any:
-    from app.services.rag.config import RAGSettings
+def embedding_provider(model: str | None = None) -> Any:
+    from app.services.rag.config import EmbeddingsConfig, RAGSettings
     from app.services.rag.embeddings import EmbeddingService
 
-    return EmbeddingService(RAGSettings()).provider
+    rag = RAGSettings() if model is None else RAGSettings(embeddings_config=EmbeddingsConfig(model=model))
+    return EmbeddingService(rag).provider
+
+
+@pytest.mark.parametrize("model", ["openai/text-embedding-3-small", "OpenAI/text-embedding-3-small"])
+def test_an_embedding_model_is_named_without_a_prefix(model: str) -> None:
+    """An ``openai/`` prefix is removed, so the dimension of the model is still known."""
+    from app.services.rag.config import EmbeddingsConfig
+
+    config = EmbeddingsConfig(model=model)
+
+    assert config.model == "text-embedding-3-small"
+    assert config.dim == 1536
 {%- if use_all_providers %}
 
 
@@ -436,13 +466,26 @@ def test_openai_embeddings_go_to_openai_with_its_key() -> None:
     assert "/" not in provider.model
 
 
+def test_a_prefixed_embedding_model_goes_to_openai_without_it() -> None:
+    assert embedding_provider("openai/text-embedding-3-small").model == "text-embedding-3-small"
+
+
 def test_without_an_openai_key_embeddings_go_to_openrouter(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "OPENAI_API_KEY", "")
     provider = embedding_provider()
 
     assert str(provider.client.base_url).rstrip("/") == OPENROUTER_BASE_URL
     assert provider.client.api_key == KEYS["OPENROUTER_API_KEY"]
-    assert provider.model.startswith("openai/")
+    assert provider.model == f"openai/{settings.EMBEDDING_MODEL}"
+    assert embedding_provider("openai/text-embedding-3-small").model == "openai/text-embedding-3-small"
+
+
+def test_without_any_key_the_error_names_both_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "")
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "")
+
+    with pytest.raises(ValueError, match=r"set OPENAI_API_KEY .* or OPENROUTER_API_KEY"):
+        embedding_provider()
 {%- else %}
 
 
@@ -451,7 +494,15 @@ def test_embeddings_go_to_openrouter_under_its_model_name() -> None:
 
     assert str(provider.client.base_url).rstrip("/") == OPENROUTER_BASE_URL
     assert provider.client.api_key == KEYS["OPENROUTER_API_KEY"]
-    assert provider.model.startswith("openai/")
+    assert provider.model == f"openai/{settings.EMBEDDING_MODEL}"
+    assert embedding_provider("openai/text-embedding-3-small").model == "openai/text-embedding-3-small"
+
+
+def test_without_a_key_the_error_names_the_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "")
+
+    with pytest.raises(ValueError, match="set OPENROUTER_API_KEY"):
+        embedding_provider()
 {%- endif %}
 
 

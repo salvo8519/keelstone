@@ -206,7 +206,7 @@ Text is split into chunks before embedding. Configure via environment variables:
 ### Embedding Providers
 
 {%- if use_openai_embeddings %}
-Embeddings are generated using **OpenAI** (`text-embedding-3-small` by default).
+Embeddings are generated using **OpenAI** (`{% include "template/_includes/embedding_model_default.jinja" %}` by default).
 Set `EMBEDDING_MODEL` to change the model.
 {%- elif use_voyage_embeddings %}
 Embeddings are generated using **Voyage AI** (`voyage-3` by default).

@@ -362,17 +362,22 @@ is needed.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-{%- if use_openai_embeddings %}
-| `EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embedding model |
-{%- elif use_voyage_embeddings %}
-| `EMBEDDING_MODEL` | `voyage-3` | Voyage AI embedding model |
+| `EMBEDDING_MODEL` | `{% include "template/_includes/embedding_model_default.jinja" %}` | {% if use_openai_embeddings %}OpenAI embedding model{% elif use_voyage_embeddings %}Voyage AI embedding model{% elif use_gemini_embeddings %}Google Gemini embedding model{% elif use_sentence_transformers %}Sentence Transformers model (runs locally){% else %}Embedding model{% endif %} |
+{%- if use_voyage_embeddings %}
 | `VOYAGE_API_KEY` | (empty) | Voyage AI API key |
-{%- elif use_gemini_embeddings %}
-| `EMBEDDING_MODEL` | `gemini-embedding-exp-03-07` | Google Gemini embedding model |
-{%- elif use_sentence_transformers %}
-| `EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Sentence Transformers model (runs locally) |
-{%- else %}
-| `EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model |
+{%- endif %}
+{%- if use_openai_embeddings and use_all_providers %}
+
+`EMBEDDING_MODEL` names an OpenAI embedding model without a prefix (an `openai/` prefix is
+removed). OpenAI serves the embeddings when `OPENAI_API_KEY` is set; otherwise OpenRouter does,
+with `OPENROUTER_API_KEY`, under the name `openai/<model>`. Setting `OPENAI_API_KEY` later moves
+the embedding calls, and their billing, from OpenRouter to OpenAI; the vectors stay compatible,
+since both serve the same OpenAI model, so the stored documents need no new ingestion.
+{%- elif use_openai_embeddings and use_openrouter %}
+
+`EMBEDDING_MODEL` names an OpenAI embedding model without a prefix (an `openai/` prefix is
+removed). OpenRouter serves the embeddings, with `OPENROUTER_API_KEY`, under the name
+`openai/<model>`.
 {%- endif %}
 
 ### Chunking & Retrieval

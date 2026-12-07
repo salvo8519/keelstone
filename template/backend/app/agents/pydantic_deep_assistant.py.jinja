@@ -269,8 +269,9 @@ class PydanticDeepAssistant:
             web_fetch=True,
             # Context management: auto-compress history at token budget
             context_manager=True,
-            # Keelstone: summaries use this model; pydantic-deep's default is an
-            # Anthropic model, which a project without Anthropic cannot call.
+            # Keelstone: summaries use the model of the run. pydantic-deep falls back
+            # to it already; pinned here so a change of that fallback cannot move
+            # summaries to a provider the project may not have.
             summarization_model=model,
             # Cost tracking
             cost_tracking=True,
