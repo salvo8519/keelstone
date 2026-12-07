@@ -1,0 +1,134 @@
+{%- if use_langchain or use_langgraph or use_deepagents %}
+"""The LangChain chat model for a model name (Keelstone).
+
+LangGraph, LangChain and Deep Agents build their model here, so a provider and
+its reasoning settings are configured once.
+{%- if use_all_providers %} With every provider installed, the name carries the
+provider (``openai/gpt-5.5``, ``anthropic/claude-opus-4-7``,
+``google/gemini-2.5-flash``, ``openrouter/deepseek/deepseek-r1``), read by
+``app/agents/model_ref.py``; the provider receives the name without its prefix.
+{%- endif %}
+"""
+
+from typing import Any
+
+from langchain_core.language_models import BaseChatModel
+{%- if use_anthropic %}
+from langchain_anthropic import ChatAnthropic
+{%- endif %}
+{%- if use_google %}
+from langchain_google_genai import ChatGoogleGenerativeAI
+{%- endif %}
+{%- if use_openai %}
+from langchain_openai import ChatOpenAI
+{%- endif %}
+
+{%- if use_all_providers %}
+
+from app.agents.model_ref import parse_model_ref
+{%- endif %}
+from app.core.config import settings
+{%- if use_all_providers %}
+
+# OpenRouter speaks the OpenAI Chat Completions API at this address.
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+{%- endif %}
+{%- if use_anthropic %}
+
+# Extended-thinking token budget of Claude for each effort.
+_ANTHROPIC_THINKING_BUDGETS = {"low": 1024, "medium": 4096, "high": 16384}
+{%- endif %}
+
+
+def build_chat_model(
+    model_name: str,
+    *,
+    temperature: float,
+    thinking_effort: str | None = None,
+    streaming: bool = False,
+) -> BaseChatModel:
+    """The chat model for ``model_name``, ready for tools to be bound.
+
+    Args:
+        model_name: The model, as ``AI_MODEL`` and ``AI_AVAILABLE_MODELS`` name it.
+        temperature: Sampling temperature; Claude forces 1.0 while thinking.
+        thinking_effort: ``"low"``, ``"medium"`` or ``"high"`` to enable
+            reasoning, ``None`` for plain mode.
+        streaming: Ask the provider for a streamed response.
+    """
+{%- if use_all_providers %}
+    ref = parse_model_ref(model_name)
+    if ref.provider == "anthropic":
+        return _anthropic(ref.model, temperature, thinking_effort, streaming)
+    if ref.provider == "google":
+        return _google(ref.model, temperature)
+    if ref.provider == "openrouter":
+        # Reasoning settings are not sent: the Responses API is OpenAI's own.
+        return ChatOpenAI(
+            model=ref.model,
+            temperature=temperature,
+            api_key=settings.OPENROUTER_API_KEY,
+            base_url=OPENROUTER_BASE_URL,
+            streaming=streaming,
+        )
+    return _openai(ref.model, temperature, thinking_effort, streaming)
+{%- elif use_openai %}
+    return _openai(model_name, temperature, thinking_effort, streaming)
+{%- elif use_anthropic %}
+    return _anthropic(model_name, temperature, thinking_effort, streaming)
+{%- elif use_google %}
+    return _google(model_name, temperature)
+{%- endif %}
+{%- if use_openai %}
+
+
+def _openai(model: str, temperature: float, thinking_effort: str | None, streaming: bool) -> BaseChatModel:
+    # OpenAI: ``reasoning`` is honored only by the Responses API. Summary
+    # blocks stream through as content; the model never returns raw CoT.
+    openai_kwargs: dict[str, Any] = {}
+    if thinking_effort:
+        openai_kwargs["reasoning"] = {"effort": thinking_effort, "summary": "auto"}
+        openai_kwargs["use_responses_api"] = True
+        openai_kwargs["output_version"] = "responses/v1"
+    return ChatOpenAI(
+        model=model,
+        temperature=temperature,
+        api_key=settings.OPENAI_API_KEY,
+        streaming=streaming,
+        **openai_kwargs,
+    )
+{%- endif %}
+{%- if use_anthropic %}
+
+
+def _anthropic(model: str, temperature: float, thinking_effort: str | None, streaming: bool) -> BaseChatModel:
+    # Claude: extended thinking needs an explicit token budget. ``max_tokens``
+    # must exceed the budget so the answer still has room. Anthropic also
+    # forces ``temperature=1`` whenever thinking is enabled.
+    anthropic_kwargs: dict[str, Any] = {}
+    if thinking_effort:
+        budget = _ANTHROPIC_THINKING_BUDGETS.get(thinking_effort, 4096)
+        anthropic_kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        anthropic_kwargs["max_tokens"] = budget + 4096
+        temperature = 1.0
+    return ChatAnthropic(
+        model=model,
+        temperature=temperature,
+        api_key=settings.ANTHROPIC_API_KEY,
+        streaming=streaming,
+        **anthropic_kwargs,
+    )
+{%- endif %}
+{%- if use_google %}
+
+
+def _google(model: str, temperature: float) -> BaseChatModel:
+    # Gemini 2.5+ has thinking enabled by default for thinking-capable
+    # models. The streaming code surfaces any ``thought`` blocks emitted.
+    return ChatGoogleGenerativeAI(
+        model=model,
+        temperature=temperature,
+        google_api_key=settings.GOOGLE_API_KEY,
+    )
+{%- endif %}
+{%- endif %}

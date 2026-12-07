@@ -212,15 +212,8 @@ class TestLangChainAssistant:
         assert agent.temperature == 0.5
         assert agent.system_prompt == "Custom prompt"
 
-    # Patch the provider-correct chat class so the test stays valid for
-    # whichever LLM provider the project was generated with.
-{%- if use_anthropic %}
-    @patch("app.agents.langchain_assistant.ChatAnthropic")
-{%- elif use_google %}
-    @patch("app.agents.langchain_assistant.ChatGoogleGenerativeAI")
-{%- else %}
-    @patch("app.agents.langchain_assistant.ChatOpenAI")
-{%- endif %}
+    # Keelstone: the chat model of every provider comes from one builder.
+    @patch("app.agents.langchain_assistant.build_chat_model")
     @patch("app.agents.langchain_assistant.create_agent")
     def test_agent_property_creates_agent(self, mock_create_agent, mock_chat):
         """Test agent property creates agent on first access."""
@@ -230,15 +223,8 @@ class TestLangChainAssistant:
         assert agent._agent is not None
         mock_create_agent.assert_called_once()
 
-    # Patch the provider-correct chat class so the test stays valid for
-    # whichever LLM provider the project was generated with.
-{%- if use_anthropic %}
-    @patch("app.agents.langchain_assistant.ChatAnthropic")
-{%- elif use_google %}
-    @patch("app.agents.langchain_assistant.ChatGoogleGenerativeAI")
-{%- else %}
-    @patch("app.agents.langchain_assistant.ChatOpenAI")
-{%- endif %}
+    # Keelstone: the chat model of every provider comes from one builder.
+    @patch("app.agents.langchain_assistant.build_chat_model")
     @patch("app.agents.langchain_assistant.create_agent")
     def test_agent_property_caches_agent(self, mock_create_agent, mock_chat):
         """Test agent property caches the agent instance."""
@@ -318,7 +304,7 @@ class TestGetModelString:
     def test_google_provider_prefix(self):
         assistant = PydanticDeepAssistant(model_name="gemini-2.5-flash")
         with patch("app.agents.pydantic_deep_assistant.settings.LLM_PROVIDER", "google"):
-            assert assistant._get_model_string() == "google-gla:gemini-2.5-flash"
+            assert assistant._get_model_string() == "google:gemini-2.5-flash"
 
     def test_explicit_openai_prefix_rewritten_to_responses(self):
         assistant = PydanticDeepAssistant(model_name="openai:gpt-5.5")

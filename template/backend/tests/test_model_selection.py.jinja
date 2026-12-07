@@ -1,0 +1,241 @@
+{%- if use_ai and not use_openai_compatible %}
+"""The model chosen by name reaches the provider it names (Keelstone).
+
+With ``llm_provider=all`` a model is named ``<provider>/<model>`` (``AI_MODEL``,
+``AI_AVAILABLE_MODELS`` and the model picked for a turn): the agent must call that
+provider with the model name alone. With a single provider every name goes to it
+unchanged. Only the model objects are built: no request leaves the test.
+"""
+
+from typing import Any
+
+import pytest
+{%- if use_pydantic_ai or use_pydantic_deep %}
+from pydantic_ai.models import Model
+{%- if use_openai %}
+from pydantic_ai.models.openai import OpenAIResponsesModel
+{%- endif %}
+{%- if use_anthropic %}
+from pydantic_ai.models.anthropic import AnthropicModel
+{%- endif %}
+{%- if use_google %}
+from pydantic_ai.models.google import GoogleModel
+{%- endif %}
+{%- if use_openrouter %}
+from pydantic_ai.models.openrouter import OpenRouterModel
+{%- endif %}
+{%- else %}
+from langchain_core.language_models import BaseChatModel
+{%- if use_openai %}
+from langchain_openai import ChatOpenAI
+{%- endif %}
+{%- if use_anthropic %}
+from langchain_anthropic import ChatAnthropic
+{%- endif %}
+{%- if use_google %}
+from langchain_google_genai import ChatGoogleGenerativeAI
+{%- endif %}
+{%- endif %}
+
+from app.core.config import settings
+
+KEYS = {
+    "OPENAI_API_KEY": "sk-test-openai",
+    "ANTHROPIC_API_KEY": "sk-test-anthropic",
+    "GOOGLE_API_KEY": "test-google",
+    "OPENROUTER_API_KEY": "sk-test-openrouter",
+}
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+
+@pytest.fixture(autouse=True)
+def provider_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every provider has a key, in the settings and in the environment."""
+    for name, value in KEYS.items():
+        monkeypatch.setenv(name, value)
+        if hasattr(settings, name):
+            monkeypatch.setattr(settings, name, value)
+
+{%- if use_pydantic_ai %}
+
+
+def built(name: str) -> Any:
+    """The model the Pydantic AI assistant calls for ``name``."""
+    from app.agents.assistant import _build_model
+
+    return _build_model(name)
+{%- elif use_pydantic_deep %}
+
+
+def built(name: str) -> Any:
+    """The model pydantic-deep resolves from the assistant's model string for ``name``."""
+    from pydantic_ai.models import infer_model
+
+    from app.agents.pydantic_deep_assistant import PydanticDeepAssistant
+
+    return infer_model(PydanticDeepAssistant(model_name=name)._get_model_string())
+{%- elif use_langgraph %}
+
+
+def built(name: str) -> Any:
+    """The chat model the LangGraph assistant binds its tools to for ``name``."""
+    from app.agents.langgraph_assistant import LangGraphAssistant
+
+    return LangGraphAssistant(model_name=name)._model.bound  # type: ignore[attr-defined]
+{%- elif use_langchain %}
+
+
+def built(name: str) -> Any:
+    """The chat model the LangChain assistant hands to ``create_agent`` for ``name``."""
+    from unittest.mock import MagicMock, patch
+
+    from app.agents.langchain_assistant import LangChainAssistant
+
+    with patch("app.agents.langchain_assistant.create_agent", return_value=MagicMock()) as create:
+        LangChainAssistant(model_name=name)._create_agent()
+    return create.call_args.kwargs["model"]
+{%- elif use_deepagents %}
+
+
+def built(name: str) -> Any:
+    """The chat model the Deep Agents assistant runs for ``name``."""
+    from app.agents.deepagents_assistant import DeepAgentsAssistant
+
+    return DeepAgentsAssistant(model_name=name)._create_model()
+{%- endif %}
+
+{%- if use_pydantic_ai or use_pydantic_deep %}
+
+PROVIDER_CLASSES: dict[str, type[Model]] = {
+{%- if use_openai %}
+    "openai": OpenAIResponsesModel,
+{%- endif %}
+{%- if use_anthropic %}
+    "anthropic": AnthropicModel,
+{%- endif %}
+{%- if use_google %}
+    "google": GoogleModel,
+{%- endif %}
+{%- if use_openrouter %}
+    "openrouter": OpenRouterModel,
+{%- endif %}
+}
+
+
+def model_id(model: Any) -> str:
+    return str(model.model_name)
+
+
+def assert_openrouter(model: Any) -> None:
+    assert str(model.base_url).rstrip("/") == OPENROUTER_BASE_URL
+    assert model.client.api_key == KEYS["OPENROUTER_API_KEY"]
+{%- else %}
+
+PROVIDER_CLASSES: dict[str, type[BaseChatModel]] = {
+{%- if use_openai %}
+    "openai": ChatOpenAI,
+    "openrouter": ChatOpenAI,
+{%- endif %}
+{%- if use_anthropic %}
+    "anthropic": ChatAnthropic,
+{%- endif %}
+{%- if use_google %}
+    "google": ChatGoogleGenerativeAI,
+{%- endif %}
+}
+
+
+def model_id(model: Any) -> str:
+    name = getattr(model, "model_name", None) or model.model
+    return str(name).removeprefix("models/")
+{%- if use_all_providers %}
+
+
+def assert_openrouter(model: Any) -> None:
+    assert str(model.openai_api_base).rstrip("/") == OPENROUTER_BASE_URL
+    assert model.openai_api_key.get_secret_value() == KEYS["OPENROUTER_API_KEY"]
+{%- endif %}
+{%- endif %}
+
+
+def assert_routed(name: str, provider: str, model_name: str) -> None:
+    model = built(name)
+
+    assert type(model) is PROVIDER_CLASSES[provider], (name, type(model).__name__)
+    assert model_id(model) == model_name
+{%- if use_all_providers or use_openrouter %}
+    if provider == "openrouter":
+        assert_openrouter(model)
+{%- endif %}
+{%- if use_all_providers %}
+
+
+@pytest.mark.parametrize(
+    ("name", "provider", "model_name"),
+    [
+        ("openai/gpt-5.5", "openai", "gpt-5.5"),
+        ("anthropic/claude-sonnet-4-6", "anthropic", "claude-sonnet-4-6"),
+        ("google/gemini-2.5-flash", "google", "gemini-2.5-flash"),
+        ("openrouter/anthropic/claude-opus-4-7", "openrouter", "anthropic/claude-opus-4-7"),
+        # Prefixes match in any case; the model name keeps its own.
+        ("OpenAI/ft:gpt-4.1-mini:acme::AbC123", "openai", "ft:gpt-4.1-mini:acme::AbC123"),
+        # Names without a prefix keep the routing by model family.
+        ("claude-opus-4-7", "anthropic", "claude-opus-4-7"),
+        ("gemini-2.5-pro", "google", "gemini-2.5-pro"),
+        ("gpt-5.4", "openai", "gpt-5.4"),
+    ],
+)
+def test_a_prefixed_model_goes_to_its_provider(name: str, provider: str, model_name: str) -> None:
+    assert_routed(name, provider, model_name)
+
+
+@pytest.mark.parametrize("name", settings.AI_AVAILABLE_MODELS)
+def test_every_model_offered_can_be_built(name: str) -> None:
+    """Each model of the picker reaches the provider of its prefix, without the prefix."""
+    provider, _, model_name = name.partition("/")
+    assert_routed(name, provider, model_name)
+
+
+def test_the_default_model_is_the_configured_one() -> None:
+    provider, _, model_name = settings.AI_MODEL.partition("/")
+    assert_routed("", provider, model_name)
+{%- else %}
+
+
+@pytest.mark.parametrize("name", [*settings.AI_AVAILABLE_MODELS, ""])
+def test_every_model_goes_to_the_configured_provider(name: str) -> None:
+    """With one provider the name is passed on unchanged, slashes included."""
+    assert_routed(name, "{{ llm_provider }}", name or settings.AI_MODEL)
+{%- endif %}
+{%- if use_langchain or use_langgraph or use_deepagents %}
+{%- if use_anthropic %}
+
+
+def test_claude_thinks_within_a_token_budget() -> None:
+    from app.agents.chat_models import build_chat_model
+
+    model: Any = build_chat_model(
+        "{% if use_all_providers %}anthropic/{% endif %}claude-opus-4-7", temperature=0.3, thinking_effort="high"
+    )
+
+    assert model.thinking == {"type": "enabled", "budget_tokens": 16384}
+    assert model.max_tokens == 16384 + 4096
+    assert model.temperature == 1.0
+{%- endif %}
+{%- if use_openai %}
+
+
+def test_openai_reasons_through_the_responses_api() -> None:
+    from app.agents.chat_models import build_chat_model
+
+    model: Any = build_chat_model(
+        "{% if use_all_providers %}openai/{% endif %}gpt-5.5", temperature=0.3, thinking_effort="low"
+    )
+
+    assert model.reasoning == {"effort": "low", "summary": "auto"}
+    assert model.use_responses_api is True
+{%- endif %}
+{%- endif %}
+{%- else %}
+"""Model selection tests - not applicable (no agent, or an OpenAI-compatible endpoint)."""
+{%- endif %}

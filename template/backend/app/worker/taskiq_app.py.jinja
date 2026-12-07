@@ -65,7 +65,9 @@ class PollingListQueueBroker(ListQueueBroker):
                 continue
             if result is None:  # no task within the wait
                 continue
-            yield result[1]
+            # redis-py types the reply as bytes or str: str only on a connection that decodes.
+            message = result[1]
+            yield message if isinstance(message, bytes) else message.encode()
 
 
 broker = PollingListQueueBroker(

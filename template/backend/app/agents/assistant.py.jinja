@@ -44,6 +44,9 @@ from pydantic_ai.models.openai import OpenAIChatModel
 {%- endif %}
 from pydantic_ai.settings import ModelSettings
 
+{%- if use_all_providers %}
+from app.agents.model_ref import parse_model_ref
+{%- endif %}
 {%- if use_openai_compatible %}
 from app.agents.openai_compatible import build_openai_compatible_model
 {%- endif %}
@@ -92,39 +95,26 @@ logger = logging.getLogger(__name__)
 def _build_model(model_name: str) -> "OpenAIResponsesModel | AnthropicModel | GoogleModel | OpenRouterModel":
     """Dispatch to the right pydantic-ai Model for ``model_name``.
 
-    Multi-provider deployments accept any model name from any installed SDK.
-    Routing is done by name prefix:
-      - openai/gpt-*, openai/o*, openai/text-* → OpenAI
-      - anthropic/claude-*                      → Anthropic
-      - google/gemini-*                         → Google
-      - openrouter/<provider>/<model>           → OpenRouter
-      - bare names (no slash) → fall back to OpenAI for backwards compat.
+    Multi-provider deployments accept any model name from any installed SDK,
+    routed by its ``<provider>/`` prefix (Keelstone: ``app/agents/model_ref.py``,
+    shared by every agent framework):
+      - openai/gpt-*, openai/o*, openai/text-* -> OpenAI
+      - anthropic/claude-*                      -> Anthropic
+      - google/gemini-*                         -> Google
+      - openrouter/<provider>/<model>           -> OpenRouter
+      - bare names: claude-* to Anthropic, gemini* to Google, others to OpenAI.
     """
-    name = model_name or settings.AI_MODEL
-    lowered = name.lower()
-    if "/" in lowered:
-        prefix, _, rest = lowered.partition("/")
-        if prefix == "openai":
-            return OpenAIResponsesModel(
-                rest, provider=OpenAIProvider(api_key=settings.OPENAI_API_KEY)
-            )
-        if prefix == "anthropic":
-            return AnthropicModel(rest)
-        if prefix == "google":
-            return GoogleModel(
-                rest, provider=GoogleProvider(api_key=settings.GOOGLE_API_KEY)
-            )
-        if prefix == "openrouter":
-            return OpenRouterModel(
-                rest, provider=OpenRouterProvider(api_key=settings.OPENROUTER_API_KEY)
-            )
-    # Bare model name — best-effort sniff by family.
-    if lowered.startswith(("claude-", "claude/")):
-        return AnthropicModel(name.removeprefix("claude/"))
-    if lowered.startswith("gemini"):
-        return GoogleModel(name, provider=GoogleProvider(api_key=settings.GOOGLE_API_KEY))
+    ref = parse_model_ref(model_name or settings.AI_MODEL)
+    if ref.provider == "anthropic":
+        return AnthropicModel(ref.model)
+    if ref.provider == "google":
+        return GoogleModel(ref.model, provider=GoogleProvider(api_key=settings.GOOGLE_API_KEY))
+    if ref.provider == "openrouter":
+        return OpenRouterModel(
+            ref.model, provider=OpenRouterProvider(api_key=settings.OPENROUTER_API_KEY)
+        )
     return OpenAIResponsesModel(
-        name, provider=OpenAIProvider(api_key=settings.OPENAI_API_KEY)
+        ref.model, provider=OpenAIProvider(api_key=settings.OPENAI_API_KEY)
     )
 {%- elif use_openai %}
 

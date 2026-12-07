@@ -1,6 +1,6 @@
 ---
 source: reference/questions.md
-source_hash: 928fdd97bdc2
+source_hash: 7b6a1e93a714
 ---
 # Domande
 
@@ -29,6 +29,11 @@ Le domande poste da Copier, con il valore predefinito. Le risposte sono registra
 
 `openrouter` e `openai_compatible` richiedono `pydantic_ai` o `pydantic_deep`; Copier rifiuta
 le altre combinazioni. `openai_compatible` copre server on-premise come Ollama e vLLM.
+
+`all` installa tutti i provider, e il modello si sceglie durante l'esecuzione, conversazione per
+conversazione, con ogni framework per agenti. I modelli si indicano come `<provider>/<model>`
+(`openai/gpt-5.5`, `anthropic/claude-opus-4-7`, `google/gemini-2.5-flash`,
+`openrouter/deepseek/deepseek-r1`) in `AI_MODEL` e `AI_AVAILABLE_MODELS`.
 
 `langchain`, `deepagents` e `pydantic_deep` vengono generati e sono coperti dai test di
 generazione, ma il test end-to-end gira solo sui valori predefiniti.

@@ -44,6 +44,9 @@ from pydantic_ai.messages import (
 from pydantic_ai_backends import StateBackend, StateWorkspace
 from pydantic_deep import DeepAgentDeps, create_deep_agent
 
+{%- if use_all_providers %}
+from app.agents.model_ref import parse_model_ref
+{%- endif %}
 {%- if use_openai_compatible %}
 from app.agents.openai_compatible import build_openai_compatible_model
 {%- endif %}
@@ -66,7 +69,9 @@ logger = logging.getLogger(__name__)
 _PROVIDER_PREFIXES: dict[str, str] = {
     "openai": "openai-responses",
     "anthropic": "anthropic",
-    "google": "google-gla",  # Google AI (Gemini) via GOOGLE_API_KEY
+    # Google AI (Gemini) via GOOGLE_API_KEY. Keelstone: Pydantic AI 2 dropped the
+    # ``google-gla`` name and answers it with "Unknown model".
+    "google": "google",
     "openrouter": "openrouter",
 }
 
@@ -159,20 +164,39 @@ class PydanticDeepAssistant:
         ``openai:`` prefix, which is rewritten to ``openai-responses:`` so it hits
         the Responses API (tools + reasoning models). Otherwise the prefix from the
         LLM_PROVIDER setting is prepended.
+{%- if use_all_providers %} With every provider installed the provider comes
+        from the name instead (``<provider>/<model>``, ``app/agents/model_ref.py``).
+{%- endif %}
 
         Examples:
             "gpt-5.5"             → "openai-responses:gpt-5.5"
             "claude-opus-4-7"     → "anthropic:claude-opus-4-7"
-            "gemini-2.5-flash"    → "google-gla:gemini-2.5-flash"
+            "gemini-2.5-flash"    → "google:gemini-2.5-flash"
+{%- if use_all_providers %}
+            "openrouter/deepseek/deepseek-r1" → "openrouter:deepseek/deepseek-r1"
+{%- endif %}
             "openai:gpt-5.5"      → "openai-responses:gpt-5.5"  (rewritten)
             "openai-responses:gpt-5.5" → "openai-responses:gpt-5.5"  (unchanged)
         """
+{%- if use_all_providers %}
+        # A pydantic-ai string names its provider before the first ':'; a
+        # ``<provider>/<model>`` name may hold a ':' only after the slash
+        # (``openai/ft:gpt-4.1-mini:acme::id``).
+        head, colon, _ = self.model_name.partition(":")
+        if colon and "/" not in head:
+{%- else %}
         if ":" in self.model_name:
+{%- endif %}
             if self.model_name.startswith("openai:"):
                 return f"openai-responses:{self.model_name.removeprefix('openai:')}"
             return self.model_name
+{%- if use_all_providers %}
+        ref = parse_model_ref(self.model_name)
+        return f"{_PROVIDER_PREFIXES[ref.provider]}:{ref.model}"
+{%- else %}
         prefix = _PROVIDER_PREFIXES.get(settings.LLM_PROVIDER, settings.LLM_PROVIDER)
         return f"{prefix}:{self.model_name}"
+{%- endif %}
 
     @property
     def uses_sandbox(self) -> bool:

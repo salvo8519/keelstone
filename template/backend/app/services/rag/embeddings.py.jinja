@@ -92,6 +92,14 @@ class VoyageEmbeddingProvider(BaseEmbeddingProvider):
 {%- endif %}
 
 {%- if use_gemini_embeddings %}
+def _gemini_vectors(result: genai_types.EmbedContentResponse) -> list[list[float]]:
+    """The vectors of a Gemini response; the SDK types every part of it as optional (Keelstone)."""
+    vectors = [e.values for e in result.embeddings or []]
+    if not vectors or any(v is None for v in vectors):
+        raise ValueError("Gemini returned no embedding for an input")
+    return [v for v in vectors if v is not None]
+
+
 class GeminiEmbeddingProvider(BaseEmbeddingProvider):
     """Multimodal: text, images, and documents share the same embedding space."""
 
@@ -104,7 +112,7 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
             model=self.model,
             contents=texts,
         )
-        return [e.values for e in result.embeddings]
+        return _gemini_vectors(result)
 
     def embed_document(self, document: Document) -> list[list[float]]:
         contents = [chunk.chunk_content or "" for chunk in (document.chunked_pages or [])]
@@ -112,7 +120,7 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
             model=self.model,
             contents=contents,
         )
-        return [e.values for e in result.embeddings]
+        return _gemini_vectors(result)
 
     def embed_image(self, image_bytes: bytes, mime_type: str = "image/png") -> list[float]:
         """Returns a vector in the same embedding space as text — enables cross-modal search."""
@@ -122,7 +130,7 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
                 genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
             ],
         )
-        return result.embeddings[0].values
+        return _gemini_vectors(result)[0]
 
     def warmup(self) -> None:
         pass

@@ -1,0 +1,35 @@
+{%- if use_gemini_embeddings %}
+"""Vectors read from Gemini embedding responses (Keelstone)."""
+
+from unittest.mock import MagicMock
+
+import pytest
+from google.genai import types as genai_types
+
+from app.services.rag.embeddings import GeminiEmbeddingProvider
+
+
+def provider_answering(*values: list[float] | None) -> GeminiEmbeddingProvider:
+    provider = GeminiEmbeddingProvider(model="gemini-embedding-001", api_key="test-google")
+    response = genai_types.EmbedContentResponse(
+        embeddings=[genai_types.ContentEmbedding(values=v) for v in values]
+    )
+    provider.client = MagicMock()
+    provider.client.models.embed_content.return_value = response
+    return provider
+
+
+def test_each_input_gets_its_vector() -> None:
+    provider = provider_answering([0.1, 0.2], [0.3, 0.4])
+
+    assert provider.embed_queries(["a", "b"]) == [[0.1, 0.2], [0.3, 0.4]]
+    assert provider.embed_image(b"png") == [0.1, 0.2]
+
+
+@pytest.mark.parametrize("values", [(), ([0.1], None)])
+def test_a_missing_vector_is_an_error(values: tuple[list[float] | None, ...]) -> None:
+    with pytest.raises(ValueError, match="no embedding"):
+        provider_answering(*values).embed_queries(["a", "b"])
+{%- else %}
+"""Gemini embedding tests - not configured (another embedding provider)."""
+{%- endif %}
