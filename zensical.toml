@@ -34,6 +34,7 @@ nav = [
     "reference/questions.md",
   ] },
   { "Project" = [
+    "project/roadmap.md",
     "project/provenance.md",
     "project/contributing.md",
     "project/mutation-testing.md",
