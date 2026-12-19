@@ -142,6 +142,24 @@ slice (an upload into a knowledge base and a basic chat, ported from upstream) t
 - Upstream agent capabilities (memory, MCP, web search), one at a time, each with its tests.
 - Milvus, TypeScript 7, guardrails and agent evaluation.
 
+## How the roadmap stays current
+
+The roadmap is reviewed against the market on a fixed cadence, so that it records where
+Keelstone must lead and never describes a market that has moved.
+
+- **Monthly review**, on the first day of the month: changes in the two upstream templates since
+  the commits in `PROVENANCE.md`, a scan of comparable templates and of what enterprise buyers
+  expect, and a scored assessment from seven viewpoints (software engineering, data
+  architecture, AI architecture, AI engineering, business use, user experience, security and
+  operations). The output is one issue, "Roadmap review YYYY-MM", labelled `roadmap-review`, with
+  findings and proposals. Upstream security fixes come first.
+- **Decision by the maintainer**: accepted proposals become tasks in the block issues, changes
+  of milestone, or new design decision records; this page changes in the same pull request.
+- **Release planning**: at the start of each release the latest review is the input of the
+  milestone, together with a full competitive analysis.
+
+Last reviewed: 2026-12-19.
+
 ## How the roadmap is delivered
 
 A block is the unit of planning; a vertical slice is the unit of delivery. Shared design choices

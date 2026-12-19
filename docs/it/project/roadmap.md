@@ -1,6 +1,6 @@
 ---
 source: project/roadmap.md
-source_hash: cde8ccf90b78
+source_hash: f77edbc2d5bd
 ---
 # Roadmap
 
@@ -151,6 +151,26 @@ rilascio.
 - Capacità agentiche upstream (memoria, MCP, ricerca web), una alla volta, ciascuna con i suoi
   test.
 - Milvus, TypeScript 7, guardrail e valutazione degli agenti.
+
+## Come la roadmap resta aggiornata
+
+La roadmap viene rivista rispetto al mercato con una cadenza fissa, così registra dove Keelstone
+deve essere avanti e non descrive mai un mercato che si è spostato.
+
+- **Revisione mensile**, il primo giorno del mese: cambiamenti dei due template upstream rispetto
+  ai commit di `PROVENANCE.md`, analisi dei template comparabili e di ciò che si aspettano i
+  clienti enterprise, e una valutazione con punteggio da sette punti di vista (ingegneria del
+  software, architettura dei dati, architettura AI, ingegneria AI, uso di business, esperienza
+  utente, sicurezza e operations). Il risultato è una issue, "Roadmap review YYYY-MM", con
+  etichetta `roadmap-review`, con rilievi e proposte. Le correzioni di sicurezza upstream vengono
+  prima di tutto.
+- **Decisione del maintainer**: le proposte accettate diventano task nelle issue dei blocchi,
+  cambi di milestone o nuove decisioni di progetto; questa pagina cambia nella stessa pull
+  request.
+- **Pianificazione del rilascio**: all'inizio di ogni rilascio l'ultima revisione è l'input del
+  milestone, insieme a un'analisi completa della concorrenza.
+
+Ultima revisione: 2026-12-19.
 
 ## Come viene realizzata la roadmap
 

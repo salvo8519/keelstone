@@ -1,6 +1,6 @@
 # 0002. Agent event protocol
 
-Status: Proposed. Issue: #68.
+Status: Accepted on 2026-12-19 (#76). Issue: #68.
 
 ## Context
 
