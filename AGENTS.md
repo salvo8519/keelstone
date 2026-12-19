@@ -24,7 +24,8 @@ gaps: tenant isolation, API key governance, internationalisation, operations. Re
 | `tests/` | Tests of the template: rendering, answers, and the test suite of generated projects. |
 | `docs/en/`, `docs/it/` | Documentation source (English) and its Italian edition. |
 | `.agents/` | Canonical agent roles and skills; `.claude/` mirrors are generated from here. |
-| `specs/`, `changes/` | Specifications with numbered requirements; release note fragments. |
+| `docs/en/project/decisions/` | Numbered design decision records; a block of the roadmap writes code only after the records it depends on are accepted. |
+| `changes/` | Release note fragments. |
 
 ## How work is done here
 

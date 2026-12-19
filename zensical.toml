@@ -35,6 +35,12 @@ nav = [
   ] },
   { "Project" = [
     "project/roadmap.md",
+    { "Design decisions" = [
+      "project/decisions/index.md",
+      "project/decisions/0001-data-model-0-2-0.md",
+      "project/decisions/0002-agent-event-protocol.md",
+      "project/decisions/0003-threat-model-0-2-0.md",
+    ] },
     "project/provenance.md",
     "project/contributing.md",
     "project/mutation-testing.md",

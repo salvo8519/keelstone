@@ -1,6 +1,6 @@
 ---
 source: project/roadmap.md
-source_hash: 688d0b6926ec
+source_hash: cde8ccf90b78
 ---
 # Roadmap
 
@@ -110,7 +110,7 @@ l'operatore vede costi ed errori per cliente.
 
 | Blocco | Contenuto | Dipende da | Dimensione |
 | --- | --- | --- | --- |
-| A. Correzioni e decisioni di progetto ([#68](https://github.com/salvo8519/keelstone/issues/68)) | Stato di errore reale per le ingestioni fallite, con test dei percorsi d'errore; numero reale di chunk; OCR e reranker cablati o rimossi; nessun testo di eccezione inviato ai client; timeout sulle domande di chiarimento; rimozione dei residui upstream inutilizzati; guida ai connettori allineata al codice; controlli di tipo nella matrice del template. Un avvio reale dei container. Decisioni scritte prima del codice: il modello dati delle nuove tabelle con intervalli di migrazione riservati per blocco, il protocollo di eventi (proprio o AG-UI) e il threat model del rilascio. Un insieme di valutazione di base per il retrieval | Nessuno | S-M |
+| A. Correzioni e decisioni di progetto ([#68](https://github.com/salvo8519/keelstone/issues/68)) | Stato di errore reale per le ingestioni fallite, con test dei percorsi d'errore; numero reale di chunk; OCR e reranker cablati o rimossi; nessun testo di eccezione inviato ai client; timeout sulle domande di chiarimento; rimozione dei residui upstream inutilizzati; guida ai connettori allineata al codice; controlli di tipo nella matrice del template. Un avvio reale dei container. Decisioni scritte prima del codice: il modello dati delle nuove tabelle con intervalli di migrazione riservati per blocco, il protocollo di eventi (proprio o AG-UI) e il threat model del rilascio. Un insieme di valutazione di base per il retrieval. Correzioni di sicurezza emerse dall'analisi della concorrenza: clonazione delle sorgenti di sincronizzazione tra organizzazioni, protezione SSRF con indirizzo fissato, suffissi delle collection di 12 byte. Lo stack Compose avviato in CI; workflow GitHub analizzati con zizmor | Nessuno | S-M |
 | B. Identità operativa ([#69](https://github.com/salvo8519/keelstone/issues/69)) | Tenant, utente, sessione e conversazione su ogni riga di log e span; identificativi di turno sul WebSocket; contesto di trace propagato ai worker; span GenAI sul percorso OpenTelemetry; un registro delle sessioni in PostgreSQL con Redis come cache, durata assoluta e di inattività, elenco e revoca per dispositivo; consumo di token misurato per tenant, indipendente dal billing, con conservazione e partizionamento degli eventi d'uso; quote e budget per organizzazione | A | M-L |
 | C. Integrazioni: API, lavori, adattatori ([#70](https://github.com/salvo8519/keelstone/issues/70)) | API key sulle rotte di conversazioni, basi di conoscenza e retrieval; tool dell'agente autorizzati in base agli scope della chiave chiamante; la risorsa lavoro generica; webhook firmati in uscita; il contratto del connettore con un connettore di riferimento; rate limit su letture e upload; il contratto API enterprise: problem details dichiarati nell'OpenAPI, errori di validazione uniformi, un catalogo dei codici d'errore, header `Deprecation` e `Sunset` con una policy scritta, un changelog delle API, ETag, header `RateLimit`, un solo formato di paginazione | A | L |
 | D. Shell applicativa ([#71](https://github.com/salvo8519/keelstone/issues/71)) | Componenti riusabili, costruiti quando li richiedono le schermate di basi di conoscenza e chat: una tabella dati con ordinamento, filtri, selezione e azioni massive; un pannello di dettaglio; breadcrumb; una command palette; una sidebar raggruppata per modulo; una dashboard con indicatori; un centro notifiche per i lavori asincroni. Gestione completa di membri e inviti. Conformità WCAG 2.2 AA verificata con axe nei test end-to-end | A | M-L |
@@ -154,7 +154,8 @@ rilascio.
 
 ## Come viene realizzata la roadmap
 
-Il blocco è l'unità di pianificazione; la fetta verticale è l'unità di consegna.
+Il blocco è l'unità di pianificazione; la fetta verticale è l'unità di consegna. Le scelte di
+progetto condivise si registrano prima, come [decisioni di progetto](https://salvo8519.github.io/keelstone/project/decisions/) (in inglese).
 
 - Ogni blocco è una issue nel milestone del rilascio, con obiettivo, criteri di accettazione,
   elenco dei task, decisioni sui dati e threat model, scritti prima del codice.
