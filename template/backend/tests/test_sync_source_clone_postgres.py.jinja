@@ -21,14 +21,14 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from app.api.deps import get_redis
+from app.api.deps import get_redis, get_vectorstore
 from app.core.config import settings
 from app.core.crypto import decrypt_secret, encrypt_secret, is_encrypted
 from app.core.security import issue_session_tokens
 from app.db.models.user import User
 from app.main import app
 from app.repositories import user_repo
-from app.services.knowledge_base import KnowledgeBaseService, _derive_collection_name, source_tenant
+from app.services.knowledge_base import _derive_collection_name, source_tenant
 from app.services.organization import OrganizationService
 from app.services.sync_source import _SECRET_MASK
 from app.services.rag.vectorstore import COLLECTION_NAME_MAX_LENGTH, is_valid_collection_name
@@ -303,14 +303,12 @@ class _NoCollections:
 
 
 async def test_a_deleted_knowledge_base_takes_its_sources_with_it(
-    database: SegregatedDatabase, world: dict[str, Any]
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
 ) -> None:
-    async with database.system() as db:
-        await KnowledgeBaseService(db).delete(
-            world["kb_alpha"], user_id=world["ada"].id, organization_id=world["alpha"],
-            vector_store=_NoCollections(),  # type: ignore[arg-type]
-        )
-        await db.commit()
+    """Through the API, under row level security, as the owner of the organization."""
+    app.dependency_overrides[get_vectorstore] = lambda: _NoCollections()
+    response = await client.delete(f"{API}/kb/{world['kb_alpha']}", headers=_as(world["ada"], world["alpha"]))
+    assert response.status_code == 204, response.text
     assert world["source"] not in await _sources(database)
 
 async def test_a_malformed_source_id_is_not_found(client: AsyncClient, world: dict[str, Any]) -> None:
