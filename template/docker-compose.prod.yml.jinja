@@ -257,12 +257,15 @@ services:
     restart: unless-stopped
     deploy:
       resources:
+        # Keelstone: memory scales with the Uvicorn workers (WEB_CONCURRENCY above), 512 MB each
+        # with the agent and retrieval libraries loaded. A flat 512M killed the workers at start
+        # (found by the compose job of CI); migrations also run in this container.
         limits:
           cpus: '1'
-          memory: 512M
+          memory: {{ compose_web_concurrency * 512 }}M
         reservations:
           cpus: '0.5'
-          memory: 256M
+          memory: 512M
 
 
   db:
