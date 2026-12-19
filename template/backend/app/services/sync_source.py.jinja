@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.crypto import decrypt_secret, encrypt_secret, is_encrypted, rotate_secret
 from app.core.exceptions import BadRequestError, NotFoundError
+from app.db.models.knowledge_base import KBScope
 from app.db.models.sync_log import SyncLog
 from app.db.models.sync_source import SyncSource
 from app.services.rag.connectors import CONNECTOR_REGISTRY
@@ -221,20 +222,33 @@ class SyncSourceService:
         data: SyncSourceClone,
         *,
         organization_id: UUID,
-        allowed_source_collections: set[str],
+        manageable: dict[str, str],
     ) -> SyncSourceRead:
         """Clone an authorized integration and re-encrypt its credentials.
 
-        The source belongs to ``organization_id`` and, when it feeds a knowledge base, to one in
-        ``allowed_source_collections`` (those the caller may change). The caller checks the
-        target, ``data.collection_name``.
+        ``manageable`` maps the collections the caller may change in the active organization to
+        the scope of their knowledge base (``KnowledgeBaseService.manageable_collections``).
+        The source belongs to ``organization_id`` and, when it feeds a knowledge base, to one
+        the caller may change. The target is a knowledge base the caller may change, of the
+        same scope as the source's (an integration without a knowledge base belongs to its
+        organization): a copy never moves an organization's data into a personal knowledge
+        base or into the application's, which every organization reads.
 
         Raises:
-            NotFoundError: The source is not one the caller may copy.
+            NotFoundError: The source or the target is not one the caller may use.
         """
         existing = await self.get_source_for_org(source_id, organization_id)
-        if existing.collection_name is not None and existing.collection_name not in allowed_source_collections:
+        if existing.collection_name is None:
+            source_scope = KBScope.ORG.value
+        elif existing.collection_name in manageable:
+            source_scope = manageable[existing.collection_name]
+        else:
             raise NotFoundError(message="Sync source not found", details={"source_id": source_id})
+        if manageable.get(data.collection_name or "") != source_scope:
+            raise NotFoundError(
+                message="Knowledge base not found",
+                details={"collection_name": data.collection_name},
+            )
         re_encrypted = _copy_config(_raw_config(existing), existing.connector_type)
 
         source = await sync_source_repo.create(

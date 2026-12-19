@@ -3,14 +3,46 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any
 
+from app.core.exceptions import BadRequestError
 from app.services.rag.models import CollectionInfo, Document, DocumentPageChunk, SearchResult, DocumentInfo
 from app.schemas.rag import RAGDocumentItem, RAGDocumentList
 from app.services.rag.tenancy import TENANT_FIELD, TenantFilter
 
 logger = logging.getLogger(__name__)
 
-_COLLECTION_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,63}$")
+_COLLECTION_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*$")
 _RESERVED_COLLECTION_NAMES = frozenset({"all"})
+# Keelstone: the longest collection name that every identifier of the vector store can hold.
+{%- if use_pgvector %}
+# PostgreSQL truncates identifiers to 63 bytes, so a longer name would make two collections
+# share a table, or an index take another's name; the longest identifier is the HNSW index of a
+# collection's table, vectors_<name>_embedding_idx.
+_PGVECTOR_TABLE_PREFIX = "vectors_"
+COLLECTION_NAME_MAX_LENGTH = 63 - len(_PGVECTOR_TABLE_PREFIX) - len("_embedding_idx")
+{%- else %}
+COLLECTION_NAME_MAX_LENGTH = 64
+{%- endif %}
+
+
+def is_valid_collection_name(name: str) -> bool:
+    """A name of letters, digits and underscores that starts with a letter and fits the vector
+    store (Keelstone: one rule for every place that accepts a collection name)."""
+    return len(name) <= COLLECTION_NAME_MAX_LENGTH and _COLLECTION_NAME_RE.match(name) is not None
+
+
+def require_valid_collection_name(name: str) -> str:
+    """The name, or a 400 that says what a collection name may be."""
+    if not is_valid_collection_name(name):
+        raise BadRequestError(
+            message=(
+                "A collection name starts with a letter, contains only letters, digits and "
+                f"underscores, and has at most {COLLECTION_NAME_MAX_LENGTH} characters"
+            ),
+            details={"collection_name": name},
+        )
+    if name.lower() in _RESERVED_COLLECTION_NAMES:
+        raise BadRequestError(message="Reserved collection name", details={"collection_name": name})
+    return name
 
 
 class BaseVectorStore(ABC):
@@ -72,14 +104,8 @@ class BaseVectorStore(ABC):
         )
 
     async def create_collection(self, name: str) -> None:
-        if not _COLLECTION_NAME_RE.match(name):
-            raise ValueError(
-                "Collection name must start with a letter and contain only "
-                "letters, numbers, and underscores (max 64 chars)"
-            )
-        if name.lower() in _RESERVED_COLLECTION_NAMES:
-            raise ValueError(f"'{name}' is a reserved collection name")
-        await self._ensure_collection(name)
+        # Keelstone: an invalid name is the client's error (400), not a ValueError (500).
+        await self._ensure_collection(require_valid_collection_name(name))
 
     def _build_chunk_metadata(self, chunk: "DocumentPageChunk", document: Document) -> dict[str, Any]:
         # `document.metadata.model_dump()` is spread last so it can override per-chunk
@@ -308,9 +334,10 @@ from app.services.rag.embeddings import EmbeddingService
 
 
 def _validate_collection_name(name: str) -> str:
-    """Validate collection name to prevent SQL injection."""
-    if not re.match(r"^[a-zA-Z0-9_]+$", name):
-        raise ValueError(f"Invalid collection name: {name}. Only alphanumeric and underscores allowed.")
+    """Validate collection name to prevent SQL injection (Keelstone: and identifiers that
+    PostgreSQL would truncate, see COLLECTION_NAME_MAX_LENGTH)."""
+    if not is_valid_collection_name(name):
+        raise ValueError(f"Invalid collection name: {name}")
     return name
 
 
@@ -342,7 +369,7 @@ class PgVectorStore(BaseVectorStore):
     # Keelstone: upstream named the tables rag_<collection>, so the default collection
     # "documents" became the application's own rag_documents table, and list_collections
     # reported application tables as collections.
-    TABLE_PREFIX = "vectors_"
+    TABLE_PREFIX = _PGVECTOR_TABLE_PREFIX
 
     def _table(self, name: str) -> str:
         """Get validated table name for a collection."""

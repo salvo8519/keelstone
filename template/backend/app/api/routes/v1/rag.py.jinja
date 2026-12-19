@@ -484,19 +484,21 @@ async def clone_sync_source(
     """
     # Keelstone (upstream 4e05a0c): the source belongs to the active organization and feeds a
     # knowledge base the administrator may change there, and so does the target.
-    allowed = await _writable_collections(admin, active_org, kb_svc)
-    if data.collection_name not in allowed:
-        raise NotFoundError(message="Knowledge base not found")
     return await sync_source_svc.clone_source(
-        source_id, data, organization_id=active_org.id, allowed_source_collections=allowed
+        source_id,
+        data,
+        organization_id=active_org.id,
+        manageable=await _writable_collections(admin, active_org, kb_svc),
     )
 
 
-async def _writable_collections(admin: CurrentAdmin, active_org: ActiveOrg, kb_svc: KnowledgeBaseSvc) -> set[str]:
+async def _writable_collections(
+    admin: CurrentAdmin, active_org: ActiveOrg, kb_svc: KnowledgeBaseSvc
+) -> dict[str, str]:
     """Collections of the knowledge bases a platform administrator may change in the active
     organization (Keelstone). These routes run on the system session, which sees every
     organization, so the organization is checked here."""
-    return await kb_svc.manageable_collection_names(
+    return await kb_svc.manageable_collections(
         user_id=admin.id, organization_id=active_org.id, is_app_admin=admin.is_app_admin
     )
 

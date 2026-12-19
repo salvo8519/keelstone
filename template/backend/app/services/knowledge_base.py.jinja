@@ -13,7 +13,7 @@ from app.db.models.organization import ORG_WRITER_ROLES
 from app.repositories import conversation_repo, knowledge_base_repo, member_repo
 from app.schemas.knowledge_base import KnowledgeBaseCreate, KnowledgeBaseUpdate
 from app.services.rag.tenancy import APP_TENANT, TenantFilter, knowledge_base_tenant
-from app.services.rag.vectorstore import BaseVectorStore
+from app.services.rag.vectorstore import BaseVectorStore, require_valid_collection_name
 from app.services.rag_document import RAGDocumentService
 
 logger = logging.getLogger(__name__)
@@ -238,19 +238,22 @@ class KnowledgeBaseService:
         )
         return kb
 
-    async def manageable_collection_names(
+    async def manageable_collections(
         self, *, user_id: UUID, organization_id: UUID | None, is_app_admin: bool
-    ) -> set[str]:
-        """Collections of the knowledge bases the user may change in the active organization.
+    ) -> dict[str, str]:
+        """The collections of the knowledge bases the user may change in the active
+        organization, each with its knowledge base's scope.
 
-        Upstream's function, with the Keelstone write rule (``_check_write_access``): the
-        owner of a personal knowledge base, the writers (``ORG_WRITER_ROLES``) of the active
-        organization for its knowledge bases, platform administrators for the application's.
+        Upstream's ``manageable_collection_names``, with the Keelstone write rule
+        (``_check_write_access``): the owner of a personal knowledge base, the writers
+        (``ORG_WRITER_ROLES``) of the active organization for its knowledge bases, platform
+        administrators for the application's. The scope lets a copy stay in the scope of its
+        origin (``SyncSourceService.clone_source``).
         """
         kbs = await self.list_accessible(user_id=user_id, organization_id=organization_id)
         org_writer = await self._is_org_writer(organization_id, user_id)
         return {
-            kb.collection_name
+            kb.collection_name: kb.scope
             for kb in kbs
             if (kb.scope == KBScope.PERSONAL.value and kb.owner_user_id == user_id)
             or (kb.scope == KBScope.ORG.value and kb.organization_id == organization_id and org_writer)
@@ -284,7 +287,11 @@ class KnowledgeBaseService:
         org_id = (
             organization_id if data.scope in (KBScope.ORG.value, KBScope.PERSONAL.value) else None
         )
-        collection_name = data.collection_name or _derive_collection_name(data.name)
+        collection_name = (
+            require_valid_collection_name(data.collection_name)
+            if data.collection_name
+            else _derive_collection_name(data.name)
+        )
         try:
             async with self.db.begin_nested():
                 return await knowledge_base_repo.create(

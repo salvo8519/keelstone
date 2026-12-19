@@ -331,7 +331,7 @@ async def clone_kb_sync_source(
         str(source_id),
         clone_data,
         organization_id=active_org.id,
-        allowed_source_collections=await service.manageable_collection_names(
+        manageable=await service.manageable_collections(
             user_id=current_user.id,
             organization_id=active_org.id,
             is_app_admin=is_platform_admin(current_user),
