@@ -28,8 +28,13 @@ gaps: tenant isolation, API key governance, internationalisation, operations. Re
 
 ## How work is done here
 
-1. Every change starts from an issue on GitHub, in a milestone. A pull request closes exactly
-   one issue (`Closes #<n>` in its description).
+1. Every change starts from an issue on GitHub, in a milestone. Release work is planned in
+   blocks (`docs/en/project/roadmap.md`): one issue per block, with its goal, acceptance
+   criteria, task list, data decisions and threat model. A pull request is one complete
+   vertical slice of about 800 changed lines at most (generated files, lock files and
+   translations excluded), merged as soon as it is green; the earlier pull requests of a block
+   reference the issue (`Refs #<n>`), the last one closes it (`Closes #<n>`). Review runs once
+   per pull request, not per task.
 2. **Assemble, do not rewrite.** Before writing code, look for it in the two upstream sources
    (`PROVENANCE.md` names the commits). New code is written only where neither source covers
    the requirement, and the reason is stated in the pull request.

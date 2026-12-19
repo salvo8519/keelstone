@@ -13,7 +13,9 @@ uv run just skills        # optional: official skills for coding agents
 
 ## Work on an issue
 
-1. Pick or open an issue on GitHub, in a milestone.
+1. Pick or open an issue on GitHub, in a milestone. Release work is one issue per roadmap
+   block (`docs/en/project/roadmap.md`); each pull request is one vertical slice of about 800
+   changed lines at most, merged as soon as it is green.
 2. Create a branch `<type>/<issue>-<slug>` from `main` (types: feat, fix, docs, refactor, test,
    build, ci, chore).
 3. Before writing code for the template, look for it in the two upstream sources recorded in

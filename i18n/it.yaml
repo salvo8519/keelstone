@@ -16,9 +16,14 @@ required:
   - getting-started/*.md
   - concepts/*.md
   - reference/*.md
+  - project/roadmap.md
 # Pages kept in English only: the Italian site links to the English version
 english_only:
-  - project/*.md
+  - project/provenance.md
+  - project/contributing.md
+  - project/mutation-testing.md
+  - project/release-notes.md
+  - project/changelog.md
 generated: []
 # Root documents translated as <NAME>.it.md
 root_documents:
