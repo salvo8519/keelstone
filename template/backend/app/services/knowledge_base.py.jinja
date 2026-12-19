@@ -11,6 +11,7 @@ from app.core.exceptions import AlreadyExistsError, AuthorizationError, BadReque
 from app.db.models.knowledge_base import KBScope, KnowledgeBase
 from app.db.models.organization import ORG_WRITER_ROLES
 from app.repositories import conversation_repo, knowledge_base_repo, member_repo
+from app.repositories import sync_source as sync_source_repo
 from app.schemas.knowledge_base import KnowledgeBaseCreate, KnowledgeBaseUpdate
 from app.services.rag.tenancy import APP_TENANT, TenantFilter, knowledge_base_tenant
 from app.services.rag.vectorstore import BaseVectorStore, require_valid_collection_name
@@ -31,6 +32,29 @@ async def collection_tenant(db: AsyncSession, collection_name: str) -> str:
         logger.warning("Collection %s has no knowledge base: vectors stored as app", collection_name)
         return APP_TENANT
     return knowledge_base_tenant(kb.scope, kb.organization_id, kb.owner_user_id)
+
+
+async def source_tenant(db: AsyncSession, collection_name: str, organization_id: UUID | None) -> str | None:
+    """Tenant of the vectors a sync source of ``organization_id`` writes, or None when the
+    source must not run (Keelstone).
+
+    A source runs only into a knowledge base of its own organization, or into the
+    application's. Without this check a source left behind by a deleted knowledge base would
+    write into whatever later takes its collection name, or under the application's tenant.
+    """
+    kb = await knowledge_base_repo.get_by_collection_name(db, collection_name)
+    if kb is None:
+        return None
+    if kb.scope != KBScope.APP.value and kb.organization_id != organization_id:
+        return None
+    return knowledge_base_tenant(kb.scope, kb.organization_id, kb.owner_user_id)
+
+
+async def _delete_sync_sources(db: AsyncSession, collection_name: str) -> None:
+    """The sync sources of a collection go with its knowledge base (Keelstone): left behind, a
+    scheduled source would keep writing into the collection name."""
+    for source in await sync_source_repo.get_all(db, collection_name=collection_name):
+        await sync_source_repo.delete(db, source.id)
 
 
 # Keelstone: 12 random bytes, as upstream now uses (3 bytes made a collision, refused as a
@@ -140,6 +164,7 @@ class KnowledgeBaseService:
         """
         kb = await knowledge_base_repo.get_by_collection_name(self.db, collection_name)
         if kb and not kb.is_default:
+            await _delete_sync_sources(self.db, collection_name)
             await knowledge_base_repo.delete(self.db, kb.id)
 
     async def resolve_active_collection_names(
@@ -372,6 +397,7 @@ class KnowledgeBaseService:
         if kb.is_default:
             raise BadRequestError(message="Cannot delete the default knowledge base")
         await RAGDocumentService(self.db).delete_for_knowledge_base(kb.id)
+        await _delete_sync_sources(self.db, kb.collection_name)
         if not await knowledge_base_repo.delete(self.db, kb.id):
             raise NotFoundError(message="Knowledge base not found", details={"kb_id": str(kb_id)})
         # Last, once the rows are gone: the vector store has no transaction to roll back.

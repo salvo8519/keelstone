@@ -119,10 +119,13 @@ async def trigger_org_integration(
 async def list_org_integration_logs(
     source_id: UUID,
     sync_source_svc: SyncSourceSvc,
-    _: RequireAdminPlus,
+    active_org: RequireAdminPlus,
     limit: int = Query(20, ge=1, le=100),
 ) -> Any:
     """List sync run history for a specific org integration."""
+    # Keelstone: an integration of the active organization; row level security follows
+    # membership, so an administrator of one organization read another's logs.
+    await sync_source_svc.get_source_for_org(str(source_id), active_org.id)
     logs = await sync_source_svc.list_logs(source_id, limit=limit)
     items = [
         RAGSyncLogItem(

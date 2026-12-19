@@ -28,7 +28,7 @@ from app.core.security import issue_session_tokens
 from app.db.models.user import User
 from app.main import app
 from app.repositories import user_repo
-from app.services.knowledge_base import _derive_collection_name
+from app.services.knowledge_base import KnowledgeBaseService, _derive_collection_name, source_tenant
 from app.services.organization import OrganizationService
 from app.services.sync_source import _SECRET_MASK
 from app.services.rag.vectorstore import COLLECTION_NAME_MAX_LENGTH, is_valid_collection_name
@@ -252,6 +252,66 @@ async def test_an_organization_integration_feeds_a_knowledge_base_of_its_organiz
             "name": "beta drive", "connector_type": CONNECTOR, "config": {}, **body})
         assert response.status_code == 400, response.text
         assert response.json()["details"] == {"connector_type": CONNECTOR}
+
+async def test_an_administrator_does_not_move_a_source_out_of_its_scope(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    """Moving a source is a copy that leaves nothing behind: the same scope rule applies."""
+    before = await _sources(database)
+    url = f"{API}/rag/sync/sources/{world['source']}"
+    for target in ("kb_app", "kb_root_personal"):
+        response = await client.patch(url, json={"collection_name": target}, headers=_as(world["root"], world["alpha"]))
+        assert response.status_code == 404, response.text
+    assert await _sources(database) == before
+
+
+async def test_a_platform_administrator_outside_the_organization_does_not_touch_its_app_sources(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    """Ops administers the platform and may change the application's knowledge base, but the
+    source feeding it belongs to Alpha, which Ops is not in."""
+    before = await _sources(database)
+    ops = world["ops"]
+    own_org = (await _rows(database, "SELECT id FROM organizations WHERE created_by_user_id = :u", u=ops.id))[0][0]
+    url = f"{API}/kb/{world['kb_app']}/sync-sources/{world['app_source']}"
+    assert (await client.post(f"{url}/trigger", headers=_as(ops, own_org))).status_code == 404
+    assert (await client.delete(url, headers=_as(ops, own_org))).status_code == 404
+    assert await _sources(database) == before
+
+
+async def test_the_logs_of_an_integration_stay_in_its_organization(
+    client: AsyncClient, world: dict[str, Any]
+) -> None:
+    response = await client.get(f"{API}/org/integrations/{world['source']}/logs",
+                                headers=_as(world["root"], world["beta"]))
+    assert response.status_code == 404, response.text
+
+
+async def test_a_source_runs_only_into_a_knowledge_base_of_its_organization(
+    database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    async with database.system() as db:
+        assert await source_tenant(db, "kb_alpha", world["alpha"]) is not None
+        assert await source_tenant(db, "kb_app", world["alpha"]) is not None
+        assert await source_tenant(db, "kb_beta", world["alpha"]) is None
+        assert await source_tenant(db, "orphan_collection", world["alpha"]) is None
+
+
+class _NoCollections:
+    async def list_collections(self) -> list[str]:
+        return []
+
+
+async def test_a_deleted_knowledge_base_takes_its_sources_with_it(
+    database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    async with database.system() as db:
+        await KnowledgeBaseService(db).delete(
+            world["kb_alpha"], user_id=world["ada"].id, organization_id=world["alpha"],
+            vector_store=_NoCollections(),  # type: ignore[arg-type]
+        )
+        await db.commit()
+    assert world["source"] not in await _sources(database)
 
 async def test_a_malformed_source_id_is_not_found(client: AsyncClient, world: dict[str, Any]) -> None:
     response = await client.patch(f"{API}/rag/sync/sources/not-an-id", json={"name": "x"},

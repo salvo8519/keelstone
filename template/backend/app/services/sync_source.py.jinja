@@ -89,6 +89,46 @@ def _raw_config(source: SyncSource) -> dict:
     return {}
 
 
+def _source_scope(source: SyncSource, manageable: dict[str, str]) -> str:
+    """The scope of the knowledge base a source feeds, when the caller may change it (Keelstone).
+
+    ``manageable`` maps the collections the caller may change in the active organization to
+    their knowledge base's scope (``KnowledgeBaseService.manageable_collections``). An
+    integration without a knowledge base belongs to its organization.
+
+    Raises:
+        NotFoundError: The source feeds a knowledge base the caller may not change.
+    """
+    scope = _collection_scope(source.collection_name, manageable)
+    if scope is None:
+        raise NotFoundError(message="Sync source not found", details={"source_id": str(source.id)})
+    return scope
+
+
+def _collection_scope(collection_name: str | None, manageable: dict[str, str]) -> str | None:
+    """The scope a source of this collection belongs to, or None when the caller may not
+    change its knowledge base."""
+    return KBScope.ORG.value if collection_name is None else manageable.get(collection_name)
+
+
+def clone_allowed(source_collection: str | None, target: str | None, manageable: dict[str, str]) -> bool:
+    """Whether a source of ``source_collection`` may be copied or moved to ``target``
+    (Keelstone): both knowledge bases are ones the caller may change, of the same scope."""
+    scope = _collection_scope(source_collection, manageable)
+    return scope is not None and target is not None and manageable.get(target) == scope
+
+
+def _require_same_scope(target: str | None, scope: str, manageable: dict[str, str]) -> None:
+    """A source moves or is copied only to a knowledge base the caller may change, of the same
+    scope (Keelstone): never an organization's data into a personal knowledge base or into the
+    application's, which every organization reads.
+
+    Raises:
+        NotFoundError: The target is not such a knowledge base.
+    """
+    if target is None or manageable.get(target) != scope:
+        raise NotFoundError(message="Knowledge base not found", details={"collection_name": target})
+
 class SyncSourceService:
     """Service for managing sync source configurations."""
 
@@ -155,11 +195,21 @@ class SyncSourceService:
             )
         return source
 
-    async def _get(self, source_id: str, organization_id: UUID | None) -> SyncSource:
-        """The source, restricted to ``organization_id`` when one is given (Keelstone)."""
+    async def _get(
+        self,
+        source_id: str,
+        organization_id: UUID | None,
+        manageable: dict[str, str] | None = None,
+    ) -> SyncSource:
+        """The source, restricted to ``organization_id`` when one is given and, when
+        ``manageable`` is given, to a source the caller may change (Keelstone, see
+        ``_source_scope``)."""
         if organization_id is None:
             return await self.get_source(source_id)
-        return await self.get_source_for_org(source_id, organization_id)
+        source = await self.get_source_for_org(source_id, organization_id)
+        if manageable is not None:
+            _source_scope(source, manageable)
+        return source
 
     async def create_source(
         self, data: SyncSourceCreate, organization_id: UUID | None = None
@@ -174,8 +224,9 @@ class SyncSourceService:
             BadRequestError: unknown connector or invalid config.
         """
         if data.connector_type not in CONNECTOR_REGISTRY:
+            # Keelstone: a static message, so the catalog translates it.
             raise BadRequestError(
-                message=f"Unknown connector type: {data.connector_type}",
+                message="Unknown connector type",
                 details={"connector_type": data.connector_type},
             )
 
@@ -238,17 +289,7 @@ class SyncSourceService:
             NotFoundError: The source or the target is not one the caller may use.
         """
         existing = await self.get_source_for_org(source_id, organization_id)
-        if existing.collection_name is None:
-            source_scope = KBScope.ORG.value
-        elif existing.collection_name in manageable:
-            source_scope = manageable[existing.collection_name]
-        else:
-            raise NotFoundError(message="Sync source not found", details={"source_id": source_id})
-        if manageable.get(data.collection_name or "") != source_scope:
-            raise NotFoundError(
-                message="Knowledge base not found",
-                details={"collection_name": data.collection_name},
-            )
+        _require_same_scope(data.collection_name, _source_scope(existing, manageable), manageable)
         re_encrypted = _copy_config(_raw_config(existing), existing.connector_type)
 
         source = await sync_source_repo.create(
@@ -264,17 +305,27 @@ class SyncSourceService:
         return self._to_read(source)
 
     async def update_source(
-        self, source_id: str, data: SyncSourceUpdate, *, organization_id: UUID | None = None
+        self,
+        source_id: str,
+        data: SyncSourceUpdate,
+        *,
+        organization_id: UUID | None = None,
+        manageable: dict[str, str] | None = None,
     ) -> SyncSourceRead:
         """Update an existing sync source (of ``organization_id`` when given).
 
         Masked (••••••) config values are skipped to preserve existing encrypted credentials.
+        With ``manageable`` (Keelstone), the source is one the caller may change and a new
+        collection stays in the scope of the old one, as a clone does.
 
         Raises:
             NotFoundError: If sync source does not exist.
         """
-        existing = await self._get(source_id, organization_id)
+        existing = await self._get(source_id, organization_id, manageable)
         updates = data.model_dump(exclude_unset=True)
+        new_collection = updates.get("collection_name")
+        if manageable is not None and new_collection is not None and new_collection != existing.collection_name:
+            _require_same_scope(new_collection, _source_scope(existing, manageable), manageable)
 
         if "config" in updates and updates["config"] is not None:
             raw_existing = _raw_config(existing)
@@ -290,18 +341,30 @@ class SyncSourceService:
             raise NotFoundError(message="Sync source not found", details={"source_id": source_id})
         return self._to_read(source)
 
-    async def delete_source(self, source_id: str, *, organization_id: UUID | None = None) -> None:
+    async def delete_source(
+        self,
+        source_id: str,
+        *,
+        organization_id: UUID | None = None,
+        manageable: dict[str, str] | None = None,
+    ) -> None:
         """Delete a sync source (of ``organization_id`` when given).
 
         Raises:
             NotFoundError: If sync source does not exist.
         """
-        await self._get(source_id, organization_id)  # verify exists
+        await self._get(source_id, organization_id, manageable)  # verify exists
         # Keelstone: a delete refused by row level security removes no row; it is not a success.
         if not await sync_source_repo.delete(self.db, UUID(source_id)):
             raise NotFoundError(message="Sync source not found", details={"source_id": source_id})
 
-    async def trigger_sync(self, source_id: str, *, organization_id: UUID | None = None) -> SyncLog:
+    async def trigger_sync(
+        self,
+        source_id: str,
+        *,
+        organization_id: UUID | None = None,
+        manageable: dict[str, str] | None = None,
+    ) -> SyncLog:
         """Trigger a manual sync (of a source of ``organization_id`` when given) — persists a
         SyncLog and dispatches the task.
 
@@ -309,7 +372,7 @@ class SyncSourceService:
             NotFoundError: If sync source does not exist.
             BadRequestError: If source has no assigned collection.
         """
-        source = await self._get(source_id, organization_id)
+        source = await self._get(source_id, organization_id, manageable)
         if not source.collection_name:
             raise BadRequestError(
                 message="Cannot sync a source without an assigned knowledge base collection.",

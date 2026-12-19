@@ -12,7 +12,7 @@ from pathlib import Path
 
 from app.db.session import get_db_context
 from app.services.rag.connectors import CONNECTOR_REGISTRY
-from app.services.knowledge_base import collection_tenant
+from app.services.knowledge_base import collection_tenant, source_tenant
 from app.services.rag.ingestion import IngestionService
 
 logger = logging.getLogger(__name__)
@@ -131,11 +131,22 @@ async def sync_source_in_background(source_id: str, sync_log_id: str) -> None:
                     error_message=f"Unknown connector: {source.connector_type}",
                 )
                 return
+            found = await source_tenant(db, source.collection_name, source.organization_id)
+            if found is None:
+                await sync_svc.complete_sync(
+                    sync_log_id,
+                    status="error",
+                    error_message="The source does not feed a knowledge base of its organization",
+                )
+                return
+            tenant = found
             connector = connector_cls()
-            config = source.config if isinstance(source.config, dict) else {}
+            # Keelstone: the connector receives the credentials in clear, as on the task
+            # workers; upstream passed the stored, encrypted configuration.
+            raw_config = source.config if isinstance(source.config, dict) else {}
+            config = source_svc.decrypt_config_dict(raw_config)
             files = await connector.list_files(config)
             ingestion = IngestionService.from_settings()
-            tenant = await collection_tenant(db, source.collection_name)
             ingested = failed = 0
             with tempfile.TemporaryDirectory() as tmp_dir:
                 for f in files:
