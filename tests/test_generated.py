@@ -23,11 +23,13 @@ def _run(command: list[str], cwd: Path) -> str:
 
 
 def test_default_project_backend_passes_its_checks(render: Render) -> None:
-    """Lint, message catalogs and the backend test suite (PostgreSQL tests included)."""
+    """Lint, types, message catalogs and the backend test suite (PostgreSQL tests included)."""
     backend = render({"project_name": "acme_service"}) / "backend"
     _run(["uv", "sync", "--quiet"], backend)
     _run(["uv", "run", "ruff", "check", "app", "tests", "cli"], backend)
     _run(["uv", "run", "ruff", "format", "--check", "app", "tests", "cli"], backend)
+    # The type check of the generated CI (lint job): a break of it once reached a release.
+    _run(["uv", "run", "ty", "check"], backend)
     _run(["uv", "run", "python", "-m", "app.core.i18n_catalog", "check"], backend)
     summary = _run(["uv", "run", "pytest", "-q", "-rs", "-p", "no:cacheprovider"], backend)
     # The PostgreSQL tests (row level security, API keys, migrations) skip themselves without a

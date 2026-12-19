@@ -200,17 +200,43 @@ secret-scan:
 
 {%- if enable_docker %}
 
+# Docker in Docker, for the jobs that build images or start the Compose stack.
+.docker_base:
+  image: docker:24
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+
+# Keelstone: the production stack starts, as on a server: images built, migrations applied, the
+# API healthy and ready (database and Redis){% if use_frontend %}, the frontend served{% endif %}. The stack is the local
+# rehearsal of `make prod-local` (production settings, random secrets, no Traefik); the Makefile
+# holds the Compose files and the checks, which run inside the containers (the published ports
+# belong to the Docker service, not to this job).
+compose:
+  stage: test
+  extends: .docker_base
+  timeout: 30m
+  before_script:
+    - apk add --no-cache bash make python3 >/dev/null
+  script:
+    - make prod-local
+    - make prod-local-check
+  after_script:
+    - apk add --no-cache bash make python3 >/dev/null
+    - if [ "$CI_JOB_STATUS" = "failed" ]; then make prod-local-logs; fi
+    - make prod-local-clean
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
 # =============================================================================
 # Build Stage
 # =============================================================================
 
 docker-build:
   stage: build
-  image: docker:24
-  services:
-    - docker:24-dind
-  variables:
-    DOCKER_TLS_CERTDIR: "/certs"
+  extends: .docker_base
   before_script:
     - docker info
   script:

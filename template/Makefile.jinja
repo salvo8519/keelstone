@@ -6,7 +6,8 @@
 SHELL := /bin/bash
 
 .PHONY: help quickstart install bootstrap dev seed e2e dev-down dev-logs dev-rebuild docker-clean \
-	dev-frontend prod-local prod-local-down prod-local-logs prod prod-down prod-logs \
+	dev-frontend prod-local prod-local-check prod-local-down prod-local-logs prod-local-clean \
+	prod prod-down prod-logs \
 	run run-prod routes test test-cov lint format openapi openapi-check client \
 	db-init db-migrate db-upgrade db-downgrade db-current db-history \
 	create-admin user-create user-list celery-worker celery-beat celery-flower \
@@ -161,11 +162,35 @@ prod-local: backend/.env .env.prod-local ## Build and start the production stack
 	@echo "  Frontend  http://localhost:{{ frontend_port }}"
 {%- endif %}
 
+# Keelstone: the checks run inside the containers, so they also pass where the published ports
+# are not reachable from the shell (a Docker-in-Docker service on CI). The API's own health check
+# (backend/Dockerfile) already calls /health; readiness needs the migrations of make prod-local.
+API_IN_CONTAINER := http://127.0.0.1:{{ backend_port }}/api/v1
+define _api_probe
+import httpx
+for path in ("/health", "/health/ready"):
+    response = httpx.get("$(API_IN_CONTAINER)" + path, timeout=10)
+    print(path, response.status_code, response.text)
+    response.raise_for_status()
+endef
+export _api_probe
+
+prod-local-check: ## Check that the local production stack answers: API health and readiness{% if use_frontend %}, frontend{% endif %} (after make prod-local)
+	$(PROD_LOCAL) up -d --wait app{% if use_frontend %} frontend{% endif %}
+	$(PROD_LOCAL) exec -T app python -c "$$_api_probe"
+{%- if use_frontend %}
+	$(PROD_LOCAL) exec -T frontend wget -q -O /dev/null http://127.0.0.1/
+{%- endif %}
+	@echo "The local production stack answers."
+
 prod-local-down: ## Stop the local production stack (volumes kept)
 	$(PROD_LOCAL) down
 
-prod-local-logs: ## Follow the logs of the local production stack
-	$(PROD_LOCAL) logs -f
+prod-local-logs: ## Follow the logs of the local production stack (on CI: print them once)
+	$(PROD_LOCAL) logs $(if $(CI),--no-color,-f)
+
+prod-local-clean: ## Remove the local production stack with its volumes (deletes its data)
+	$(PROD_LOCAL) down -v --remove-orphans
 
 ##@ Production (Docker Compose with Traefik and TLS, secrets in backend/.env)
 

@@ -312,6 +312,14 @@ jobs:
         run: uv run pip-audit --require-hashes=false --progress-spinner=off
         working-directory: backend
 
+      # Keelstone: static analysis of these workflows (zizmor, a dev dependency locked in
+      # backend/uv.lock): injection, excessive permissions, credentials left to later steps,
+      # unpinned or impostor actions. The online audits read the GitHub API with the job's token.
+      - name: Audit the workflows
+        run: uv run --directory backend zizmor ../.github
+        env:
+          GH_TOKEN: ${{ '{{' }} github.token {{ '}}' }}
+
       # Keelstone: secrets committed by mistake, in the whole history (gitleaks, pinned).
       - name: Scan the history for secrets
         run: |
@@ -348,6 +356,32 @@ jobs:
           artifact-name: sbom.cdx.json
 
 {%- if enable_docker %}
+
+  compose:
+    # Keelstone: the production stack starts, as on a server: images built, migrations applied,
+    # the API healthy and ready (database and Redis){% if use_frontend %}, the frontend served{% endif %}. The stack is the local
+    # rehearsal of `make prod-local` (production settings, random secrets, no Traefik); the
+    # Makefile holds the Compose files and the checks, so CI and a developer run the same steps.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and start the production stack, apply the migrations
+        run: make prod-local
+
+      - name: Check that the stack answers
+        run: make prod-local-check
+
+      - name: Logs of the stack
+        if: failure()
+        run: make prod-local-logs
+
+      - name: Remove the stack and its volumes
+        if: always()
+        run: make prod-local-clean
 
   docker:
     runs-on: ubuntu-latest

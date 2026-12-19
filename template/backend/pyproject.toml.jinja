@@ -325,9 +325,12 @@ dev = [
     "pytest-cov>=6.1.0",
     "httpx>=0.28.0",
     "ruff>=0.15.0",
-    "ty>=0.0.29",
+    # Keelstone: the release whose rule names [tool.ty.rules] uses (renamed in ty 1.x).
+    "ty>=1.5.0",
     # Keelstone: the dependency audit of the CI, at the version recorded in uv.lock.
     "pip-audit>=2.10.1",
+    # Keelstone: the static analysis of the GitHub workflows in CI.
+    "zizmor>=1.33.1",
 {%- if enable_file_storage %}
     # Keelstone: an in-process S3 for the object storage tests (no server needed).
     "moto[s3]>=5.1.0",
@@ -417,13 +420,13 @@ invalid-argument-type = "warn"
 # ORM models with Optional fields trigger on attribute assignment
 invalid-assignment = "warn"
 # Callable[..., Any] doesn't expose __name__ but function objects do
-unresolved-attribute = "warn"
+missing-attribute = "warn"
 # datetime.utcnow deprecation warnings
 deprecated = "warn"
 # Optional deps imported inside try/except (pymupdf, docx, faker) and
 # feature-gated models referenced best-effort by the admin dashboard. These are
 # expected to be absent in some configs, so don't surface them at all.
-unresolved-import = "ignore"
+import-not-found = "ignore"
 # dict() overload matching on dynamic types from validators
 no-matching-overload = "warn"
 # Template uses mypy-style `# type: ignore` comments which ty doesn't recognize
@@ -447,7 +450,7 @@ missing-argument = "warn"
 # specific subclasses; ty cannot narrow via hasattr().
 not-iterable = "warn"
 # Return-type widening for langgraph .compile() (StateGraph vs CompiledStateGraph)
-invalid-return-type = "warn"
+invalid-explicit-return = "warn"
 # LangGraph/DeepAgents runtime classes use kwargs that ty stubs don't enumerate
 invalid-type-form = "warn"
 
@@ -463,7 +466,7 @@ include = ["app/agents/*_assistant.py"]
 [tool.ty.overrides.rules]
 invalid-argument-type = "ignore"
 no-matching-overload = "ignore"
-invalid-return-type = "ignore"
+invalid-explicit-return = "ignore"
 invalid-assignment = "ignore"
 unknown-argument = "ignore"
 

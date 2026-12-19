@@ -98,8 +98,9 @@ make run
 | `make prod-local` | `docker-compose.prod.yml` + `docker-compose.prod-local.yml` | The production stack on this machine, as a rehearsal: production images and settings (`ENVIRONMENT=production`), random secrets generated in `.env.prod-local`, plain HTTP on localhost. |
 | `make prod` | `docker-compose.prod.yml` | Production behind Traefik with TLS. Requires `backend/.env` with real secrets, `DOMAIN` and `ACME_EMAIL`. |
 
-Each has `-down` and `-logs` siblings (`make prod-local-down`). For Kubernetes, see
-`kubernetes/`.
+Each has `-down` and `-logs` siblings (`make prod-local-down`). `make prod-local-check` proves
+that the rehearsal answers (API health and readiness{% if use_frontend %}, frontend{% endif %}), as CI does on every
+change, and `make prod-local-clean` removes it with its data. For Kubernetes, see `kubernetes/`.
 
 ---
 
