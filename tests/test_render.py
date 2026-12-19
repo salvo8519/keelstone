@@ -298,6 +298,44 @@ def test_repository_workflows_are_pinned() -> None:
         assert _workflow_problems(path.read_text(encoding="utf-8")) == [], path.name
 
 
+@pytest.mark.parametrize("case", list(CASES))
+def test_generated_workflows_pass_zizmor(render: Render, case: str) -> None:
+    """Static analysis of the generated GitHub workflows, as their own CI runs it (offline)."""
+    github = render(answers(case)) / ".github"
+    if not (github / "workflows").is_dir():
+        return
+    result = subprocess.run(
+        ["zizmor", "--offline", "--no-progress", "--color", "never", str(github)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-2000:]
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_pipelines_call_existing_make_targets(render: Render, case: str) -> None:
+    """Every `make <target>` of the generated pipelines exists in the generated Makefile."""
+    project = render(answers(case))
+    makefile = (project / "Makefile").read_text(encoding="utf-8")
+    targets = set(re.findall(r"^([A-Za-z0-9_.-]+):", makefile, flags=re.MULTILINE))
+    pipelines = [project / ".gitlab-ci.yml", *(project / ".github" / "workflows").glob("*.yml")]
+    # A command, not prose: `run: make ...`, a script item `- make ...`, or `then make ...`.
+    command = re.compile(r"(?:\brun: |^\s*- |\bthen )make ([\w.-]+(?: [\w.-]+)*)")
+    called = {
+        target
+        for path in pipelines
+        if path.is_file()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        for match in command.findall(line)
+        for target in match.split()
+    }
+    assert called, "the pipelines call the Makefile"
+    assert called <= targets, called - targets
+    if CASES[case].get("enable_docker", True):
+        assert {"prod-local", "prod-local-check", "prod-local-clean"} <= called, called
+
+
 def test_repository_ci_uses_the_tool_versions_of_the_template() -> None:
     env = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     assert env["env"]["UV_VERSION"] == _template_default("uv_version")

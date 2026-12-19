@@ -4,12 +4,15 @@
 py_paths := "scripts tests template/scripts"
 # Where `just render` writes the default project.
 render_dir := ".generated/default"
+# zizmor runs offline unless asked otherwise: CI sets ZIZMOR_OFFLINE=false and a token for the
+# online audits, which need the GitHub API.
+export ZIZMOR_OFFLINE := env("ZIZMOR_OFFLINE", "true")
 
 default:
     @just --list
 
 # Full local gate: run before every pull request (CI runs the same checks).
-check: style yaml python skills-lock agents i18n test
+check: style yaml python workflows skills-lock agents i18n test
     @echo "All checks passed."
 
 # House style: no icons or emoji anywhere in the repository, the template included.
@@ -19,6 +22,10 @@ style:
 # Every YAML file parses.
 yaml:
     python scripts/check_yaml.py
+
+# Static analysis of the GitHub workflows and the Dependabot configuration (zizmor).
+workflows:
+    zizmor .github
 
 # Python of the tooling: lint, format, strict types.
 python:
