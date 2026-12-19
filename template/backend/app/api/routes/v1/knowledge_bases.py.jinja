@@ -315,6 +315,8 @@ async def clone_kb_sync_source(
     data: SyncSourceClone,
     writer: KnowledgeBaseWriter,
     active_org: RequireMemberPlus,
+    service: KnowledgeBaseSvc,
+    current_user: CurrentUser,
 ) -> Any:
     """Clone an existing org integration into this KB.
 
@@ -322,8 +324,18 @@ async def clone_kb_sync_source(
     pinning it to this KB's collection_name. The clone is independent.
     """
     clone_data = data.model_copy(update={"collection_name": writer.kb.collection_name})
+    # Keelstone (upstream 4e05a0c): a source of the active organization, feeding a knowledge
+    # base the user may change; row level security alone follows membership, which spans
+    # every organization of the user.
     return await writer.sync_sources.clone_source(
-        str(source_id), clone_data, organization_id=active_org.id
+        str(source_id),
+        clone_data,
+        organization_id=active_org.id,
+        allowed_source_collections=await service.manageable_collection_names(
+            user_id=current_user.id,
+            organization_id=active_org.id,
+            is_app_admin=is_platform_admin(current_user),
+        ),
     )
 
 
@@ -335,10 +347,10 @@ async def trigger_kb_sync_source(
     kb_id: UUID,
     source_id: UUID,
     writer: KnowledgeBaseWriter,
-    _: RequireMemberPlus,
+    active_org: RequireMemberPlus,
 ) -> Any:
     """Manually trigger a sync run for one of this KB's sources."""
-    source = await writer.sync_sources.get_source(str(source_id))
+    source = await writer.sync_sources.get_source_for_org(str(source_id), active_org.id)
     if source.collection_name != writer.kb.collection_name:
         raise NotFoundError(
             message="Sync source not found in this knowledge base",
@@ -397,10 +409,10 @@ async def delete_kb_sync_source(
     kb_id: UUID,
     source_id: UUID,
     writer: KnowledgeBaseWriter,
-    _: RequireMemberPlus,
+    active_org: RequireMemberPlus,
 ) -> None:
     """Remove a sync source from this KB."""
-    source = await writer.sync_sources.get_source(str(source_id))
+    source = await writer.sync_sources.get_source_for_org(str(source_id), active_org.id)
     if source.collection_name != writer.kb.collection_name:
         raise NotFoundError(
             message="Sync source not found in this knowledge base",

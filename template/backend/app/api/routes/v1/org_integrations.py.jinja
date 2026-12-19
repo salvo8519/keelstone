@@ -73,20 +73,20 @@ async def create_org_integration(
 async def delete_org_integration(
     source_id: UUID,
     sync_source_svc: SyncSourceSvc,
-    _: RequireAdminPlus,
+    active_org: RequireAdminPlus,
 ) -> None:
     """Delete an org integration by ID."""
-    await sync_source_svc.delete_source(str(source_id))
+    await sync_source_svc.delete_source(str(source_id), organization_id=active_org.id)
 
 
 @router.post("/{source_id}/trigger", response_model=RAGSyncResponse)
 async def trigger_org_integration(
     source_id: UUID,
     sync_source_svc: SyncSourceSvc,
-    _: RequireAdminPlus,
+    active_org: RequireAdminPlus,
 ) -> Any:
     """Manually trigger a sync run for an org integration."""
-    sync_log = await sync_source_svc.trigger_sync(str(source_id))
+    sync_log = await sync_source_svc.trigger_sync(str(source_id), organization_id=active_org.id)
     return RAGSyncResponse(
         id=str(sync_log.id),
         status="running",

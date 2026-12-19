@@ -33,10 +33,19 @@ async def collection_tenant(db: AsyncSession, collection_name: str) -> str:
     return knowledge_base_tenant(kb.scope, kb.organization_id, kb.owner_user_id)
 
 
+# Keelstone: 12 random bytes, as upstream now uses (3 bytes made a collision, refused as a
+# duplicate, likely after a few thousand knowledge bases of one name). The slug is shortened
+# so that the longest name, 41 characters, keeps the pgvector identifiers
+# (``vectors_<name>_embedding_idx``) within the 63 bytes PostgreSQL keeps of an identifier:
+# longer, two collections could share a table and an index could take its table's name.
+COLLECTION_SUFFIX_BYTES = 12
+COLLECTION_SLUG_LENGTH = 16
+
+
 def _derive_collection_name(name: str) -> str:
-    """Slugify the KB name and append a short random suffix to avoid collisions."""
+    """Slugify the KB name and append a random suffix to avoid collisions."""
     slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "kb"
-    return f"{slug[:48]}_{secrets.token_hex(3)}"
+    return f"{slug[:COLLECTION_SLUG_LENGTH].rstrip('_')}_{secrets.token_hex(COLLECTION_SUFFIX_BYTES)}"
 
 
 class KnowledgeBaseService:
@@ -229,6 +238,25 @@ class KnowledgeBaseService:
         )
         return kb
 
+    async def manageable_collection_names(
+        self, *, user_id: UUID, organization_id: UUID | None, is_app_admin: bool
+    ) -> set[str]:
+        """Collections of the knowledge bases the user may change in the active organization.
+
+        Upstream's function, with the Keelstone write rule (``_check_write_access``): the
+        owner of a personal knowledge base, the writers (``ORG_WRITER_ROLES``) of the active
+        organization for its knowledge bases, platform administrators for the application's.
+        """
+        kbs = await self.list_accessible(user_id=user_id, organization_id=organization_id)
+        org_writer = await self._is_org_writer(organization_id, user_id)
+        return {
+            kb.collection_name
+            for kb in kbs
+            if (kb.scope == KBScope.PERSONAL.value and kb.owner_user_id == user_id)
+            or (kb.scope == KBScope.ORG.value and kb.organization_id == organization_id and org_writer)
+            or (kb.scope == KBScope.APP.value and is_app_admin)
+        }
+
     async def create(
         self,
         data: KnowledgeBaseCreate,
@@ -362,7 +390,7 @@ class KnowledgeBaseService:
             return
         raise NotFoundError(message="Knowledge base not found", details={"kb_id": str(kb.id)})
 
-    async def _check_org_writer(self, organization_id: UUID | None, user_id: UUID) -> None:
+    async def _is_org_writer(self, organization_id: UUID | None, user_id: UUID) -> bool:
         """Keelstone: owners, admins and members change an organization's content; viewers read.
 
         The same rule is enforced by row level security (app/db/tenancy.py).
@@ -372,7 +400,10 @@ class KnowledgeBaseService:
             if organization_id
             else None
         )
-        if member is None or member.role not in ORG_WRITER_ROLES:
+        return member is not None and member.role in ORG_WRITER_ROLES
+
+    async def _check_org_writer(self, organization_id: UUID | None, user_id: UUID) -> None:
+        if not await self._is_org_writer(organization_id, user_id):
             raise AuthorizationError(
                 message="Viewers cannot change the organization's knowledge bases",
                 details={"required": list(ORG_WRITER_ROLES)},
