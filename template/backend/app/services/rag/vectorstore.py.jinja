@@ -36,9 +36,9 @@ def require_valid_collection_name(name: str) -> str:
         raise BadRequestError(
             message=(
                 "A collection name starts with a letter, contains only letters, digits and "
-                f"underscores, and has at most {COLLECTION_NAME_MAX_LENGTH} characters"
+                "underscores, and fits the length the vector store allows"
             ),
-            details={"collection_name": name},
+            details={"collection_name": name, "max_length": COLLECTION_NAME_MAX_LENGTH},
         )
     if name.lower() in _RESERVED_COLLECTION_NAMES:
         raise BadRequestError(message="Reserved collection name", details={"collection_name": name})
