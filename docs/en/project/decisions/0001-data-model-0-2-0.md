@@ -1,6 +1,6 @@
 # 0001. Data model of release 0.2.0
 
-Status: Proposed. Issue: #68.
+Status: Accepted on 2026-12-19 (#76). Issue: #68.
 
 ## Context
 
