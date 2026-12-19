@@ -1,0 +1,254 @@
+{%- if enable_rag %}
+"""A failed ingestion ends as an error with a stored reason, never as done (Keelstone).
+
+Upstream caught every exception in ``IngestionService.ingest_file`` and the upload task did not
+look at the result, so a damaged file or an unreachable vector store left a document marked
+done with no vectors and no chunks.
+"""
+
+import uuid
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from app.services.rag.config import RAGSettings
+from app.services.rag.documents import DocumentProcessor
+from app.services.rag.ingestion import IngestionService
+from app.services.rag.models import IngestionFailure, IngestionStatus
+
+pytestmark = pytest.mark.anyio
+
+SECRET_DETAIL = "connection refused by vectors.internal.example:6333"
+
+
+def _store(**overrides: object) -> MagicMock:
+    store = MagicMock(
+        insert_document=AsyncMock(),
+        delete_document=AsyncMock(),
+        get_documents=AsyncMock(return_value=[]),
+    )
+    for name, value in overrides.items():
+        setattr(store, name, value)
+    return store
+
+
+def _service(store: MagicMock, settings: RAGSettings | None = None) -> IngestionService:
+    return IngestionService(processor=DocumentProcessor(settings=settings or RAGSettings()), vector_store=store)
+
+
+def _text_file(tmp_path: Path, content: str, name: str = "notes.txt") -> Path:
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+async def test_a_damaged_file_is_an_error_and_nothing_is_written(tmp_path: Path) -> None:
+    damaged = tmp_path / "report.pdf"
+    damaged.write_bytes(b"%PDF-1.7 this is not a PDF body")
+    store = _store()
+
+    result = await _service(store).ingest_file(damaged, "kb", tenant="app")
+
+    assert result.status is IngestionStatus.ERROR
+    assert result.error_message == IngestionFailure.UNREADABLE
+    assert result.document_id is None
+    store.insert_document.assert_not_awaited()
+
+
+async def test_a_file_without_text_is_an_error(tmp_path: Path) -> None:
+    store = _store()
+
+    result = await _service(store).ingest_file(_text_file(tmp_path, ""), "kb", tenant="app")
+
+    assert result.status is IngestionStatus.ERROR
+    assert result.error_message == IngestionFailure.NO_TEXT
+    store.insert_document.assert_not_awaited()
+
+
+async def test_a_vector_store_failure_is_an_error_without_its_text(tmp_path: Path) -> None:
+    store = _store(insert_document=AsyncMock(side_effect=ConnectionError(SECRET_DETAIL)))
+
+    result = await _service(store).ingest_file(_text_file(tmp_path, "Invoices are paid in 30 days."), "kb", tenant="app")
+
+    assert result.status is IngestionStatus.ERROR
+    assert result.error_message == IngestionFailure.INDEXING
+    assert "vectors.internal" not in (result.error_message or "") + (result.message or "")
+
+
+async def test_a_failed_replacement_keeps_the_previous_version(tmp_path: Path) -> None:
+    """The previous vectors are deleted only after the new ones are written."""
+    previous = MagicMock(document_id="previous", filename="notes.txt", additional_info={"source_path": "notes.txt"})
+    store = _store(
+        get_documents=AsyncMock(return_value=[previous]),
+        insert_document=AsyncMock(side_effect=ConnectionError(SECRET_DETAIL)),
+    )
+
+    result = await _service(store).ingest_file(
+        _text_file(tmp_path, "Second version."), "kb", tenant="app", replace=True, source_path="notes.txt"
+    )
+
+    assert result.status is IngestionStatus.ERROR
+    store.delete_document.assert_not_awaited()
+
+
+async def test_a_successful_ingestion_reports_its_chunks(tmp_path: Path) -> None:
+    store = _store()
+    settings = RAGSettings(chunk_size=100, chunk_overlap=0)
+    text = "\n\n".join(f"Paragraph {n} " + "word " * 15 for n in range(5))
+
+    result = await _service(store, settings).ingest_file(_text_file(tmp_path, text), "kb", tenant="app")
+
+    assert result.status is IngestionStatus.DONE
+    written = store.insert_document.await_args.kwargs["document"]
+    assert result.chunk_count == len(written.chunked_pages) > 1
+{%- if use_qdrant %}
+
+
+@pytest.mark.parametrize("failing", ["embedding", "vector store"])
+async def test_embedding_and_qdrant_failures_are_errors(tmp_path: Path, failing: str) -> None:
+    from app.services.rag.vectorstore import QdrantVectorStore
+
+    embedder = MagicMock()
+    embedder.embed_document.side_effect = (
+        RuntimeError(SECRET_DETAIL) if failing == "embedding" else lambda document: [[0.0]] * len(document.chunked_pages)
+    )
+    store = QdrantVectorStore(settings=RAGSettings(), embedding_service=embedder)
+    store._ensure_collection = AsyncMock()  # type: ignore[method-assign]
+    store.client = MagicMock(upsert=AsyncMock(side_effect=ConnectionError(SECRET_DETAIL)), scroll=AsyncMock(return_value=([], None)))
+
+    result = await IngestionService(processor=DocumentProcessor(settings=RAGSettings()), vector_store=store).ingest_file(
+        _text_file(tmp_path, "Orders ship on Mondays."), "kb", tenant="app"
+    )
+
+    assert result.status is IngestionStatus.ERROR
+    assert result.error_message == IngestionFailure.INDEXING
+    if failing == "vector store":
+        store.client.upsert.assert_awaited_once()
+{%- endif %}
+
+
+async def test_heading_sections_longer_than_a_chunk_are_split(tmp_path: Path) -> None:
+    """Heading-based chunking keeps the size limit: a long section is split with overlap."""
+    settings = RAGSettings(chunking_strategy="markdown", chunk_size=200, chunk_overlap=20)
+    long_section = " ".join(f"sentence{n}" for n in range(200))
+    markdown = f"# Short\n\nA short section.\n\n# Long\n\n{long_section}\n"
+
+    document = await DocumentProcessor(settings=settings).process_file(_text_file(tmp_path, markdown, "guide.md"))
+
+    chunks = [chunk.chunk_content for chunk in document.chunked_pages or []]
+    assert len(chunks) > 3
+    assert all(len(chunk) <= settings.chunk_size for chunk in chunks)
+    assert any("A short section." in chunk for chunk in chunks)
+    # Consecutive pieces of the long section share the configured overlap.
+    long_chunks = [chunk for chunk in chunks if "sentence" in chunk]
+    assert long_chunks[0].split()[-1] in long_chunks[1]
+{%- if enable_teams and use_postgresql and (use_celery or use_taskiq or use_arq) %}
+
+
+async def test_a_failed_upload_ends_as_an_error_and_can_be_retried(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.db.models.rag_document import RAGDocument
+    from app.db.models.stored_object import StoredObject
+    from app.db.session import _managed_session
+    from app.services.rag_document import RAGDocumentService
+    from app.services.stored_object import StoredObjectService
+    from app.worker.tasks import rag_tasks
+    from tests.postgres import insert_row, require_postgres, segregated_database
+
+    await require_postgres("ingestion")
+    async with segregated_database() as db:
+        async with db.system() as session:
+            owner = await insert_row(session, "users", email="owner@example.com")
+            original = StoredObject(user_id=owner, content_type="application/pdf", backend="local", storage_key="rag/a.pdf")
+            session.add(original)
+            await session.flush()
+            document = RAGDocument(
+                collection_name="kb", filename="a.pdf", filesize=1, filetype="pdf", stored_object_id=original.id
+            )
+            session.add(document)
+            await session.commit()
+
+        @asynccontextmanager
+        async def worker_session() -> AsyncIterator[AsyncSession]:
+            async with _managed_session(db.system) as session:
+                yield session
+
+        async def copy_damaged(self: object, object_id: object, path: Path) -> None:
+            path.write_bytes(b"%PDF-1.7 damaged")
+
+        store = _store()
+        monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: _service(store))
+        monkeypatch.setattr(rag_tasks, "get_worker_db_context", worker_session)
+        monkeypatch.setattr(rag_tasks, "collection_tenant", AsyncMock(return_value="app"))
+        monkeypatch.setattr(rag_tasks, "_notify_ws", AsyncMock())
+        monkeypatch.setattr(StoredObjectService, "copy_to_file", copy_damaged)
+
+        result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), "a.pdf", False)
+
+        assert result["status"] == "error"
+        rag_tasks._notify_ws.assert_awaited_once()
+        assert rag_tasks._notify_ws.await_args.args[2] == "error"
+        async with db.system() as session:
+            failed = await session.get(RAGDocument, document.id)
+            assert failed is not None
+            assert (failed.status, failed.error_message) == ("error", IngestionFailure.UNREADABLE)
+            assert failed.vector_document_id is None
+
+        async with worker_session() as session:
+            service = RAGDocumentService(session)
+            monkeypatch.setattr(service, "_enqueue_ingestion", AsyncMock())
+            retried = await service.retry_ingestion(str(document.id))
+            assert retried.status == "processing"
+            service._enqueue_ingestion.assert_awaited_once()
+
+
+async def test_a_successful_upload_records_its_chunk_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.db.models.rag_document import RAGDocument
+    from app.db.session import _managed_session
+    from app.services.stored_object import StoredObjectService
+    from app.worker.tasks import rag_tasks
+    from tests.postgres import require_postgres, segregated_database
+
+    await require_postgres("ingestion")
+    async with segregated_database() as db:
+        async with db.system() as session:
+            document = RAGDocument(collection_name="kb", filename="a.txt", filesize=1, filetype="txt")
+            session.add(document)
+            await session.commit()
+
+        @asynccontextmanager
+        async def worker_session() -> AsyncIterator[AsyncSession]:
+            async with _managed_session(db.system) as session:
+                yield session
+
+        async def copy_text(self: object, object_id: object, path: Path) -> None:
+            path.write_text("\n\n".join(f"Paragraph {n} " + "word " * 30 for n in range(6)), encoding="utf-8")
+
+        store = _store()
+        settings = RAGSettings(chunk_size=100, chunk_overlap=0)
+        monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: _service(store, settings))
+        monkeypatch.setattr(rag_tasks, "get_worker_db_context", worker_session)
+        monkeypatch.setattr(rag_tasks, "collection_tenant", AsyncMock(return_value="app"))
+        monkeypatch.setattr(rag_tasks, "_notify_ws", AsyncMock())
+        monkeypatch.setattr(StoredObjectService, "copy_to_file", copy_text)
+
+        result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), "a.txt", False)
+
+        written = store.insert_document.await_args.kwargs["document"]
+        async with db.system() as session:
+            done = await session.get(RAGDocument, document.id)
+            assert done is not None
+            assert result["status"] == done.status == "done"
+            assert done.chunk_count == len(written.chunked_pages) > 1
+{%- endif %}
+{%- endif %}

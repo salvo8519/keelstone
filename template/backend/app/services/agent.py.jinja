@@ -11,6 +11,7 @@ Framework-specific concerns (multimodal input, streaming events) stay in the rou
 """
 
 import logging
+from enum import StrEnum
 from typing import Any
 {%- if use_database %}
 import json
@@ -32,6 +33,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 {%- endif %}
 
 from app.core.config import settings
+from app.core.i18n import N_, gettext
 
 {%- if use_database %}
 from app.api.deps import get_conversation_service
@@ -66,7 +68,40 @@ def starts_turn(data: dict[str, Any]) -> bool:
     return data.get("type") not in CONTROL_FRAME_TYPES and bool(data.get("message") or data.get("file_ids"))
 
 
-def turn_options_problem(data: dict[str, Any]) -> str | None:
+class AgentError(StrEnum):
+    """Keelstone: stable codes of the ``error`` event of the agent WebSocket.
+
+    Clients act on the code; the message is for people, in their language. Upstream sent the
+    text of the exception, which can carry provider responses, host names and internals; the
+    exception is logged on the server instead.
+    """
+
+    EMPTY_MESSAGE = "empty_message"
+    MODEL_NOT_AVAILABLE = "model_not_available"
+    THINKING_EFFORT_NOT_AVAILABLE = "thinking_effort_not_available"
+    RATE_LIMITED = "rate_limited"
+    CONVERSATION_NOT_AVAILABLE = "conversation_not_available"
+    TURN_FAILED = "turn_failed"
+    NOTHING_TO_RESUME = "nothing_to_resume"
+    DECISIONS_MISMATCH = "decisions_mismatch"
+
+
+# The reason of a turn that ended without an answer, in its terminal ``complete`` event.
+ASK_USER_TIMEOUT = "ask_user_timeout"
+
+AGENT_ERROR_MESSAGES: dict[AgentError, str] = {
+    AgentError.EMPTY_MESSAGE: N_("Empty message"),
+    AgentError.MODEL_NOT_AVAILABLE: N_("Model not available"),
+    AgentError.THINKING_EFFORT_NOT_AVAILABLE: N_("Thinking effort not available"),
+    AgentError.RATE_LIMITED: N_("Rate limit exceeded"),
+    AgentError.CONVERSATION_NOT_AVAILABLE: N_("This conversation is not available to you."),
+    AgentError.TURN_FAILED: N_("The agent could not complete this turn. Try again."),
+    AgentError.NOTHING_TO_RESUME: N_("There is no pending action to resume."),
+    AgentError.DECISIONS_MISMATCH: N_("The decisions do not match the pending actions."),
+}
+
+
+def turn_options_problem(data: dict[str, Any]) -> AgentError | None:
     """Keelstone: why the options of a turn are refused, or None.
 
     The client chooses the model and the thinking effort of a turn; upstream passed any value
@@ -74,10 +109,10 @@ def turn_options_problem(data: dict[str, Any]) -> str | None:
     """
     model = data.get("model")
     if model is not None and model not in settings.AI_AVAILABLE_MODELS:
-        return "Model not available"
+        return AgentError.MODEL_NOT_AVAILABLE
     effort = data.get("thinking_effort")
     if effort is not None and effort not in THINKING_EFFORTS:
-        return "Thinking effort not available"
+        return AgentError.THINKING_EFFORT_NOT_AVAILABLE
     return None
 
 
@@ -91,6 +126,13 @@ async def send_event(websocket: WebSocket, event_type: str, data: Any) -> bool:
         return True
     except (WebSocketDisconnect, RuntimeError):
         return False
+
+
+async def send_error(websocket: WebSocket, code: AgentError) -> bool:
+    """Keelstone: send an ``error`` event with its stable code and a translated message."""
+    return await send_event(
+        websocket, "error", {"code": code.value, "message": gettext(AGENT_ERROR_MESSAGES[code])}
+    )
 
 
 class AgentConnectionManager:

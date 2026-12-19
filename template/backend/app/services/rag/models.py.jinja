@@ -91,6 +91,19 @@ class IngestionStatus(StrEnum):
     ERROR = "error"
     
 
+class IngestionFailure(StrEnum):
+    """Why an ingestion failed, as stored on the document and shown to its owner (Keelstone).
+
+    Upstream stored the text of the exception, which can name hosts and internals; the
+    exception is logged by the worker instead.
+    """
+
+    UNREADABLE = "The file could not be read: it is damaged or its format does not match its extension."
+    NO_TEXT = "The file contains no text to index."
+    INDEXING = "The document could not be indexed: the embedding service or the vector store failed. Retry later."
+    INTERNAL = "The document could not be processed. Retry later."
+
+
 class IngestionResult(BaseModel):
     """A schema to handle document ingestion results."""
     
@@ -98,6 +111,8 @@ class IngestionResult(BaseModel):
     message: str | None = None
     error_message: str | None = None
     document_id: str | None = None
+    # Keelstone: the chunks written to the vector store, recorded on the document.
+    chunk_count: int = 0
     
     
 class CollectionInfo(BaseModel):

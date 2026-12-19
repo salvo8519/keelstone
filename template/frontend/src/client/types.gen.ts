@@ -5045,14 +5045,7 @@ export type ragSearchDocumentsData = {
         'x-organization-id'?: string | null;
     };
     path?: never;
-    query?: {
-        /**
-         * Use Reranker
-         *
-         * Whether to use reranking (if configured)
-         */
-        use_reranker?: boolean;
-    };
+    query?: never;
     url: '/api/v1/rag/search';
 };
 

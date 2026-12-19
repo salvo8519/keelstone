@@ -577,3 +577,24 @@ msgstr "Tipo di connettore sconosciuto"
 
 msgid "Reserved collection name"
 msgstr "Nome di collection riservato"
+
+msgid "Empty message"
+msgstr "Messaggio vuoto"
+
+msgid "Model not available"
+msgstr "Modello non disponibile"
+
+msgid "Thinking effort not available"
+msgstr "Livello di ragionamento non disponibile"
+
+msgid "This conversation is not available to you."
+msgstr "Questa conversazione non è disponibile per te."
+
+msgid "The agent could not complete this turn. Try again."
+msgstr "L'agente non ha potuto completare questo turno. Riprova."
+
+msgid "There is no pending action to resume."
+msgstr "Non ci sono azioni in sospeso da riprendere."
+
+msgid "The decisions do not match the pending actions."
+msgstr "Le decisioni non corrispondono alle azioni in sospeso."

@@ -8,7 +8,7 @@ from pathlib import Path
 from app.core.config import settings
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.embeddings import EmbeddingService
-from app.services.rag.models import IngestionResult, IngestionStatus, Document
+from app.services.rag.models import Document, IngestionFailure, IngestionResult, IngestionStatus
 from app.services.rag.vectorstore import BaseVectorStore
 {%- if use_milvus %}
 from app.services.rag.vectorstore import MilvusVectorStore as VectorStore
@@ -95,10 +95,23 @@ class IngestionService:
         replace: bool = True,
         source_path: str = "",
     ) -> IngestionResult:
-        """`source_path` accepts URI schemes like gdrive://id or s3://bucket/key."""
+        """`source_path` accepts URI schemes like gdrive://id or s3://bucket/key.
+
+        Keelstone: a failure returns a result with status ``ERROR`` and an ``IngestionFailure``
+        as its message, never the exception text, which goes to the log. The vectors of the
+        version being replaced are removed only after the new ones are written, so a failed
+        replacement keeps the previous version searchable (upstream deleted it first).
+        """
         try:
             document: Document = await self.processor.process_file(filepath)
+        except Exception:
+            logger.exception("Ingestion of %s failed: the file could not be parsed", filepath.name)
+            return self._failed(filepath, IngestionFailure.UNREADABLE)
+        if not document.chunked_pages:
+            logger.warning("Ingestion of %s failed: no text to index", filepath.name)
+            return self._failed(filepath, IngestionFailure.NO_TEXT)
 
+        try:
             if source_path:
                 document.metadata.source_path = source_path
                 document.metadata.filename = Path(source_path).name
@@ -115,40 +128,45 @@ class IngestionService:
                         collection_name, document.metadata.content_hash
                     )
 
-            if existing_id:
-                await self.store.delete_document(collection_name, existing_id)
-                logger.info("Replaced existing document %s for '%s'", existing_id, filepath.name)
-
             await self.store.insert_document(
                 collection_name=collection_name,
                 document=document,
                 tenant=tenant,
             )
 
-            action = "replaced" if existing_id else "ingested"
+            if existing_id:
+                await self.store.delete_document(collection_name, existing_id)
+                logger.info("Replaced existing document %s for '%s'", existing_id, filepath.name)
+        except Exception:
+            logger.exception("Ingestion of %s failed: the document could not be indexed", filepath.name)
+            return self._failed(filepath, IngestionFailure.INDEXING)
 
-            await self._emit("rag.document.ingested", {
-                "document_id": document.id,
-                "filename": filepath.name,
-                "collection": collection_name,
-                "action": action,
-                "chunks": len(document.chunked_pages or []),
-                "source_path": document.metadata.source_path,
-            })
+        action = "replaced" if existing_id else "ingested"
+        chunk_count = len(document.chunked_pages)
 
-            return IngestionResult(
-                status=IngestionStatus.DONE,
-                document_id=document.id,
-                message=f"Successfully {action} '{filepath.name}'",
-            )
+        await self._emit("rag.document.ingested", {
+            "document_id": document.id,
+            "filename": filepath.name,
+            "collection": collection_name,
+            "action": action,
+            "chunks": chunk_count,
+            "source_path": document.metadata.source_path,
+        })
 
-        except Exception as e:
-            logger.error("Ingestion error for %s: %s", filepath.name, e)
-            return IngestionResult(
-                status=IngestionStatus.ERROR,
-                error_message=str(e),
-                message=f"Failed to process {filepath.name}",
-            )
+        return IngestionResult(
+            status=IngestionStatus.DONE,
+            document_id=document.id,
+            chunk_count=chunk_count,
+            message=f"Successfully {action} '{filepath.name}'",
+        )
+
+    @staticmethod
+    def _failed(filepath: Path, failure: IngestionFailure) -> IngestionResult:
+        return IngestionResult(
+            status=IngestionStatus.ERROR,
+            error_message=failure.value,
+            message=f"Failed to process {filepath.name}",
+        )
 
     async def find_existing(self, collection_name: str, source_path: str) -> str | None:
         return await self._find_existing_by_source(collection_name, source_path)

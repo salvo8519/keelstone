@@ -14,6 +14,7 @@ from app.db.session import get_db_context
 from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.services.knowledge_base import collection_tenant, source_tenant
 from app.services.rag.ingestion import IngestionService
+from app.services.rag.models import IngestionFailure
 
 logger = logging.getLogger(__name__)
 
@@ -53,13 +54,15 @@ async def ingest_document_in_background(
             await RAGDocumentService(db).finish_ingestion(
                 rag_document_id,
                 collection_name=collection_name,
-                vector_document_id=result.document_id,
+                result=result,
                 ingestion=ingestion,
             )
-    except Exception as exc:
-        logger.error("background_ingestion_failed: %s", exc)
+    except Exception:
+        logger.exception("background_ingestion_failed")
         async with get_db_context() as db:
-            await RAGDocumentService(db).fail_ingestion(rag_document_id, error_message=str(exc))
+            await RAGDocumentService(db).fail_ingestion(
+                rag_document_id, error_message=IngestionFailure.INTERNAL
+            )
 
 
 async def sync_local_in_background(

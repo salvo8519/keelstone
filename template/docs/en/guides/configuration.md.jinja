@@ -235,6 +235,7 @@ Computed properties:
 | `AI_TEMPERATURE` | `0.7` | LLM temperature (0.0 = deterministic, 1.0 = creative) |
 | `AI_THINKING_ENABLED` | `false` | Ask the model to reason before it answers |
 | `AI_THINKING_EFFORT` | `medium` | Reasoning effort: `low`, `medium` or `high` |
+| `AGENT_ASK_USER_TIMEOUT_SECONDS` | `600` | How long a chat turn waits for the answers to the agent's questions; then it ends with a `complete` event whose `reason` is `ask_user_timeout` |
 | `AI_AVAILABLE_MODELS` | (auto-configured) | JSON list of models shown in the UI model selector |
 | `AI_FRAMEWORK` | `{{ ai_framework }}` | AI framework (informational) |
 | `LLM_PROVIDER` | `{{ llm_provider }}` | LLM provider (informational) |
@@ -390,7 +391,9 @@ removed). OpenRouter serves the embeddings, with `OPENROUTER_API_KEY`, under the
 | `RAG_DEFAULT_COLLECTION` | `documents` | Default collection for search (used by agent tool) |
 | `RAG_TOP_K` | `10` | Default number of results to return |
 | `RAG_HYBRID_SEARCH` | `false` | Enable BM25 + vector hybrid search |
-| `RAG_ENABLE_OCR` | `false` | OCR fallback for scanned PDFs (requires `tesseract-ocr`) |
+{%- if rag_ocr %}
+| `RAG_ENABLE_OCR` | `false` | OCR fallback for scanned PDF pages |
+{%- endif %}
 
 ### Document Parsing
 

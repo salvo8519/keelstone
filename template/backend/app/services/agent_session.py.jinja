@@ -29,10 +29,14 @@ from pydantic_ai.messages import (
 )
 
 from app.agents.assistant import Deps, get_agent
+from app.core.config import settings
 {%- if use_database %}
 from app.core.exceptions import AuthorizationError, NotFoundError
 {%- endif %}
 from app.services.agent import (
+    ASK_USER_TIMEOUT,
+    AgentError,
+    send_error,
     build_message_history,
 {%- if use_database %}
     load_conversation_history,
@@ -60,7 +64,6 @@ from app.agents.memory import build_memory_capability
 from app.services.usage import UsageService
 {%- endif %}
 {%- if enable_deep_research %}
-from app.core.config import settings
 from app.services.research import RESEARCH_TOOL_NAMES, ResearchToolkit
 {%- endif %}
 
@@ -99,6 +102,8 @@ class AgentSession:
 {%- endif %}
         self._turn_task: asyncio.Task[None] | None = None
         self._ask_user_future: asyncio.Future[list[dict[str, Any]]] | None = None
+        # Why the running turn ended without an answer, when it did (Keelstone).
+        self._turn_end_reason: str | None = None
 {%- if enable_deep_research %}
         self._research: ResearchToolkit | None = None
 {%- endif %}
@@ -184,11 +189,12 @@ class AgentSession:
 
     async def process_message(self, data: dict[str, Any]) -> None:
         """Process one user turn: persist input, run the agent, stream events, persist output."""
+        self._turn_end_reason = None
         user_message = data.get("message", "")
         file_ids = data.get("file_ids", [])
 
         if not user_message and not file_ids:
-            await send_event(self.websocket, "error", {"message": "Empty message"})
+            await send_error(self.websocket, AgentError.EMPTY_MESSAGE)
             return
 
 {%- if use_database %}
@@ -202,10 +208,10 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError) as e:
+        except (NotFoundError, AuthorizationError):
             # A conversation this user may not write to: refuse the turn, so
             # nothing - the prompt or the agent's reply - lands in it.
-            await send_event(self.websocket, "error", {"message": e.message})
+            await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
             return
         if newly_created and self.current_conversation_id:
             await send_event(
@@ -412,9 +418,26 @@ class AgentSession:
 {%- endif %}
         except WebSocketDisconnect:
             raise
-        except Exception as e:
-            logger.exception("Error processing agent request")
-            await send_event(self.websocket, "error", {"message": str(e)})
+        except Exception:
+            if self._turn_end_reason is not None:
+                # Keelstone: a clarifying question left unanswered ends the turn cleanly.
+                await send_event(
+                    self.websocket,
+                    "complete",
+                    {
+                        "conversation_id": self.current_conversation_id,
+                        "stopped": True,
+                        "reason": self._turn_end_reason,
+                    },
+                )
+                return
+            # Keelstone: the exception stays in the server log, with its turn; the client gets
+            # a stable code and a translated message, never the exception text.
+            logger.exception(
+                "Error processing agent request",
+                extra={"conversation_id": self.current_conversation_id},
+            )
+            await send_error(self.websocket, AgentError.TURN_FAILED)
 
     async def _ask_user(self, questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Pause the run: ask the client questions and block until they answer.
@@ -422,13 +445,24 @@ class AgentSession:
         Emits an ``ask_user`` event with the whole batch, then awaits a future the
         frame dispatcher completes when the matching ``ask_user_response`` arrives.
         The client returns a list of answers parallel to the questions.
+
+        Keelstone: upstream waited for ever, holding the turn and the connection. Without an
+        answer within ``AGENT_ASK_USER_TIMEOUT_SECONDS`` the turn ends with a ``complete``
+        event whose reason is ``ask_user_timeout``.
         """
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[list[dict[str, Any]]] = loop.create_future()
         self._ask_user_future = fut
         try:
             await send_event(self.websocket, "ask_user", {"questions": questions})
-            return await fut
+            return await asyncio.wait_for(fut, timeout=settings.AGENT_ASK_USER_TIMEOUT_SECONDS)
+        except TimeoutError:
+            logger.info(
+                "No answer to the agent's questions: ending the turn",
+                extra={"conversation_id": self.current_conversation_id},
+            )
+            self._turn_end_reason = ASK_USER_TIMEOUT
+            raise
         finally:
             self._ask_user_future = None
 {%- if enable_subagents %}
@@ -872,6 +906,8 @@ from app.agents.langchain_assistant import AgentContext, get_agent
 from app.core.exceptions import AuthorizationError, NotFoundError
 {%- endif %}
 from app.services.agent import (
+    AgentError,
+    send_error,
     build_message_history,
 {%- if use_database %}
     persist_assistant_turn,
@@ -1006,7 +1042,7 @@ class AgentSession:
         file_ids = data.get("file_ids", [])
 
         if not user_message and not file_ids:
-            await send_event(self.websocket, "error", {"message": "Empty message"})
+            await send_error(self.websocket, AgentError.EMPTY_MESSAGE)
             return
 
 {%- if use_database %}
@@ -1020,10 +1056,10 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError) as e:
+        except (NotFoundError, AuthorizationError):
             # A conversation this user may not write to: refuse the turn, so
             # nothing - the prompt or the agent's reply - lands in it.
-            await send_event(self.websocket, "error", {"message": e.message})
+            await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
             return
         if newly_created and self.current_conversation_id:
             await send_event(
@@ -1125,9 +1161,14 @@ class AgentSession:
 {%- endif %}
         except WebSocketDisconnect:
             raise
-        except Exception as e:
-            logger.exception("Error processing agent request")
-            await send_event(self.websocket, "error", {"message": str(e)})
+        except Exception:
+            # Keelstone: the exception stays in the server log, with its turn; the client gets
+            # a stable code and a translated message, never the exception text.
+            logger.exception(
+                "Error processing agent request",
+                extra={"conversation_id": self.current_conversation_id},
+            )
+            await send_error(self.websocket, AgentError.TURN_FAILED)
 
 {%- if enable_billing and enable_teams and enable_credits_system %}
     async def _record_usage(
@@ -1361,6 +1402,8 @@ from app.agents.langgraph_assistant import AgentContext, get_agent
 from app.core.exceptions import AuthorizationError, NotFoundError
 {%- endif %}
 from app.services.agent import (
+    AgentError,
+    send_error,
 {%- if use_database %}
     persist_assistant_turn,
     persist_user_turn,
@@ -1494,7 +1537,7 @@ class AgentSession:
         file_ids = data.get("file_ids", [])
 
         if not user_message and not file_ids:
-            await send_event(self.websocket, "error", {"message": "Empty message"})
+            await send_error(self.websocket, AgentError.EMPTY_MESSAGE)
             return
 
 {%- if use_database %}
@@ -1508,10 +1551,10 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError) as e:
+        except (NotFoundError, AuthorizationError):
             # A conversation this user may not write to: refuse the turn, so
             # nothing - the prompt or the agent's reply - lands in it.
-            await send_event(self.websocket, "error", {"message": e.message})
+            await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
             return
         if newly_created and self.current_conversation_id:
             await send_event(
@@ -1610,9 +1653,14 @@ class AgentSession:
 {%- endif %}
         except WebSocketDisconnect:
             raise
-        except Exception as e:
-            logger.exception("Error processing agent request")
-            await send_event(self.websocket, "error", {"message": str(e)})
+        except Exception:
+            # Keelstone: the exception stays in the server log, with its turn; the client gets
+            # a stable code and a translated message, never the exception text.
+            logger.exception(
+                "Error processing agent request",
+                extra={"conversation_id": self.current_conversation_id},
+            )
+            await send_error(self.websocket, AgentError.TURN_FAILED)
 
 {%- if enable_billing and enable_teams and enable_credits_system %}
     async def _record_usage(
@@ -1850,6 +1898,8 @@ from app.agents.deepagents_assistant import (
 from app.core.exceptions import AuthorizationError, NotFoundError
 {%- endif %}
 from app.services.agent import (
+    AgentError,
+    send_error,
 {%- if use_database %}
     persist_assistant_turn,
     persist_user_turn,
@@ -1999,23 +2049,12 @@ class AgentSession:
     async def _handle_resume(self, data: dict[str, Any]) -> None:
         """Resume an interrupted agent run with user decisions."""
         if not self.pending_interrupt:
-            await send_event(
-                self.websocket, "error", {"message": "No pending interrupt to resume"}
-            )
+            await send_error(self.websocket, AgentError.NOTHING_TO_RESUME)
             return
 
         decisions: list[Decision] = data.get("decisions", [])
         if len(decisions) != len(self.pending_interrupt["action_requests"]):
-            await send_event(
-                self.websocket,
-                "error",
-                {
-                    "message": (
-                        f"Expected {len(self.pending_interrupt['action_requests'])} decisions, "
-                        f"got {len(decisions)}"
-                    )
-                },
-            )
+            await send_error(self.websocket, AgentError.DECISIONS_MISMATCH)
             return
 
         try:
@@ -2050,9 +2089,14 @@ class AgentSession:
                 self.websocket, "final_result", {"output": final_output}
             )
             await send_event(self.websocket, "complete", {})
-        except Exception as e:
-            logger.exception("Error processing agent request")
-            await send_event(self.websocket, "error", {"message": str(e)})
+        except Exception:
+            # Keelstone: the exception stays in the server log, with its turn; the client gets
+            # a stable code and a translated message, never the exception text.
+            logger.exception(
+                "Error processing agent request",
+                extra={"conversation_id": self.current_conversation_id},
+            )
+            await send_error(self.websocket, AgentError.TURN_FAILED)
 
     async def _handle_message(self, data: dict[str, Any]) -> None:
         """Process a regular user message (may produce an interrupt)."""
@@ -2063,7 +2107,7 @@ class AgentSession:
             self.conversation_history[:] = data["history"]
 
         if not user_message and not file_ids:
-            await send_event(self.websocket, "error", {"message": "Empty message"})
+            await send_error(self.websocket, AgentError.EMPTY_MESSAGE)
             return
 
         # Reset usage tracking for the new turn (drive_stream accumulates across resumes).
@@ -2090,10 +2134,10 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError) as e:
+        except (NotFoundError, AuthorizationError):
             # A conversation this user may not write to: refuse the turn, so
             # nothing - the prompt or the agent's reply - lands in it.
-            await send_event(self.websocket, "error", {"message": e.message})
+            await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
             return
         if newly_created and self.current_conversation_id:
             await send_event(
@@ -2208,9 +2252,14 @@ class AgentSession:
 {%- endif %}
         except WebSocketDisconnect:
             raise
-        except Exception as e:
-            logger.exception("Error processing agent request")
-            await send_event(self.websocket, "error", {"message": str(e)})
+        except Exception:
+            # Keelstone: the exception stays in the server log, with its turn; the client gets
+            # a stable code and a translated message, never the exception text.
+            logger.exception(
+                "Error processing agent request",
+                extra={"conversation_id": self.current_conversation_id},
+            )
+            await send_error(self.websocket, AgentError.TURN_FAILED)
 
 {%- if enable_billing and enable_teams and enable_credits_system %}
     async def _record_usage(
@@ -2493,6 +2542,8 @@ from app.agents.pydantic_deep_assistant import PydanticDeepContext, get_agent, t
 from app.core.exceptions import AuthorizationError, NotFoundError
 {%- endif %}
 from app.services.agent import (
+    AgentError,
+    send_error,
 {%- if use_database %}
     load_conversation_history,
     persist_assistant_turn,
@@ -2622,7 +2673,7 @@ class AgentSession:
         file_ids = data.get("file_ids", [])
 
         if not user_message and not file_ids:
-            await send_event(self.websocket, "error", {"message": "Empty message"})
+            await send_error(self.websocket, AgentError.EMPTY_MESSAGE)
             return
 
 {%- if use_database %}
@@ -2636,10 +2687,10 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError) as e:
+        except (NotFoundError, AuthorizationError):
             # A conversation this user may not write to: refuse the turn, so
             # nothing - the prompt or the agent's reply - lands in it.
-            await send_event(self.websocket, "error", {"message": e.message})
+            await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
             return
         if newly_created and self.current_conversation_id:
             await send_event(
@@ -2756,9 +2807,14 @@ class AgentSession:
 {%- endif %}
         except WebSocketDisconnect:
             raise
-        except Exception as e:
-            logger.exception("Error processing agent request")
-            await send_event(self.websocket, "error", {"message": str(e)})
+        except Exception:
+            # Keelstone: the exception stays in the server log, with its turn; the client gets
+            # a stable code and a translated message, never the exception text.
+            logger.exception(
+                "Error processing agent request",
+                extra={"conversation_id": self.current_conversation_id},
+            )
+            await send_error(self.websocket, AgentError.TURN_FAILED)
 
 
     async def _build_agent_input(
