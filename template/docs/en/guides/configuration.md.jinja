@@ -148,11 +148,7 @@ must also satisfy the rule of [Secrets in staging and production](#secrets-in-st
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `API_KEY` | `change-me-in-production` | Shared API key for programmatic access |
-| `API_KEY_HEADER` | `X-API-Key` | HTTP header name for API key |
-
-Validation: in staging and production `API_KEY` must satisfy the rule of
-[Secrets in staging and production](#secrets-in-staging-and-production).
+| `API_KEY_HEADER` | `X-API-Key` | Header of the organization API keys (`/api/v1/api-keys`) |
 {%- endif %}
 
 {%- if enable_oauth_google %}
@@ -602,7 +598,7 @@ Before deploying to production, ensure these variables are properly set:
 {%- if use_jwt %}
 1. `SECRET_KEY` -- Generate a unique 64-character hex key: `openssl rand -hex 32`
 {%- endif %}
-{%- if use_api_key %}
+{%- if websocket_auth_api_key %}
 2. `API_KEY` -- Generate a unique key: `openssl rand -hex 32`
 {%- endif %}
 3. `ENVIRONMENT` -- Set to `production`

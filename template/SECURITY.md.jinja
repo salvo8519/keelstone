@@ -34,7 +34,7 @@ We aim to acknowledge within 48h and ship a fix within 7 days for high-severity 
 {%- endif %}
 {%- endif %}
 {%- if use_api_key %}
-- **Admin API key** — static `settings.API_KEY` matched via `X-API-Key` header for service-to-service calls. Constant-time compared with `secrets.compare_digest()`.
+- **Organization API keys** — created, rotated and revoked per organization (`/api/v1/api-keys`), sent in the `X-API-Key` header, stored as a keyed hash, limited to their scopes and audited. There is no static shared key.
 {%- endif %}
 
 - **Browser session** — access and refresh tokens in HttpOnly, `SameSite=Lax` cookies (`Secure` outside local development), out of reach of scripts in the page; cookie-authenticated writes and WebSocket handshakes are accepted only from origins in `CORS_ORIGINS` (CSRF); sign-in and sign-out are refused when the browser names another site in `Origin` or `Referer` (login CSRF). Programs use `Authorization: Bearer` or API keys.
@@ -84,7 +84,7 @@ We aim to acknowledge within 48h and ship a fix within 7 days for high-severity 
 
 ### Hardening checklist for production
 
-- [ ] Rotate `SECRET_KEY` and `API_KEY` from generated defaults.
+- [ ] Rotate `SECRET_KEY` from the generated default.
 - [ ] Set `DEBUG=false` and `ENVIRONMENT=production`.
 - [ ] Restrict `CORS_ORIGINS` to your domain(s).
 {%- if enable_rate_limiting %}

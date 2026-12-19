@@ -130,14 +130,6 @@ async def client(
     app.dependency_overrides.clear()
 
 
-{%- if use_api_key %}
-
-
-@pytest.fixture
-def api_key_headers() -> dict[str, str]:
-    """Headers with valid API key."""
-    return {settings.API_KEY_HEADER: settings.API_KEY}
-{%- endif %}
 
 
 {%- if use_jwt %}

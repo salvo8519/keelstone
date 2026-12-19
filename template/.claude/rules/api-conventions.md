@@ -48,7 +48,7 @@ async def list_items(
 
 - `CurrentUser` — JWT Bearer token (any authenticated user)
 - `CurrentAdmin` — JWT + admin role check via `RoleChecker`
-- `ValidAPIKey` — API key from header (service-to-service)
+- `CurrentApiKey` / `require_api_scopes(...)` — organization API key from the header, with scopes
 
 ```python
 # Protected endpoint
@@ -57,22 +57,25 @@ async def get_profile(user: CurrentUser) -> Any: ...
 # Admin-only endpoint
 async def delete_user(user: CurrentAdmin) -> Any: ...
 
-# API key endpoint
-async def webhook_callback(api_key: ValidAPIKey) -> Any: ...
+# API key endpoint (scopes from app/core/api_keys.py)
+@router.get("/things", dependencies=[Depends(require_api_scopes("knowledge:read"))])
+async def list_things(key: CurrentApiKey) -> Any: ...
 ```
 
 ## Response Format
 
 All route handlers return `-> Any`. The `response_model` parameter handles serialization.
 
-Error responses follow this JSON structure:
+Error responses are Problem Details (RFC 9457, `application/problem+json`, `app/core/problems.py`):
 ```json
 {
-  "error": {
-    "code": "NOT_FOUND",
-    "message": "User not found",
-    "details": {"user_id": "..."}
-  }
+  "type": "about:blank",
+  "title": "Not Found",
+  "status": 404,
+  "detail": "User not found",
+  "code": "NOT_FOUND",
+  "details": {"user_id": "..."},
+  "request_id": "..."
 }
 ```
 

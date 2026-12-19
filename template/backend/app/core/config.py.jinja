@@ -83,7 +83,9 @@ class McpServerConfig(BaseModel):
 # from a project, and optional ones left unset (None), are skipped.
 SECRETS_WHEN_DEPLOYED = (
     "SECRET_KEY",
+{%- if websocket_auth_api_key %}
     "API_KEY",
+{%- endif %}
     # Qdrant, where it is the vector store: without a key, any container that reaches it reads
     # and writes the vectors of every tenant (the production stack starts it with this key).
     "QDRANT_API_KEY",
@@ -411,7 +413,10 @@ class Settings(BaseSettings):
     # own OpenID Connect token, a JSON list; see app/core/workload_identity.py.
     WORKLOAD_IDENTITIES: list[WorkloadTrust] = []
 
+{%- if websocket_auth_api_key %}
     API_KEY: str = "change-me-in-production"
+{%- endif %}
+    # Keelstone: the header of the organization API keys (app/core/api_keys.py).
     API_KEY_HEADER: str = "X-API-Key"
 {%- endif %}
 

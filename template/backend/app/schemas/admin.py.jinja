@@ -1,14 +1,15 @@
-"""Admin-only schemas — workspace stats + Stripe event log views."""
+"""Admin-only schemas — workspace stats{% if enable_billing %} + Stripe event log views{% endif %}."""
 
 from __future__ import annotations
 
-from datetime import datetime
+{%- if enable_billing %}
 from typing import Any
 from uuid import UUID
+{%- endif %}
 
 from pydantic import Field
 
-from app.schemas.base import BaseSchema, TimestampSchema
+from app.schemas.base import BaseSchema{% if enable_billing %}, TimestampSchema{% endif %}
 
 
 class AdminStats(BaseSchema):
@@ -27,6 +28,8 @@ class AdminStats(BaseSchema):
         description="Monthly recurring revenue in cents. 0 when billing disabled.",
     )
 
+{%- if enable_billing %}
+
 
 class StripeEventRead(BaseSchema, TimestampSchema):
     id: UUID
@@ -40,3 +43,4 @@ class StripeEventRead(BaseSchema, TimestampSchema):
 class StripeEventList(BaseSchema):
     items: list[StripeEventRead]
     total: int
+{%- endif %}

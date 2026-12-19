@@ -1,0 +1,25 @@
+"""Upstream code that this project does not use is not exposed or configured (Keelstone)."""
+
+from app.api import deps
+from app.core.config import Settings
+from app.main import app
+
+
+def test_the_api_description_states_what_the_project_does() -> None:
+    description = app.openapi()["info"]["description"]
+    assert "session storage" not in description
+    assert "Header-based API key" not in description
+{%- if not enable_billing %}
+
+
+def test_no_billing_route_without_billing() -> None:
+    assert not [path for path in app.openapi()["paths"] if "stripe" in path]
+{%- endif %}
+{%- if not websocket_auth_api_key %}
+
+
+def test_no_static_api_key() -> None:
+    """Upstream's single shared key guarded no route; organization API keys replace it."""
+    assert "API_KEY" not in Settings.model_fields
+    assert not hasattr(deps, "verify_api_key")
+{%- endif %}

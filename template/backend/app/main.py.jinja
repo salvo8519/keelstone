@@ -450,14 +450,14 @@ def create_app() -> FastAPI:
 {%- if use_jwt %}
 - **Authentication**: JWT-based authentication with refresh tokens
 {%- endif %}
-{%- if use_api_key %}
-- **API Key**: Header-based API key authentication
+{%- if use_api_key and enable_teams and use_postgresql %}
+- **API keys**: per-organization keys with scopes, rotation and revocation, in the `X-API-Key` header
 {%- endif %}
 {%- if use_database %}
 - **Database**: Async database operations
 {%- endif %}
 {%- if enable_redis %}
-- **Redis**: Caching and session storage
+- **Redis**: {% if enable_rate_limiting %}rate limit counters, {% endif %}revoked session tokens{% if enable_caching %}, response cache{% endif %}{% if use_taskiq or use_celery or use_arq %} and the task queue{% endif %}
 {%- endif %}
 {%- if enable_rate_limiting %}
 - **Rate Limiting**: Request rate limiting per client

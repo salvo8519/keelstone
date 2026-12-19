@@ -3,10 +3,25 @@
 
 ## Overview
 
-Sync sources let you automatically pull documents from external services
-(Google Drive, S3/MinIO) into your RAG collections. Each source is a
-persistent configuration that stores a connector type, target collection,
-connector-specific settings, a sync mode, and an optional schedule.
+Sync sources let you pull documents from external services into your RAG
+collections. Each source is a persistent configuration that stores a
+connector type, target collection, connector-specific settings, a sync mode,
+and an optional schedule.
+{%- if enable_google_drive_ingestion or enable_s3_ingestion %}
+
+This project ships these connectors:
+{%- if enable_google_drive_ingestion %} Google Drive (`gdrive`){% endif %}
+{%- if enable_google_drive_ingestion and enable_s3_ingestion %} and{% endif %}
+{%- if enable_s3_ingestion %} S3/MinIO (`s3`){% endif %}.
+{%- else %}
+
+This project ships no connector: `CONNECTOR_REGISTRY` is empty, so a source can
+be created only after you add one
+([How to: Add a New Sync Connector](./add-sync-connector.md)). Until then, load
+documents with a [local directory sync](#local-directory-sync), with
+`cmd rag-ingest`, or by uploading them to a knowledge base
+(`POST /api/v1/kb/{kb_id}/documents`).
+{%- endif %}
 
 When a sync runs, the connector lists remote files, downloads them to a
 temporary directory, and feeds them through the standard ingestion pipeline
@@ -17,25 +32,26 @@ every sync operation.
 
 | Component | Location | Role |
 |-----------|----------|------|
-| `BaseSyncConnector` | `app/rag/connectors/__init__.py` | Abstract base for all connectors |
-| `RemoteFile` | `app/rag/connectors/__init__.py` | Pydantic model describing a remote file |
-| `CONNECTOR_REGISTRY` | `app/rag/connectors/__init__.py` | Maps connector type strings to classes |
+| `BaseSyncConnector` | `app/services/rag/connectors/__init__.py` | Abstract base for all connectors |
+| `RemoteFile` | `app/services/rag/connectors/__init__.py` | Pydantic model describing a remote file |
+| `CONNECTOR_REGISTRY` | `app/services/rag/connectors/__init__.py` | Maps connector type strings to classes |
 | `SyncSource` (DB model) | `app/db/models/sync_source.py` | Persists source configurations |
 | `SyncLog` (DB model) | `app/db/models/sync_log.py` | Tracks individual sync operations |
 | `SyncSourceService` | `app/services/sync_source.py` | Business logic for CRUD + trigger |
 | RAG CLI commands | `app/commands/rag.py` | CLI interface for managing sources |
-| RAG API routes | `app/api/routes/v1/rag.py` | REST API for managing sources |
+| RAG API routes | `app/api/routes/v1/rag.py` | REST API for managing sources (platform administrators) |
+| Knowledge base routes | `app/api/routes/v1/knowledge_bases.py` | Sources of one knowledge base (`/api/v1/kb/{kb_id}/sync-sources`) |
 
 ---
 
 ## Quick Start -- CLI
 
-### List available connector types
+### List configured sources
 
 ```bash
-# Shows all registered connectors (e.g. gdrive, s3)
 uv run {{ project_slug }} cmd rag-sources
 ```
+{%- if enable_google_drive_ingestion %}
 
 ### Add a Google Drive source -- sync every 2 hours
 
@@ -48,6 +64,8 @@ uv run {{ project_slug }} cmd rag-source-add \
   --sync-mode new_only \
   --schedule 120
 ```
+{%- endif %}
+{%- if enable_s3_ingestion %}
 
 ### Add an S3 source -- manual sync only
 
@@ -60,6 +78,7 @@ uv run {{ project_slug }} cmd rag-source-add \
   --sync-mode full \
   --schedule 0
 ```
+{%- endif %}
 
 ### Trigger sync manually
 
@@ -82,21 +101,22 @@ in the `rag-sources` listing.
 
 ---
 
-## Quick Start -- UI
+## Local directory sync
 
-1. Navigate to **Knowledge Base** and open the **Sync** tab.
-2. Click **"+ Add Source"**.
-3. Select a connector type (Google Drive, S3). The form fields are
-   generated dynamically from the connector's `CONFIG_SCHEMA`.
-4. Fill in the connector-specific config fields (e.g. folder ID, bucket
-   name).
-5. Choose a target collection, sync mode, and schedule interval.
-6. Click **"Create Source"**.
-7. Use the **"Sync Now"** button to trigger an immediate sync, or wait
-   for the schedule to fire automatically.
+A platform administrator can ingest a directory of the server into the
+collection of an application knowledge base:
 
-The UI calls the same REST API documented below, so anything you can do
-in the UI you can also do with `curl` or any HTTP client.
+```bash
+curl -X POST http://localhost:{{ backend_port }}/api/v1/rag/sync/local \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"collection_name": "legal", "mode": "new_only", "path": "legal"}'
+```
+
+The path is read inside `RAG_LOCAL_SYNC_ROOT` (relative to it, or absolute
+within it). When the variable is unset, local sync is refused in staging and
+production. The frontend has no screen for sync sources: use the CLI or the
+REST API.
 
 ---
 
@@ -122,7 +142,7 @@ automatically:
 
 | Value | Meaning |
 |-------|---------|
-| `0` (or `null`) | Manual only -- trigger via CLI or UI |
+| `0` (or `null`) | Manual only -- trigger via CLI or API |
 | `30` | Every 30 minutes |
 | `120` | Every 2 hours |
 | `1440` | Once per day |
@@ -134,8 +154,8 @@ Scheduled syncs require a running background task system:
   worker. Make sure the worker is running with `--beat`.
 {%- endif %}
 {%- if use_taskiq %}
-- **Taskiq Scheduler** -- configure scheduled tasks in
-  `app/worker/tasks/schedules.py`.
+- **Taskiq Scheduler** -- `make taskiq-scheduler` locally; the scheduled
+  tasks are in `app/worker/tasks/schedules.py`.
 {%- endif %}
 {%- if use_arq %}
 - **ARQ** -- define cron jobs in the ARQ worker settings.
@@ -144,6 +164,8 @@ Scheduled syncs require a running background task system:
 Without a background task system, only manual triggers (CLI or API) work.
 
 ---
+
+{%- if enable_google_drive_ingestion %}
 
 ## Google Drive Setup
 
@@ -192,6 +214,8 @@ Google Docs, Sheets, and Slides are automatically exported to portable
 formats (PDF, XLSX, PPTX) during download.
 
 ---
+{%- endif %}
+{%- if enable_s3_ingestion %}
 
 ## S3 / MinIO Setup
 
@@ -217,11 +241,13 @@ For MinIO, the endpoint is typically `http://minio:9000` (Docker) or
 | `prefix` | string | No | `""` | Key prefix to limit sync scope (e.g. `documents/legal/`). Leave empty for the entire bucket. |
 
 ---
+{%- endif %}
 
 ## API Reference
 
-All sync source endpoints live under `/api/v1/rag/sync/`. They require
-admin-level authentication when JWT auth is enabled.
+The endpoints under `/api/v1/rag/sync/` require a platform administrator.
+The sources of one knowledge base are managed by those who may change it,
+under `/api/v1/kb/{kb_id}/sync-sources`.
 
 ### Sync Sources CRUD
 
@@ -248,12 +274,9 @@ curl -X POST http://localhost:{{ backend_port }}/api/v1/rag/sync/sources \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Legal Drive",
-    "connector_type": "gdrive",
+    "connector_type": "<connector type>",
     "collection_name": "legal",
-    "config": {
-      "folder_id": "1abc123def",
-      "include_subfolders": true
-    },
+    "config": {"<field of the config_schema>": "<value>"},
     "sync_mode": "new_only",
     "schedule_minutes": 120
   }'
@@ -280,9 +303,8 @@ curl http://localhost:{{ backend_port }}/api/v1/rag/sync/connectors \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-The response includes each connector's `config_schema`, which the
-frontend uses to render dynamic forms. It is also useful for building
-integrations programmatically.
+The response includes each connector's `config_schema`, the fields its
+`config` takes.
 
 ---
 
@@ -344,15 +366,14 @@ To add a new connector type (e.g. Notion, Confluence, Dropbox), see
 The short version:
 
 1. Create a class inheriting `BaseSyncConnector` in
-   `app/rag/connectors/`.
+   `app/services/rag/connectors/`.
 2. Implement `list_files()`, `download_file()`, and optionally
    `validate_config()`.
 3. Define a `CONFIG_SCHEMA` for the connector's settings.
 4. Register it in `CONNECTOR_REGISTRY` in
-   `app/rag/connectors/__init__.py`.
+   `app/services/rag/connectors/__init__.py`.
 
-Once registered, the connector appears automatically in the CLI, API,
-and UI.
+Once registered, the connector appears in the CLI and the API.
 
 ---
 
@@ -374,6 +395,8 @@ Google Drive (`gdrive`) is available.
 S3 (`s3`) is available.
 {%- endif %}
 
+{%- if enable_google_drive_ingestion %}
+
 ### Google Drive: "credentials file not found"
 
 Set `GOOGLE_DRIVE_CREDENTIALS_FILE` in `.env` to the absolute path of
@@ -383,12 +406,15 @@ your service account JSON key file.
 
 Make sure you shared the folder with the service account email. The
 service account needs at least Viewer access.
+{%- endif %}
+{%- if enable_s3_ingestion %}
 
 ### S3: "Cannot access bucket"
 
 Verify that `S3_RAG_ACCESS_KEY`, `S3_RAG_SECRET_KEY`, and
 `S3_RAG_ENDPOINT` are set correctly in `.env`. For MinIO, ensure the
 endpoint includes the port (e.g. `http://localhost:9000`).
+{%- endif %}
 
 ### Scheduled syncs are not running
 
@@ -403,8 +429,9 @@ celery -A app.worker.celery_app worker --beat -l info
 {%- endif %}
 {%- if use_taskiq %}
 ```bash
-# Taskiq worker
-taskiq worker app.worker.tasks:broker
+# Taskiq worker and scheduler
+make taskiq-worker
+make taskiq-scheduler
 ```
 {%- endif %}
 {%- if use_arq %}
