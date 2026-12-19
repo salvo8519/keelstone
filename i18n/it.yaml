@@ -24,6 +24,7 @@ english_only:
   - project/mutation-testing.md
   - project/release-notes.md
   - project/changelog.md
+  - project/decisions/*.md
 generated: []
 # Root documents translated as <NAME>.it.md
 root_documents:
