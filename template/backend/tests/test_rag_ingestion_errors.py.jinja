@@ -106,8 +106,14 @@ async def test_a_successful_ingestion_reports_its_chunks(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize("failing", ["embedding", "vector store"])
-async def test_embedding_and_qdrant_failures_are_errors(tmp_path: Path, failing: str) -> None:
+async def test_embedding_and_qdrant_failures_are_errors(
+    tmp_path: Path, failing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.rag import vectorstore
     from app.services.rag.vectorstore import QdrantVectorStore
+
+    # No connection to a Qdrant server: the client is replaced below.
+    monkeypatch.setattr(vectorstore, "AsyncQdrantClient", MagicMock())
 
     embedder = MagicMock()
     embedder.embed_document.side_effect = (
