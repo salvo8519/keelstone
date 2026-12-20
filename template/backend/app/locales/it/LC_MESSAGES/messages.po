@@ -622,3 +622,12 @@ msgstr "L'URL del webhook deve essere un indirizzo http o https pubblico"
 
 msgid "Invalid connector configuration"
 msgstr "Configurazione del connettore non valida"
+
+msgid "File type not supported"
+msgstr "Tipo di file non supportato"
+
+msgid "File too large"
+msgstr "File troppo grande"
+
+msgid "Your role does not allow this action"
+msgstr "Il tuo ruolo non consente questa azione"
