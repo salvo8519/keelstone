@@ -1,0 +1,15 @@
+{
+  "description": "Sample retrieval evaluation set for the corpus in rag_eval/corpus (a fictional instrument maker). Replace it with questions about your own documents.",
+  "cases": [
+    {"question": "How many days do I have to return an instrument?", "expected": ["returns-policy.md"]},
+    {"question": "Do I need an authorisation number before sending a product back?", "expected": ["returns-policy.md"]},
+    {"question": "How long is the warranty on batteries?", "expected": ["warranty.md"]},
+    {"question": "Is damage from dropping the device covered?", "expected": ["warranty.md"]},
+    {"question": "Can I buy a longer warranty?", "expected": ["warranty.md"]},
+    {"question": "When does an order placed in the morning leave the warehouse?", "expected": ["shipping.md"]},
+    {"question": "Can instruments with lithium batteries be sent by air?", "expected": ["shipping.md"]},
+    {"question": "What are the opening hours of the support desk?", "expected": ["support.md"]},
+    {"question": "How long does a calibration take?", "expected": ["support.md"]},
+    {"question": "Who pays the shipping when a defective instrument is repaired?", "expected": ["warranty.md"]}
+  ]
+}

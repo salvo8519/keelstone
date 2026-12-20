@@ -1,0 +1,204 @@
+{%- if enable_rag %}
+"""Retrieval evaluation (Keelstone): measure whether search finds the documents that answer a
+question, so that every change to chunking, parsing, embeddings or ranking is compared with a
+baseline.
+
+A dataset is a JSON file of cases: a question and the file names of the documents that answer
+it. The metrics need no language model:
+
+- hit rate at k: the share of questions with at least one expected document in the first k
+  results;
+- recall at k: the share of expected documents found in the first k results, averaged over the
+  questions;
+- mean reciprocal rank: the average of 1 / rank of the first expected document (0 when none is
+  found).
+
+Documents are matched by file name: two files with the same name in different folders cannot be
+told apart, and a run reports such names as ambiguous. A report records what it was measured
+on (collection, k, number of questions, embedding model); ``compare`` refuses a baseline
+measured on something else, and reports the metrics that fell below it by more than a
+tolerance.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Annotated, Any, Protocol
+
+from pydantic import BaseModel, Field, StringConstraints, ValidationError, field_validator
+
+from app.services.rag.models import SearchResult
+from app.services.rag.tenancy import TenantFilter
+
+METRICS = ("hit_rate", "recall", "mrr")
+# What a baseline must share with a run to be compared with it.
+COMPARABLE = ("collection", "top_k", "cases", "dataset", "embedding_model")
+# The sample set shipped with the project, in the backend's source tree.
+EVALUATION_DIR = Path(__file__).resolve().parents[3] / "rag_eval"
+
+
+class EvaluationError(ValueError):
+    """A dataset or a baseline that cannot be used, with the reason."""
+
+
+class Retriever(Protocol):
+    async def retrieve(
+        self, query: str, collection_name: str, *, tenants: TenantFilter, limit: int = 5
+    ) -> list[SearchResult]: ...
+
+
+class EvaluationCase(BaseModel):
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    expected: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = Field(min_length=1)
+
+    @field_validator("expected")
+    @classmethod
+    def _file_names(cls, names: list[str]) -> list[str]:
+        folders = [name for name in names if "/" in name or "\\" in name]
+        if folders:
+            raise ValueError(f"expected documents are file names, without folders: {folders}")
+        return names
+
+
+class _Dataset(BaseModel):
+    cases: list[EvaluationCase] = Field(min_length=1)
+
+
+@dataclass
+class CaseResult:
+    question: str
+    expected: list[str]
+    found: list[str]
+    first_rank: int | None
+
+
+@dataclass
+class EvaluationReport:
+    collection: str
+    top_k: int
+    cases: int
+    dataset: str
+    embedding_model: str
+    hit_rate: float
+    recall: float
+    mrr: float
+    ambiguous: list[str] = field(default_factory=list)
+    results: list[CaseResult] = field(default_factory=list)
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=2, ensure_ascii=False)
+
+
+def load_cases(path: Path) -> list[EvaluationCase]:
+    """The cases of a dataset file: ``{"cases": [{"question": ..., "expected": [file, ...]}]}``."""
+    try:
+        return _Dataset.model_validate_json(path.read_text(encoding="utf-8")).cases
+    except ValidationError as exc:
+        raise EvaluationError(f"{path} is not a valid evaluation set: {exc}") from exc
+
+
+def dataset_fingerprint(cases: list[EvaluationCase]) -> str:
+    """A short digest of the questions and their expected documents: a baseline measured on a
+    rewritten dataset is not comparable, even with the same number of questions."""
+    canonical = json.dumps(
+        sorted((case.question, sorted(case.expected)) for case in cases), ensure_ascii=False
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
+def _source(result: SearchResult) -> tuple[str, str]:
+    """The file name a result comes from, and the path it was ingested from."""
+    path = str(result.metadata.get("source_path") or result.metadata.get("filename") or "")
+    return Path(path).name, path
+
+
+async def evaluate(
+    retriever: Retriever,
+    cases: list[EvaluationCase],
+    *,
+    collection: str,
+    tenants: TenantFilter,
+    embedding_model: str,
+    top_k: int = 5,
+) -> EvaluationReport:
+    """Run every case against the collection and compute the metrics."""
+    if not cases:
+        raise EvaluationError("an evaluation needs at least one case")
+    if top_k < 1:
+        raise EvaluationError("k is at least 1")
+    results: list[CaseResult] = []
+    paths: dict[str, set[str]] = {}
+    hits = recall = reciprocal = 0.0
+    answered = 0
+    for case in cases:
+        retrieved = await retriever.retrieve(case.question, collection, tenants=tenants, limit=top_k)
+        answered += 1 if retrieved else 0
+        sources = [_source(result) for result in retrieved[:top_k]]
+        for name, path in sources:
+            paths.setdefault(name, set()).add(path)
+        ranked = [name for name, _ in sources]
+        expected = set(case.expected)
+        found = [name for name in dict.fromkeys(ranked) if name in expected]
+        first_rank = next((rank for rank, name in enumerate(ranked, 1) if name in expected), None)
+        hits += 1.0 if found else 0.0
+        recall += len(found) / len(expected)
+        reciprocal += 1.0 / first_rank if first_rank else 0.0
+        results.append(CaseResult(case.question, sorted(expected), found, first_rank))
+    if not answered:
+        # An empty or missing collection is not a measurement: saved as a baseline, metrics of 0
+        # would let every later run pass.
+        raise EvaluationError(f"no question returned any result: is '{collection}' empty?")
+    count = len(cases)
+    return EvaluationReport(
+        collection=collection,
+        top_k=top_k,
+        cases=count,
+        dataset=dataset_fingerprint(cases),
+        embedding_model=embedding_model,
+        hit_rate=round(hits / count, 4),
+        recall=round(recall / count, 4),
+        mrr=round(reciprocal / count, 4),
+        ambiguous=sorted(name for name, found_in in paths.items() if len(found_in) > 1),
+        results=results,
+    )
+
+
+def load_baseline(path: Path) -> dict[str, Any]:
+    """A report saved by a previous run."""
+    try:
+        baseline = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise EvaluationError(f"{path} cannot be read as a report: {exc}") from exc
+    if not isinstance(baseline, dict):
+        raise EvaluationError(f"{path} is not a report")
+    missing = [key for key in (*METRICS, *COMPARABLE) if key not in baseline]
+    if missing:
+        raise EvaluationError(f"{path} is not a report of rag-eval (missing: {', '.join(missing)})")
+    for metric in METRICS:
+        value = baseline[metric]
+        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or not 0 <= value <= 1:
+            raise EvaluationError(f"{path} is not a report of rag-eval ({metric} is not between 0 and 1)")
+    return baseline
+
+
+def compare(report: EvaluationReport, baseline: dict[str, Any], *, tolerance: float) -> list[str]:
+    """The metrics that fell below the baseline by more than ``tolerance`` (absolute).
+
+    Raises:
+        EvaluationError: The baseline was measured on another collection, k, number of
+            questions or embedding model.
+    """
+    different = [key for key in COMPARABLE if baseline[key] != getattr(report, key)]
+    if different:
+        details = ", ".join(f"{key} {baseline[key]!r} != {getattr(report, key)!r}" for key in different)
+        raise EvaluationError(f"the baseline was measured on something else: {details}")
+    return [
+        f"{metric}: {getattr(report, metric):.4f} < baseline {baseline[metric]:.4f} - {tolerance}"
+        for metric in METRICS
+        if getattr(report, metric) < baseline[metric] - tolerance
+    ]
+{%- endif %}

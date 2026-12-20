@@ -162,6 +162,29 @@ uv run {{ project_slug }} cmd rag-search "deployment guide" --collection docs
 uv run {{ project_slug }} cmd rag-search "deployment" --top-k 10
 ```
 
+#### Retrieval Evaluation
+
+`rag-eval` measures whether search finds the documents that answer each question of an
+evaluation set: hit rate, recall and mean reciprocal rank in the first `k` results. The
+project ships a sample set in `backend/rag_eval/` (a small corpus and ten questions); replace
+it with questions about your own documents, each with the file names that answer it.
+
+```bash
+# Ingest the sample corpus, evaluate, and save the report as the baseline
+uv run {{ project_slug }} cmd rag-eval --ingest rag_eval/corpus --output rag_eval/baseline.json
+
+# After a change of chunking, parser, embeddings or ranking: compare with the baseline
+uv run {{ project_slug }} cmd rag-eval --baseline rag_eval/baseline.json --tolerance 0.02
+```
+
+The command exits with an error when a metric falls below the baseline by more than the
+tolerance, so it can gate a pull request. It also refuses a baseline measured on another
+collection, `k`, dataset or embedding model, a failed or empty ingestion, an empty collection,
+and an `--output` that would overwrite the `--baseline`. The metrics need no language model.
+The embedding model recorded is the one configured for queries: after a change of model, run
+with `--ingest` so the collection is indexed with the same model. Documents are matched by file
+name; the report lists names found in more than one folder.
+
 #### Collection Management
 
 ```bash

@@ -6,6 +6,7 @@ Commands:
     rag-collections   - List collections with stats
     rag-ingest        - Ingest file/directory
     rag-search        - Search knowledge base
+    rag-eval          - Measure retrieval quality on an evaluation set (Keelstone)
     rag-drop          - Drop collection
     rag-stats         - Overall RAG system statistics
     rag-sources       - List configured sync sources
@@ -24,10 +25,19 @@ import click
 from app.commands import command, error, info, success, warning
 from app.core.exceptions import NotFoundError
 from app.db.session import system_session
+from app.repositories import knowledge_base_repo
 from app.schemas.sync_source import SyncSourceCreate
 from app.services.rag.config import DocumentExtensions, RAGSettings
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.embeddings import EmbeddingService
+from app.services.rag.evaluation import (
+    EVALUATION_DIR,
+    EvaluationError,
+    compare,
+    evaluate,
+    load_baseline,
+    load_cases,
+)
 from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import IngestionFailure, ingestion_failure_message
 from app.services.knowledge_base import collection_tenant
@@ -128,8 +138,8 @@ async def ingest_path_async(
     ingestion: IngestionService,
     replace: bool = True,
     sync_mode: str = "full",
-) -> None:
-    """Ingest files from a path (file or directory).
+) -> int:
+    """Ingest files from a path (file or directory); returns the number of failures (Keelstone).
 
     Args:
         path: Path to a file or directory to ingest.
@@ -143,7 +153,7 @@ async def ingest_path_async(
 
     if not target_path.exists():
         error(f"Path does not exist: {target_path}")
-        return
+        return 1
 
     if target_path.is_file():
         files = [target_path]
@@ -156,18 +166,18 @@ async def ingest_path_async(
             files = [f for f in files if f.is_file() and not f.name.startswith(".")]
     else:
         error(f"Invalid path: {target_path}")
-        return
+        return 1
 
     if not files:
         warning("No files found to ingest.")
-        return
+        return 0
 
     allowed_extensions = {ext.value for ext in DocumentExtensions}
     files = [f for f in files if f.suffix.lower() in allowed_extensions]
 
     if not files:
         warning(f"No supported files found. Allowed: {', '.join(allowed_extensions)}")
-        return
+        return 0
 
     from tqdm import tqdm
 
@@ -279,6 +289,7 @@ async def ingest_path_async(
     success(msg)
     if error_count > 0:
         error(f"Failed: {error_count} files")
+    return error_count
 
 
 @command("rag-ingest", help="Ingest file/directory into knowledge base")
@@ -318,11 +329,14 @@ def rag_ingest(path: str, collection: str, recursive: bool, replace: bool, sync_
         project cmd rag-ingest ./docs --sync-mode update_only
     """
     _, vector_store, processor, _, ingestion = get_rag_services()
-    asyncio.run(
+    failures = asyncio.run(
         ingest_path_async(
             path, collection, recursive, vector_store, processor, ingestion, replace, sync_mode
         )
     )
+    # Keelstone: a script or a pipeline sees the failures in the exit code.
+    if failures:
+        raise SystemExit(1)
 
 
 async def _tenant(collection: str) -> str:
@@ -402,6 +416,149 @@ def rag_search(query: str, collection: str, top_k: int) -> None:
     _, _, _, retrieval, _ = get_rag_services()
     asyncio.run(search_async(query, collection, top_k, retrieval))
 
+
+async def evaluate_async(
+    dataset: Path,
+    collection: str,
+    top_k: int,
+    retrieval: RetrievalService,
+    embedding_model: str,
+    output: Path | None,
+    baseline: Path | None,
+    tolerance: float,
+) -> bool:
+    """Run the evaluation set, print and save the report, and compare it with a baseline."""
+    if output is not None and baseline is not None and output.resolve() == baseline.resolve():
+        raise EvaluationError("--output and --baseline are the same file: a failed run would replace its baseline")
+    cases = load_cases(dataset)
+    reference = load_baseline(baseline) if baseline is not None else None
+    # Administration: the evaluation sees every tenant of the collection, as rag-search does.
+    report = await evaluate(
+        retrieval,
+        cases,
+        collection=collection,
+        tenants=TenantFilter.everything(),
+        embedding_model=embedding_model,
+        top_k=top_k,
+    )
+    info(f"Evaluated {report.cases} questions on '{collection}' (top {top_k}, {embedding_model})")
+    click.echo(f"  hit rate:             {report.hit_rate:.4f}")
+    click.echo(f"  recall:               {report.recall:.4f}")
+    click.echo(f"  mean reciprocal rank: {report.mrr:.4f}")
+    for result in report.results:
+        if not result.found:
+            warning(f"  not found: {result.question} (expected {', '.join(result.expected)})")
+    if report.ambiguous:
+        warning(f"  file names found in more than one folder, matched by name: {', '.join(report.ambiguous)}")
+    regressions = compare(report, reference, tolerance=tolerance) if reference is not None else []
+    if output is not None:
+        try:
+            output.write_text(report.to_json() + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise EvaluationError(f"the report cannot be written to {output}: {exc}") from exc
+        success(f"Report written to {output}")
+    if reference is None:
+        return True
+    for regression in regressions:
+        error(f"  regression: {regression}")
+    if not regressions:
+        success(f"No regression against {baseline}")
+    return not regressions
+
+
+@command("rag-eval", help="Measure retrieval quality on an evaluation set")
+@click.option(
+    "--dataset",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=EVALUATION_DIR / "questions.json",
+    show_default=True,
+    help="JSON file of questions and the file names of the documents that answer them "
+    "(the default is the sample set of the source tree)",
+)
+@click.option("--collection", "-c", default="rag_eval", show_default=True, help="Collection to evaluate")
+@click.option(
+    "--ingest",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="Ingest this folder into the collection first (the sample corpus: rag_eval/corpus)",
+)
+@click.option("--recursive", "-r", is_flag=True, help="Ingest the subfolders of --ingest too")
+@click.option(
+    "--top-k", "-k", default=5, show_default=True, type=click.IntRange(min=1), help="Results per question"
+)
+@click.option("--output", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Write the report here")
+@click.option(
+    "--baseline",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="A previous report: fail when a metric falls below it by more than the tolerance",
+)
+@click.option(
+    "--tolerance",
+    default=0.02,
+    show_default=True,
+    type=click.FloatRange(min=0, max=1),
+    help="Allowed drop of a metric",
+)
+@click.option(
+    "--allow-knowledge-base",
+    is_flag=True,
+    help="Allow --ingest into a collection of a knowledge base, whose users see the files",
+)
+def rag_eval(
+    dataset: Path,
+    collection: str,
+    ingest: Path | None,
+    recursive: bool,
+    top_k: int,
+    output: Path | None,
+    baseline: Path | None,
+    tolerance: float,
+    allow_knowledge_base: bool,
+) -> None:
+    """
+    Measure whether search finds the documents that answer each question of a dataset: hit
+    rate, recall and mean reciprocal rank at k. Save a report as the baseline, then compare
+    every change of chunking, parser, embeddings or ranking with it. Exits with 1 on a
+    regression, on a failed ingestion and on an unusable dataset or baseline.
+
+    Example:
+        project cmd rag-eval --ingest rag_eval/corpus --output rag_eval/baseline.json
+        project cmd rag-eval --baseline rag_eval/baseline.json
+    """
+    if not dataset.is_file():
+        raise click.ClickException(f"{dataset} does not exist: pass --dataset outside the source tree")
+    settings, vector_store, processor, retrieval, ingestion = get_rag_services()
+    if ingest is not None:
+        if asyncio.run(_feeds_a_knowledge_base(collection)) and not allow_knowledge_base:
+            raise click.ClickException(
+                f"'{collection}' belongs to a knowledge base, whose users would see the evaluation files; "
+                "pass --allow-knowledge-base to ingest anyway"
+            )
+        if asyncio.run(ingest_path_async(str(ingest), collection, recursive, vector_store, processor, ingestion)):
+            raise click.ClickException("the ingestion failed: no evaluation of an incomplete collection")
+    try:
+        passed = asyncio.run(
+            evaluate_async(
+                dataset,
+                collection,
+                top_k,
+                retrieval,
+                settings.embeddings_config.model,
+                output,
+                baseline,
+                tolerance,
+            )
+        )
+    except EvaluationError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if not passed:
+        raise SystemExit(1)
+
+
+async def _feeds_a_knowledge_base(collection: str) -> bool:
+    async with system_session("command line: rag") as db:
+        return await knowledge_base_repo.get_by_collection_name(db, collection) is not None
 
 async def drop_collection_async(collection: str, yes: bool, vector_store: BaseVectorStore) -> None:
     """Drop a collection.
