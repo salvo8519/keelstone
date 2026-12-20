@@ -84,6 +84,18 @@ async def test_an_empty_evaluation_is_refused() -> None:
         await _evaluate(_Ranked({}), [])
 
 
+async def test_an_empty_collection_is_not_a_measurement() -> None:
+    """Metrics of 0 saved as a baseline would let every later run pass."""
+    with pytest.raises(EvaluationError, match="empty"):
+        await _evaluate(_Ranked({"q": [], "r": []}), [_case("q", "a.md"), _case("r", "b.md")])
+
+
+async def test_a_rewritten_dataset_has_another_fingerprint() -> None:
+    first = await _evaluate(_Ranked({"q": ["a.md"]}), [_case("q", "a.md")])
+    rewritten = await _evaluate(_Ranked({"r": ["a.md"]}), [_case("r", "a.md")])
+    assert first.dataset != rewritten.dataset
+
+
 async def test_a_drop_beyond_the_tolerance_is_a_regression() -> None:
     report = await _evaluate(_Ranked({"q": ["x.md", "a.md"]}), [_case("q", "a.md")])
     measured = json.loads(report.to_json())
@@ -95,7 +107,14 @@ async def test_a_drop_beyond_the_tolerance_is_a_regression() -> None:
 
 
 @pytest.mark.parametrize(
-    "change", [{"top_k": 10}, {"collection": "other"}, {"cases": 7}, {"embedding_model": "another-model"}]
+    "change",
+    [
+        {"top_k": 10},
+        {"collection": "other"},
+        {"cases": 7},
+        {"dataset": "0123456789abcdef"},
+        {"embedding_model": "another-model"},
+    ],
 )
 async def test_a_baseline_measured_on_something_else_is_refused(change: dict[str, Any]) -> None:
     report = await _evaluate(_Ranked({"q": ["a.md"]}), [_case("q", "a.md")])
@@ -110,6 +129,10 @@ async def test_a_baseline_measured_on_something_else_is_refused(change: dict[str
         '{"cases": [{"question": "q", "expected": ["a.md"]}]}"',  # truncated JSON
         "[]",
         '{"cases": []}',  # the dataset itself is not a report
+        '{"collection": "kb", "top_k": 5, "cases": 1, "dataset": "x", "embedding_model": "m",'
+        ' "hit_rate": NaN, "recall": 1, "mrr": 1}',
+        '{"collection": "kb", "top_k": 5, "cases": 1, "dataset": "x", "embedding_model": "m",'
+        ' "hit_rate": -1, "recall": 1, "mrr": 1}',
     ],
 )
 def test_a_file_that_is_not_a_report_is_not_a_baseline(tmp_path: Path, content: str) -> None:
@@ -194,4 +217,40 @@ def test_the_command_refuses_a_failed_ingestion_and_an_unusable_baseline(
 
     zero = runner.invoke(rag_commands.rag_eval, ["--dataset", str(dataset), "--top-k", "0"])
     assert zero.exit_code == 2
+    lax = runner.invoke(rag_commands.rag_eval, ["--dataset", str(dataset), "--tolerance", "5"])
+    assert lax.exit_code == 2
+
+
+def test_the_command_does_not_overwrite_its_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dataset, report = _dataset(tmp_path), tmp_path / "report.json"
+    runner = CliRunner()
+    _command(monkeypatch, {"q": ["a.md"]})
+    assert runner.invoke(rag_commands.rag_eval, ["--dataset", str(dataset), "--output", str(report)]).exit_code == 0
+    saved = report.read_text(encoding="utf-8")
+
+    _command(monkeypatch, {"q": ["x.md", "y.md", "a.md"]})
+    same = runner.invoke(
+        rag_commands.rag_eval, ["--dataset", str(dataset), "--baseline", str(report), "--output", str(report)]
+    )
+    assert same.exit_code == 1 and "same file" in same.output
+    assert report.read_text(encoding="utf-8") == saved
+
+
+def test_the_command_does_not_ingest_into_a_knowledge_base_unless_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dataset = _dataset(tmp_path)
+    _command(monkeypatch, {"q": ["a.md"]})
+
+    async def feeds(collection: str) -> bool:
+        return True
+
+    monkeypatch.setattr(rag_commands, "_feeds_a_knowledge_base", feeds)
+    runner = CliRunner()
+    refused = runner.invoke(rag_commands.rag_eval, ["--dataset", str(dataset), "--ingest", str(tmp_path)])
+    assert refused.exit_code == 1 and "knowledge base" in refused.output
+    allowed = runner.invoke(
+        rag_commands.rag_eval, ["--dataset", str(dataset), "--ingest", str(tmp_path), "--allow-knowledge-base"]
+    )
+    assert allowed.exit_code == 0, allowed.output
 {%- endif %}

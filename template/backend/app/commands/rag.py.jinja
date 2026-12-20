@@ -329,11 +329,14 @@ def rag_ingest(path: str, collection: str, recursive: bool, replace: bool, sync_
         project cmd rag-ingest ./docs --sync-mode update_only
     """
     _, vector_store, processor, _, ingestion = get_rag_services()
-    asyncio.run(
+    failures = asyncio.run(
         ingest_path_async(
             path, collection, recursive, vector_store, processor, ingestion, replace, sync_mode
         )
     )
+    # Keelstone: a script or a pipeline sees the failures in the exit code.
+    if failures:
+        raise SystemExit(1)
 
 
 async def _tenant(collection: str) -> str:
@@ -425,6 +428,8 @@ async def evaluate_async(
     tolerance: float,
 ) -> bool:
     """Run the evaluation set, print and save the report, and compare it with a baseline."""
+    if output is not None and baseline is not None and output.resolve() == baseline.resolve():
+        raise EvaluationError("--output and --baseline are the same file: a failed run would replace its baseline")
     cases = load_cases(dataset)
     reference = load_baseline(baseline) if baseline is not None else None
     # Administration: the evaluation sees every tenant of the collection, as rag-search does.
@@ -445,6 +450,7 @@ async def evaluate_async(
             warning(f"  not found: {result.question} (expected {', '.join(result.expected)})")
     if report.ambiguous:
         warning(f"  file names found in more than one folder, matched by name: {', '.join(report.ambiguous)}")
+    regressions = compare(report, reference, tolerance=tolerance) if reference is not None else []
     if output is not None:
         try:
             output.write_text(report.to_json() + "\n", encoding="utf-8")
@@ -453,7 +459,6 @@ async def evaluate_async(
         success(f"Report written to {output}")
     if reference is None:
         return True
-    regressions = compare(report, reference, tolerance=tolerance)
     for regression in regressions:
         error(f"  regression: {regression}")
     if not regressions:
@@ -489,7 +494,16 @@ async def evaluate_async(
     help="A previous report: fail when a metric falls below it by more than the tolerance",
 )
 @click.option(
-    "--tolerance", default=0.02, show_default=True, type=click.FloatRange(min=0), help="Allowed drop of a metric"
+    "--tolerance",
+    default=0.02,
+    show_default=True,
+    type=click.FloatRange(min=0, max=1),
+    help="Allowed drop of a metric",
+)
+@click.option(
+    "--allow-knowledge-base",
+    is_flag=True,
+    help="Allow --ingest into a collection of a knowledge base, whose users see the files",
 )
 def rag_eval(
     dataset: Path,
@@ -500,6 +514,7 @@ def rag_eval(
     output: Path | None,
     baseline: Path | None,
     tolerance: float,
+    allow_knowledge_base: bool,
 ) -> None:
     """
     Measure whether search finds the documents that answer each question of a dataset: hit
@@ -515,8 +530,11 @@ def rag_eval(
         raise click.ClickException(f"{dataset} does not exist: pass --dataset outside the source tree")
     settings, vector_store, processor, retrieval, ingestion = get_rag_services()
     if ingest is not None:
-        if asyncio.run(_feeds_a_knowledge_base(collection)):
-            warning(f"'{collection}' belongs to a knowledge base: its users will see the ingested files")
+        if asyncio.run(_feeds_a_knowledge_base(collection)) and not allow_knowledge_base:
+            raise click.ClickException(
+                f"'{collection}' belongs to a knowledge base, whose users would see the evaluation files; "
+                "pass --allow-knowledge-base to ingest anyway"
+            )
         if asyncio.run(ingest_path_async(str(ingest), collection, recursive, vector_store, processor, ingestion)):
             raise click.ClickException("the ingestion failed: no evaluation of an incomplete collection")
     try:

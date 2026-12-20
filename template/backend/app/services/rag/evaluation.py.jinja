@@ -22,7 +22,9 @@ tolerance.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Protocol
@@ -34,7 +36,7 @@ from app.services.rag.tenancy import TenantFilter
 
 METRICS = ("hit_rate", "recall", "mrr")
 # What a baseline must share with a run to be compared with it.
-COMPARABLE = ("collection", "top_k", "cases", "embedding_model")
+COMPARABLE = ("collection", "top_k", "cases", "dataset", "embedding_model")
 # The sample set shipped with the project, in the backend's source tree.
 EVALUATION_DIR = Path(__file__).resolve().parents[3] / "rag_eval"
 
@@ -79,6 +81,7 @@ class EvaluationReport:
     collection: str
     top_k: int
     cases: int
+    dataset: str
     embedding_model: str
     hit_rate: float
     recall: float
@@ -96,6 +99,15 @@ def load_cases(path: Path) -> list[EvaluationCase]:
         return _Dataset.model_validate_json(path.read_text(encoding="utf-8")).cases
     except ValidationError as exc:
         raise EvaluationError(f"{path} is not a valid evaluation set: {exc}") from exc
+
+
+def dataset_fingerprint(cases: list[EvaluationCase]) -> str:
+    """A short digest of the questions and their expected documents: a baseline measured on a
+    rewritten dataset is not comparable, even with the same number of questions."""
+    canonical = json.dumps(
+        sorted((case.question, sorted(case.expected)) for case in cases), ensure_ascii=False
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
 def _source(result: SearchResult) -> tuple[str, str]:
@@ -121,8 +133,10 @@ async def evaluate(
     results: list[CaseResult] = []
     paths: dict[str, set[str]] = {}
     hits = recall = reciprocal = 0.0
+    answered = 0
     for case in cases:
         retrieved = await retriever.retrieve(case.question, collection, tenants=tenants, limit=top_k)
+        answered += 1 if retrieved else 0
         sources = [_source(result) for result in retrieved[:top_k]]
         for name, path in sources:
             paths.setdefault(name, set()).add(path)
@@ -134,11 +148,16 @@ async def evaluate(
         recall += len(found) / len(expected)
         reciprocal += 1.0 / first_rank if first_rank else 0.0
         results.append(CaseResult(case.question, sorted(expected), found, first_rank))
+    if not answered:
+        # An empty or missing collection is not a measurement: saved as a baseline, metrics of 0
+        # would let every later run pass.
+        raise EvaluationError(f"no question returned any result: is '{collection}' empty?")
     count = len(cases)
     return EvaluationReport(
         collection=collection,
         top_k=top_k,
         cases=count,
+        dataset=dataset_fingerprint(cases),
         embedding_model=embedding_model,
         hit_rate=round(hits / count, 4),
         recall=round(recall / count, 4),
@@ -157,8 +176,12 @@ def load_baseline(path: Path) -> dict[str, Any]:
     if not isinstance(baseline, dict):
         raise EvaluationError(f"{path} is not a report")
     missing = [key for key in (*METRICS, *COMPARABLE) if key not in baseline]
-    if missing or not all(isinstance(baseline[metric], int | float) for metric in METRICS):
-        raise EvaluationError(f"{path} is not a report of rag-eval (missing or invalid: {missing or 'metrics'})")
+    if missing:
+        raise EvaluationError(f"{path} is not a report of rag-eval (missing: {', '.join(missing)})")
+    for metric in METRICS:
+        value = baseline[metric]
+        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or not 0 <= value <= 1:
+            raise EvaluationError(f"{path} is not a report of rag-eval ({metric} is not between 0 and 1)")
     return baseline
 
 
