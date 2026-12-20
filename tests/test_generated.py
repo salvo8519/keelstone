@@ -39,6 +39,27 @@ def test_default_project_backend_passes_its_checks(render: Render) -> None:
     assert "skipped" not in summary.splitlines()[-1], summary[-3000:]
 
 
+# With the default render, these cover every value of the task queue, agent framework, LLM
+# provider and vector database answers, and Logfire: code rendered only with one of them is
+# type checked before a release, not first in a generated project's CI.
+TYPE_CHECKED_ANSWERS = [
+    {"task_backend": "celery", "ai_framework": "langgraph", "llm_provider": "anthropic",
+     "vector_database": "pgvector", "logfire": True},
+    {"task_backend": "arq", "ai_framework": "langchain", "llm_provider": "google", "vector_database": "none"},
+    {"ai_framework": "deepagents", "llm_provider": "all"},
+    {"ai_framework": "pydantic_deep", "llm_provider": "openrouter"},
+    {"llm_provider": "openai_compatible", "vector_database": "pgvector"},
+]
+
+
+@pytest.mark.parametrize("answers", TYPE_CHECKED_ANSWERS, ids=lambda a: "-".join(map(str, a.values())))
+def test_other_answers_pass_lint_and_type_checks(render: Render, answers: dict[str, object]) -> None:
+    backend = render({"project_name": "acme_service", **answers}) / "backend"
+    _run(["uv", "sync", "--quiet"], backend)
+    _run(["uv", "run", "ruff", "check", "app", "tests", "cli"], backend)
+    _run(["uv", "run", "ty", "check"], backend)
+
+
 # Run in the generated backend: each secret of the Kubernetes manifest, alone on top of real
 # values, must stop a production start. Prints the names that started anyway.
 _K8S_SECRET_PROBE = """

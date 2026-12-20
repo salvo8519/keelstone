@@ -178,10 +178,11 @@ class ConversationKBSettings(BaseSchema):
     null  = use defaults (personal+org KBs on, app KBs off)
     []    = RAG disabled for this conversation
     [id1] = explicit KB selection
-
-    Keelstone: ids, as in ConversationUpdate; any text was accepted and stored, and a value that
-    was not an id in its canonical form selected nothing.
     """
+
+    # Keelstone: ids, as in ConversationUpdate; any text was accepted and stored, and a value
+    # that was not an id in its canonical form selected nothing. A comment, not the docstring:
+    # the docstring is the OpenAPI description, from which the frontend client is generated.
 
     active_knowledge_base_ids: list[UUID] | None = Field(
         default=None,

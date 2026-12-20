@@ -48,7 +48,7 @@ from app.schemas.conversation import (
 from app.db.session import get_db_context
 {%- endif %}
 {%- if enable_teams and enable_rag %}
-from app.services.knowledge_base import KnowledgeBaseService
+from app.services.knowledge_base import KnowledgeBaseService, stored_knowledge_base_ids
 from app.services.rag.tenancy import set_reader
 {%- endif %}
 {%- if enable_teams %}
@@ -417,7 +417,9 @@ async def resolve_kb_collections(
         set_reader(await kb_service.reader(reader_id, org_uuid))
         if override_kb_ids is not None:
             return await kb_service.resolve_collection_names_for_ids(
-                kb_ids=[UUID(i) for i in override_kb_ids if i],
+                # Keelstone: the selection comes from the client; a value that is not an id
+                # selects nothing instead of failing the turn.
+                kb_ids=list(stored_knowledge_base_ids(override_kb_ids)),
                 user_id=reader_id,
                 organization_id=org_uuid,
             )

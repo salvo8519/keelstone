@@ -319,7 +319,7 @@ class RAGDocumentService:
         ingested had no vectors to remove yet, and the worker's vectors stayed searchable with no
         row to delete them: the worker removes what it wrote when the document is gone.
         """
-        if result.status is not IngestionStatus.DONE or result.document_id is None:
+        if not result.succeeded:
             try:
                 await self.fail_ingestion(
                     doc_id, error_message=result.error_message or IngestionFailure.INTERNAL

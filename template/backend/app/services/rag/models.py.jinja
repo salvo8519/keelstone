@@ -144,6 +144,11 @@ class IngestionResult(BaseModel):
     document_id: str | None = None
     # Keelstone: the chunks written to the vector store, recorded on the document.
     chunk_count: int = 0
+
+    @property
+    def succeeded(self) -> bool:
+        """The document was indexed and has an id (Keelstone: one rule for every caller)."""
+        return self.status is IngestionStatus.DONE and self.document_id is not None
     
     
 class CollectionInfo(BaseModel):

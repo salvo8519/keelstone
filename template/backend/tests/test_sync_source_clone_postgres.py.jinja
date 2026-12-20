@@ -28,7 +28,7 @@ from app.core.crypto import decrypt_secret, encrypt_secret, is_encrypted
 from app.core.security import issue_session_tokens
 from app.db.models.user import User
 from app.main import app
-from app.repositories import user_repo
+from app.repositories import knowledge_base_repo, user_repo
 from app.services.knowledge_base import ORGANIZATION_INTEGRATIONS, _derive_collection_name, source_tenant
 from app.services.organization import OrganizationService
 from app.services.sync_source import _SECRET_MASK
@@ -373,6 +373,21 @@ async def test_the_integrations_offered_to_a_knowledge_base_are_the_ones_it_acce
     offered = await client.get(f"{API}/kb/{world['kb_root_personal']}/sync-sources/org-integrations", headers=in_alpha)
     assert offered.status_code == 200, offered.text
     assert str(world["source"]) not in {item["id"] for item in offered.json()["items"]}
+
+
+async def test_without_a_user_no_personal_knowledge_base_is_accessible(
+    database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    """A turn without a user (API key, application) sees the application's knowledge bases and,
+    with an organization, the organization's; never a person's."""
+    async with database.system() as db:
+        none = {kb.id for kb in await knowledge_base_repo.get_accessible(db, user_id=None)}
+        alpha = {
+            kb.id
+            for kb in await knowledge_base_repo.get_accessible(db, user_id=None, organization_id=world["alpha"])
+        }
+    assert none == {world["kb_app"]}
+    assert alpha == {world["kb_app"], world["kb_alpha"], world["kb_alpha_two"]}
 
 
 def test_the_scope_rule() -> None:
