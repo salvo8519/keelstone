@@ -50,7 +50,7 @@ async def _with_ingestion_service(
     worker kept their connections until garbage collection.
     """
     service = _build_ingestion_service()
-    async with service.vector_store:
+    async with service.store:
         return await run(service, *args)
 
 
@@ -416,10 +416,6 @@ async def _update_sync_log(sync_log_id: str, status: str, error_message: str | N
 
 
 async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> dict[str, Any]:
-    return await _with_ingestion_service(_source_sync, source_id, sync_log_id)
-
-
-async def _source_sync(ingestion_svc: IngestionService, source_id: str, sync_log_id: str | None = None) -> dict[str, Any]:
     """Core sync logic for connector-based sources (shared between all task frameworks).
 
     Fetches files from a remote connector (e.g. Google Drive, S3), downloads them
@@ -464,6 +460,8 @@ async def _source_sync(ingestion_svc: IngestionService, source_id: str, sync_log
             log_id = str(log.id)
 
     connector = connector_cls()
+    # Built once the source is known to run: a refused source needs no embeddings client.
+    ingestion_svc = _build_ingestion_service()
 
     ingested = skipped = failed = total = 0
 
@@ -493,6 +491,13 @@ async def _source_sync(ingestion_svc: IngestionService, source_id: str, sync_log
     except Exception:
         logger.exception("Source sync failed for %s", source_id)
         failed = max(failed, 1)
+    finally:
+        # Keelstone: the store of this task is closed; a failure to close does not hide the
+        # result of the sync.
+        try:
+            await ingestion_svc.store.aclose()
+        except Exception:
+            logger.warning("vector_store_close_failed", exc_info=True)
 
     async with get_worker_db_context() as db:
         sync_svc = RAGSyncService(db)
