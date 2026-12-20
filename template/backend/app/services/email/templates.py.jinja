@@ -29,9 +29,10 @@ def template_path(key: str, ext: str, language: str | None = None) -> Path:
 def _load_raw(key: str, ext: str, language: str | None = None) -> str:
     path = template_path(key, ext, language)
     if not path.exists():
+        # Keelstone: a static message, so the catalog translates it; the template is a detail.
         raise EmailTemplateError(
-            message=f"Email template '{key}.{ext}' not found",
-            details={"path": str(path)},
+            message="Email template not found",
+            details={"template": f"{key}.{ext}", "path": str(path)},
         )
     return path.read_text(encoding="utf-8")
 

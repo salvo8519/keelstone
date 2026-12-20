@@ -238,9 +238,11 @@ class SyncSourceService:
         connector = connector_cls()
         is_valid, error = await connector.validate_config(data.config)
         if not is_valid:
+            # Keelstone: a static message, so the catalog translates it; the connector's reason
+            # (the field that is missing or wrong) stays in the details.
             raise BadRequestError(
-                message=f"Invalid connector config: {error}",
-                details={"connector_type": data.connector_type},
+                message="Invalid connector configuration",
+                details={"connector_type": data.connector_type, "reason": error},
             )
 
         encrypted = _encrypt_config(data.config, data.connector_type)

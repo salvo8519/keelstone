@@ -1,11 +1,11 @@
 ---
 name: rag-knowledge
-description: Work with the RAG knowledge base — ingest documents, run semantic search, manage collections, or add a sync source/connector (Google Drive, S3). Use when populating or debugging the knowledge base, tuning retrieval, or adding a new document source. This project uses {{ vector_store }} + {{ embedding_provider }} embeddings.
+description: Work with the RAG knowledge base — ingest documents, run semantic search, manage collections, or add a sync source/connector. Use when populating or debugging the knowledge base, tuning retrieval, or adding a new document source. This project uses {{ vector_store }} + {{ embedding_provider }} embeddings.
 ---
 
 # RAG Knowledge Base ({{ vector_store }})
 
-The RAG stack lives in `backend/app/services/rag/` (ingestion, vectorstore, embeddings, connectors). Retrieval is exposed to the agent as the `search_knowledge_base` tool, and to operators via the CLI and the dashboard.
+The RAG stack lives in `backend/app/services/rag/` (ingestion, vectorstore, embeddings, connectors). Retrieval reaches the agent through `app/agents/tools/rag_tool.py`, limited to the knowledge bases selected in the conversation, and operators through the CLI and the API (`/api/v1/kb`, `/api/v1/rag`). Every knowledge base belongs to a tenant (personal, organization or application): see `docs/en/concepts/tenancy-and-api-keys.md`.
 
 ## CLI (run from `backend/`)
 
@@ -21,28 +21,31 @@ Ingestion = parse → chunk → embed → upsert into {{ vector_store }}. Re-ing
 
 ## Sync sources (connectors)
 
-Connectors keep a collection in sync with an external source (Google Drive, S3/MinIO) on a schedule, and can be managed per-organization from the dashboard (`/orgs/[id]/integrations`) or via CLI:
+Connectors keep the collection of a knowledge base in sync with an external source, on demand or on a schedule. {% if enable_google_drive_ingestion or enable_s3_ingestion %}The registered connectors are in `CONNECTOR_REGISTRY`.{% else %}This project registers none yet (`CONNECTOR_REGISTRY` is empty).{% endif %} Sources are managed through the API (`/api/v1/kb/{kb_id}/sync-sources`, `/api/v1/org/integrations`) or the CLI; the frontend has no screen for them:
 
 ```bash
 uv run {{ project_slug }} cmd rag-sources                  # list
-uv run {{ project_slug }} cmd rag-source-add               # add (interactive)
+uv run {{ project_slug }} cmd rag-source-add --name ... --type ... --collection ... --config '{...}'
 uv run {{ project_slug }} cmd rag-source-sync --all        # trigger a sync
 ```
 
-Connector credentials are encrypted at rest with `CHANNEL_ENCRYPTION_KEY` (Fernet).
+Configuration fields marked `secret` in a connector's `CONFIG_SCHEMA` are encrypted at rest with `DATA_ENCRYPTION_KEYS` and masked when a source is read.
 
 ## Adding a new connector type
 
-Implement a connector in `backend/app/services/rag/connectors/` following the existing Google Drive / S3 connectors, register it in the connector registry, and expose its config fields. See `docs/en/guides/howto/add-sync-connector.md` and `docs/en/guides/howto/configure-sync-sources.md`.
+Implement a `BaseSyncConnector` in `backend/app/services/rag/connectors/`, register it in `CONNECTOR_REGISTRY`, and declare its config fields (mark credentials `secret`). See `docs/en/guides/howto/add-sync-connector.md` and `docs/en/guides/howto/configure-sync-sources.md`.
 
 ## Tuning retrieval
 
-- Chunk size/overlap and parser (PyMuPDF / LlamaParse) are configured via env — see `docs/en/guides/configuration.md` and `docs/rag.md`.
+- Chunk size, overlap, strategy and hybrid search are configured via env — see `docs/en/guides/configuration.md` and `docs/en/guides/file-processing.md`.
+{%- if enable_reranker %}
 - Reranking (Cohere or local CrossEncoder) improves result ordering when enabled.
+{%- endif %}
+- Measure a change with `cmd rag-eval` against the baseline before keeping it.
 - If search returns poor results: confirm the collection is populated (`rag-stats`), check the active collection in the chat's KB selector, and verify the embedding provider/key.
 
 ## Rules
 
 - Embedding provider and dimensions are fixed per project ({{ embedding_provider }}) — don't mix embeddings across a collection; re-ingest if you change them.
 - Heavy ingestion runs as a background job, not inline in a request.
-- See `docs/rag.md` for the full pipeline reference.
+- See `docs/en/guides/file-processing.md` for the full pipeline reference.

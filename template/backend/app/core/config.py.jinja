@@ -784,8 +784,13 @@ class Settings(BaseSettings):
     RAG_CHUNK_SIZE: int = 512
     RAG_CHUNK_OVERLAP: int = 50
 
+    # Keelstone: every retrieval setting has an effect (tests/test_rag_settings.py). Upstream's
+    # RAG_TOP_K was read by nothing: the number of results is a parameter of each search. Its
+    # RAG_DEFAULT_COLLECTION is read only by the agent tool of projects without organizations;
+    # with them, the agent searches the knowledge bases selected in the conversation.
+{%- if not enable_teams %}
     RAG_DEFAULT_COLLECTION: str = "documents"
-    RAG_TOP_K: int = 10
+{%- endif %}
     RAG_CHUNKING_STRATEGY: str = "recursive"  # recursive, markdown, or fixed
     RAG_HYBRID_SEARCH: bool = False  # Enable BM25 + vector hybrid search
 {%- if rag_ocr %}
@@ -987,7 +992,9 @@ class Settings(BaseSettings):
         {%- endif %}
 
         return RAGSettings(
+{%- if not enable_teams %}
             collection_name=self.RAG_DEFAULT_COLLECTION,
+{%- endif %}
             chunk_size=self.RAG_CHUNK_SIZE,
             chunk_overlap=self.RAG_CHUNK_OVERLAP,
             chunking_strategy=self.RAG_CHUNKING_STRATEGY,
@@ -996,7 +1003,6 @@ class Settings(BaseSettings):
             enable_ocr=self.RAG_ENABLE_OCR,
 {%- endif %}
             embeddings_config=EmbeddingsConfig(model=self.EMBEDDING_MODEL),
-            document_parser=DocumentParser(),
             pdf_parser=pdf_parser,
 {%- if enable_rag_image_description %}
             enable_image_description=self.RAG_ENABLE_IMAGE_DESCRIPTION,
@@ -1063,7 +1069,7 @@ class Settings(BaseSettings):
 
 {%- if enable_rag %}
 # Rebuild Settings to resolve RAGSettings forward reference
-from app.services.rag.config import DocumentExtensions, DocumentParser, EmbeddingsConfig, PdfParser, RAGSettings
+from app.services.rag.config import DocumentExtensions, EmbeddingsConfig, PdfParser, RAGSettings
 Settings.model_rebuild()
 {%- endif %}
 

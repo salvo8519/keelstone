@@ -251,18 +251,25 @@ the AI agent can search during conversations. It is composed of:
 ```
 Documents -> Parse -> Chunk -> Embed -> Vector Store
                                             |
-User Query -> Embed -> Search -> Rerank? -> Results -> Agent Prompt
+User Query -> Embed -> Search{% if enable_reranker %} -> Rerank{% endif %} -> Results -> Agent Prompt
 ```
 
-### Key Principle: RAG is Global
+{%- if enable_teams %}
 
-**Collections are shared across ALL users.** There is no per-user document
-isolation. This means:
+### Key Principle: Knowledge Bases Belong to a Tenant
 
-- Any authenticated user can **search** any collection.
-- Only **admins** can create/delete collections, upload documents, configure sync
-  sources, and view sync logs.
-- The knowledge base serves as an organization-wide shared resource.
+Documents live in knowledge bases, and each knowledge base has one collection in the vector
+store. A knowledge base is personal, of an organization or of the application:
+
+- A search reaches only the collections of the knowledge bases the user can see in the active
+  organization; the agent searches the knowledge bases selected in the conversation.
+- Every vector carries the tenant of its knowledge base, and every search filters on the
+  tenants of its reader.
+- Who changes a knowledge base depends on its scope: its owner, the organization's owners,
+  administrators and members, or platform administrators for the application's.
+
+See [Tenancy and API keys](../concepts/tenancy-and-api-keys.md#knowledge-bases-and-vectors).
+{%- endif %}
 
 ### Components
 

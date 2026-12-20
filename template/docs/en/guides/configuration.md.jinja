@@ -386,11 +386,19 @@ removed). OpenRouter serves the embeddings, with `OPENROUTER_API_KEY`, under the
 | `RAG_CHUNK_SIZE` | `512` | Maximum characters per chunk |
 | `RAG_CHUNK_OVERLAP` | `50` | Characters of overlap between chunks |
 | `RAG_CHUNKING_STRATEGY` | `recursive` | Chunking strategy: `recursive`, `markdown`, `fixed` |
+{%- if not enable_teams %}
 | `RAG_DEFAULT_COLLECTION` | `documents` | Default collection for search (used by agent tool) |
-| `RAG_TOP_K` | `10` | Default number of results to return |
+{%- endif %}
 | `RAG_HYBRID_SEARCH` | `false` | Enable BM25 + vector hybrid search |
+| `RAG_LOCAL_SYNC_ROOT` | (unset) | The only directory `POST /api/v1/rag/sync/local` may read; unset, local sync is refused in staging and production |
 {%- if rag_ocr %}
 | `RAG_ENABLE_OCR` | `false` | OCR fallback for scanned PDF pages |
+{%- endif %}
+{%- if enable_teams %}
+
+The agent searches the knowledge bases selected in the conversation, and the number of results
+is a parameter of each search (the agent tool, `POST /api/v1/rag/search`, `cmd rag-search`), so
+there is no default collection or result count to configure.
 {%- endif %}
 
 ### Document Parsing
@@ -409,6 +417,10 @@ removed). OpenRouter serves the embeddings, with `OPENROUTER_API_KEY`, under the
 |----------|---------|-------------|
 | `LLAMAPARSE_API_KEY` | (empty) | LlamaParse API key |
 | `LLAMAPARSE_TIER` | `agentic` | LlamaParse tier: `fast`, `cost_effective`, `agentic`, `agentic_plus` |
+{%- elif not use_liteparse %}
+
+PDF, DOCX, Markdown and text files are parsed in the process (PyMuPDF for PDF); there is no
+parser to configure.
 {%- endif %}
 
 {%- if enable_reranker %}

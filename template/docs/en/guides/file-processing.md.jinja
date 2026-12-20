@@ -236,15 +236,23 @@ Vectors are stored in **pgvector** using the existing PostgreSQL database.
 No additional services needed.
 {%- endif %}
 
-### RAG is Global
+{%- if enable_teams %}
 
-Collections are shared across **all users**:
+### Knowledge Bases Belong to a Tenant
 
-- Any authenticated user can search any collection via `POST /rag/search` or
-  through the AI agent's RAG tool.
-- Only admins can manage collections, upload documents, configure sync sources,
-  and view ingestion logs.
-- There is no per-user document isolation.
+Each collection belongs to one knowledge base, which is personal, of an organization or of the
+application:
+
+- `POST /rag/search` and the agent's RAG tool reach only the collections of the knowledge
+  bases the user can see in the active organization; the agent searches the ones selected in
+  the conversation.
+- Every vector carries the tenant of its knowledge base, and every search filters on it.
+- Documents and sync sources are read and changed with their knowledge base: its owner, the
+  organization's owners, administrators and members, or platform administrators for the
+  application's.
+
+See [Tenancy and API keys](../concepts/tenancy-and-api-keys.md#knowledge-bases-and-vectors).
+{%- endif %}
 
 ### Document Tracking
 

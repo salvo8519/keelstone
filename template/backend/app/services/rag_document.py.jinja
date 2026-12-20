@@ -174,7 +174,8 @@ class RAGDocumentService:
         ext = Path(filename).suffix.lower()
         if ext not in allowed:
             raise BadRequestError(
-                message=f"File type '{ext}' not supported",
+                # Keelstone: static messages, so the catalog translates them; values in details.
+                message="File type not supported",
                 details={"ext": ext, "allowed": sorted(allowed)},
             )
         try:
@@ -186,7 +187,7 @@ class RAGDocumentService:
             )
         except ObjectTooLargeError:
             raise BadRequestError(
-                message=f"File too large. Maximum {settings.MAX_UPLOAD_SIZE_MB}MB.",
+                message="File too large",
                 details={"max_mb": settings.MAX_UPLOAD_SIZE_MB},
             ) from None
         rag_doc = await self.create_document(

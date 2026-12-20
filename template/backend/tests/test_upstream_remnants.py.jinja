@@ -2,13 +2,50 @@
 
 from app.api import deps
 from app.core.config import Settings
-from app.main import app
+from app.main import OPENAPI_OPERATION_METHODS, app, without_unused_tags
 
 
 def test_the_api_description_states_what_the_project_does() -> None:
     description = app.openapi()["info"]["description"]
     assert "session storage" not in description
     assert "Header-based API key" not in description
+    assert "per client" not in description
+{%- if enable_teams and use_postgresql %}
+    assert "row level security" in description
+{%- endif %}
+
+
+def test_every_published_tag_has_operations_and_a_description() -> None:
+    schema = app.openapi()
+    used = {
+        tag
+        for path_item in schema["paths"].values()
+        for method, operation in path_item.items()
+        if method in OPENAPI_OPERATION_METHODS
+        for tag in operation.get("tags", [])
+    }
+    described = {tag["name"] for tag in schema.get("tags", []) if tag.get("description")}
+    assert used - described == set(), "operations under a tag without a description"
+    assert {tag["name"] for tag in schema.get("tags", [])} - used == set(), "tags without operations"
+
+
+def test_tags_are_read_from_operations_only() -> None:
+    schema = {
+        "paths": {
+            "/items/{item_id}": {
+                "parameters": [{"name": "item_id", "in": "path"}],
+                "get": {"tags": ["items"]},
+            }
+        },
+        "tags": [{"name": "items"}, {"name": "unused"}],
+    }
+
+    assert without_unused_tags(schema)["tags"] == [{"name": "items"}]
+
+
+def test_no_placeholder_contact() -> None:
+    contact = app.openapi()["info"].get("contact", {})
+    assert not str(contact.get("email", "")).endswith("@example.com")
 {%- if not enable_billing %}
 
 

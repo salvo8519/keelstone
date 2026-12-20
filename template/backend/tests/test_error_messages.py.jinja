@@ -1,0 +1,95 @@
+{%- if use_jwt %}
+"""Error messages are static, so the catalog translates them; values go in details (Keelstone)."""
+
+from types import SimpleNamespace
+{%- if enable_rag %}
+from typing import Any
+from unittest.mock import MagicMock
+from uuid import uuid4
+{%- endif %}
+
+import pytest
+
+from app.api.deps import RoleChecker
+from app.core.exceptions import AuthorizationError, BadRequestError
+from app.db.models.user import UserRole
+from app.services.file_upload import ALLOWED_MIME_TYPES, MAX_UPLOAD_SIZE, FileUploadService
+{%- if enable_rag %}
+from app.core.config import settings
+from app.services import rag_document
+from app.services.file_storage import ObjectTooLargeError
+from app.services.rag_document import RAGDocumentService
+from app.services.stored_object import ObjectOwner
+{%- endif %}
+
+pytestmark = pytest.mark.anyio
+
+
+async def test_a_missing_role_names_the_role_in_details() -> None:
+    user = SimpleNamespace(has_role=lambda role: False)
+
+    with pytest.raises(AuthorizationError) as refused:
+        await RoleChecker(UserRole.ADMIN)(user)  # type: ignore[arg-type]
+
+    assert refused.value.message == "Your role does not allow this action"
+    assert refused.value.details == {"required_role": UserRole.ADMIN.value}
+
+
+def test_a_chat_attachment_of_another_type_is_refused_with_a_static_message() -> None:
+    with pytest.raises(BadRequestError) as refused:
+        FileUploadService.check_upload("application/x-msdownload", 10)
+
+    assert refused.value.message == "File type not supported"
+    assert refused.value.details == {"content_type": "application/x-msdownload"}
+
+
+def test_a_large_chat_attachment_is_refused_with_a_static_message() -> None:
+    allowed = sorted(ALLOWED_MIME_TYPES)[0]
+
+    with pytest.raises(BadRequestError) as refused:
+        FileUploadService.check_upload(allowed, MAX_UPLOAD_SIZE + 1)
+
+    assert refused.value.message == "File too large"
+    assert refused.value.details == {"max_mb": MAX_UPLOAD_SIZE // (1024 * 1024)}
+{%- if enable_rag %}
+
+
+async def _upload(filename: str) -> None:
+    await RAGDocumentService(MagicMock()).dispatch_upload(
+        collection_name="documents",
+        upload=MagicMock(),
+        filename=filename,
+        replace=False,
+        vector_store=MagicMock(),
+        owner=ObjectOwner.user(uuid4()),
+    )
+
+
+async def test_a_document_of_another_type_is_refused_with_a_static_message() -> None:
+    with pytest.raises(BadRequestError) as refused:
+        await _upload("program.exe")
+
+    assert refused.value.message == "File type not supported"
+    assert refused.value.details is not None
+    assert refused.value.details["ext"] == ".exe"
+
+
+async def test_a_large_document_is_refused_with_a_static_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Full:
+        def __init__(self, db: Any) -> None:
+            pass
+
+        async def store(self, **kwargs: Any) -> None:
+            raise ObjectTooLargeError(1)
+
+    monkeypatch.setattr(rag_document, "StoredObjectService", _Full)
+
+    with pytest.raises(BadRequestError) as refused:
+        await _upload("notes.txt")
+
+    assert refused.value.message == "File too large"
+    assert refused.value.details == {"max_mb": settings.MAX_UPLOAD_SIZE_MB}
+{%- endif %}
+{%- endif %}

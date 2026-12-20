@@ -113,12 +113,6 @@ class RerankerConfig(BaseModel):
 {%- endif %}
 
 
-class DocumentParser(BaseModel):
-    """Document parsing settings (non-PDF files)."""
-
-    method: str = "python_native"
-
-
 class PdfParser(BaseModel):
     """PDF parsing settings."""
 
@@ -147,11 +141,9 @@ class PdfParser(BaseModel):
 class RAGSettings(BaseModel):
     """RAG pipeline configuration."""
 
+{%- if not enable_teams %}
     collection_name: str = "documents"
-
-    allowed_extensions: list[DocumentExtensions] = Field(
-        default_factory=lambda: list(DocumentExtensions)
-    )
+{%- endif %}
 
     chunk_size: int = 512
     chunk_overlap: int = 50
@@ -167,7 +159,6 @@ class RAGSettings(BaseModel):
     reranker_config: RerankerConfig = Field(default_factory=RerankerConfig)
 {%- endif %}
 
-    document_parser: DocumentParser = Field(default_factory=DocumentParser)
     pdf_parser: PdfParser = Field(default_factory=PdfParser)
 
 {%- if enable_rag_image_description %}
@@ -175,9 +166,4 @@ class RAGSettings(BaseModel):
     image_description_model: str = ""
 {%- endif %}
 
-{%- if enable_google_drive_ingestion %}
-    gdrive_ingestion: bool = True
-{%- else %}
-    gdrive_ingestion: bool = False
-{%- endif %}
 {%- endif %}

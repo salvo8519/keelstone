@@ -6,9 +6,7 @@ import secrets
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from importlib import metadata
-{%- if enable_redis or enable_rag or use_telegram or use_slack %}
-from typing import {% if use_telegram or use_slack %}Any, {% endif %}TypedDict
-{%- endif %}
+from typing import Any{% if enable_redis or enable_rag or use_telegram or use_slack %}, TypedDict{% endif %}
 
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
@@ -27,6 +25,9 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.api.exception_handlers import register_exception_handlers
 from app.api.router import api_router
+{%- if use_ai %}
+from app.api.routes.v1.agent import AGENT_WEBSOCKET_PATH
+{%- endif %}
 from app.core.config import settings
 from app.db.session import close_db, get_db_context
 {%- if enable_logfire %}
@@ -351,6 +352,31 @@ def custom_generate_unique_id(route: APIRoute) -> str:
     return f"{tag}-{route.name}"
 
 
+# The keys of an OpenAPI path item that hold operations; the others (parameters, summary,
+# servers) do not carry tags.
+OPENAPI_OPERATION_METHODS = frozenset(
+    {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
+)
+
+
+def without_unused_tags(schema: dict[str, Any]) -> dict[str, Any]:
+    """Drop the tags that have no operation in the schema (Keelstone).
+
+    The tag list of create_app() names every tag the template can render; a tag without
+    operations would be an empty section of the API reference.
+    """
+    used = {
+        tag
+        for path_item in schema.get("paths", {}).values()
+        for method, operation in path_item.items()
+        if method in OPENAPI_OPERATION_METHODS
+        for tag in operation.get("tags", [])
+    }
+    if "tags" in schema:
+        schema["tags"] = [tag for tag in schema["tags"] if tag["name"] in used]
+    return schema
+
+
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     show_docs = settings.ENVIRONMENT in SHOW_DOCS_ENVIRONMENTS
@@ -382,7 +408,7 @@ def create_app() -> FastAPI:
 {%- if use_jwt %}
         {
             "name": "auth",
-            "description": "Authentication endpoints - login, register, token refresh",
+            "description": "Sign-in, registration, browser sessions in cookies, bearer tokens, password reset",
         },
         {
             "name": "users",
@@ -416,21 +442,56 @@ def create_app() -> FastAPI:
 {%- if use_ai %}
         {
             "name": "agent",
-            "description": "AI agent WebSocket endpoint for real-time chat",
-        },
-{%- endif %}
-{%- if enable_websockets %}
-        {
-            "name": "websocket",
-            "description": "WebSocket endpoints for real-time communication",
+            "description": (
+                "Models a chat turn may use; the chat runs over the WebSocket "
+                f"{settings.API_V1_STR}{AGENT_WEBSOCKET_PATH}"
+            ),
         },
 {%- endif %}
 {%- if enable_rag %}
         {
             "name": "rag",
-            "description": "Retrieval Augmented Generation endpoints",
+            "description": "Search, document ingestion and sync sources of the vector store",
         },
 {%- endif %}
+        # Keelstone: create_app() publishes only the tags that have operations, so a tag of an
+        # option the project does not render needs no condition here.
+        {
+            "name": "knowledge-bases",
+            "description": "Knowledge bases, their documents and sync sources",
+        },
+        {
+            "name": "org:integrations",
+            "description": "Sync sources of the active organization not yet assigned to a knowledge base",
+        },
+        {
+            "name": "files",
+            "description": "Files attached to chat messages",
+        },
+        {
+            "name": "demos",
+            "description": "Conversations published as public demos",
+        },
+        {
+            "name": "me:slash-commands",
+            "description": "Slash commands of the current user",
+        },
+        {
+            "name": "admin:users",
+            "description": "Platform administration: users",
+        },
+        {
+            "name": "admin-conversations",
+            "description": "Platform administration: conversations and demos",
+        },
+        {
+            "name": "admin:ratings",
+            "description": "Platform administration: ratings of agent answers",
+        },
+        {
+            "name": "admin:stats",
+            "description": "Platform administration: usage statistics",
+        },
     ]
 
     setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
@@ -444,31 +505,30 @@ def create_app() -> FastAPI:
 ## Features
 
 {%- if use_jwt %}
-- **Authentication**: JWT-based authentication with refresh tokens
+- **Authentication**: sign-in with a password{% if enable_oauth %} or single sign-on (OpenID Connect){% endif %}; browsers keep their session in HttpOnly cookies, programs send a bearer token (JWT)
+{%- endif %}
+{%- if enable_teams and use_postgresql %}
+- **Organizations**: every request acts on the active organization (the `X-Organization-Id` header, otherwise the user's personal organization); PostgreSQL row level security keeps organizations apart
+{%- elif use_database %}
+- **Database**: Async database operations
 {%- endif %}
 {%- if use_api_key and enable_teams and use_postgresql %}
 - **API keys**: per-organization keys with scopes, rotation and revocation, in the `X-API-Key` header
-{%- endif %}
-{%- if use_database %}
-- **Database**: Async database operations
 {%- endif %}
 {%- if enable_redis %}
 - **Redis**: {% if enable_rate_limiting %}rate limit counters, {% endif %}revoked session tokens{% if enable_caching %}, response cache{% endif %}{% if use_taskiq or use_celery or use_arq %} and the task queue{% endif %}
 {%- endif %}
 {%- if enable_rate_limiting %}
-- **Rate Limiting**: Request rate limiting per client
+- **Rate limits**: per user, organization, API key or client address, by kind of request (sign-in, chat turns, uploads, reads); a refused request gets 429
 {%- endif %}
-{%- if use_pydantic_ai %}
-- **AI Agent**: PydanticAI-powered conversational assistant
-{%- endif %}
-{%- if use_langchain %}
-- **AI Agent**: LangChain-powered conversational assistant
+{%- if use_ai %}
+- **AI agent**: conversations with an agent over WebSocket, with tools{% if enable_rag %} and the knowledge bases selected in the conversation{% endif %}
 {%- endif %}
 {%- if enable_logfire %}
 - **Observability**: Logfire integration for tracing and monitoring
 {%- endif %}
 {%- if enable_rag %}
-- **RAG**: Retrieval Augmented Generation{% if use_qdrant %} with Qdrant{% elif use_pgvector %} with pgvector{% endif %}
+- **Knowledge bases**: personal, of an organization or of the application, searched{% if use_qdrant %} in Qdrant{% elif use_pgvector %} in pgvector{% endif %}; every search is limited to the tenants of its reader
 {%- endif %}
 
 ## Errors
@@ -485,10 +545,12 @@ which does not change with the language.
         docs_url=None,
         redoc_url=None,
         openapi_tags=openapi_tags,
+{%- if not author_email_is_placeholder %}
         contact={
             "name": "{{ author_name }}",
             "email": "{{ author_email }}",
         },
+{%- endif %}
         lifespan=lifespan,
         generate_unique_id_function=custom_generate_unique_id,
     )
@@ -611,6 +673,13 @@ which does not change with the language.
 {%- endif %}
 
     app.include_router(api_router, prefix=settings.API_V1_STR)
+
+    def openapi() -> dict[str, Any]:
+        if app.openapi_schema is None:
+            app.openapi_schema = without_unused_tags(FastAPI.openapi(app))
+        return app.openapi_schema
+
+    app.openapi = openapi
 
 {%- if enable_pagination %}
 

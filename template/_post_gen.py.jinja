@@ -578,6 +578,14 @@ for root, _dirs, files in os.walk(backend_app):
         if is_stub_file(filepath):
             remove_file(filepath)
 
+# Keelstone: test modules whose whole body sits behind a feature gate render empty without the
+# feature; they are removed too (tests/__init__.py, empty by design, is kept).
+for root, _dirs, files in os.walk(backend_tests):
+    for fname in files:
+        filepath = os.path.join(root, fname)
+        if fname.startswith("test_") and fname.endswith(".py") and not read_text(filepath).strip():
+            remove_file(filepath)
+
 # Same idea for docs and frontend modules: a file whose whole body sits behind
 # a feature-gate conditional renders to an empty file (not a missing one) when
 # the flag is off, and the .py scan above never sees it.

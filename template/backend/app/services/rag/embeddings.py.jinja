@@ -12,6 +12,8 @@ from app.core.config import settings as app_settings
 
 {%- if use_voyage_embeddings %}
 from voyageai import Client
+
+from app.core.config import settings as app_settings
 {%- endif %}
 
 {%- if use_sentence_transformers %}
@@ -115,9 +117,11 @@ def _float_vectors(vectors: list[list[float]] | list[list[int]]) -> list[list[fl
 
 
 class VoyageEmbeddingProvider(BaseEmbeddingProvider):
-    def __init__(self, model: str) -> None:
+    # Keelstone: the key comes from the settings, as for the other providers. Upstream let the SDK
+    # read VOYAGE_API_KEY from the process environment, which a .env file does not reach.
+    def __init__(self, model: str, api_key: str | None = None) -> None:
         self.model = model
-        self.client = Client()
+        self.client = Client(api_key=api_key or None)
 
     # Keelstone: the SDK types the vectors as floats or integers (integers for the quantized
     # output types, which this provider does not request); the store takes floats.
@@ -242,7 +246,7 @@ class EmbeddingService:
         )
         {%- endif %}
         {%- elif use_voyage_embeddings %}
-        self.provider = VoyageEmbeddingProvider(model=config.model)
+        self.provider = VoyageEmbeddingProvider(model=config.model, api_key=app_settings.VOYAGE_API_KEY)
         {%- elif use_gemini_embeddings %}
         self.provider = GeminiEmbeddingProvider(model=config.model, api_key=app_settings.GOOGLE_API_KEY)
         {%- elif use_sentence_transformers %}

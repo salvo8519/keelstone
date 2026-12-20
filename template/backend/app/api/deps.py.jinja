@@ -420,8 +420,10 @@ class RoleChecker:
             AuthorizationError: If user doesn't have the required role.
         """
         if not user.has_role(self.required_role):
+            # Keelstone: a static message, so the catalog translates it; the role is a detail.
             raise AuthorizationError(
-                message=f"Role '{self.required_role.value}' required for this action"
+                message="Your role does not allow this action",
+                details={"required_role": self.required_role.value},
             )
         return user
 

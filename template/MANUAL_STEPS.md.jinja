@@ -52,6 +52,10 @@ These are used to sign JWTs and the secrets of organization API keys. Rotate at 
 
 - [ ] Create API key at https://console.anthropic.com/.
 - [ ] Set `ANTHROPIC_API_KEY` in `.env`.
+{%- if enable_rag and use_voyage_embeddings %}
+- [ ] Anthropic has no embedding model: create a Voyage AI key at https://dashboard.voyageai.com/
+  and set `VOYAGE_API_KEY` in `.env`{% if enable_kubernetes %} (and in `kubernetes/secret.yaml`){% endif %}.
+{%- endif %}
 {%- endif %}
 
 {%- if use_google %}
