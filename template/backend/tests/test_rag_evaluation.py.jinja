@@ -12,6 +12,8 @@ from app.services.rag.tenancy import TenantFilter
 
 EVALUATION_DIR = Path(__file__).resolve().parents[1] / "rag_eval"
 
+pytestmark = pytest.mark.anyio
+
 
 class _Ranked:
     """A retriever that returns, for each question, the files of a fixed ranking."""
