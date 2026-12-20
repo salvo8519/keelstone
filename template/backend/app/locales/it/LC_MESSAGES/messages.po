@@ -568,3 +568,12 @@ msgstr "Caricare documenti nelle knowledge base"
 
 msgid "Run the agent"
 msgstr "Eseguire l'agente"
+
+msgid "Invalid collection name"
+msgstr "Nome di collection non valido"
+
+msgid "Unknown connector type"
+msgstr "Tipo di connettore sconosciuto"
+
+msgid "Reserved collection name"
+msgstr "Nome di collection riservato"

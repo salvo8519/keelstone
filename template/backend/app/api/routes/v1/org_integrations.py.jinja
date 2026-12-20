@@ -13,10 +13,15 @@ from uuid import UUID
 from fastapi import APIRouter, Query, status
 
 from app.api.deps import (
+    CurrentUser,
     DBSession,
+    KnowledgeBaseSvc,
     RequireAdminPlus,
     SyncSourceSvc,
+    is_platform_admin,
 )
+from app.core.exceptions import NotFoundError
+from app.db.models.knowledge_base import KBScope
 from app.schemas.rag import RAGSyncLogList, RAGSyncLogItem, RAGSyncResponse
 from app.schemas.sync_source import (
     ConnectorList,
@@ -55,6 +60,8 @@ async def create_org_integration(
     data: SyncSourceCreate,
     sync_source_svc: SyncSourceSvc,
     active_org: RequireAdminPlus,
+    current_user: CurrentUser,
+    kb_svc: KnowledgeBaseSvc,
 ) -> Any:
     """Create an org-level integration.
 
@@ -62,6 +69,20 @@ async def create_org_integration(
     into multiple knowledge bases later.  Pass a ``collection_name`` to
     immediately wire it to a specific KB collection.
     """
+    # Keelstone: a collection is one of the active organization's knowledge bases that the
+    # caller may change. A name that belongs to no knowledge base would put the synced
+    # vectors under the application's tenant, which every organization reads.
+    if data.collection_name is not None:
+        manageable = await kb_svc.manageable_collections(
+            user_id=current_user.id,
+            organization_id=active_org.id,
+            is_app_admin=is_platform_admin(current_user),
+        )
+        if manageable.get(data.collection_name) != KBScope.ORG.value:
+            raise NotFoundError(
+                message="Knowledge base not found",
+                details={"collection_name": data.collection_name},
+            )
     return await sync_source_svc.create_source(data, organization_id=active_org.id)
 
 
@@ -73,20 +94,20 @@ async def create_org_integration(
 async def delete_org_integration(
     source_id: UUID,
     sync_source_svc: SyncSourceSvc,
-    _: RequireAdminPlus,
+    active_org: RequireAdminPlus,
 ) -> None:
     """Delete an org integration by ID."""
-    await sync_source_svc.delete_source(str(source_id))
+    await sync_source_svc.delete_source(str(source_id), organization_id=active_org.id)
 
 
 @router.post("/{source_id}/trigger", response_model=RAGSyncResponse)
 async def trigger_org_integration(
     source_id: UUID,
     sync_source_svc: SyncSourceSvc,
-    _: RequireAdminPlus,
+    active_org: RequireAdminPlus,
 ) -> Any:
     """Manually trigger a sync run for an org integration."""
-    sync_log = await sync_source_svc.trigger_sync(str(source_id))
+    sync_log = await sync_source_svc.trigger_sync(str(source_id), organization_id=active_org.id)
     return RAGSyncResponse(
         id=str(sync_log.id),
         status="running",
@@ -98,10 +119,13 @@ async def trigger_org_integration(
 async def list_org_integration_logs(
     source_id: UUID,
     sync_source_svc: SyncSourceSvc,
-    _: RequireAdminPlus,
+    active_org: RequireAdminPlus,
     limit: int = Query(20, ge=1, le=100),
 ) -> Any:
     """List sync run history for a specific org integration."""
+    # Keelstone: an integration of the active organization; row level security follows
+    # membership, so an administrator of one organization read another's logs.
+    await sync_source_svc.get_source_for_org(str(source_id), active_org.id)
     logs = await sync_source_svc.list_logs(source_id, limit=limit)
     items = [
         RAGSyncLogItem(

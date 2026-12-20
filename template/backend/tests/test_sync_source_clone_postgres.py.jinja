@@ -1,0 +1,385 @@
+{%- if enable_rag and enable_teams and use_postgresql and use_jwt %}
+"""Sync sources stay in their organization (Keelstone, issue #68).
+
+``POST /rag/sync/sources/{id}/clone`` ran on the platform administration's system session and
+read the source without checking its organization, and the target collection was not checked
+either: a platform administrator copied the decrypted credentials of one organization into
+another, or pointed a clone at another organization's knowledge base. The per-knowledge-base
+clone ran under row level security, which follows membership, not the active organization: a
+member of two organizations copied the credentials of one into the other. The other
+administration routes of sync sources changed, deleted, triggered or created sources outside
+the active organization in the same way. The requests run through the application against a
+real database, with the application login.
+"""
+
+import secrets
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+
+from app.api.deps import get_redis, get_vectorstore
+from app.core.config import settings
+from app.core.crypto import decrypt_secret, encrypt_secret, is_encrypted
+from app.core.security import issue_session_tokens
+from app.db.models.user import User
+from app.main import app
+from app.repositories import user_repo
+from app.services.knowledge_base import ORGANIZATION_INTEGRATIONS, _derive_collection_name, source_tenant
+from app.services.organization import OrganizationService
+from app.services.sync_source import _SECRET_MASK
+from app.core.exceptions import BadRequestError
+from app.services.rag.vectorstore import COLLECTION_NAME_MAX_LENGTH, is_valid_collection_name, require_valid_collection_name
+from app.services.sync_source import clone_allowed
+{%- if use_pgvector %}
+from app.services.rag.tenancy import TENANT_FIELD
+from app.services.rag.vectorstore import PgVectorStore
+{%- endif %}
+from tests.fakes import MemoryRedis
+from tests.postgres import SegregatedDatabase, insert_row, require_postgres, segregated_database, serving
+
+pytestmark = pytest.mark.anyio
+
+API = settings.API_V1_STR
+# Credentials made at run time (no secret-shaped literal in the sources).
+SECRET = f"key-{secrets.token_hex(8)}"
+# A connector this project does not register: its secret fields are not known from a schema.
+CONNECTOR = "legacy"
+
+
+@pytest.fixture
+async def database() -> AsyncIterator[SegregatedDatabase]:
+    await require_postgres("sync source")
+    async with segregated_database() as database:
+        yield database
+
+
+@pytest.fixture
+async def client(database: SegregatedDatabase) -> AsyncIterator[AsyncClient]:
+    redis = MemoryRedis()
+    app.dependency_overrides[get_redis] = lambda: redis
+    with serving(app, database):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            yield ac
+    app.dependency_overrides.clear()
+
+
+async def _user(database: SegregatedDatabase, email: str, *, admin: bool = False) -> User:
+    async with database.system() as db:
+        user = await user_repo.create(db, email=email, hashed_password=None)
+        if admin:
+            user = await user_repo.set_platform_admin(db, user, admin=True)
+        await OrganizationService(db).create_personal_org(user.id, email)
+        await db.commit()
+        return user
+
+
+async def _rows(database: SegregatedDatabase, statement: str, **params: Any) -> list[Any]:
+    async with database.system() as db:
+        return list(await db.execute(text(statement), params))
+
+
+def _as(user: User, org: uuid.UUID) -> dict[str, str]:
+    return {"Authorization": f"Bearer {issue_session_tokens(user)[0]}", "X-Organization-Id": str(org)}
+
+
+@pytest.fixture
+async def world(database: SegregatedDatabase) -> dict[str, Any]:
+    """Alpha (Ada owner; Root, a platform administrator, and Bob, members) and Beta (Root and
+    Bob members). Ops administers the platform and belongs to neither. Alpha's source feeds
+    its knowledge base ``kb_alpha`` with an encrypted secret."""
+    ada, bob = await _user(database, "ada@example.com"), await _user(database, "bob@example.com")
+    root = await _user(database, "root@example.com", admin=True)
+    ops = await _user(database, "ops@example.com", admin=True)
+    w: dict[str, Any] = {"ada": ada, "bob": bob, "root": root, "ops": ops}
+    async with database.system() as s:
+        for org, members in (("alpha", {ada.id: "owner", root.id: "member", bob.id: "member"}),
+                             ("beta", {root.id: "owner", bob.id: "member"})):
+            w[org] = await insert_row(s, "organizations", name=org, slug=f"{org}-{uuid.uuid4().hex[:6]}",
+                                      created_by_user_id=ada.id)
+            for member, role in members.items():
+                await insert_row(s, "organization_members", organization_id=w[org], user_id=member, role=role)
+        for name, org in (("kb_alpha", w["alpha"]), ("kb_alpha_two", w["alpha"]), ("kb_beta", w["beta"])):
+            w[name] = await insert_row(s, "knowledge_bases", scope="org", organization_id=org, name=name,
+                                       collection_name=name)
+        w["kb_app"] = await insert_row(s, "knowledge_bases", scope="app", name="kb_app", collection_name="kb_app")
+        w["kb_root_personal"] = await insert_row(s, "knowledge_bases", scope="personal", owner_user_id=root.id,
+                                                 name="kb_root_personal", collection_name="kb_root_personal")
+        w["source"] = await insert_row(s, "sync_sources", organization_id=w["alpha"], name="drive",
+                                       connector_type=CONNECTOR, collection_name="kb_alpha",
+                                       config={"bucket": "reports", "secret_access_key": encrypt_secret(SECRET)})
+        w["app_source"] = await insert_row(s, "sync_sources", organization_id=w["alpha"], name="shared drive",
+                                           connector_type=CONNECTOR, collection_name="kb_app", config={})
+        await s.commit()
+    return w
+
+
+async def _sources(database: SegregatedDatabase) -> dict[uuid.UUID, tuple[Any, ...]]:
+    rows = await _rows(database, "SELECT id, organization_id, collection_name, name, config FROM sync_sources")
+    return {row[0]: tuple(row[1:]) for row in rows}
+
+
+async def test_a_platform_administrator_does_not_clone_another_organizations_source(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    before = await _sources(database)
+    root, ops, source = world["root"], world["ops"], world["source"]
+    attempts = [
+        # A member of both, with the other organization active, into its knowledge base.
+        (root, world["beta"], "kb_beta"),
+        # An administrator of the platform who is not a member of the source's organization.
+        (ops, (await _rows(database, "SELECT id FROM organizations WHERE created_by_user_id = :u",
+                           u=ops.id))[0][0], "kb_beta"),
+    ]
+    for user, org, target in attempts:
+        response = await client.post(f"{API}/rag/sync/sources/{source}/clone",
+                                     json={"collection_name": target}, headers=_as(user, org))
+        assert response.status_code == 404, response.text
+    assert await _sources(database) == before
+
+
+async def test_a_clone_targets_a_knowledge_base_of_the_active_organization_only(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    before = await _sources(database)
+    for target in ("kb_beta", "not_a_knowledge_base"):
+        response = await client.post(f"{API}/rag/sync/sources/{world['source']}/clone",
+                                     json={"collection_name": target}, headers=_as(world["root"], world["alpha"]))
+        assert response.status_code == 404, response.text
+    assert await _sources(database) == before
+
+
+async def test_a_clone_stays_in_the_scope_of_its_source(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    """An organization's source is not copied into the application's knowledge base, which every
+    organization reads, nor into a personal one; an application source stays in the application."""
+    before = await _sources(database)
+    in_alpha = _as(world["root"], world["alpha"])
+    for source, target in ((world["source"], "kb_app"), (world["source"], "kb_root_personal"),
+                           (world["app_source"], "kb_alpha_two")):
+        response = await client.post(f"{API}/rag/sync/sources/{source}/clone",
+                                     json={"collection_name": target}, headers=in_alpha)
+        assert response.status_code == 404, response.text
+    response = await client.post(f"{API}/kb/{world['kb_root_personal']}/sync-sources/{world['source']}/clone",
+                                 json={"collection_name": "ignored"}, headers=in_alpha)
+    assert response.status_code == 404, response.text
+    assert await _sources(database) == before
+
+async def test_a_clone_in_the_same_organization_keeps_the_secret_encrypted(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    response = await client.post(f"{API}/rag/sync/sources/{world['source']}/clone",
+                                 json={"collection_name": "kb_alpha_two"}, headers=_as(world["root"], world["alpha"]))
+    assert response.status_code == 201, response.text
+    # The answer shows a mask, neither the secret nor its ciphertext.
+    assert response.json()["config"] == {"bucket": "reports", "secret_access_key": _SECRET_MASK}
+    org, collection, name, config = (await _sources(database))[uuid.UUID(response.json()["id"])]
+    assert (org, collection, name) == (world["alpha"], "kb_alpha_two", "drive (copy)")
+    # The connector's schema is unknown here: the secret is still stored encrypted, never in clear.
+    assert is_encrypted(config["secret_access_key"])
+    assert decrypt_secret(config["secret_access_key"]) == SECRET
+    assert config["bucket"] == "reports"
+
+
+async def test_a_member_of_two_organizations_does_not_carry_a_source_across(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    before = await _sources(database)
+    bob = world["bob"]
+    response = await client.post(f"{API}/kb/{world['kb_beta']}/sync-sources/{world['source']}/clone",
+                                 json={"collection_name": "ignored"}, headers=_as(bob, world["beta"]))
+    assert response.status_code == 404, response.text
+    # A source feeding a knowledge base the member may not change is not theirs to copy.
+    response = await client.post(f"{API}/kb/{world['kb_alpha_two']}/sync-sources/{world['app_source']}/clone",
+                                 json={"collection_name": "ignored"}, headers=_as(bob, world["alpha"]))
+    assert response.status_code == 404, response.text
+    assert await _sources(database) == before
+    response = await client.post(f"{API}/kb/{world['kb_alpha_two']}/sync-sources/{world['source']}/clone",
+                                 json={"collection_name": "ignored"}, headers=_as(bob, world["alpha"]))
+    assert response.status_code == 201, response.text
+    assert (await _sources(database))[uuid.UUID(response.json()["id"])][:2] == (world["alpha"], "kb_alpha_two")
+
+
+async def test_the_administration_routes_stay_in_the_active_organization(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    before = await _sources(database)
+    root, source = world["root"], world["source"]
+    url = f"{API}/rag/sync/sources/{source}"
+    in_beta, in_alpha = _as(root, world["beta"]), _as(root, world["alpha"])
+    assert (await client.patch(url, json={"name": "taken"}, headers=in_beta)).status_code == 404
+    assert (await client.post(f"{url}/trigger", headers=in_beta)).status_code == 404
+    assert (await client.delete(url, headers=in_beta)).status_code == 404
+    # In its own organization, a source is not pointed at another organization's knowledge base.
+    assert (await client.patch(url, json={"collection_name": "kb_beta"}, headers=in_alpha)).status_code == 404
+    created = await client.post(f"{API}/rag/sync/sources", headers=in_alpha, json={
+        "name": "planted", "connector_type": CONNECTOR, "collection_name": "kb_beta", "config": {}})
+    assert created.status_code == 404, created.text
+    assert await _sources(database) == before
+    renamed = await client.patch(url, json={"name": "renamed"}, headers=in_alpha)
+    assert renamed.status_code == 200, renamed.text
+
+
+async def test_an_organization_administrator_changes_the_active_organizations_integrations_only(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    """Root administers Beta and is a member of Alpha: with Beta active, Alpha's sources stay."""
+    before = await _sources(database)
+    url, in_beta = f"{API}/org/integrations/{world['source']}", _as(world["root"], world["beta"])
+    assert (await client.post(f"{url}/trigger", headers=in_beta)).status_code == 404
+    assert (await client.delete(url, headers=in_beta)).status_code == 404
+    assert await _sources(database) == before
+
+
+async def test_an_organization_integration_feeds_a_knowledge_base_of_its_organization(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    """A collection that belongs to no knowledge base, or to another organization's, would put
+    the synced vectors where the organization does not own them."""
+    before = await _sources(database)
+    in_beta = _as(world["root"], world["beta"])
+    for target in ("kb_alpha", "orphan_collection", "kb_app"):
+        response = await client.post(f"{API}/org/integrations", headers=in_beta, json={
+            "name": "planted", "connector_type": CONNECTOR, "collection_name": target, "config": {}})
+        assert response.status_code == 404, response.text
+    assert await _sources(database) == before
+    # Its own knowledge base, or none, passes the check: the request reaches the connector's
+    # validation, which refuses a connector this project does not register.
+    for body in ({"collection_name": "kb_beta"}, {}):
+        response = await client.post(f"{API}/org/integrations", headers=in_beta, json={
+            "name": "beta drive", "connector_type": CONNECTOR, "config": {}, **body})
+        assert response.status_code == 400, response.text
+        assert response.json()["details"] == {"connector_type": CONNECTOR}
+
+async def test_an_administrator_does_not_move_a_source_out_of_its_scope(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    """Moving a source is a copy that leaves nothing behind: the same scope rule applies."""
+    before = await _sources(database)
+    url = f"{API}/rag/sync/sources/{world['source']}"
+    for target in ("kb_app", "kb_root_personal"):
+        response = await client.patch(url, json={"collection_name": target}, headers=_as(world["root"], world["alpha"]))
+        assert response.status_code == 404, response.text
+    assert await _sources(database) == before
+
+
+async def test_a_platform_administrator_outside_the_organization_does_not_touch_its_app_sources(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    """Ops administers the platform and may change the application's knowledge base, but the
+    source feeding it belongs to Alpha, which Ops is not in."""
+    before = await _sources(database)
+    ops = world["ops"]
+    own_org = (await _rows(database, "SELECT id FROM organizations WHERE created_by_user_id = :u", u=ops.id))[0][0]
+    url = f"{API}/kb/{world['kb_app']}/sync-sources/{world['app_source']}"
+    assert (await client.post(f"{url}/trigger", headers=_as(ops, own_org))).status_code == 404
+    assert (await client.delete(url, headers=_as(ops, own_org))).status_code == 404
+    assert await _sources(database) == before
+
+
+async def test_the_logs_of_an_integration_stay_in_its_organization(
+    client: AsyncClient, world: dict[str, Any]
+) -> None:
+    response = await client.get(f"{API}/org/integrations/{world['source']}/logs",
+                                headers=_as(world["root"], world["beta"]))
+    assert response.status_code == 404, response.text
+
+
+async def test_a_source_runs_only_into_a_knowledge_base_of_its_organization(
+    database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    async with database.system() as db:
+        assert await source_tenant(db, "kb_alpha", world["alpha"]) is not None
+        assert await source_tenant(db, "kb_app", world["alpha"]) is not None
+        assert await source_tenant(db, "kb_beta", world["alpha"]) is None
+        assert await source_tenant(db, "orphan_collection", world["alpha"]) is None
+        # A source of the administration (the command line) keeps the application's tenant.
+        assert await source_tenant(db, "orphan_collection", None) is not None
+
+
+class _NoCollections:
+    async def list_collections(self) -> list[str]:
+        return []
+
+
+async def test_a_deleted_knowledge_base_takes_its_sources_with_it(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    """Through the API, under row level security, as the owner of the organization."""
+    app.dependency_overrides[get_vectorstore] = lambda: _NoCollections()
+    response = await client.delete(f"{API}/kb/{world['kb_alpha']}", headers=_as(world["ada"], world["alpha"]))
+    assert response.status_code == 204, response.text
+    assert world["source"] not in await _sources(database)
+
+async def test_detaching_a_source_keeps_its_scope(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    """Detached, an application source would become an integration of the organization that
+    its writers copy, with the platform's credentials."""
+    before = await _sources(database)
+    response = await client.patch(f"{API}/rag/sync/sources/{world['app_source']}", json={"collection_name": None},
+                                  headers=_as(world["root"], world["alpha"]))
+    assert response.status_code == 404, response.text
+    assert await _sources(database) == before
+
+
+async def test_the_integrations_offered_to_a_knowledge_base_are_the_ones_it_accepts(
+    client: AsyncClient, world: dict[str, Any]
+) -> None:
+    in_alpha = _as(world["root"], world["alpha"])
+    offered = await client.get(f"{API}/kb/{world['kb_root_personal']}/sync-sources/org-integrations", headers=in_alpha)
+    assert offered.status_code == 200, offered.text
+    assert str(world["source"]) not in {item["id"] for item in offered.json()["items"]}
+
+
+def test_the_scope_rule() -> None:
+    writer = {ORGANIZATION_INTEGRATIONS: "org", "kb_org": "org", "kb_app": "app", "kb_me": "personal"}
+    assert clone_allowed(None, "kb_org", writer)
+    assert not clone_allowed(None, "kb_app", writer) and not clone_allowed(None, "kb_me", writer)
+    assert not clone_allowed("kb_app", "kb_org", writer) and not clone_allowed("kb_org", None, writer)
+    # Without the writer's key, an integration of the organization is not the caller's to copy.
+    viewer = {k: v for k, v in writer.items() if k != ORGANIZATION_INTEGRATIONS}
+    assert not clone_allowed(None, "kb_org", viewer)
+
+
+def test_an_invalid_collection_name_is_a_bad_request() -> None:
+    too_long = "c" * (COLLECTION_NAME_MAX_LENGTH + 1)
+    for name in ("reports\n", too_long, "1reports", "all", "re-ports"):
+        with pytest.raises(BadRequestError):
+            require_valid_collection_name(name)
+{%- if use_pgvector %}
+    with pytest.raises(BadRequestError):
+        require_valid_collection_name("Reports")
+{%- endif %}
+    assert require_valid_collection_name("reports") == "reports"
+
+async def test_a_malformed_source_id_is_not_found(client: AsyncClient, world: dict[str, Any]) -> None:
+    response = await client.patch(f"{API}/rag/sync/sources/not-an-id", json={"name": "x"},
+                                  headers=_as(world["root"], world["alpha"]))
+    assert response.status_code == 404, response.text
+
+
+def test_a_derived_collection_name_has_twelve_random_bytes_and_fits_the_vector_store() -> None:
+    names = {_derive_collection_name("Quarterly reports of the northern region " * 4) for _ in range(50)}
+    assert len(names) == 50
+    for name in names:
+        suffix = name.rsplit("_", 1)[1]
+        assert len(bytes.fromhex(suffix)) == 12
+        assert is_valid_collection_name(name)
+{%- if use_pgvector %}
+        # PostgreSQL truncates identifiers to 63 bytes: a longer name would make two
+        # collections share a table, or an index take the name of its table.
+        table = PgVectorStore.TABLE_PREFIX + name
+        for identifier in (table, f"{table}_embedding_idx", f"{table}_{TENANT_FIELD}_idx"):
+            assert len(identifier) <= 63, identifier
+    # The longest name every place accepts still fits.
+    longest = "c" * COLLECTION_NAME_MAX_LENGTH
+    assert is_valid_collection_name(longest) and not is_valid_collection_name(longest + "c")
+    table = PgVectorStore.TABLE_PREFIX + longest
+    assert len(f"{table}_embedding_idx") <= 63 and len(f"{table}_{TENANT_FIELD}_idx") <= 63
+{%- endif %}
+{%- endif %}

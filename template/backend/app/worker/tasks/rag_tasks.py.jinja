@@ -27,7 +27,7 @@ from app.services.rag.config import DocumentExtensions, rag_status_channel
 from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.ingestion import IngestionService
-from app.services.knowledge_base import collection_tenant
+from app.services.knowledge_base import collection_tenant, source_tenant
 from app.services.sync_source import SyncSourceService
 from app.services.rag.vectorstore import build_vector_store
 
@@ -400,13 +400,23 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
             await source_svc.update_after_sync(
                 source_id, "error", f"Unknown connector: {source.connector_type}"
             )
+            # Keelstone: the log opened by the trigger is closed, not left running.
+            if sync_log_id:
+                await _update_sync_log(sync_log_id, "error", f"Unknown connector: {source.connector_type}")
             return {"status": "error", "message": f"Unknown connector: {source.connector_type}"}
 
         raw_config = source.config if isinstance(source.config, dict) else json.loads(source.config)
         config = SyncSourceService.decrypt_config_dict(raw_config)
         collection_name = source.collection_name
         sync_mode = source.sync_mode
-        tenant = await collection_tenant(db, collection_name)
+        found = await source_tenant(db, collection_name, source.organization_id)
+        if found is None:
+            message = "The source does not feed a knowledge base of its organization"
+            await source_svc.update_after_sync(source_id, "error", message)
+            if sync_log_id:
+                await _update_sync_log(sync_log_id, "error", message)
+            return {"status": "error", "message": message}
+        tenant = found
 
         # Use existing SyncLog (from API trigger) or create new one (from scheduler)
         if sync_log_id:

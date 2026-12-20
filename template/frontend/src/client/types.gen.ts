@@ -5463,6 +5463,12 @@ export type ragCloneSyncSourceResponse = ragCloneSyncSourceResponses[keyof ragCl
 
 export type ragDeleteSyncSourceData = {
     body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Source Id
@@ -5493,6 +5499,12 @@ export type ragDeleteSyncSourceResponse = ragDeleteSyncSourceResponses[keyof rag
 
 export type ragUpdateSyncSourceData = {
     body: SyncSourceUpdate;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Source Id
@@ -5523,6 +5535,12 @@ export type ragUpdateSyncSourceResponse = ragUpdateSyncSourceResponses[keyof rag
 
 export type ragTriggerSyncSourceData = {
     body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Source Id

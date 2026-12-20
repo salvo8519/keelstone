@@ -36,6 +36,9 @@ from app.core.config import settings
 from app.core.exceptions import NotFoundError
 from app.services.rag.config import get_supported_formats
 from app.services.rag.tenancy import TenantFilter
+{%- if enable_teams and use_jwt %}
+from app.services.knowledge_base import ORGANIZATION_INTEGRATIONS
+{%- endif %}
 from app.schemas.rag import (
     RAGCollectionInfo,
     RAGCollectionList,
@@ -439,11 +442,12 @@ async def list_sync_sources(
 async def create_sync_source(
     data: SyncSourceCreate,
     sync_source_svc: AdminSyncSourceSvc,
-{%- if use_jwt %}
-    _: CurrentAdmin,
-{%- endif %}
 {%- if enable_teams and use_jwt %}
+    admin: CurrentAdmin,
     active_org: ActiveOrg,
+    kb_svc: KnowledgeBaseSvc,
+{%- elif use_jwt %}
+    _: CurrentAdmin,
 {%- endif %}
 ) -> Any:
     """Create a new sync source configuration.
@@ -452,6 +456,7 @@ async def create_sync_source(
     that can later be cloned into one or more knowledge bases.
     """
 {%- if enable_teams and use_jwt %}
+    await _require_writable_collection(data.collection_name, admin, active_org, kb_svc)
     return await sync_source_svc.create_source(data, organization_id=active_org.id)
 {%- else %}
     return await sync_source_svc.create_source(data)
@@ -470,15 +475,45 @@ async def clone_sync_source(
     source_id: str,
     data: SyncSourceClone,
     sync_source_svc: AdminSyncSourceSvc,
-    _: CurrentAdmin,
+    admin: CurrentAdmin,
     active_org: ActiveOrg,
+    kb_svc: KnowledgeBaseSvc,
 ) -> Any:
     """Clone an existing integration into a different knowledge base.
 
     Credentials are decrypted from the source and re-encrypted for the clone.
     The clone is independent — its own schedule and sync history.
     """
-    return await sync_source_svc.clone_source(source_id, data, organization_id=active_org.id)
+    # Keelstone (upstream 4e05a0c): the source belongs to the active organization and feeds a
+    # knowledge base the administrator may change there, and so does the target.
+    return await sync_source_svc.clone_source(
+        source_id,
+        data,
+        organization_id=active_org.id,
+        manageable=await _writable_collections(admin, active_org, kb_svc),
+    )
+
+
+async def _writable_collections(
+    admin: CurrentAdmin, active_org: ActiveOrg, kb_svc: KnowledgeBaseSvc
+) -> dict[str, str]:
+    """Collections of the knowledge bases a platform administrator may change in the active
+    organization (Keelstone). These routes run on the system session, which sees every
+    organization, so the organization is checked here."""
+    return await kb_svc.manageable_collections(
+        user_id=admin.id, organization_id=active_org.id, is_app_admin=admin.is_app_admin
+    )
+
+
+async def _require_writable_collection(
+    collection_name: str | None, admin: CurrentAdmin, active_org: ActiveOrg, kb_svc: KnowledgeBaseSvc
+) -> None:
+    """A sync source feeds a knowledge base the administrator may change in the active
+    organization, never another organization's, or is an integration of an organization the
+    administrator writes in (Keelstone)."""
+    key = ORGANIZATION_INTEGRATIONS if collection_name is None else collection_name
+    if key not in await _writable_collections(admin, active_org, kb_svc):
+        raise NotFoundError(message="Knowledge base not found", details={"collection_name": collection_name})
 {%- endif %}
 
 
@@ -487,12 +522,25 @@ async def update_sync_source(
     source_id: str,
     data: SyncSourceUpdate,
     sync_source_svc: AdminSyncSourceSvc,
-{%- if use_jwt %}
+{%- if enable_teams and use_jwt %}
+    admin: CurrentAdmin,
+    active_org: ActiveOrg,
+    kb_svc: KnowledgeBaseSvc,
+{%- elif use_jwt %}
     _: CurrentAdmin,
 {%- endif %}
 ) -> Any:
     """Update an existing sync source configuration."""
+{%- if enable_teams and use_jwt %}
+    return await sync_source_svc.update_source(
+        source_id,
+        data,
+        organization_id=active_org.id,
+        manageable=await _writable_collections(admin, active_org, kb_svc),
+    )
+{%- else %}
     return await sync_source_svc.update_source(source_id, data)
+{%- endif %}
 
 
 @router.delete(
@@ -503,24 +551,48 @@ async def update_sync_source(
 async def delete_sync_source(
     source_id: str,
     sync_source_svc: AdminSyncSourceSvc,
-{%- if use_jwt %}
+{%- if enable_teams and use_jwt %}
+    admin: CurrentAdmin,
+    active_org: ActiveOrg,
+    kb_svc: KnowledgeBaseSvc,
+{%- elif use_jwt %}
     _: CurrentAdmin,
 {%- endif %}
 ) -> None:
     """Delete a sync source configuration."""
+{%- if enable_teams and use_jwt %}
+    await sync_source_svc.delete_source(
+        source_id,
+        organization_id=active_org.id,
+        manageable=await _writable_collections(admin, active_org, kb_svc),
+    )
+{%- else %}
     await sync_source_svc.delete_source(source_id)
+{%- endif %}
 
 
 @router.post("/sync/sources/{source_id}/trigger", response_model=RAGSyncResponse)
 async def trigger_sync_source(
     source_id: str,
     sync_source_svc: AdminSyncSourceSvc,
-{%- if use_jwt %}
+{%- if enable_teams and use_jwt %}
+    admin: CurrentAdmin,
+    active_org: ActiveOrg,
+    kb_svc: KnowledgeBaseSvc,
+{%- elif use_jwt %}
     _: CurrentAdmin,
 {%- endif %}
 ) -> Any:
     """Trigger a manual sync for a configured source."""
+{%- if enable_teams and use_jwt %}
+    sync_log = await sync_source_svc.trigger_sync(
+        source_id,
+        organization_id=active_org.id,
+        manageable=await _writable_collections(admin, active_org, kb_svc),
+    )
+{%- else %}
     sync_log = await sync_source_svc.trigger_sync(source_id)
+{%- endif %}
     return RAGSyncResponse(
         id=str(sync_log.id),
         status="running",
