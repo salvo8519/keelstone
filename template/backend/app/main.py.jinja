@@ -293,16 +293,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[{% if enable_redis or enable_
 {%- endif %}
 
 {%- if enable_rag %}
-{%- if use_milvus or use_qdrant %}
     if "vector_store" in state:
-        with suppress(Exception):
-            await state["vector_store"].client.close()  # type: ignore[attr-defined]
-{%- endif %}
-{%- if use_pgvector %}
-    if "vector_store" in state:
-        with suppress(Exception):
-            await state["vector_store"].engine.dispose()  # type: ignore[attr-defined]
-{%- endif %}
+        # Keelstone: a failure to close is logged, not hidden; shutdown goes on.
+        try:
+            await state["vector_store"].aclose()
+        except Exception:
+            logger.warning("vector_store_close_failed", exc_info=True)
 {%- endif %}
 
 {%- if use_telegram %}

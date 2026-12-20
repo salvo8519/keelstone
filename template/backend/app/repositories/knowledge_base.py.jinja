@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.knowledge_base import KBScope, KnowledgeBase
 from app.db.models.rag_document import RAGDocument
+from app.db.results import affected_rows
 
 
 async def get_by_id(db: AsyncSession, kb_id: UUID) -> KnowledgeBase | None:
@@ -18,14 +19,15 @@ async def get_by_id(db: AsyncSession, kb_id: UUID) -> KnowledgeBase | None:
 async def get_accessible(
     db: AsyncSession,
     *,
-    user_id: UUID,
+    user_id: UUID | None,
     organization_id: UUID | None = None,
 ) -> list[KnowledgeBase]:
-    """All KBs visible to this user: personal + org (if org given) + app."""
-    conditions = [
-        (KnowledgeBase.scope == KBScope.PERSONAL.value) & (KnowledgeBase.owner_user_id == user_id),
-        KnowledgeBase.scope == KBScope.APP.value,
-    ]
+    """All KBs visible to this user: personal (with a user) + org (if org given) + app."""
+    conditions = [KnowledgeBase.scope == KBScope.APP.value]
+    if user_id is not None:
+        conditions.append(
+            (KnowledgeBase.scope == KBScope.PERSONAL.value) & (KnowledgeBase.owner_user_id == user_id)
+        )
     if organization_id is not None:
         conditions.append(
             (KnowledgeBase.scope == KBScope.ORG.value) & (KnowledgeBase.organization_id == organization_id)
@@ -104,7 +106,7 @@ async def delete(db: AsyncSession, kb_id: UUID) -> bool:
     """
     result = await db.execute(sql_delete(KnowledgeBase).where(KnowledgeBase.id == kb_id))
     await db.flush()
-    return bool(result.rowcount)  # ty: ignore[unresolved-attribute]
+    return bool(affected_rows(result))
 
 
 async def get_by_collection_name(

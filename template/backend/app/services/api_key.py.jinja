@@ -7,6 +7,7 @@ known key (wrong secret, revoked, expired, missing scope).
 
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,7 +45,8 @@ class ApiKeyService:
         if actor is None:
             logger.warning("api_key_event_without_actor", extra={"action": action, "key": key.prefix})
             return
-        entry = {
+        # The keyword arguments of record_audit (and record_refusal, which forwards them).
+        entry: dict[str, Any] = {
             "actor_user_id": actor,
             "action": f"api_key.{action}",
             "organization_id": key.organization_id,

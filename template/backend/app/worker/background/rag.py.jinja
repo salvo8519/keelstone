@@ -15,7 +15,7 @@ from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.services.knowledge_base import collection_tenant, source_tenant
 from app.services.rag.ingestion import IngestionService
 from app.core.exceptions import NotFoundError
-from app.services.rag.models import IngestionFailure, IngestionStatus
+from app.services.rag.models import IngestionFailure
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +105,7 @@ async def sync_local_in_background(
                 failed += 1
                 continue
             # Keelstone: a failed ingestion is a result, not an exception.
-            if result.status is IngestionStatus.DONE:
+            if result.indexed_id is not None:
                 ingested += 1
             else:
                 failed += 1
@@ -182,7 +182,7 @@ async def sync_source_in_background(source_id: str, sync_log_id: str) -> None:
                         logger.exception("connector_file_failed: %s", f.name)
                         failed += 1
                         continue
-                    if result.status is IngestionStatus.DONE:
+                    if result.indexed_id is not None:
                         ingested += 1
                     else:
                         failed += 1

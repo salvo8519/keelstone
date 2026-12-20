@@ -16,6 +16,7 @@ from app.services.rag.config import RAGSettings
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import IngestionFailure, IngestionStatus
+from app.services.rag.vectorstore import BaseVectorStore
 
 pytestmark = pytest.mark.anyio
 
@@ -252,6 +253,8 @@ async def test_a_failed_upload_ends_as_an_error_and_can_be_retried(monkeypatch: 
         result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), "a.pdf", False)
 
         assert result["status"] == "error"
+        # The task's vector store is closed when the task ends, failed or not.
+        store.__aexit__.assert_awaited_once()
         rag_tasks._notify_ws.assert_awaited_once()
         assert rag_tasks._notify_ws.await_args.args[2] == "error"
         async with db.system() as session:
@@ -322,4 +325,10 @@ async def test_a_parser_out_of_reach_is_not_a_damaged_file(tmp_path: Path, monke
     result = await service.ingest_file(_text_file(tmp_path, "Text."), "kb", tenant="app")
 
     assert (result.status, result.error_message) == (IngestionStatus.ERROR, IngestionFailure.INTERNAL)
+
+
+async def test_a_vector_store_used_as_a_context_is_closed() -> None:
+    store = MagicMock(aclose=AsyncMock())
+    await BaseVectorStore.__aexit__(store, None, None, None)
+    store.aclose.assert_awaited_once()
 {%- endif %}

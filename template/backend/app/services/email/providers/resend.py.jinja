@@ -1,4 +1,4 @@
-{%- if enable_email %}
+{%- if enable_email and email_provider == "resend" %}
 """Resend email provider."""
 
 import asyncio

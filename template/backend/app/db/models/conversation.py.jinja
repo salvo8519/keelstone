@@ -328,6 +328,13 @@ class Message(Base, TimestampMixin):
         cascade="all, delete-orphan",
     )
 
+    if TYPE_CHECKING:
+        # Keelstone: not columns. ConversationService.get_conversation sets them on the loaded
+        # messages for the response (MessageRead); declared for the type checker only, so the
+        # mapper does not see them.
+        user_rating: int | None
+        rating_count: dict[str, int] | None
+
     def __repr__(self) -> str:
         return f"<Message(id={self.id}, role={self.role})>"
 

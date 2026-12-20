@@ -8,6 +8,7 @@ import json
 import logging
 import tempfile
 from pathlib import Path
+from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
@@ -27,7 +28,7 @@ from app.services.rag.config import DocumentExtensions, rag_status_channel
 from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.ingestion import IngestionService
-from app.services.rag.models import IngestionFailure, IngestionStatus
+from app.services.rag.models import IngestionFailure
 from app.services.knowledge_base import collection_tenant, source_tenant
 from app.services.sync_source import SyncSourceService
 from app.services.rag.vectorstore import build_vector_store
@@ -40,10 +41,23 @@ def _build_ingestion_service() -> IngestionService:
     return IngestionService(processor=processor, vector_store=build_vector_store())
 
 
+async def _with_ingestion_service(
+    run: Callable[..., Awaitable[dict[str, Any]]], *args: Any
+) -> dict[str, Any]:
+    """Run ``run(service, *args)`` and close the service's vector store afterwards (Keelstone).
+
+    Each task built a store (a client or a connection pool) and never closed it: a long-running
+    worker kept their connections until garbage collection.
+    """
+    service = _build_ingestion_service()
+    async with service.store:
+        return await run(service, *args)
+
+
 {%- if use_celery %}
 
 
-@shared_task(bind=True, max_retries=2, soft_time_limit=300, time_limit=360)  # type: ignore
+@shared_task(bind=True, max_retries=2, soft_time_limit=300, time_limit=360)
 def ingest_document_task(self: Any, rag_document_id: str, collection_name: str, stored_object_id: str, source_path: str, replace: bool = False) -> dict[str, Any]:
     """Process a document: parse, chunk, embed, store in vector DB."""
     logger.info("Starting ingestion: %s -> %s", source_path, collection_name)
@@ -59,7 +73,7 @@ def ingest_document_task(self: Any, rag_document_id: str, collection_name: str, 
         raise self.retry(exc=exc, countdown=30) from exc
 
 
-@shared_task(bind=True, max_retries=1, soft_time_limit=600, time_limit=720)  # type: ignore
+@shared_task(bind=True, max_retries=1, soft_time_limit=600, time_limit=720)
 def sync_collection_task(self: Any, sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
     """Sync a collection from a local directory."""
     logger.info("Starting sync: %s -> %s (mode=%s)", source, collection_name, mode)
@@ -124,7 +138,7 @@ async def sync_collection_task(ctx: dict, sync_log_id: str, source: str, collect
 {%- if use_celery %}
 
 
-@shared_task(bind=True, max_retries=2, soft_time_limit=600, time_limit=720)  # type: ignore
+@shared_task(bind=True, max_retries=2, soft_time_limit=600, time_limit=720)
 def sync_single_source_task(self: Any, source_id: str, sync_log_id: str | None = None) -> dict[str, Any]:
     """Sync a single connector source. If sync_log_id provided, use existing log."""
     logger.info("Starting source sync: %s", source_id)
@@ -135,7 +149,7 @@ def sync_single_source_task(self: Any, source_id: str, sync_log_id: str | None =
         raise self.retry(exc=exc, countdown=60) from exc
 
 
-@shared_task  # type: ignore
+@shared_task
 def check_scheduled_syncs() -> None:
     """Periodic task: find sources due for sync and dispatch individual tasks."""
     async def _check() -> None:
@@ -232,9 +246,14 @@ async def check_scheduled_syncs_flow() -> None:
 
 
 async def _run_ingestion(rag_document_id: str, collection_name: str, stored_object_id: str, source_path: str, replace: bool) -> dict[str, Any]:
+    return await _with_ingestion_service(
+        _ingest, rag_document_id, collection_name, stored_object_id, source_path, replace
+    )
+
+
+async def _ingest(ingestion_service: IngestionService, rag_document_id: str, collection_name: str, stored_object_id: str, source_path: str, replace: bool) -> dict[str, Any]:
     from app.services.rag_document import RAGDocumentService
     from app.services.stored_object import StoredObjectService
-    ingestion_service = _build_ingestion_service()
 
     try:
         async with get_worker_db_context() as db:
@@ -268,9 +287,12 @@ async def _run_ingestion(rag_document_id: str, collection_name: str, stored_obje
 
 
 async def _run_sync(sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
+    return await _with_ingestion_service(_sync, sync_log_id, source, collection_name, mode, path)
+
+
+async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
     from app.services.rag_document import RAGDocumentService
     from app.services.rag_sync import RAGSyncService
-    ingestion_service = _build_ingestion_service()
 
     from app.services.rag_sync import local_sync_files
 
@@ -320,7 +342,8 @@ async def _run_sync(sync_log_id: str, source: str, collection_name: str, mode: s
                     continue
         try:
             result = await ingestion_service.ingest_file(filepath=filepath, collection_name=collection_name, tenant=tenant, replace=True)
-            if result.status.value == "done":
+            # Keelstone: the rule of RAGDocumentService.finish_ingestion: done with the id written.
+            if (indexed_id := result.indexed_id) is not None:
                 if result.message and "replaced" in result.message:
                     updated += 1
                 else:
@@ -333,7 +356,7 @@ async def _run_sync(sync_log_id: str, source: str, collection_name: str, mode: s
                         filetype=filepath.suffix.lstrip(".").lower(),
                     )
                     await RAGDocumentService(db).complete_ingestion(
-                        str(doc.id), vector_document_id=result.document_id, chunk_count=result.chunk_count
+                        str(doc.id), vector_document_id=indexed_id, chunk_count=result.chunk_count
                     )
             else:
                 failed += 1
@@ -417,8 +440,11 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
         config = SyncSourceService.decrypt_config_dict(raw_config)
         collection_name = source.collection_name
         sync_mode = source.sync_mode
-        found = await source_tenant(db, collection_name, source.organization_id)
-        if found is None:
+        # Keelstone: a source detached from its knowledge base after the run was queued (the
+        # trigger and the schedule skip detached sources) reached the vector store with no
+        # collection.
+        found = None if collection_name is None else await source_tenant(db, collection_name, source.organization_id)
+        if collection_name is None or found is None:
             message = "The source does not feed a knowledge base of its organization"
             await source_svc.update_after_sync(source_id, "error", message)
             if sync_log_id:
@@ -434,6 +460,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
             log_id = str(log.id)
 
     connector = connector_cls()
+    # Built once the source is known to run: a refused source needs no embeddings client.
     ingestion_svc = _build_ingestion_service()
 
     ingested = skipped = failed = total = 0
@@ -454,7 +481,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                         source_path=remote_file.source_path,
                     )
                     # Keelstone: upstream counted a failed file as ingested.
-                    if result.status is IngestionStatus.DONE:
+                    if result.indexed_id is not None:
                         ingested += 1
                     else:
                         failed += 1
@@ -464,6 +491,13 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
     except Exception:
         logger.exception("Source sync failed for %s", source_id)
         failed = max(failed, 1)
+    finally:
+        # Keelstone: the store of this task is closed; a failure to close does not hide the
+        # result of the sync.
+        try:
+            await ingestion_svc.store.aclose()
+        except Exception:
+            logger.warning("vector_store_close_failed", exc_info=True)
 
     async with get_worker_db_context() as db:
         sync_svc = RAGSyncService(db)

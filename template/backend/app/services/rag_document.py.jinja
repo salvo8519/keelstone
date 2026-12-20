@@ -14,7 +14,7 @@ from app.core.config import settings
 from app.core.exceptions import BadRequestError, ExternalServiceError, NotFoundError
 from app.db.models.rag_document import RAGDocument
 from app.services.rag.config import get_supported_formats
-from app.services.rag.models import IngestionFailure, IngestionResult, IngestionStatus
+from app.services.rag.models import IngestionFailure, IngestionResult
 from app.repositories import rag_document_repo
 from app.schemas.rag import RAGIngestResponse, RAGTrackedDocumentItem, RAGTrackedDocumentList
 from app.services.file_storage import AsyncReadable, ObjectTooLargeError, iter_readable
@@ -319,7 +319,8 @@ class RAGDocumentService:
         ingested had no vectors to remove yet, and the worker's vectors stayed searchable with no
         row to delete them: the worker removes what it wrote when the document is gone.
         """
-        if result.status is not IngestionStatus.DONE or result.document_id is None:
+        vector_document_id = result.indexed_id
+        if vector_document_id is None:
             try:
                 await self.fail_ingestion(
                     doc_id, error_message=result.error_message or IngestionFailure.INTERNAL
@@ -327,7 +328,6 @@ class RAGDocumentService:
             except NotFoundError:
                 return "deleted"
             return "error"
-        vector_document_id = result.document_id
         try:
             await self.complete_ingestion(
                 doc_id, vector_document_id=vector_document_id, chunk_count=result.chunk_count

@@ -43,9 +43,9 @@ async def _prepare_collection(db: AsyncSession, delivery: Delivery) -> Send:
         raise Discard("a document uses the collection")
 
     async def send() -> None:
-        store = build_vector_store()
-        if collection in await store.list_collections():
-            await store.delete_collection(collection)
+        async with build_vector_store() as store:
+            if collection in await store.list_collections():
+                await store.delete_collection(collection)
 
     return send
 
@@ -56,9 +56,9 @@ async def _prepare_document(db: AsyncSession, delivery: Delivery) -> Send:
         raise Discard("a document uses these vectors again")
 
     async def send() -> None:
-        store = build_vector_store()
-        if payload["collection"] in await store.list_collections():
-            await store.delete_document(payload["collection"], payload["document"])
+        async with build_vector_store() as store:
+            if payload["collection"] in await store.list_collections():
+                await store.delete_document(payload["collection"], payload["document"])
 
     return send
 

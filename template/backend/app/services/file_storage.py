@@ -559,8 +559,8 @@ async def delete_avatar(folder: str, current: str | None) -> None:
     """Keelstone: remove the avatar ``current`` if it lies in its owner's ``folder``. A file that
     is already gone is not an error (``BaseFileStorage.delete``); a storage that fails raises, so
     a caller that retries (the outbox) retries."""
-    if is_inside(folder, current):
-        await get_file_storage("local").delete(current)  # type: ignore[arg-type]
+    if current is not None and is_inside(folder, current):
+        await get_file_storage("local").delete(current)
 
 
 async def remove_avatar(folder: str, current: str | None) -> None:
@@ -582,7 +582,7 @@ async def replace_avatar(folder: str, current: str | None, filename: str, data: 
 
 def avatar_path(folder: str, key: str | None) -> str | None:
     """Full path of an avatar inside its owner's folder, or None."""
-    if not is_inside(folder, key):
+    if key is None or not is_inside(folder, key):
         return None
-    full_path = get_file_storage("local").get_full_path(key)  # type: ignore[arg-type]
+    full_path = get_file_storage("local").get_full_path(key)
     return str(full_path) if full_path is not None else None

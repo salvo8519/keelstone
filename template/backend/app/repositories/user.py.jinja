@@ -12,6 +12,7 @@ from app.db.models.user import User, UserRole
 {%- if use_ai %}
 from app.db.models.conversation import Conversation
 {%- endif %}
+from app.db.results import affected_rows
 
 
 async def get_by_id(db: AsyncSession, user_id: UUID) -> User | None:
@@ -195,7 +196,7 @@ async def delete_non_admins(db: AsyncSession) -> int:
     """Bulk-delete users without the admin role. Returns affected row count."""
     result = await db.execute(sql_delete(User).where(User.role != "admin"))
     await db.flush()
-    return result.rowcount  # ty: ignore[unresolved-attribute]
+    return affected_rows(result)
 
 
 async def has_any(db: AsyncSession) -> bool:

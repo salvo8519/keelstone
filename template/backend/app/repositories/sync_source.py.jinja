@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.sync_source import SyncSource
+from app.db.results import affected_rows
 
 
 async def get_by_id(db: AsyncSession, source_id: UUID) -> SyncSource | None:
@@ -109,7 +110,7 @@ async def delete(db: AsyncSession, source_id: UUID) -> bool:
     """
     result = await db.execute(sql_delete(SyncSource).where(SyncSource.id == source_id))
     await db.flush()
-    return bool(result.rowcount)  # ty: ignore[unresolved-attribute]
+    return bool(affected_rows(result))
 
 
 async def update_sync_status(

@@ -13,6 +13,7 @@ from app.core.config import settings
 from app.repositories import conversation_repo
 {%- if enable_teams and enable_rag %}
 from app.repositories import knowledge_base_repo
+from app.services.knowledge_base import stored_knowledge_base_ids
 {%- endif %}
 {%- if use_pydantic_ai %}
 from app.agents.assistant import Deps, get_agent
@@ -439,8 +440,9 @@ class AgentInvocationService:
             user_id=user_id,
             organization_id=effective_org_id,
         )
-        active_set = {str(i) for i in active_ids}
-        return [kb.collection_name for kb in accessible if str(kb.id) in active_set]
+        # Keelstone: compared as ids, as in KnowledgeBaseService (one rule).
+        active_set = stored_knowledge_base_ids(active_ids)
+        return [kb.collection_name for kb in accessible if kb.id in active_set]
 {%- else %}
         return []
 {%- endif %}

@@ -24,6 +24,7 @@ from app.db.models.stored_object import StoredObject
 from app.db.models.organization import Invitation, InvitationStatus, Organization, OrganizationMember, OrgRole
 from app.db.models.outbox_event import OutboxEvent
 from app.db.models.user import User
+from app.db.results import affected_rows
 
 # --- The request -----------------------------------------------------------------------------
 
@@ -76,7 +77,9 @@ async def schedule(db: AsyncSession, user_id: UUID) -> datetime:
         update(User)
         .where(User.id == user_id)
         .values(is_active=False, token_epoch=User.token_epoch + 1, deletion_requested_at=func.now())
-        .returning(User.deletion_requested_at)
+        # Keelstone: now() is the start of the transaction, the value just written; returned as
+        # such it is typed as set (the column itself is nullable).
+        .returning(func.now())
     )
     return result.scalar_one()
 
@@ -194,7 +197,7 @@ async def delete_private_conversations(db: AsyncSession, user_id: UUID) -> int:
     organizations that go are deleted with their conversations."""
     kept = and_(Conversation.organization_id.is_not(None), _shared_with_others(user_id))
     result = await db.execute(delete(Conversation).where(Conversation.user_id == user_id, not_(kept)))
-    return result.rowcount or 0
+    return affected_rows(result)
 
 
 async def delete_organization_conversations(db: AsyncSession, organization_ids: Sequence[UUID]) -> int:
@@ -203,7 +206,7 @@ async def delete_organization_conversations(db: AsyncSession, organization_ids: 
     if not organization_ids:
         return 0
     result = await db.execute(delete(Conversation).where(Conversation.organization_id.in_(organization_ids)))
-    return result.rowcount or 0
+    return affected_rows(result)
 
 
 async def keep_shared_conversations(db: AsyncSession, user_id: UUID) -> int:
@@ -217,7 +220,7 @@ async def keep_shared_conversations(db: AsyncSession, user_id: UUID) -> int:
     result = await db.execute(
         update(Conversation).where(Conversation.user_id == user_id).values(user_id=None, author_deleted=True)
     )
-    return result.rowcount or 0
+    return affected_rows(result)
 
 {%- if enable_rag %}
 
@@ -288,7 +291,7 @@ async def delete_organizations(db: AsyncSession, organization_ids: Sequence[UUID
     if not organization_ids:
         return 0
     result = await db.execute(delete(Organization).where(Organization.id.in_(organization_ids)))
-    return result.rowcount or 0
+    return affected_rows(result)
 
 
 async def delete_api_keys_created_by(db: AsyncSession, user_id: UUID) -> None:
@@ -420,12 +423,12 @@ async def delete_outbox_events(db: AsyncSession, user_id: UUID, email: str, *, k
             not_(and_(OutboxEvent.kind == keep_pending_kind, pending)),
         )
     )
-    return result.rowcount or 0
+    return affected_rows(result)
 
 
 async def delete_user(db: AsyncSession, user_id: UUID) -> bool:
     """Delete the user row; what is left of theirs goes with it (ON DELETE CASCADE): memberships,
     chat files and personal stored objects, ratings, slash commands, shares to them."""
     result = await db.execute(delete(User).where(User.id == user_id))
-    return bool(result.rowcount)
+    return bool(affected_rows(result))
 {%- endif %}

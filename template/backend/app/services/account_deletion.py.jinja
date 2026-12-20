@@ -230,9 +230,10 @@ async def cancel_deletion(user_id: UUID, *, actor_id: UUID, ip_address: str | No
             target_id=str(user_id),
             ip_address=ip_address,
         )
-        user = await account_deletion_repo.lock_user(db, user_id)
+        # The row is locked since the start of the transaction: it is read again, not looked up.
+        await db.refresh(user)
     logger.info("account_deletion_cancelled", extra={"user_id": str(user_id)})
-    return user  # type: ignore[return-value]
+    return user
 
 
 async def request_purge(ids: Sequence[UUID]) -> None:

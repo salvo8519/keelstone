@@ -1,7 +1,8 @@
 import logging
 import re
 from abc import ABC, abstractmethod
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 from app.core.exceptions import BadRequestError
 from app.services.rag.models import CollectionInfo, Document, DocumentPageChunk, SearchResult, DocumentInfo
@@ -101,6 +102,29 @@ class BaseVectorStore(ABC):
     @abstractmethod
     async def get_documents(self, collection_name: str) -> list[DocumentInfo]:
         pass
+
+    # Keelstone: create_collection and the application's shutdown called these on the concrete
+    # stores only; declared here, every store provides them.
+    @abstractmethod
+    async def _ensure_collection(self, name: str) -> None:
+        pass
+
+    @abstractmethod
+    async def aclose(self) -> None:
+        """Release the store's connections (application shutdown)."""
+
+    # Keelstone: a store built for one task (worker, outbox) is closed when the task ends;
+    # each one holds a client or a connection pool.
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.aclose()
 
     async def get_document_list(self, collection_name: str) -> RAGDocumentList:
         docs = await self.get_documents(collection_name)
@@ -217,6 +241,9 @@ class QdrantVectorStore(BaseVectorStore):
             api_key=app_settings.QDRANT_API_KEY or None,
             https=app_settings.QDRANT_HTTPS,
         )
+
+    async def aclose(self) -> None:
+        await self.client.close()
 
     async def _ensure_collection(self, name: str) -> None:
         collections = await self.client.get_collections()
@@ -341,8 +368,7 @@ class QdrantVectorStore(BaseVectorStore):
 import json
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import settings as app_settings
 from app.services.rag.config import RAGSettings
@@ -376,7 +402,7 @@ class PgVectorStore(BaseVectorStore):
         self.engine = create_async_engine(
             app_settings.DATABASE_URL, echo=False, hide_parameters=not app_settings.DEBUG
         )
-        self.async_session = sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
+        self.async_session = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def aclose(self) -> None:
         """Dispose the connection pool. Call during application shutdown."""

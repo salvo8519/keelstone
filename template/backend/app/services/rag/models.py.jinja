@@ -144,6 +144,15 @@ class IngestionResult(BaseModel):
     document_id: str | None = None
     # Keelstone: the chunks written to the vector store, recorded on the document.
     chunk_count: int = 0
+
+    @property
+    def indexed_id(self) -> str | None:
+        """The id of the indexed document, None when ingestion did not succeed (Keelstone).
+
+        One rule for every caller: done, with the id written. A property returning the id lets
+        the type checker narrow it, which a boolean does not.
+        """
+        return self.document_id if self.status is IngestionStatus.DONE else None
     
     
 class CollectionInfo(BaseModel):

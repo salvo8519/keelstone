@@ -139,6 +139,8 @@ async def test_smtp_without_credentials_needs_no_encryption() -> None:
     assert "AUTH" not in commands and "DATA" in commands, commands
 {%- endif %}
 
+{%- if email_provider == "resend" %}
+
 
 @pytest.mark.parametrize("delivery_id", ["0b6f2a8e-3d4c-4a8e-9f00-1c2d3e4f5a6b", None])
 async def test_resend_sends_the_event_id_as_idempotency_key_within_the_handler_timeout(
@@ -167,6 +169,7 @@ async def test_resend_sends_the_event_id_as_idempotency_key_within_the_handler_t
     assert sdk.default_http_client.timeout == REQUEST_TIMEOUT_SECONDS < HANDLER_TIMEOUT.total_seconds()
     _, options = sdk.Emails.send.call_args.args
     assert options == ({"idempotency_key": delivery_id} if delivery_id else None)
+{%- endif %}
 
 
 @pytest.mark.parametrize(("environment", "previewed"), [("local", True), ("development", True), ("staging", False)])

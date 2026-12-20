@@ -206,7 +206,7 @@ class AssistantAgent:
         if self.temperature is not None:
             model_settings["temperature"] = self.temperature
         if self.thinking_effort:
-            model_settings["openai_reasoning_summary"] = "auto"  # type: ignore[typeddict-unknown-key]  # ty: ignore[invalid-key]
+            model_settings["openai_reasoning_summary"] = "auto"  # ty: ignore[invalid-typed-dict-key]
 
 {%- if enable_mcp_client %}
         toolsets: list[Any] = []
