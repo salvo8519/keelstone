@@ -19,12 +19,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx2
+from mcp.shared._httpx_utils import MCP_DEFAULT_SSE_READ_TIMEOUT, MCP_DEFAULT_TIMEOUT
+
 from app.core.config import settings
+from app.core.public_http import PinnedAddressMixin, without_keepalive
 from app.core.sanitize import validate_webhook_url
 
 logger = logging.getLogger(__name__)
@@ -41,13 +45,45 @@ class McpProbeError(Exception):
 
 
 async def validate_mcp_url(url: str) -> str:
-    """SSRF-check a URL before we talk to it (same policy as webhooks).
+    """SSRF-check a URL when it is saved or handed to the browser (same policy as webhooks).
 
-    Applies to every URL we request, not just the one the user typed: OAuth
-    discovery hands us endpoints the remote server chose, and those deserve
-    the same check. Runs in a thread because validation resolves DNS.
+    Requests themselves go through :func:`public_mcp_http_client`, which checks
+    and pins the address of every request, redirects and OAuth discovery
+    included. Runs in a thread because validation resolves DNS.
     """
     return await asyncio.to_thread(validate_webhook_url, url)
+
+
+class PublicHTTP2Transport(PinnedAddressMixin, httpx2.AsyncHTTPTransport):
+    """``httpx2`` transport that connects only to validated public addresses.
+
+    Keelstone: the MCP SDK and its OAuth helpers speak httpx2; the address rule and
+    the pinning are those of ``app.core.public_http``.
+    """
+
+    connect_errors = (httpx2.ConnectError, httpx2.ConnectTimeout)
+
+    def __init__(self, **options: Any) -> None:
+        super().__init__(**without_keepalive(options, httpx2.Limits))
+
+
+def public_mcp_http_client(
+    headers: dict[str, str] | None = None,
+    timeout: httpx2.Timeout | None = None,
+    auth: httpx2.Auth | None = None,
+) -> httpx2.AsyncClient:
+    """An MCP HTTP client (the SDK's ``McpHttpClientFactory``) on the pinned transport.
+
+    Same defaults as the SDK's ``create_mcp_http_client``: redirects off, 30 s for
+    connect and write, 300 s to read a stream. Every MCP server URL comes from a user
+    or from a remote server, so every MCP request uses this client.
+    """
+    return httpx2.AsyncClient(
+        headers=headers,
+        timeout=timeout or httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
+        auth=auth,
+        transport=PublicHTTP2Transport(),
+    )
 
 
 @dataclass(frozen=True)
@@ -85,7 +121,7 @@ def static_server_specs() -> list[McpServerSpec]:
 @asynccontextmanager
 async def _mcp_transport(
     url: str, headers: dict[str, str] | None
-) -> AsyncIterator[tuple[Any, Any]]:
+) -> AsyncGenerator[tuple[Any, Any]]:
     """Open the right client transport for *url*, yielding ``(read, write)``.
 
     The transport is inferred from the URL exactly as the toolset layer does it
@@ -98,13 +134,16 @@ async def _mcp_transport(
     if infer_transport_type_from_url(url) == "sse":
         from mcp.client.sse import sse_client
 
-        async with sse_client(url, headers=headers or None) as (read, write):
+        async with sse_client(url, headers=headers or None, httpx_client_factory=public_mcp_http_client) as (
+            read,
+            write,
+        ):
             yield read, write
     else:
-        from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+        from mcp.client.streamable_http import streamable_http_client
 
         async with (
-            create_mcp_http_client(headers=headers or None) as http_client,
+            public_mcp_http_client(headers=headers or None) as http_client,
             streamable_http_client(url, http_client=http_client) as (read, write),
         ):
             yield read, write
@@ -182,9 +221,11 @@ def _make_toolset(spec: McpServerSpec) -> Any:
     """
     from pydantic_ai.mcp import MCPToolset
 
+    # The toolset borrows the client and never closes it; the pinned transport keeps
+    # no idle connection, so an unclosed client holds no socket after the run.
     server: Any = MCPToolset(
         spec.url,
-        headers=spec.headers or None,
+        http_client=public_mcp_http_client(headers=spec.headers or None),
         id=f"mcp:{spec.name}",
         init_timeout=settings.MCP_CONNECT_TIMEOUT_SECS,
     )

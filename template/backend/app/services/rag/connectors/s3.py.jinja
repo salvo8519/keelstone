@@ -60,7 +60,7 @@ class S3Connector(BaseSyncConnector):
             "type": "string",
             "required": False,
             "label": "Custom Endpoint URL",
-            "help": "For MinIO or compatible services (e.g., http://minio:9000). Leave empty for AWS S3.",
+            "help": "For MinIO or compatible services, among the endpoints the deployment allows. Leave empty for the default.",
         },
         "region": {
             "type": "string",
@@ -70,6 +70,22 @@ class S3Connector(BaseSyncConnector):
         },
     }
 
+    @staticmethod
+    def _endpoint(config: dict) -> str | None:
+        """The endpoint of a source: its own only if the deployment allows it.
+
+        Keelstone: the endpoint is chosen by a tenant and requested from inside the
+        network; boto3 cannot connect to a pinned, validated address, so a source may
+        name only ``S3_RAG_ENDPOINT`` or an entry of ``S3_RAG_ALLOWED_ENDPOINTS``.
+        """
+        endpoint = (config.get("endpoint_url") or "").strip().rstrip("/")
+        if not endpoint:
+            return settings.S3_RAG_ENDPOINT
+        allowed = {e.rstrip("/") for e in [settings.S3_RAG_ENDPOINT or "", *settings.S3_RAG_ALLOWED_ENDPOINTS] if e}
+        if endpoint not in allowed:
+            raise ValueError("This S3 endpoint is not allowed by the deployment (S3_RAG_ALLOWED_ENDPOINTS).")
+        return endpoint
+
     def _get_s3_client(self, config: dict):
         """Build a boto3 S3 client from per-source config with settings fallback."""
         client_kwargs: dict[str, Any] = {
@@ -77,13 +93,17 @@ class S3Connector(BaseSyncConnector):
             "aws_secret_access_key": config.get("secret_access_key") or settings.S3_RAG_SECRET_KEY or None,
             "region_name": config.get("region") or settings.S3_RAG_REGION,
         }
-        endpoint = config.get("endpoint_url") or settings.S3_RAG_ENDPOINT
+        endpoint = self._endpoint(config)
         if endpoint:
             client_kwargs["endpoint_url"] = endpoint
         return boto3.client("s3", **client_kwargs, config=Config(signature_version="s3v4"))
 
     async def validate_config(self, config: dict) -> tuple[bool, str | None]:
-        """Validate required fields only — connectivity is checked at sync time."""
+        """Validate required fields and the endpoint; connectivity is checked at sync time."""
+        try:
+            self._endpoint(config)
+        except ValueError as exc:
+            return False, str(exc)
         return await super().validate_config(config)
 
     async def list_files(self, config: dict) -> list[RemoteFile]:

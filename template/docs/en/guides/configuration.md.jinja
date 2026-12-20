@@ -456,6 +456,7 @@ removed). OpenRouter serves the embeddings, with `OPENROUTER_API_KEY`, under the
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `S3_RAG_ENDPOINT` | (none) | S3/MinIO endpoint URL |
+| `S3_RAG_ALLOWED_ENDPOINTS` | `[]` | Other endpoints a sync source may name (JSON list); any other per-source endpoint is refused |
 | `S3_RAG_ACCESS_KEY` | (empty) | Access key |
 | `S3_RAG_SECRET_KEY` | (empty) | Secret key |
 | `S3_RAG_BUCKET` | `{{ project_slug }}-rag` | Bucket name |

@@ -38,6 +38,10 @@ WEBHOOK_ALLOWED_SCHEMES = frozenset({"http", "https"})
 # Alibaba Cloud's 100.100.100.200.
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 
+# Keelstone: NAT64 well-known prefix (RFC 6052). A NAT64 gateway forwards
+# 64:ff9b::a9fe:a9fe to 169.254.169.254, and Python does not classify the prefix.
+_NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+
 
 class SSRFBlockedError(ValueError):
     """Raised when a URL is blocked by SSRF protection.
@@ -161,8 +165,27 @@ def validate_safe_path(
     return full_path
 
 
+def _embedded_ipv4(addr: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
+    """The IPv4 addresses an IPv6 address carries: mapped, 6to4, Teredo and NAT64 forms."""
+    embedded: list[ipaddress.IPv4Address] = []
+    if addr.ipv4_mapped is not None:
+        embedded.append(addr.ipv4_mapped)
+    if addr.sixtofour is not None:
+        embedded.append(addr.sixtofour)
+    if addr.teredo is not None:
+        embedded.extend(addr.teredo)
+    if addr in _NAT64_NETWORK:
+        embedded.append(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+    return embedded
+
+
 def _is_ip_blocked(ip_str: str) -> bool:
     """Check if an IP address is private, reserved, loopback, or link-local.
+
+    The one rule for outbound addresses: validation and the pinned transport
+    (``app/core/public_http.py``) both use it. An IPv6 address that carries an
+    IPv4 address (IPv4-mapped, 6to4, Teredo, NAT64) is blocked when the IPv4
+    address is.
 
     Args:
         ip_str: The IP address string to check.
@@ -176,6 +199,13 @@ def _is_ip_blocked(ip_str: str) -> bool:
         # If we can't parse it, block it to be safe
         return True
 
+    if isinstance(addr, ipaddress.IPv6Address):
+        embedded = _embedded_ipv4(addr)
+        if any(_is_ip_blocked(str(inner)) for inner in embedded):
+            return True
+        if addr.ipv4_mapped is not None:
+            # A mapped public IPv4 address is that address, not a reserved IPv6 one.
+            addr = addr.ipv4_mapped
     return (
         addr.is_private
         or addr.is_reserved
@@ -191,34 +221,35 @@ def validate_webhook_url(
     url: str,
     allowed_schemes: frozenset[str] | None = None,
 ) -> str:
-    """Validate a webhook URL to prevent SSRF attacks.
+    """Check the syntax and the current DNS answers of a URL before it is saved.
 
-    Checks that the URL:
-    - Uses an allowed scheme (http/https only by default)
-    - Does not contain userinfo (credentials in the URL)
-    - Does not point to private, reserved, loopback, or link-local IP addresses
-    - Resolves via DNS to a public IP at validation time. This does not stop DNS rebinding:
-      the HTTP client resolves the name again when it connects, and a name with a short TTL
-      can then point at a private address. Callers that fetch user-supplied URLs must also
-      connect to the validated address (or go through an egress proxy). Keelstone keeps those
-      callers disabled (webhooks, MCP client, fetch-URL tool); see PROVENANCE.md.
-
-    Args:
-        url: The webhook URL to validate.
-        allowed_schemes: Allowed URL schemes. Defaults to {"http", "https"}.
-
-    Returns:
-        The validated URL string.
+    This does not protect the request itself: DNS can answer differently when
+    the client connects (DNS rebinding). Every outbound request to a URL chosen
+    by a user, a tenant or a remote server goes through
+    ``app.core.public_http.PublicHTTPTransport``, which resolves once and
+    connects to the address it checked.
 
     Raises:
         SSRFBlockedError: If the URL is blocked by SSRF protection.
         ValueError: If the URL is malformed.
+    """
+    resolve_public_addresses(url, allowed_schemes)
+    return url
 
-    Example:
-        >>> validate_webhook_url("https://example.com/webhook")
-        "https://example.com/webhook"
-        >>> validate_webhook_url("http://169.254.169.254/latest/meta-data/")
-        Raises SSRFBlockedError
+
+def resolve_public_addresses(
+    url: str,
+    allowed_schemes: frozenset[str] | None = None,
+) -> tuple[str, ...]:
+    """Resolve the host of ``url`` and return its addresses, only if every one is public.
+
+    Checks the scheme (http and https by default), refuses userinfo, and refuses
+    a host with any private, reserved, loopback, link-local or IPv4-embedding
+    address (``_is_ip_blocked``). Blocking I/O: call it from a thread in async code.
+
+    Raises:
+        SSRFBlockedError: If the URL is blocked by SSRF protection.
+        ValueError: If the URL is malformed.
     """
     if allowed_schemes is None:
         allowed_schemes = WEBHOOK_ALLOWED_SCHEMES
@@ -253,7 +284,7 @@ def validate_webhook_url(
                 f"Webhook URL blocked: {hostname!r} resolves to a private/internal "
                 f"address. SSRF protection does not allow requests to internal networks."
             )
-        return url
+        return (str(addr),)
     except SSRFBlockedError:
         raise
     except ValueError:
@@ -263,8 +294,6 @@ def validate_webhook_url(
     default_port = 443 if parsed.scheme == "https" else 80
     port = parsed.port or default_port
 
-    # TODO: socket.getaddrinfo() is blocking I/O — in async code paths
-    # (PostgreSQL, MongoDB) consider using loop.getaddrinfo() or run_in_executor.
     try:
         addr_infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
     except socket.gaierror as err:
@@ -277,8 +306,8 @@ def validate_webhook_url(
             f"Webhook URL blocked: hostname {hostname!r} did not resolve to any address"
         )
 
-    for _family, _type, _proto, _canonname, sockaddr in addr_infos:
-        ip_str = str(sockaddr[0])
+    addresses = tuple(dict.fromkeys(str(info[4][0]) for info in addr_infos))
+    for ip_str in addresses:
         if _is_ip_blocked(ip_str):
             raise SSRFBlockedError(
                 f"Webhook URL blocked: {hostname!r} resolves to private/internal "
@@ -286,7 +315,7 @@ def validate_webhook_url(
                 f"internal networks."
             )
 
-    return url
+    return addresses
 
 
 def sanitize_string(

@@ -3,6 +3,7 @@
 
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from app.agents.tools.fetch_url import (
@@ -59,6 +60,27 @@ class TestFetchUrl:
             result = await fetch_url("http://169.254.169.254/latest/meta-data/")
         assert "blocked for security reasons" in result
         assert "private address" in result
+
+    @pytest.mark.anyio
+    async def test_redirect_to_internal_address_is_blocked_by_the_transport(self):
+        """No validation in the tool itself: the pinned transport refuses the second hop."""
+        seen: list[str] = []
+
+        async def send(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+
+        with (
+            patch(
+                "app.core.sanitize.socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+            ),
+            patch.object(httpx.AsyncHTTPTransport, "handle_async_request", AsyncMock(side_effect=send)),
+        ):
+            result = await fetch_url("https://example.com/start")
+
+        assert "blocked for security reasons" in result
+        assert seen == ["https://93.184.216.34/start"]
 
     @pytest.mark.anyio
     async def test_html_page_returns_readable_text(self):

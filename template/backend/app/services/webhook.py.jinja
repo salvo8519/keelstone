@@ -13,6 +13,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import NotFoundError, ValidationError
+from app.core.public_http import PublicHTTPTransport
 from app.core.sanitize import SSRFBlockedError, validate_webhook_url
 from app.db.models.webhook import Webhook, WebhookDelivery
 from app.repositories import webhook_repo
@@ -138,10 +139,11 @@ class WebhookService:
         event_type: str,
         payload: dict,
     ) -> dict:
-        """Deliver a payload to a webhook with HMAC signature."""
-        # Re-validate URL at delivery time to prevent DNS rebinding attacks
-        _validate_url_or_raise_422(webhook.url)
+        """Deliver a payload to a webhook with HMAC signature.
 
+        The transport resolves the host once and connects to the address it checked
+        (DNS rebinding); a refused address is recorded as a failed delivery.
+        """
         payload_json = json.dumps(payload, default=str)
 
         signature = self._create_signature(webhook.secret, payload_json)
@@ -163,7 +165,7 @@ class WebhookService:
             # SECURITY: follow_redirects defaults to False in httpx.
             # Do NOT enable it — redirects could bypass SSRF validation
             # by redirecting to an internal IP after the URL check passes.
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(timeout=30.0, transport=PublicHTTPTransport()) as client:
                 response = await client.post(
                     webhook.url,
                     content=payload_json,

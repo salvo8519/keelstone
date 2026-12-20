@@ -10,6 +10,7 @@ import pytest
 from app.core.sanitize import (
     SSRFBlockedError,
     _is_ip_blocked,
+    resolve_public_addresses,
     validate_webhook_url,
 )
 
@@ -179,6 +180,56 @@ class TestEdgeCases:
         ):
             result = validate_webhook_url("http://example.com/webhook")
             assert result == "http://example.com/webhook"
+
+
+# One test per address class: IPv6 forms that carry an IPv4 address are judged by it.
+
+
+@pytest.mark.parametrize(
+    ("address_class", "ip"),
+    [
+        ("private", "10.1.2.3"),
+        ("loopback", "127.0.0.1"),
+        ("link-local metadata", "169.254.169.254"),
+        ("reserved", "240.0.0.1"),
+        ("multicast", "224.0.0.1"),
+        ("unspecified", "::"),
+        ("shared address space", "100.64.0.1"),
+        ("unique local IPv6", "fd00::1"),
+        ("IPv4-mapped loopback", "::ffff:127.0.0.1"),
+        ("IPv4-mapped metadata", "::ffff:169.254.169.254"),
+        ("6to4 of a private address", "2002:a00:1::1"),
+        ("NAT64 of the metadata address", "64:ff9b::a9fe:a9fe"),
+        ("Teredo", "2001:0:4136:e378:8000:63bf:3fff:fdd2"),
+    ],
+)
+def test_address_class_is_refused(address_class: str, ip: str):
+    assert _is_ip_blocked(ip) is True, address_class
+    with pytest.raises(SSRFBlockedError):
+        resolve_public_addresses(f"http://{ip if ':' not in ip else f'[{ip}]'}/")
+
+
+def test_ipv4_mapped_public_address_is_allowed():
+    assert _is_ip_blocked("::ffff:93.184.216.34") is False
+
+
+def test_resolution_returns_every_public_address_once():
+    infos = [
+        (2, 1, 6, "", ("93.184.216.34", 443)),
+        (10, 1, 6, "", ("2606:2800:220:1::1", 443, 0, 0)),
+        (2, 1, 6, "", ("93.184.216.34", 443)),
+    ]
+    with patch("app.core.sanitize.socket.getaddrinfo", return_value=infos):
+        assert resolve_public_addresses("https://example.com/") == ("93.184.216.34", "2606:2800:220:1::1")
+
+
+def test_resolution_refuses_a_name_with_one_private_address():
+    infos = [(2, 1, 6, "", ("93.184.216.34", 443)), (2, 1, 6, "", ("10.0.0.5", 443))]
+    with (
+        patch("app.core.sanitize.socket.getaddrinfo", return_value=infos),
+        pytest.raises(SSRFBlockedError),
+    ):
+        resolve_public_addresses("https://example.com/")
 
 
 # SSRFBlockedError is a subclass of ValueError

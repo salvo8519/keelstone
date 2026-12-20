@@ -15,11 +15,13 @@ from app.agents.mcp import (
     McpProbeError,
     McpServerSpec,
     McpToolInfo,
+    PublicHTTP2Transport,
     _make_toolset,
     _mcp_transport,
     _tool_prefix,
     build_mcp_toolsets,
     probe_mcp_server,
+    public_mcp_http_client,
     static_server_specs,
 )
 from app.agents.mcp_oauth import McpOAuthPayload
@@ -102,8 +104,9 @@ class TestTransportSelection:
         calls: list = []
         import mcp.client.sse as sse_mod
 
-        def sse_client(url, headers=None):
+        def sse_client(url, headers=None, httpx_client_factory=None):
             calls.append(("sse", url, headers))
+            assert httpx_client_factory is public_mcp_http_client
             return _acm(("sse-read", "sse-write"))
 
         monkeypatch.setattr(sse_mod, "sse_client", sse_client)
@@ -118,6 +121,7 @@ class TestTransportSelection:
 
         def streamable_http_client(url, *, http_client):
             calls.append(("http", url, http_client.headers.get("h")))
+            assert isinstance(http_client._transport, PublicHTTP2Transport)
             return _acm(("http-read", "http-write"))
 
         monkeypatch.setattr(http_mod, "streamable_http_client", streamable_http_client)
@@ -136,6 +140,26 @@ class TestMakeToolset:
         assert isinstance(toolset, PrefixedToolset)
         assert toolset.prefix == "github_work"
         assert isinstance(toolset.wrapped, MCPToolset)
+
+    @pytest.mark.anyio
+    async def test_toolset_never_contacts_an_internal_address(self, monkeypatch):
+        """The run's own MCP session goes through the pinned client, not only the probe."""
+        seen: list[str] = []
+
+        async def send(_transport, request: httpx2.Request) -> httpx2.Response:
+            seen.append(str(request.url))
+            return httpx2.Response(500)
+
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", send)
+        monkeypatch.setattr(
+            "app.core.sanitize.socket.getaddrinfo",
+            lambda *args, **kwargs: [(2, 1, 6, "", ("10.0.0.1", 443))],
+        )
+        toolset = _make_toolset(McpServerSpec(name="work", url="https://rebind.example/mcp", headers={"h": "1"}))
+        with pytest.raises(Exception, match="blocked"):
+            async with toolset:
+                pass
+        assert seen == []
 
     def test_with_allowlist_filters_before_prefixing(self):
         from pydantic_ai.toolsets import FilteredToolset, PrefixedToolset
@@ -733,29 +757,31 @@ class TestMcpConnectionService:
 
 class TestOAuthRequestSafety:
     """Discovery lets the remote server choose most of the URLs we call, so
-    every hop — redirects included — goes through the SSRF policy.
+    every hop — redirects included — goes through the pinned transport.
 
-    IP literals are used throughout: the validator short-circuits on those, so
-    the tests never touch DNS.
+    IP literals are used throughout: the resolver short-circuits on those, so
+    the tests never touch DNS. The network below the transport is replaced.
     """
 
     @staticmethod
-    def _client(handler) -> httpx2.AsyncClient:
-        return httpx2.AsyncClient(
-            transport=httpx2.MockTransport(handler), follow_redirects=False
-        )
-
-    @pytest.mark.anyio
-    async def test_redirect_to_internal_host_is_blocked(self):
+    def _network(monkeypatch, handler) -> list[str]:
         seen: list[str] = []
 
-        def handler(request: httpx2.Request) -> httpx2.Response:
+        async def send(_transport, request: httpx2.Request) -> httpx2.Response:
             seen.append(str(request.url))
-            return httpx2.Response(
-                302, headers={"Location": "http://169.254.169.254/latest/meta-data/"}
-            )
+            return handler(request)
 
-        async with self._client(handler) as client:
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", send)
+        return seen
+
+    @pytest.mark.anyio
+    async def test_redirect_to_internal_host_is_blocked(self, monkeypatch):
+        seen = self._network(
+            monkeypatch,
+            lambda request: httpx2.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"}),
+        )
+
+        async with public_mcp_http_client() as client:
             request = client.build_request("GET", "https://93.184.216.34/.well-known/x")
             with pytest.raises(mcp_oauth.OAuthError):
                 await mcp_oauth._send(client, request)
@@ -764,27 +790,65 @@ class TestOAuthRequestSafety:
         assert seen == ["https://93.184.216.34/.well-known/x"]
 
     @pytest.mark.anyio
-    async def test_redirect_to_public_host_is_followed(self):
+    async def test_redirect_to_public_host_is_followed(self, monkeypatch):
         def handler(request: httpx2.Request) -> httpx2.Response:
             if request.url.host == "93.184.216.34":
                 return httpx2.Response(302, headers={"Location": "https://93.184.216.35/moved"})
             return httpx2.Response(200, text="ok")
 
-        async with self._client(handler) as client:
+        self._network(monkeypatch, handler)
+        async with public_mcp_http_client() as client:
             request = client.build_request("GET", "https://93.184.216.34/start")
             response = await mcp_oauth._send(client, request)
 
         assert response.status_code == 200
 
     @pytest.mark.anyio
-    async def test_redirect_loop_gives_up(self):
-        def handler(request: httpx2.Request) -> httpx2.Response:
-            return httpx2.Response(302, headers={"Location": "https://93.184.216.34/loop"})
-
-        async with self._client(handler) as client:
+    async def test_redirect_loop_gives_up(self, monkeypatch):
+        self._network(
+            monkeypatch, lambda request: httpx2.Response(302, headers={"Location": "https://93.184.216.34/loop"})
+        )
+        async with public_mcp_http_client() as client:
             request = client.build_request("GET", "https://93.184.216.34/loop")
             with pytest.raises(mcp_oauth.OAuthError, match="redirects"):
                 await mcp_oauth._send(client, request)
+
+    @pytest.mark.anyio
+    async def test_rebound_name_is_never_contacted(self, monkeypatch):
+        """A name that resolves to the metadata address at request time is refused,
+        whatever it answered when the connection was saved."""
+        seen = self._network(monkeypatch, lambda request: httpx2.Response(200))
+        monkeypatch.setattr(
+            "app.core.sanitize.socket.getaddrinfo",
+            lambda *args, **kwargs: [(2, 1, 6, "", ("169.254.169.254", 443))],
+        )
+        async with public_mcp_http_client() as client:
+            request = client.build_request("GET", "https://rebind.example/.well-known/x")
+            with pytest.raises(mcp_oauth.OAuthError, match="blocked"):
+                await mcp_oauth._send(client, request)
+        assert seen == []
+
+    @pytest.mark.anyio
+    async def test_requests_connect_to_the_checked_address_with_the_host_name(self, monkeypatch):
+        seen = self._network(monkeypatch, lambda request: httpx2.Response(200))
+        monkeypatch.setattr(
+            "app.core.sanitize.socket.getaddrinfo",
+            lambda *args, **kwargs: [(2, 1, 6, "", ("93.184.216.34", 443))],
+        )
+        captured: list[httpx2.Request] = []
+        original = httpx2.AsyncHTTPTransport.handle_async_request
+
+        async def capture(transport, request: httpx2.Request) -> httpx2.Response:
+            captured.append(request)
+            return await original(transport, request)
+
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", capture)
+        async with public_mcp_http_client(headers={"h": "1"}) as client:
+            await client.get("https://mcp.example/mcp")
+
+        assert seen == ["https://93.184.216.34/mcp"]
+        assert captured[0].headers["host"] == "mcp.example"
+        assert captured[0].extensions["sni_hostname"] == "mcp.example"
 
     @pytest.mark.anyio
     async def test_token_endpoint_body_is_not_surfaced(self, monkeypatch):

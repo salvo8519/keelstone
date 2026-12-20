@@ -833,6 +833,10 @@ class Settings(BaseSettings):
 
     {%- if enable_s3_ingestion %}
     S3_RAG_ENDPOINT: str | None = None
+    # Keelstone: endpoints a sync source may name besides S3_RAG_ENDPOINT. A source's
+    # endpoint is chosen by a tenant and requested from inside the network (SSRF); boto3
+    # cannot pin a validated address, so only endpoints listed by the deployment are used.
+    S3_RAG_ALLOWED_ENDPOINTS: list[str] = []
     S3_RAG_ACCESS_KEY: str = ""
     S3_RAG_SECRET_KEY: str = ""
     S3_RAG_BUCKET: str = "{{ project_slug }}-rag"
