@@ -321,7 +321,7 @@ async def _run_sync(sync_log_id: str, source: str, collection_name: str, mode: s
         try:
             result = await ingestion_service.ingest_file(filepath=filepath, collection_name=collection_name, tenant=tenant, replace=True)
             # Keelstone: the rule of RAGDocumentService.finish_ingestion: done with the id written.
-            if result.succeeded:
+            if (indexed_id := result.indexed_id) is not None:
                 if result.message and "replaced" in result.message:
                     updated += 1
                 else:
@@ -334,7 +334,7 @@ async def _run_sync(sync_log_id: str, source: str, collection_name: str, mode: s
                         filetype=filepath.suffix.lstrip(".").lower(),
                     )
                     await RAGDocumentService(db).complete_ingestion(
-                        str(doc.id), vector_document_id=result.document_id, chunk_count=result.chunk_count
+                        str(doc.id), vector_document_id=indexed_id, chunk_count=result.chunk_count
                     )
             else:
                 failed += 1
@@ -458,7 +458,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                         source_path=remote_file.source_path,
                     )
                     # Keelstone: upstream counted a failed file as ingested.
-                    if result.succeeded:
+                    if result.indexed_id is not None:
                         ingested += 1
                     else:
                         failed += 1
