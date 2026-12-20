@@ -598,3 +598,18 @@ msgstr "Non ci sono azioni in sospeso da riprendere."
 
 msgid "The decisions do not match the pending actions."
 msgstr "Le decisioni non corrispondono alle azioni in sospeso."
+
+msgid "The file could not be read: it is damaged or its format does not match its extension."
+msgstr "Il file non si può leggere: è danneggiato o il suo formato non corrisponde all'estensione."
+
+msgid "The file contains no text to index."
+msgstr "Il file non contiene testo da indicizzare."
+
+msgid "The document could not be indexed: the embedding service or the vector store failed. Retry later."
+msgstr "Non è stato possibile indicizzare il documento: il servizio di embedding o il database vettoriale non hanno risposto. Riprova più tardi."
+
+msgid "The document could not be processed. Retry later."
+msgstr "Non è stato possibile elaborare il documento. Riprova più tardi."
+
+msgid "The sync could not be completed. Retry later."
+msgstr "Non è stato possibile completare la sincronizzazione. Riprova più tardi."

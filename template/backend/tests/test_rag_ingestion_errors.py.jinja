@@ -89,7 +89,63 @@ async def test_a_failed_replacement_keeps_the_previous_version(tmp_path: Path) -
     )
 
     assert result.status is IngestionStatus.ERROR
-    store.delete_document.assert_not_awaited()
+    deleted = [call.args[1] for call in store.delete_document.await_args_list]
+    assert "previous" not in deleted
+    # Whatever the failed insert may have stored is removed: no row owns it.
+    assert len(deleted) == 1
+
+
+async def test_a_replacement_whose_removal_fails_leaves_no_vectors_without_a_row(tmp_path: Path) -> None:
+    """New vectors written, previous ones not removed: the new ones go, the previous stay alone."""
+    previous = MagicMock(document_id="previous", filename="notes.txt", additional_info={"source_path": "notes.txt"})
+
+    async def delete(collection: str, document_id: str) -> None:
+        if document_id == "previous":
+            raise ConnectionError(SECRET_DETAIL)
+
+    store = _store(get_documents=AsyncMock(return_value=[previous]), delete_document=AsyncMock(side_effect=delete))
+
+    result = await _service(store).ingest_file(
+        _text_file(tmp_path, "Second version."), "kb", tenant="app", replace=True, source_path="notes.txt"
+    )
+
+    assert result.status is IngestionStatus.ERROR and result.error_message == IngestionFailure.INDEXING
+    written = store.insert_document.await_args.kwargs["document"]
+    assert [call.args[1] for call in store.delete_document.await_args_list] == ["previous", written.id]
+
+
+async def test_a_replacement_writes_the_new_version_before_removing_the_previous(tmp_path: Path) -> None:
+    previous = MagicMock(document_id="previous", filename="notes.txt", additional_info={"source_path": "notes.txt"})
+    store = _store(get_documents=AsyncMock(return_value=[previous]))
+    order: list[str] = []
+    store.insert_document.side_effect = lambda **kwargs: order.append("insert")
+    store.delete_document.side_effect = lambda collection, document_id: order.append(f"delete {document_id}")
+
+    result = await _service(store).ingest_file(
+        _text_file(tmp_path, "Second version."), "kb", tenant="app", replace=True, source_path="notes.txt"
+    )
+
+    assert result.status is IngestionStatus.DONE
+    assert order == ["insert", "delete previous"]
+
+
+def test_a_stored_failure_code_is_shown_in_the_readers_language() -> None:
+    from app.core.i18n import LanguageSource, reset_language, set_language
+    from app.schemas.rag import RAGTrackedDocumentItem
+
+    fields = {"id": "d", "collection_name": "kb", "filename": "f", "filesize": 1, "filetype": "txt", "status": "error"}
+    english = RAGTrackedDocumentItem(**fields, error_message=IngestionFailure.NO_TEXT.value).error_message
+    assert english == "The file contains no text to index."
+    # A value stored before the codes is shown as it is.
+    assert RAGTrackedDocumentItem(**fields, error_message="legacy text").error_message == "legacy text"
+{%- if "it" in languages %}
+    set_language("it", LanguageSource.USER)
+    try:
+        italian = RAGTrackedDocumentItem(**fields, error_message=IngestionFailure.NO_TEXT.value).error_message
+    finally:
+        reset_language()
+    assert italian not in (None, english)
+{%- endif %}
 
 
 async def test_a_successful_ingestion_reports_its_chunks(tmp_path: Path) -> None:

@@ -231,7 +231,9 @@ Computed properties:
 | `AI_TEMPERATURE` | `0.7` | LLM temperature (0.0 = deterministic, 1.0 = creative) |
 | `AI_THINKING_ENABLED` | `false` | Ask the model to reason before it answers |
 | `AI_THINKING_EFFORT` | `medium` | Reasoning effort: `low`, `medium` or `high` |
+{%- if use_pydantic_ai %}
 | `AGENT_ASK_USER_TIMEOUT_SECONDS` | `600` | How long a chat turn waits for the answers to the agent's questions; then it ends with a `complete` event whose `reason` is `ask_user_timeout` |
+{%- endif %}
 | `AI_AVAILABLE_MODELS` | (auto-configured) | JSON list of models shown in the UI model selector |
 | `AI_FRAMEWORK` | `{{ ai_framework }}` | AI framework (informational) |
 | `LLM_PROVIDER` | `{{ llm_provider }}` | LLM provider (informational) |

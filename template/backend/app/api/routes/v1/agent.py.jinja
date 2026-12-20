@@ -180,6 +180,9 @@ async def project_chat_websocket(
 
     context: PydanticDeepContext = {}
 {%- if websocket_auth_jwt %}
+    # Keelstone: the messages of this connection are in the user's language, as on /ws/agent.
+    set_language(negotiate(websocket.headers.get("Accept-Language")), LanguageSource.HEADER)
+    set_language(getattr(user, "locale", None), LanguageSource.USER)
     context["user_id"] = str(user.id) if user else None
     context["user_name"] = user.email if user else None
 {%- endif %}

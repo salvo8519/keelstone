@@ -175,7 +175,7 @@ async def sync_source_in_background(source_id: str, sync_log_id: str) -> None:
             )
         except Exception as exc:
             logger.error("source_sync_failed: %s", exc)
-            await sync_svc.complete_sync(sync_log_id, status="error", error_message=str(exc))
+            await sync_svc.complete_sync(sync_log_id, status="error", error_message=IngestionFailure.SYNC)
 {%- else %}
 """RAG background tasks — not configured."""
 {%- endif %}

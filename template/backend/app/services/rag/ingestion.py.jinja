@@ -111,6 +111,7 @@ class IngestionService:
             logger.warning("Ingestion of %s failed: no text to index", filepath.name)
             return self._failed(filepath, IngestionFailure.NO_TEXT)
 
+        inserting = False
         try:
             if source_path:
                 document.metadata.source_path = source_path
@@ -128,6 +129,7 @@ class IngestionService:
                         collection_name, document.metadata.content_hash
                     )
 
+            inserting = True
             await self.store.insert_document(
                 collection_name=collection_name,
                 document=document,
@@ -139,6 +141,14 @@ class IngestionService:
                 logger.info("Replaced existing document %s for '%s'", existing_id, filepath.name)
         except Exception:
             logger.exception("Ingestion of %s failed: the document could not be indexed", filepath.name)
+            # Keelstone: vectors of the new version may be stored (a partial insert, an insert
+            # applied after a client timeout, or a failed removal of the previous version); no
+            # row owns them, so they are removed here and the previous version stays alone.
+            if inserting:
+                try:
+                    await self.store.delete_document(collection_name, document.id)
+                except Exception:
+                    logger.exception("The vectors of the failed version of %s were not removed", filepath.name)
             return self._failed(filepath, IngestionFailure.INDEXING)
 
         action = "replaced" if existing_id else "ingested"

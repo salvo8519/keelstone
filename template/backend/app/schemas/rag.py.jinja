@@ -6,6 +6,7 @@ from typing import Any
 from pydantic import Field, field_validator
 
 from app.schemas.base import BaseSchema
+from app.services.rag.models import ingestion_failure_message
 
 
 class RAGSearchRequest(BaseSchema):
@@ -74,7 +75,13 @@ class RAGTrackedDocumentItem(BaseSchema):
     filesize: int
     filetype: str
     status: str
+    # Keelstone: a stored failure code is shown as its message in the reader's language.
     error_message: str | None = None
+
+    @field_validator("error_message", mode="after")
+    @classmethod
+    def _failure_message(cls, value: str | None) -> str | None:
+        return ingestion_failure_message(value)
     vector_document_id: str | None = None
     chunk_count: int = 0
     has_file: bool = False
@@ -125,7 +132,13 @@ class RAGSyncLogItem(BaseSchema):
     updated: int = 0
     skipped: int = 0
     failed: int = 0
+    # Keelstone: a stored failure code is shown as its message in the reader's language.
     error_message: str | None = None
+
+    @field_validator("error_message", mode="after")
+    @classmethod
+    def _failure_message(cls, value: str | None) -> str | None:
+        return ingestion_failure_message(value)
     started_at: str | None = None
     completed_at: str | None = None
 

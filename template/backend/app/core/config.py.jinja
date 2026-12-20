@@ -10,9 +10,9 @@ from typing import Annotated, Literal
 from urllib.parse import quote
 
 {% if use_database or enable_redis or enable_rag -%}
-from pydantic import computed_field, field_validator, model_validator{% if use_jwt or (enable_admin_panel and admin_require_auth) or enable_oauth or enable_cors %}, ValidationInfo{% endif %}
+from pydantic import {% if use_pydantic_ai %}PositiveFloat, {% endif %}computed_field, field_validator, model_validator{% if use_jwt or (enable_admin_panel and admin_require_auth) or enable_oauth or enable_cors %}, ValidationInfo{% endif %}
 {% else -%}
-from pydantic import field_validator, model_validator{% if use_jwt or (enable_admin_panel and admin_require_auth) or enable_oauth or enable_cors %}, ValidationInfo{% endif %}
+from pydantic import {% if use_pydantic_ai %}PositiveFloat, {% endif %}field_validator, model_validator{% if use_jwt or (enable_admin_panel and admin_require_auth) or enable_oauth or enable_cors %}, ValidationInfo{% endif %}
 {% endif -%}
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 {%- if enable_mcp_client %}
@@ -558,9 +558,11 @@ class Settings(BaseSettings):
     AI_TEMPERATURE: float = 0.7
     AI_THINKING_ENABLED: bool = False
     AI_THINKING_EFFORT: str = "medium"  # "low", "medium", "high"
+{%- if use_pydantic_ai %}
     # Keelstone: how long a chat turn waits for the answers to the agent's clarifying questions
     # (ask_user) before it ends with a "complete" event whose reason is "ask_user_timeout".
-    AGENT_ASK_USER_TIMEOUT_SECONDS: float = 600.0
+    AGENT_ASK_USER_TIMEOUT_SECONDS: PositiveFloat = 600.0
+{%- endif %}
 {%- if use_all_providers %}
     AI_AVAILABLE_MODELS: list[str] = [
         "openai/gpt-5.5",

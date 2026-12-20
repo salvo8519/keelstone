@@ -62,8 +62,8 @@ def sync_collection_task(self: Any, sync_log_id: str, source: str, collection_na
     try:
         return asyncio.run(_run_sync(sync_log_id, source, collection_name, mode, path))
     except Exception as exc:
-        logger.error("Sync failed: %s", exc)
-        asyncio.run(_update_sync_log(sync_log_id, "error", error_message=str(exc)))
+        logger.exception("Sync failed")
+        asyncio.run(_update_sync_log(sync_log_id, "error", error_message=IngestionFailure.SYNC))
         raise self.retry(exc=exc, countdown=60) from exc
 {%- elif use_taskiq %}
 
@@ -87,8 +87,8 @@ async def sync_collection_task(sync_log_id: str, source: str, collection_name: s
     try:
         return await _run_sync(sync_log_id, source, collection_name, mode, path)
     except Exception as exc:
-        logger.error("Sync failed: %s", exc)
-        await _update_sync_log(sync_log_id, "error", error_message=str(exc))
+        logger.exception("Sync failed")
+        await _update_sync_log(sync_log_id, "error", error_message=IngestionFailure.SYNC)
         raise
 {%- elif use_arq %}
 
@@ -110,8 +110,8 @@ async def sync_collection_task(ctx: dict, sync_log_id: str, source: str, collect
     try:
         return await _run_sync(sync_log_id, source, collection_name, mode, path)
     except Exception as exc:
-        logger.error("Sync failed: %s", exc)
-        await _update_sync_log(sync_log_id, "error", error_message=str(exc))
+        logger.exception("Sync failed")
+        await _update_sync_log(sync_log_id, "error", error_message=IngestionFailure.SYNC)
         raise
 {%- endif %}
 
@@ -200,8 +200,8 @@ async def sync_collection_flow(sync_log_id: str, source: str, collection_name: s
     try:
         return await _run_sync(sync_log_id, source, collection_name, mode, path)
     except Exception as exc:
-        logger.error("Sync failed: %s", exc)
-        await _update_sync_log(sync_log_id, "error", error_message=str(exc))
+        logger.exception("Sync failed")
+        await _update_sync_log(sync_log_id, "error", error_message=IngestionFailure.SYNC)
         raise
 
 

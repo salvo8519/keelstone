@@ -233,10 +233,13 @@ async def ingest_path_async(
                 async with system_session("command line: rag") as db:
                     # Keelstone: a failure is recorded with its reason; a document deleted
                     # meanwhile takes the vectors just written.
-                    await RAGDocumentService(db).finish_ingestion(
+                    outcome = await RAGDocumentService(db).finish_ingestion(
                         doc_id, collection_name=collection, result=result, ingestion=ingestion
                     )
-                if result.status.value == "done":
+                if outcome == "deleted":
+                    # Keelstone: deleted while it was ingested; neither a success nor a failure.
+                    skipped_count += 1
+                elif outcome == "done":
                     success_count += 1
                     if result.message and "replaced" in result.message:
                         replaced_count += 1
