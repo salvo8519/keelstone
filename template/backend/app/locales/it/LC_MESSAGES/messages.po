@@ -631,3 +631,6 @@ msgstr "File troppo grande"
 
 msgid "Your role does not allow this action"
 msgstr "Il tuo ruolo non consente questa azione"
+
+msgid "Email template not found"
+msgstr "Modello di e-mail non trovato"

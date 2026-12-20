@@ -20,8 +20,10 @@ raise AuthorizationError(
 ```
 
 The message is a static string: the catalog (`app/locales`, `make i18n-extract`) translates it
-into the reader's language, and an f-string cannot be translated (`make i18n-check` warns).
-Values (ids, names, limits, roles) go in `details`.
+into the reader's language, and a message built at run time (f-string, `.format`, `%`, `+`) has
+no entry, so the reader gets it untranslated. `tests/test_static_error_messages.py` refuses
+such a message wherever an `AppException` or a subclass is built. Values (ids, names, limits,
+roles) go in `details`.
 
 Exception handlers in `api/exception_handlers.py` automatically:
 - Map to HTTP status codes

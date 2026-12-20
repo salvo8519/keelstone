@@ -438,11 +438,13 @@ class UserService:
         # (account_deletion.cancel_deletion); reactivating the account here would leave it
         # scheduled for the purge.
         if update_data.get("is_active") and user.deletion_requested_at is not None:
+            # Built before the call: the catalog extraction reads its arguments.
+            cancel = f"{settings.API_V1_STR}/admin/users/{user_id}/deletion"
             raise ConflictError(
                 message="The deletion of this account is scheduled: cancel the deletion to reactivate it",
                 details={
                     "reason": "deletion_scheduled",
-                    "cancel": f"{settings.API_V1_STR}/admin/users/{user_id}/deletion",
+                    "cancel": cancel,
                 },
             )
 {%- endif %}

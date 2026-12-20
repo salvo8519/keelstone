@@ -4,8 +4,11 @@
 What this test guarantees, by reading the source (it cannot prove behaviour):
 
 - every retrieval setting is read in app/ outside the settings module, or is forwarded by
-  ``Settings.rag`` to fields of ``RAGSettings`` that are read, on an object named like a
-  configuration, outside the two configuration modules;
+  ``Settings.rag`` to fields of ``RAGSettings`` that are read outside the two configuration
+  modules on the retrieval configuration (``settings.chunk_size``, ``self.settings.chunk_size``,
+  ``settings.rag.chunk_size``, or ``rag.chunk_size`` after ``rag = settings.rag``);
+- a read only to show a value (inside an f-string, or an argument of print, echo or a logging
+  call) does not count, since it changes no behaviour;
 - ``RAGSettings`` is built only by ``Settings.rag``, so no caller runs with its defaults instead
   of the configured values;
 - the command line builds its services from the configured values;
@@ -50,19 +53,44 @@ def _is_rag(name: str) -> bool:
     return name.startswith(RAG_PREFIXES)
 
 
-def _modules(excluded: tuple[Path, ...]) -> list[tuple[Path, ast.Module]]:
+def _modules(excluded: tuple[Path, ...]) -> list[ast.Module]:
     return [
-        (path, ast.parse(path.read_text(encoding="utf-8")))
+        ast.parse(path.read_text(encoding="utf-8"))
         for path in sorted(APP.rglob("*.py"))
         if path not in excluded
     ]
 
 
-def _names_read(excluded: tuple[Path, ...]) -> set[str]:
-    """Attributes read, and names read with getattr and a literal, outside ``excluded``."""
+# Calls that only show a value: print, click.echo, the helpers of app/commands, logging.
+DISPLAY_CALLS = frozenset(
+    {"print", "echo", "secho", "info", "success", "warning", "error", "debug", "exception", "critical", "log"}
+)
+
+
+def _effective_nodes(tree: ast.AST) -> list[ast.AST]:
+    """The nodes of ``tree``, without the inside of f-strings and of display calls."""
+    nodes: list[ast.AST] = []
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.JoinedStr):
+            continue
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+            if name in DISPLAY_CALLS:
+                continue
+        nodes.append(node)
+        pending.extend(ast.iter_child_nodes(node))
+    return nodes
+
+
+def _names_read(trees: list[ast.Module]) -> set[str]:
+    """Attributes read, and names read with getattr and a literal, outside f-strings and
+    display calls."""
     read: set[str] = set()
-    for _, tree in _modules(excluded):
-        for node in ast.walk(tree):
+    for tree in trees:
+        for node in _effective_nodes(tree):
             if isinstance(node, ast.Attribute):
                 read.add(node.attr)
             elif (
@@ -77,24 +105,42 @@ def _names_read(excluded: tuple[Path, ...]) -> set[str]:
     return read
 
 
-def _fields_read_on_settings(excluded: tuple[Path, ...]) -> set[str]:
-    """Attributes read on an object named like a configuration (``settings``, ``rag_settings``,
-    ``self.settings``) outside ``excluded``: how the code reads RAGSettings fields. Generic names
-    such as ``collection_name`` are read on many other objects, so a bare name would not do."""
+def _root_name(node: ast.AST) -> str:
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else ""
+
+
+def _is_rag_configuration(node: ast.AST, rag_names: set[str]) -> bool:
+    """True for the expressions that hold the retrieval configuration."""
+    if isinstance(node, ast.Name):
+        return node.id.endswith("settings") or node.id in rag_names
+    if isinstance(node, ast.Attribute):
+        if node.attr.endswith("settings"):
+            return True
+        return node.attr == "rag" and _root_name(node.value).endswith("settings")
+    return False
+
+
+def _fields_read_on_settings(trees: list[ast.Module]) -> set[str]:
+    """Fields read on the retrieval configuration, outside f-strings and display calls.
+
+    Generic names such as ``collection_name`` are read on many other objects, so the object
+    must be the configuration: a name ending in ``settings``, ``<...>settings.rag``, or a local
+    name assigned from ``<...>settings.rag``.
+    """
     read: set[str] = set()
-    for _, tree in _modules(excluded):
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Attribute):
-                continue
-            owner = node.value
-            owner_name = (
-                owner.id
-                if isinstance(owner, ast.Name)
-                else owner.attr
-                if isinstance(owner, ast.Attribute)
-                else ""
-            )
-            if owner_name.endswith("settings"):
+    for tree in trees:
+        nodes = _effective_nodes(tree)
+        rag_names = {
+            target.id
+            for node in nodes
+            if isinstance(node, ast.Assign) and _is_rag_configuration(node.value, set())
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+        for node in nodes:
+            if isinstance(node, ast.Attribute) and _is_rag_configuration(node.value, rag_names):
                 read.add(node.attr)
     return read
 
@@ -114,11 +160,21 @@ def _settings_in(node: ast.AST, assigned: dict[str, ast.AST]) -> set[str]:
     return names
 
 
-def _is_rag_settings_call(node: ast.AST) -> bool:
-    return isinstance(node, ast.Call) and (
-        (isinstance(node.func, ast.Name) and node.func.id == "RAGSettings")
-        or (isinstance(node.func, ast.Attribute) and node.func.attr == "RAGSettings")
-    )
+def _builds_rag_settings(node: ast.AST) -> bool:
+    """A call that makes a RAGSettings: the class, or its model_validate or model_construct."""
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id == "RAGSettings"
+    if isinstance(func, ast.Attribute):
+        if func.attr == "RAGSettings":
+            return True
+        return func.attr.startswith(("model_validate", "model_construct")) and (
+            _root_name(func.value) == "RAGSettings"
+            or (isinstance(func.value, ast.Attribute) and func.value.attr == "RAGSettings")
+        )
+    return False
 
 
 def _forwarded_settings() -> dict[str, set[str]]:
@@ -136,47 +192,86 @@ def _forwarded_settings() -> dict[str, set[str]]:
     }
     forwarded: dict[str, set[str]] = {}
     for node in ast.walk(rag):
-        if isinstance(node, ast.Call) and _is_rag_settings_call(node):
+        if isinstance(node, ast.Call) and _builds_rag_settings(node):
             for keyword in node.keywords:
+                assert keyword.arg, "Settings.rag passes RAGSettings a **mapping: name each field"
                 for name in _settings_in(keyword.value, assigned):
-                    forwarded.setdefault(name, set()).add(str(keyword.arg))
+                    forwarded.setdefault(name, set()).add(keyword.arg)
     return forwarded
 
 
 def test_every_rag_setting_reaches_the_code_that_uses_it() -> None:
     rag_settings = sorted(name for name in Settings.model_fields if _is_rag(name))
     assert rag_settings, "no retrieval setting found: the prefixes no longer match the settings"
-    read_outside_settings = _names_read((SETTINGS_MODULE,))
-    fields_read = _fields_read_on_settings((SETTINGS_MODULE, RAG_CONFIG_MODULE))
+    read_outside_settings = _names_read(_modules((SETTINGS_MODULE,)))
+    fields_read = _fields_read_on_settings(_modules((SETTINGS_MODULE, RAG_CONFIG_MODULE)))
     forwarded = _forwarded_settings()
-    without_effect = [
-        name
+    without_effect = {
+        name: sorted(forwarded.get(name, set()) - fields_read)
         for name in rag_settings
         if name not in read_outside_settings
         and not (forwarded.get(name) and forwarded[name] <= fields_read)
-    ]
-    assert without_effect == [], f"retrieval settings without effect: {without_effect}"
+    }
+    assert without_effect == {}, (
+        "retrieval settings without effect, with the RAGSettings fields nobody reads "
+        "(read them as settings.<field>, settings.rag.<field> or rag.<field> after "
+        f"rag = settings.rag, outside f-strings and display calls): {without_effect}"
+    )
+
+
+def _fields_read_in(source: str) -> set[str]:
+    return _fields_read_on_settings([ast.parse(source)])
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "size = settings.chunk_size",
+        "size = self.settings.chunk_size",
+        "size = app_settings.rag.chunk_size",
+        "rag = project_settings.rag\nsize = rag.chunk_size",
+    ],
+)
+def test_reads_on_the_configuration_count(source: str) -> None:
+    assert "chunk_size" in _fields_read_in(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'click.echo(f"Chunk size: {settings.chunk_size}")',
+        'label = f"{settings.chunk_size}"',
+        'logger.info("chunk size %s", settings.chunk_size)',
+        "size = document.chunk_size",
+    ],
+)
+def test_reads_that_only_show_a_value_do_not_count(source: str) -> None:
+    assert "chunk_size" not in _fields_read_in(source)
 
 
 def test_the_retrieval_configuration_is_built_only_from_the_settings() -> None:
     builders = [
         f"{path.relative_to(BACKEND)}:{node.lineno}"
-        for path, tree in _modules((SETTINGS_MODULE,))
-        for node in ast.walk(tree)
-        if _is_rag_settings_call(node)
+        for path in sorted(APP.rglob("*.py"))
+        if path != SETTINGS_MODULE
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if _builds_rag_settings(node)
     ]
-    assert builders == [], f"RAGSettings built with its defaults, not settings.rag: {builders}"
+    assert builders == [], f"RAGSettings built outside Settings.rag, not configured: {builders}"
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["RAGSettings()", "config.RAGSettings()", "RAGSettings.model_validate({})", "RAGSettings.model_construct()"],
+)
+def test_every_way_of_building_the_configuration_is_seen(source: str) -> None:
+    assert any(_builds_rag_settings(node) for node in ast.walk(ast.parse(source)))
 
 
 def test_the_command_line_uses_the_configured_values(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "RAG_CHUNK_SIZE", 321)
     monkeypatch.setattr(settings, "EMBEDDING_MODEL", "configured-embedding-model")
-    monkeypatch.setattr(rag_commands, "EmbeddingService", lambda settings: SimpleNamespace())
-    for name in dir(rag_commands):
-        if name.endswith("VectorStore") and name != "BaseVectorStore":
-            monkeypatch.setattr(
-                rag_commands, name, lambda settings, embedding_service: SimpleNamespace()
-            )
+    monkeypatch.setattr(rag_commands, "build_vector_store", lambda: SimpleNamespace())
 
     rag_settings, *_ = rag_commands.get_rag_services()
 

@@ -30,7 +30,6 @@ from app.repositories import knowledge_base_repo
 from app.schemas.sync_source import SyncSourceCreate
 from app.services.rag.config import DocumentExtensions, RAGSettings
 from app.services.rag.documents import DocumentProcessor
-from app.services.rag.embeddings import EmbeddingService
 from app.services.rag.evaluation import (
     EVALUATION_DIR,
     EvaluationError,
@@ -44,7 +43,7 @@ from app.services.rag.models import IngestionFailure, ingestion_failure_message
 from app.services.knowledge_base import collection_tenant
 from app.services.rag.retrieval import RetrievalService
 from app.services.rag.tenancy import TenantFilter
-from app.services.rag.vectorstore import BaseVectorStore
+from app.services.rag.vectorstore import BaseVectorStore, build_vector_store
 from app.services.rag_document import RAGDocumentService
 from app.services.rag_sync import RAGSyncService
 from app.services.sync_source import SyncSourceService
@@ -53,15 +52,6 @@ from app.services.rag.sources.google_drive import GoogleDriveSource
 {%- endif %}
 {%- if enable_s3_ingestion %}
 from app.services.rag.sources.s3 import S3Source
-{%- endif %}
-{%- if use_milvus %}
-from app.services.rag.vectorstore import MilvusVectorStore
-{%- elif use_qdrant %}
-from app.services.rag.vectorstore import QdrantVectorStore
-{%- elif use_chromadb %}
-from app.services.rag.vectorstore import ChromaVectorStore
-{%- elif use_pgvector %}
-from app.services.rag.vectorstore import PgVectorStore
 {%- endif %}
 
 
@@ -84,16 +74,8 @@ def get_rag_services() -> tuple[
     # RAGSettings() with its defaults, so the commands ignored RAG_CHUNK_SIZE, EMBEDDING_MODEL and
     # the other retrieval settings, and could write vectors of another model into a collection.
     settings = app_settings.rag
-    embedder = EmbeddingService(settings=settings)
-{%- if use_milvus %}
-    vector_store = MilvusVectorStore(settings=settings, embedding_service=embedder)
-{%- elif use_qdrant %}
-    vector_store = QdrantVectorStore(settings=settings, embedding_service=embedder)
-{%- elif use_chromadb %}
-    vector_store = ChromaVectorStore(settings=settings, embedding_service=embedder)
-{%- elif use_pgvector %}
-    vector_store = PgVectorStore(settings=settings, embedding_service=embedder)
-{%- endif %}
+    # Keelstone: the store of the project, chosen in one place (build_vector_store).
+    vector_store = build_vector_store()
     processor = DocumentProcessor(settings=settings)
     retrieval = RetrievalService(vector_store=vector_store, settings=settings)
     ingestion = IngestionService(processor=processor, vector_store=vector_store)
