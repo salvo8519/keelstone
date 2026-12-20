@@ -43,7 +43,7 @@ def _build_ingestion_service() -> IngestionService:
 {%- if use_celery %}
 
 
-@shared_task(bind=True, max_retries=2, soft_time_limit=300, time_limit=360)  # type: ignore
+@shared_task(bind=True, max_retries=2, soft_time_limit=300, time_limit=360)
 def ingest_document_task(self: Any, rag_document_id: str, collection_name: str, stored_object_id: str, source_path: str, replace: bool = False) -> dict[str, Any]:
     """Process a document: parse, chunk, embed, store in vector DB."""
     logger.info("Starting ingestion: %s -> %s", source_path, collection_name)
@@ -59,7 +59,7 @@ def ingest_document_task(self: Any, rag_document_id: str, collection_name: str, 
         raise self.retry(exc=exc, countdown=30) from exc
 
 
-@shared_task(bind=True, max_retries=1, soft_time_limit=600, time_limit=720)  # type: ignore
+@shared_task(bind=True, max_retries=1, soft_time_limit=600, time_limit=720)
 def sync_collection_task(self: Any, sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
     """Sync a collection from a local directory."""
     logger.info("Starting sync: %s -> %s (mode=%s)", source, collection_name, mode)
@@ -124,7 +124,7 @@ async def sync_collection_task(ctx: dict, sync_log_id: str, source: str, collect
 {%- if use_celery %}
 
 
-@shared_task(bind=True, max_retries=2, soft_time_limit=600, time_limit=720)  # type: ignore
+@shared_task(bind=True, max_retries=2, soft_time_limit=600, time_limit=720)
 def sync_single_source_task(self: Any, source_id: str, sync_log_id: str | None = None) -> dict[str, Any]:
     """Sync a single connector source. If sync_log_id provided, use existing log."""
     logger.info("Starting source sync: %s", source_id)
@@ -135,7 +135,7 @@ def sync_single_source_task(self: Any, source_id: str, sync_log_id: str | None =
         raise self.retry(exc=exc, countdown=60) from exc
 
 
-@shared_task  # type: ignore
+@shared_task
 def check_scheduled_syncs() -> None:
     """Periodic task: find sources due for sync and dispatch individual tasks."""
     async def _check() -> None:
@@ -320,7 +320,8 @@ async def _run_sync(sync_log_id: str, source: str, collection_name: str, mode: s
                     continue
         try:
             result = await ingestion_service.ingest_file(filepath=filepath, collection_name=collection_name, tenant=tenant, replace=True)
-            if result.status.value == "done":
+            # Keelstone: the rule of RAGDocumentService.finish_ingestion: done with the id written.
+            if result.status is IngestionStatus.DONE and result.document_id is not None:
                 if result.message and "replaced" in result.message:
                     updated += 1
                 else:
@@ -417,8 +418,11 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
         config = SyncSourceService.decrypt_config_dict(raw_config)
         collection_name = source.collection_name
         sync_mode = source.sync_mode
-        found = await source_tenant(db, collection_name, source.organization_id)
-        if found is None:
+        # Keelstone: a source detached from its knowledge base after the run was queued (the
+        # trigger and the schedule skip detached sources) reached the vector store with no
+        # collection.
+        found = None if collection_name is None else await source_tenant(db, collection_name, source.organization_id)
+        if collection_name is None or found is None:
             message = "The source does not feed a knowledge base of its organization"
             await source_svc.update_after_sync(source_id, "error", message)
             if sync_log_id:

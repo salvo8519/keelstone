@@ -9,10 +9,10 @@ from uuid import UUID
 
 from sqlalchemy import and_, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.outbox_event import OutboxEvent
+from app.db.results import affected_rows
 
 _PENDING = and_(OutboxEvent.sent_at.is_(None), OutboxEvent.next_attempt_at.is_not(None))
 
@@ -99,7 +99,7 @@ async def _record_attempt(db: AsyncSession, event_id: UUID, attempt: int, **valu
         .where(OutboxEvent.id == event_id, OutboxEvent.attempts == attempt, OutboxEvent.finished_at.is_(None))
         .values(**values)
     )
-    return bool(cast(CursorResult[Any], result).rowcount)
+    return bool(affected_rows(result))
 
 
 async def delayed(db: AsyncSession, *, older_than: timedelta) -> tuple[int, datetime | None]:
@@ -117,5 +117,5 @@ async def delayed(db: AsyncSession, *, older_than: timedelta) -> tuple[int, date
 async def prune(db: AsyncSession, *, older_than: timedelta) -> int:
     """Delete the events that finished (sent, discarded, abandoned) more than ``older_than`` ago."""
     result = await db.execute(delete(OutboxEvent).where(OutboxEvent.finished_at < func.now() - older_than))
-    return int(cast(CursorResult[Any], result).rowcount)
+    return affected_rows(result)
 {%- endif %}

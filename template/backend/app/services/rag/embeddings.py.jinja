@@ -110,16 +110,24 @@ def _openrouter_embeddings(model: str) -> OpenAIEmbeddingProvider:
 {%- endif %}
 
 {%- if use_voyage_embeddings %}
+def _float_vectors(vectors: list[list[float]] | list[list[int]]) -> list[list[float]]:
+    return [[float(value) for value in vector] for vector in vectors]
+
+
 class VoyageEmbeddingProvider(BaseEmbeddingProvider):
     def __init__(self, model: str) -> None:
         self.model = model
         self.client = Client()
 
+    # Keelstone: the SDK types the vectors as floats or integers (integers for the quantized
+    # output types, which this provider does not request); the store takes floats.
     def embed_queries(self, texts: list[str]) -> list[list[float]]:
-        return self.client.embed(texts, model=self.model, input_type="query").embeddings
+        return _float_vectors(self.client.embed(texts, model=self.model, input_type="query").embeddings)
 
     def embed_document(self, document: Document) -> list[list[float]]:
-        return self.client.embed(_chunk_texts(document), model=self.model, input_type="document").embeddings
+        return _float_vectors(
+            self.client.embed(_chunk_texts(document), model=self.model, input_type="document").embeddings
+        )
 
     def warmup(self) -> None:
         pass

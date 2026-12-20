@@ -16,6 +16,7 @@ import secrets
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -299,6 +300,44 @@ async def test_a_source_runs_only_into_a_knowledge_base_of_its_organization(
         assert await source_tenant(db, "orphan_collection", world["alpha"]) is None
         # A source of the administration (the command line) keeps the application's tenant.
         assert await source_tenant(db, "orphan_collection", None) is not None
+
+
+async def test_a_source_detached_after_its_run_was_queued_does_not_run(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A source of the administration, detached from its collection after the trigger: the run
+    reached the vector store with no collection (found by the type checker)."""
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.db.session import _managed_session
+    from app.worker.tasks import rag_tasks
+
+    class _Unreachable:
+        def __init__(self) -> None:
+            raise AssertionError("the connector of a detached source was used")
+
+    @asynccontextmanager
+    async def worker_session() -> AsyncIterator[AsyncSession]:
+        async with _managed_session(database.system) as session:
+            yield session
+
+    async with database.system() as s:
+        source = await insert_row(
+            s, "sync_sources", name="detached", connector_type="detached-test", config={}
+        )
+        await s.commit()
+    monkeypatch.setitem(rag_tasks.CONNECTOR_REGISTRY, "detached-test", _Unreachable)
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", worker_session)
+    monkeypatch.setattr(rag_tasks, "_update_sync_log", AsyncMock())
+
+    result = await rag_tasks._run_source_sync(str(source), str(uuid.uuid4()))
+
+    assert result["status"] == "error"
+    rag_tasks._update_sync_log.assert_awaited_once()
+    rows = await _rows(database, "SELECT last_sync_status FROM sync_sources WHERE id = :id", id=source)
+    assert rows[0][0] == "error"
 
 
 class _NoCollections:

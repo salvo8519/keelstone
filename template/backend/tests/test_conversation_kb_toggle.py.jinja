@@ -5,9 +5,14 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pydantic import ValidationError
 
 from app.core.exceptions import NotFoundError
+from app.schemas.conversation import ConversationKBSettings
 from app.services.conversation import ConversationService
+from app.services.knowledge_base import stored_knowledge_base_ids
+
+KB_1, KB_2 = uuid.UUID(int=1), uuid.UUID(int=2)
 
 
 def _conv(active_kb_ids=None):
@@ -28,13 +33,13 @@ class TestConversationKBToggle:
     @pytest.mark.anyio
     async def test_update_sets_explicit_kb_list(self, mock_db):
         conv = _conv()
-        updated = _conv(active_kb_ids=["kb-1", "kb-2"])
+        updated = _conv(active_kb_ids=[str(KB_1), str(KB_2)])
 
         with patch("app.repositories.conversation_repo.get_conversation_by_id", new=AsyncMock(return_value=conv)), \
              patch("app.repositories.conversation_repo.update_conversation", new=AsyncMock(return_value=updated)):
             svc = ConversationService(mock_db)
-            result = await svc.update_kb_settings("conv-1", ["kb-1", "kb-2"], user_id="user-1")
-            assert result.active_knowledge_base_ids == ["kb-1", "kb-2"]
+            result = await svc.update_kb_settings("conv-1", [KB_1, KB_2], user_id="user-1")
+            assert result.active_knowledge_base_ids == [str(KB_1), str(KB_2)]
 
     @pytest.mark.anyio
     async def test_update_to_none_restores_defaults(self, mock_db):
@@ -65,11 +70,11 @@ class TestConversationKBToggle:
         with patch("app.repositories.conversation_repo.get_conversation_by_id", new=AsyncMock(return_value=conv)) as _get, \
              patch("app.repositories.conversation_repo.update_conversation", new=AsyncMock(return_value=conv)) as mock_update:
             svc = ConversationService(mock_db)
-            await svc.update_kb_settings("conv-1", ["kb-x"], user_id="user-1")
+            await svc.update_kb_settings("conv-1", [KB_1], user_id="user-1")
 
             mock_update.assert_called_once()
             _, kwargs = mock_update.call_args
-            assert kwargs["update_data"] == {"active_knowledge_base_ids": ["kb-x"]}
+            assert kwargs["update_data"] == {"active_knowledge_base_ids": [str(KB_1)]}
 
     @pytest.mark.anyio
     async def test_update_kb_settings_other_user_raises(self, mock_db):
@@ -80,7 +85,21 @@ class TestConversationKBToggle:
              patch("app.services.conversation.conversation_share_repo.get_share", new=AsyncMock(return_value=None)):
             svc = ConversationService(mock_db)
             with pytest.raises(NotFoundError):
-                await svc.update_kb_settings("conv-1", ["kb-1"], user_id="other")
+                await svc.update_kb_settings("conv-1", [KB_1], user_id="other")
+
+
+def test_the_selection_takes_ids_only() -> None:
+    """Keelstone: any text was stored, and a value that was not a canonical id selected nothing."""
+    upper = str(KB_1).upper()
+    assert ConversationKBSettings(active_knowledge_base_ids=[upper]).active_knowledge_base_ids == [KB_1]
+    with pytest.raises(ValidationError):
+        ConversationKBSettings(active_knowledge_base_ids=["kb-1"])
+
+
+def test_stored_ids_are_compared_as_ids() -> None:
+    """A selection stored before the ids were validated: other forms of an id still select it,
+    a value that is not an id selects nothing."""
+    assert stored_knowledge_base_ids([str(KB_1).upper(), "kb-1", str(KB_2)]) == {KB_1, KB_2}
 
 
 {%- else %}

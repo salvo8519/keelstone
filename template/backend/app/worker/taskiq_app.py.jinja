@@ -85,16 +85,6 @@ scheduler = TaskiqScheduler(
 )
 
 
-@broker.on_event("startup")
-async def startup() -> None:
-    pass
-
-
-@broker.on_event("shutdown")
-async def shutdown() -> None:
-    pass
-
-
 # Keelstone: task modules are not imported here. They import `broker` from this module, and the
 # API process imports them first (for `.kiq()`), so an import here closed a cycle that stopped
 # the application at start-up. Worker and scheduler load them from app.worker.taskiq_worker.

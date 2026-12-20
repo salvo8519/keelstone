@@ -3,16 +3,16 @@
 
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Any, cast
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import delete as sql_delete
 from sqlalchemy import and_, exists, func, not_, or_, select, update
-from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.base import Base
 from app.db.models.stored_object import StoredObject, StoredObjectStatus
+from app.db.results import affected_rows
 
 AVAILABLE = StoredObjectStatus.AVAILABLE.value
 MIGRATING = StoredObjectStatus.MIGRATING.value
@@ -44,7 +44,7 @@ async def delete(db: AsyncSession, stored: StoredObject) -> bool:
     """False when no row was deleted: the bytes of a row that stays must stay too."""
     result = await db.execute(sql_delete(StoredObject).where(StoredObject.id == stored.id))
     await db.flush()
-    return bool(cast(CursorResult[Any], result).rowcount)
+    return bool(affected_rows(result))
 
 
 # --- Migration between backends (system session) ------------------------------------------
@@ -132,7 +132,7 @@ async def switch_backend(
         )
         .execution_options(synchronize_session=False)
     )
-    return bool(cast(CursorResult[Any], result).rowcount)
+    return bool(affected_rows(result))
 
 
 async def release(db: AsyncSession, object_id: UUID) -> None:

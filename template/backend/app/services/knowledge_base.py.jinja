@@ -1,4 +1,5 @@
 {%- if enable_teams and enable_rag and use_jwt %}
+import contextlib
 import logging
 import re
 import secrets
@@ -23,6 +24,19 @@ logger = logging.getLogger(__name__)
 # Keelstone: the key of ``KnowledgeBaseService.manageable_collections`` for the organization's
 # integrations that feed no knowledge base yet. No collection is named "" (vectorstore rules).
 ORGANIZATION_INTEGRATIONS = ""
+
+
+def stored_knowledge_base_ids(stored: list[str]) -> set[UUID]:
+    """The knowledge base ids stored on a conversation (Keelstone).
+
+    They are compared as ids, not as text: an id written in another form (upper case) selected
+    nothing. A value that is not an id selects nothing.
+    """
+    ids: set[UUID] = set()
+    for value in stored:
+        with contextlib.suppress(ValueError):
+            ids.add(UUID(str(value)))
+    return ids
 
 
 async def collection_tenant(db: AsyncSession, collection_name: str) -> str:
@@ -193,7 +207,7 @@ class KnowledgeBaseService:
             if not conv:
                 return []
             org_id = await self._member_organization(getattr(conv, "organization_id", None), user_id)
-            active: list[UUID] = conv.active_knowledge_base_ids or []
+            active = conv.active_knowledge_base_ids or []
             if not active:
                 if org_id:
                     default_kb = await knowledge_base_repo.get_default_for_org(self.db, org_id)
@@ -205,8 +219,8 @@ class KnowledgeBaseService:
                 user_id=user_id,
                 organization_id=org_id,
             )
-            active_set = {str(i) for i in active}
-            return [kb.collection_name for kb in accessible if str(kb.id) in active_set]
+            active_ids = stored_knowledge_base_ids(active)
+            return [kb.collection_name for kb in accessible if kb.id in active_ids]
         except Exception as exc:
             logger.warning("KB collection resolution failed: %s", exc)
             return []
@@ -233,8 +247,8 @@ class KnowledgeBaseService:
                 user_id=user_id,
                 organization_id=await self._member_organization(organization_id, user_id),
             )
-            wanted = {str(i) for i in kb_ids}
-            return [kb.collection_name for kb in accessible if str(kb.id) in wanted]
+            wanted = set(kb_ids)
+            return [kb.collection_name for kb in accessible if kb.id in wanted]
         except Exception as exc:
             logger.warning("KB collection override resolution failed: %s", exc)
             return []

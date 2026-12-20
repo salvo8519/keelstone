@@ -398,7 +398,7 @@ ignore = [
 known-first-party = ["app", "cli"]
 
 [tool.ty.terminal]
-# The "warn" rules below are informational — don't let them fail `ty check`.
+# Only `deprecated` stays a warning (see below); every other rule is an error or off.
 error-on-warning = false
 
 [tool.ty.environment]
@@ -413,46 +413,36 @@ exclude = [
 ]
 
 [tool.ty.rules]
-# FastAPI Depends() injects at runtime — default=None on typed params is intentional
-invalid-parameter-default = "warn"
-# Starlette/FastAPI handler signatures use Union types that ty flags
-invalid-argument-type = "warn"
-# ORM models with Optional fields trigger on attribute assignment
-invalid-assignment = "warn"
-# Callable[..., Any] doesn't expose __name__ but function objects do
-missing-attribute = "warn"
-# datetime.utcnow deprecation warnings
+# Keelstone: these rules were "warn", so `ty check` passed while they reported real defects
+# (a refused database write read as done, shutdown hooks that never ran, a sync source run with
+# no collection). They were fixed and raised to errors on every combination of the Keelstone
+# answers, so the defects cannot come back unnoticed. Library gaps take a targeted
+# `# ty: ignore[<rule>]` with the reason next to it, never a blanket ignore.
+invalid-parameter-default = "error"
+invalid-argument-type = "error"
+invalid-assignment = "error"
+missing-attribute = "error"
+no-matching-overload = "error"
+unused-type-ignore-comment = "error"
+renamed-rule-in-ignore-comment = "error"
+unsupported-operator = "error"
+unknown-argument = "error"
+invalid-await = "error"
+invalid-context-manager = "error"
+missing-argument = "error"
+not-iterable = "error"
+invalid-explicit-return = "error"
+invalid-type-form = "error"
+# A deprecation arrives with a dependency upgrade, not with a change of the code: it is shown
+# and does not stop the pipeline.
 deprecated = "warn"
 # Optional deps imported inside try/except (pymupdf, docx, faker) and
 # feature-gated models referenced best-effort by the admin dashboard. These are
 # expected to be absent in some configs, so don't surface them at all.
 import-not-found = "ignore"
-# dict() overload matching on dynamic types from validators
-no-matching-overload = "warn"
-# Template uses mypy-style `# type: ignore` comments which ty doesn't recognize
-unused-type-ignore-comment = "warn"
 # A `# ty: ignore` needed in one database/feature config can be unused in
 # another generated from the same template — don't fail on that.
 unused-ignore-comment = "ignore"
-# Operations on Unknown types from untyped libraries (pymupdf, etc.)
-unsupported-operator = "warn"
-# Third-party libs (langchain, redis-py) ship without complete type stubs;
-# kwargs that work at runtime are flagged as unknown.
-unknown-argument = "warn"
-# redis-py / asyncio overloads return Awaitable[T] | T which ty rejects as awaitable
-invalid-await = "warn"
-# sessionmaker(class_=AsyncSession) returns sync sessionmaker per overloads
-# but the resulting callable still produces an async context manager.
-invalid-context-manager = "warn"
-# Helpers like get_agent accept **kwargs but their stubs only list specific params
-missing-argument = "warn"
-# LangChain BaseMessage subclasses (AIMessage etc.) carry tool_calls only on
-# specific subclasses; ty cannot narrow via hasattr().
-not-iterable = "warn"
-# Return-type widening for langgraph .compile() (StateGraph vs CompiledStateGraph)
-invalid-explicit-return = "warn"
-# LangGraph/DeepAgents runtime classes use kwargs that ty stubs don't enumerate
-invalid-type-form = "warn"
 
 # The framework agent wrappers (langchain/langgraph/deepagents/pydantic-deep)
 # are thin adapters over heavily-untyped third-party libraries — LangGraph's

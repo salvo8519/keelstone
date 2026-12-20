@@ -8,6 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.session import Session
+from app.db.results import affected_rows
 
 
 async def get_by_id(db: AsyncSession, session_id: UUID) -> Session | None:
@@ -96,7 +97,7 @@ async def deactivate_all_user_sessions(db: AsyncSession, user_id: UUID) -> int:
         .values(is_active=False)
     )
     await db.flush()
-    return getattr(result, "rowcount", 0) or 0
+    return affected_rows(result)
 
 
 async def deactivate_by_refresh_token_hash(db: AsyncSession, token_hash: str) -> Session | None:

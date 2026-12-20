@@ -180,8 +180,8 @@ class ConversationService:
                 self.db, message_ids=message_ids
             )
             for msg in conversation.messages:
-                msg.user_rating = user_ratings.get(msg.id)  # ty: ignore[unresolved-attribute]
-                msg.rating_count = rating_counts.get(msg.id)  # ty: ignore[unresolved-attribute]
+                msg.user_rating = user_ratings.get(msg.id)
+                msg.rating_count = rating_counts.get(msg.id)
 {%- endif %}
         return conversation
 
@@ -401,15 +401,17 @@ class ConversationService:
     async def update_kb_settings(
         self,
         conversation_id: UUID,
-        active_knowledge_base_ids: list[str] | None,
+        active_knowledge_base_ids: list[UUID] | None,
         user_id: UUID | None = None,
     ) -> Conversation:
         conversation = await self.get_conversation(conversation_id, user_id=user_id)
         await self._require(conversation, user_id)
+        # Keelstone: ids in one form (the column is JSON text), as update_conversation stores them.
+        stored = None if active_knowledge_base_ids is None else [str(i) for i in active_knowledge_base_ids]
         return await conversation_repo.update_conversation(
             self.db,
             db_conversation=conversation,
-            update_data={"active_knowledge_base_ids": active_knowledge_base_ids},
+            update_data={"active_knowledge_base_ids": stored},
         )
 {%- endif %}
 
