@@ -9,6 +9,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, computed_field, model_validator
 
+from app.core.i18n import N_, gettext
+
 
 {%- if enable_rag_image_description %}
 class DocumentImage(BaseModel):
@@ -91,6 +93,48 @@ class IngestionStatus(StrEnum):
     ERROR = "error"
     
 
+class IngestionFailure(StrEnum):
+    """Why an ingestion failed: a stable code stored on the document (Keelstone).
+
+    Upstream stored the text of the exception, which can name hosts and internals; the
+    exception is logged by the worker instead. Its owner reads the message of the code in their
+    language (``ingestion_failure_message``), so a change of wording never breaks stored rows.
+    """
+
+    UNREADABLE = "unreadable"
+    NO_TEXT = "no_text"
+    INDEXING = "indexing"
+    INTERNAL = "internal"
+    SYNC = "sync"
+    SOURCE_MISCONFIGURED = "source_misconfigured"
+
+
+INGESTION_FAILURE_MESSAGES: dict[IngestionFailure, str] = {
+    IngestionFailure.UNREADABLE: N_(
+        "The file could not be read: it is damaged or its format does not match its extension."
+    ),
+    IngestionFailure.NO_TEXT: N_("The file contains no text to index."),
+    IngestionFailure.INDEXING: N_(
+        "The document could not be indexed: the embedding service or the vector store failed. Retry later."
+    ),
+    IngestionFailure.INTERNAL: N_("The document could not be processed. Retry later."),
+    IngestionFailure.SYNC: N_("The sync could not be completed. Retry later."),
+    IngestionFailure.SOURCE_MISCONFIGURED: N_(
+        "The source is not configured correctly: check its connector, its path and its knowledge base."
+    ),
+}
+
+
+def ingestion_failure_message(stored: str | None) -> str | None:
+    """The message of a stored failure code, in the current language; a value stored before the
+    codes is returned as it is."""
+    try:
+        failure = IngestionFailure(stored) if stored else None
+    except ValueError:
+        return stored
+    return gettext(INGESTION_FAILURE_MESSAGES[failure]) if failure else stored
+
+
 class IngestionResult(BaseModel):
     """A schema to handle document ingestion results."""
     
@@ -98,6 +142,8 @@ class IngestionResult(BaseModel):
     message: str | None = None
     error_message: str | None = None
     document_id: str | None = None
+    # Keelstone: the chunks written to the vector store, recorded on the document.
+    chunk_count: int = 0
     
     
 class CollectionInfo(BaseModel):

@@ -43,7 +43,6 @@ DEFAULTED_SECRETS = tuple(
     name
     for name in (
         "SECRET_KEY",
-        "API_KEY",
         "POSTGRES_PASSWORD",
         "POSTGRES_APP_PASSWORD",
         "DATA_ENCRYPTION_KEYS",
@@ -100,7 +99,6 @@ def _production(environment: str = "production", **overrides: object) -> Setting
     values: dict[str, object] = {
         "ENVIRONMENT": environment,
         "SECRET_KEY": secrets.token_hex(32),
-        "API_KEY": secrets.token_hex(32),
         "AUDIT_PSEUDONYM_KEY": secrets.token_hex(32),
         "POSTGRES_PASSWORD": secrets.token_hex(24),
         "POSTGRES_APP_PASSWORD": secrets.token_hex(24),
@@ -160,7 +158,7 @@ def test_the_values_of_env_example_do_not_start_in_production() -> None:
 @pytest.mark.parametrize("environment", ["local", "development"])
 def test_development_accepts_stand_ins(environment: str) -> None:
     settings = _production(
-        environment, POSTGRES_PASSWORD="postgres", API_KEY="change-me-in-production"
+        environment, POSTGRES_PASSWORD="postgres", POSTGRES_APP_PASSWORD="change-me-in-production"
     )
     assert environment == settings.ENVIRONMENT
 
@@ -200,8 +198,8 @@ def test_deployed_environments_refuse_the_published_development_secrets(
 
 @pytest.mark.parametrize("value", ["Development_Only", " DEVELOPMENT ONLY ", "development.only"])
 def test_published_development_secrets_are_refused_in_any_case_and_separator(value: str) -> None:
-    with pytest.raises(ValidationError, match="API_KEY"):
-        _production(API_KEY=value)
+    with pytest.raises(ValidationError, match="POSTGRES_APP_PASSWORD"):
+        _production(POSTGRES_APP_PASSWORD=value)
 
 
 def test_optional_secrets_may_be_left_empty() -> None:
@@ -284,12 +282,12 @@ SHORT_GUESSABLE_SECRETS = [
 def test_guessable_secrets_are_weak(value: str) -> None:
     assert len(value) >= MIN_DEPLOYED_SECRET_LENGTH
     assert len(set(value)) >= MIN_DEPLOYED_SECRET_DISTINCT_CHARACTERS
-    _assert_refused_by_the_rule("API_KEY", value)
+    _assert_refused_by_the_rule("POSTGRES_APP_PASSWORD", value)
 
 
 @pytest.mark.parametrize("value", SHORT_GUESSABLE_SECRETS)
 def test_short_guessable_secrets_are_weak(value: str) -> None:
-    _assert_refused_by_the_rule("API_KEY", value)
+    _assert_refused_by_the_rule("POSTGRES_APP_PASSWORD", value)
 
 
 def _strong_but_short(length: int) -> str:
@@ -314,7 +312,7 @@ def test_secrets_of_16_to_31_characters_are_refused(name: str, length: int) -> N
 def test_the_project_name_is_refused_in_a_secret() -> None:
     value = f"{PROJECT_SECRET_WORD}-{PROJECT_SECRET_WORD}-" + _random(_BASE62, 20, _draws("project name"))
     if len(PROJECT_SECRET_WORD) >= MIN_PROJECT_SECRET_WORD_LENGTH:
-        _assert_refused_by_the_rule("API_KEY", value)
+        _assert_refused_by_the_rule("POSTGRES_APP_PASSWORD", value)
     else:
         # A short name would refuse random values by chance: it is not checked.
         assert not is_weak_secret(value)
@@ -539,7 +537,6 @@ def test_the_deployed_secret_lists_are_the_expected_ones() -> None:
     """Written out, so that removing an entry from a list fails a test."""
     assert SECRETS_WHEN_DEPLOYED == (
         "SECRET_KEY",
-        "API_KEY",
         "QDRANT_API_KEY",
         "AUDIT_PSEUDONYM_KEY",
         "POSTGRES_PASSWORD",

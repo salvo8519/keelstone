@@ -1,11 +1,11 @@
-"""Admin observability — workspace stats + Stripe event log."""
+"""Admin observability — workspace stats{% if enable_billing %} + Stripe event log{% endif %}."""
 
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter{% if enable_billing %}, Query{% endif %}
 
 from app.api.deps import AdminSvc, CurrentAdmin
-from app.schemas.admin import AdminStats, StripeEventList, StripeEventRead
+from app.schemas.admin import AdminStats{% if enable_billing %}, StripeEventList, StripeEventRead{% endif %}
 
 router = APIRouter()
 
@@ -18,6 +18,8 @@ async def get_admin_stats(
     """Aggregate workspace metrics. Billing fields are 0 when billing is
     disabled in the deployment."""
     return await service.workspace_stats()
+
+{%- if enable_billing %}
 
 
 @router.get("/stripe-events", response_model=StripeEventList)
@@ -35,3 +37,4 @@ async def list_stripe_events(
     rows, total = await service.list_stripe_events(skip=skip, limit=limit)
     items = [StripeEventRead.model_validate(row) for row in rows]
     return StripeEventList(items=items, total=total)
+{%- endif %}

@@ -1,0 +1,120 @@
+{%- if use_pydantic_ai and use_database and websocket_auth_jwt %}
+"""Errors of a chat turn reach the client as stable codes, never as exception text (Keelstone).
+
+Upstream sent ``str(exception)`` on the WebSocket, which can carry provider answers, host names
+and internals, and waited for ever for the answers to the agent's clarifying questions.
+"""
+
+import asyncio
+import logging
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from app.core.config import settings
+from app.core.i18n import LanguageSource, reset_language, set_language
+from app.services.agent import AGENT_ERROR_MESSAGES, ASK_USER_TIMEOUT, AgentError
+from app.services.agent_session import AgentSession
+
+pytestmark = pytest.mark.anyio
+
+SECRET_DETAIL = "upstream said: invalid key sk-test-000 at llm.internal.example"
+
+
+class _Agent:
+    """An agent whose run fails, or asks the user and waits."""
+
+    def __init__(self, session: AgentSession, *, fails: bool) -> None:
+        self.session = session
+        self.fails = fails
+
+    @asynccontextmanager
+    async def iter(self, *_: Any, **__: Any):
+        if self.fails:
+            raise RuntimeError(SECRET_DETAIL)
+        await self.session.deps.ask_user([{"question": "Which year?"}])
+        yield MagicMock()
+
+
+async def _turn(session: AgentSession, *, fails: bool) -> list[tuple[str, dict[str, Any]]]:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def send(_websocket: Any, event_type: str, data: dict[str, Any]) -> bool:
+        events.append((event_type, data))
+        return True
+
+    assistant = MagicMock(agent=_Agent(session, fails=fails))
+    with (
+        patch("app.services.agent_session.persist_user_turn", AsyncMock(return_value=("conversation-1", True, None))),
+        patch("app.services.agent.send_event", send),
+        patch("app.services.agent_session.send_event", send),
+        patch("app.services.agent_session.get_agent", return_value=assistant),
+        patch("app.services.agent_session.persist_assistant_turn", AsyncMock()) as persisted,
+{%- if enable_teams and enable_rag %}
+        patch("app.services.agent_session.resolve_kb_collections", AsyncMock(return_value=[])),
+{%- endif %}
+    ):
+        await session.process_message({"message": "hello"})
+    persisted.assert_not_called()
+    return events
+
+
+def _session() -> AgentSession:
+    return AgentSession(MagicMock(), MagicMock(id=uuid.uuid4()))
+
+
+async def test_a_failed_turn_sends_a_code_and_logs_the_exception(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.ERROR, logger="app.services.agent_session"):
+        events = await _turn(_session(), fails=True)
+
+    errors = [data for kind, data in events if kind == "error"]
+    assert errors == [{"code": "turn_failed", "message": AGENT_ERROR_MESSAGES[AgentError.TURN_FAILED]}]
+    assert all(SECRET_DETAIL not in str(data) for _, data in events)
+    record = next(record for record in caplog.records if record.exc_info)
+    assert record.conversation_id == "conversation-1"  # type: ignore[attr-defined]
+    assert SECRET_DETAIL in str(record.exc_info[1])  # type: ignore[index]
+
+
+async def test_error_messages_follow_the_language_of_the_connection() -> None:
+    set_language("it", LanguageSource.USER)
+    try:
+        events = await _turn(_session(), fails=True)
+    finally:
+        reset_language()
+
+    assert events[-1] == ("error", {"code": "turn_failed", "message": "L'agente non ha potuto completare questo turno. Riprova."})
+
+
+async def test_an_unanswered_question_ends_the_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 0.05)
+    session = _session()
+
+    events = await asyncio.wait_for(_turn(session, fails=False), timeout=5)
+
+    assert [kind for kind, _ in events][-2:] == ["ask_user", "complete"]
+    assert events[-1][1] == {"conversation_id": "conversation-1", "stopped": True, "reason": ASK_USER_TIMEOUT}
+    assert session._ask_user_future is None
+
+
+async def test_an_answer_in_time_is_returned(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "AGENT_ASK_USER_TIMEOUT_SECONDS", 5)
+    session = _session()
+    sent: list[str] = []
+
+    async def send(_websocket: Any, event_type: str, data: dict[str, Any]) -> bool:
+        sent.append(event_type)
+        return True
+
+    with patch("app.services.agent_session.send_event", send):
+        asking = asyncio.create_task(session.deps.ask_user([{"question": "Which year?"}]))
+        while session._ask_user_future is None:
+            await asyncio.sleep(0)
+        await session.handle_frame({"type": "ask_user_response", "answers": [{"answer": "2026"}]})
+        assert await asking == [{"answer": "2026"}]
+    assert sent == ["ask_user"]
+{%- else %}
+"""Errors of a chat turn: the tests need Pydantic AI, a database and JWT authentication."""
+{%- endif %}

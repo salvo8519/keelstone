@@ -157,7 +157,9 @@ class RAGSettings(BaseModel):
     chunk_overlap: int = 50
     chunking_strategy: str = "recursive"
     enable_hybrid_search: bool = False
+{%- if rag_ocr %}
     enable_ocr: bool = False
+{%- endif %}
 
     embeddings_config: EmbeddingsConfig = Field(default_factory=EmbeddingsConfig)
 

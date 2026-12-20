@@ -5,7 +5,7 @@
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +14,7 @@ from app.core.config import settings
 from app.core.exceptions import BadRequestError, ExternalServiceError, NotFoundError
 from app.db.models.rag_document import RAGDocument
 from app.services.rag.config import get_supported_formats
+from app.services.rag.models import IngestionFailure, IngestionResult, IngestionStatus
 from app.repositories import rag_document_repo
 from app.schemas.rag import RAGIngestResponse, RAGTrackedDocumentItem, RAGTrackedDocumentList
 from app.services.file_storage import AsyncReadable, ObjectTooLargeError, iter_readable
@@ -287,7 +288,7 @@ class RAGDocumentService:
         self,
         doc_id: str,
         vector_document_id: str,
-        chunk_count: int = 0,
+        chunk_count: int,
     ) -> None:
         """Mark a document as successfully ingested.
 
@@ -308,17 +309,29 @@ class RAGDocumentService:
         doc_id: str,
         *,
         collection_name: str,
-        vector_document_id: str,
+        result: IngestionResult,
         ingestion: "IngestionService",
-    ) -> bool:
-        """Record the vectors a worker wrote; False when the document was deleted meanwhile.
+    ) -> Literal["done", "error", "deleted"]:
+        """Record the outcome of a worker's ingestion: done, error, or deleted meanwhile.
 
-        Keelstone: a document deleted while it was ingested had no vectors to remove yet, and the
-        worker's vectors stayed searchable with no row to delete them. The worker removes what
-        it wrote when the document is gone.
+        Keelstone: upstream marked a failed ingestion done, with no vectors; it ends as an error
+        with its reason, and the retry route can queue it again. A document deleted while it was
+        ingested had no vectors to remove yet, and the worker's vectors stayed searchable with no
+        row to delete them: the worker removes what it wrote when the document is gone.
         """
+        if result.status is not IngestionStatus.DONE or result.document_id is None:
+            try:
+                await self.fail_ingestion(
+                    doc_id, error_message=result.error_message or IngestionFailure.INTERNAL
+                )
+            except NotFoundError:
+                return "deleted"
+            return "error"
+        vector_document_id = result.document_id
         try:
-            await self.complete_ingestion(doc_id, vector_document_id=vector_document_id)
+            await self.complete_ingestion(
+                doc_id, vector_document_id=vector_document_id, chunk_count=result.chunk_count
+            )
         except NotFoundError:
             logger.info("Document %s deleted during its ingestion: removing its vectors", doc_id)
             if not await ingestion.remove_document(collection_name, vector_document_id):
@@ -326,8 +339,8 @@ class RAGDocumentService:
                     "Vectors %s of deleted document %s could not be removed from %s",
                     vector_document_id, doc_id, collection_name,
                 )
-            return False
-        return True
+            return "deleted"
+        return "done"
 
     async def fail_ingestion(self, doc_id: str, error_message: str) -> None:
         """Mark a document ingestion as failed."""
@@ -373,7 +386,10 @@ class RAGDocumentService:
             collection_name=doc.collection_name,
             stored_object_id=str(doc.stored_object_id),
             filename=doc.filename,
-            replace=True,
+            # Keelstone: a failed ingestion leaves no vectors (IngestionService.ingest_file), so
+            # a retry has nothing to replace; replacing would match another document of the same
+            # name or content and delete its vectors.
+            replace=False,
         )
         return updated
 

@@ -22,12 +22,14 @@ from pathlib import Path
 import click
 
 from app.commands import command, error, info, success, warning
+from app.core.exceptions import NotFoundError
 from app.db.session import system_session
 from app.schemas.sync_source import SyncSourceCreate
 from app.services.rag.config import DocumentExtensions, RAGSettings
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.embeddings import EmbeddingService
 from app.services.rag.ingestion import IngestionService
+from app.services.rag.models import IngestionFailure, ingestion_failure_message
 from app.services.knowledge_base import collection_tenant
 from app.services.rag.retrieval import RetrievalService
 from app.services.rag.tenancy import TenantFilter
@@ -229,30 +231,33 @@ async def ingest_path_async(
                 result = await ingestion.ingest_file(
                     filepath=filepath, collection_name=collection, tenant=tenant, replace=replace
                 )
-                if result.status.value == "done":
+                async with system_session("command line: rag") as db:
+                    # Keelstone: a failure is recorded with its reason; a document deleted
+                    # meanwhile takes the vectors just written.
+                    outcome = await RAGDocumentService(db).finish_ingestion(
+                        doc_id, collection_name=collection, result=result, ingestion=ingestion
+                    )
+                if outcome == "deleted":
+                    # Keelstone: deleted while it was ingested; neither a success nor a failure.
+                    skipped_count += 1
+                elif outcome == "done":
                     success_count += 1
                     if result.message and "replaced" in result.message:
                         replaced_count += 1
-                    async with system_session("command line: rag") as db:
-                        # Keelstone: a document deleted meanwhile takes the vectors just written.
-                        await RAGDocumentService(db).finish_ingestion(
-                            doc_id,
-                            collection_name=collection,
-                            vector_document_id=result.document_id,
-                            ingestion=ingestion,
-                        )
                 else:
                     error_count += 1
-                    tqdm.write(f"  FAILED {filepath.name}: {result.error_message}")
-                    async with system_session("command line: rag") as db:
-                        await RAGDocumentService(db).fail_ingestion(
-                            doc_id, error_message=result.error_message or "Unknown error"
-                        )
+                    tqdm.write(f"  FAILED {filepath.name}: {ingestion_failure_message(result.error_message)}")
             except Exception as e:
                 error_count += 1
                 tqdm.write(f"  FAILED {filepath.name}: {e!s}")
-                async with system_session("command line: rag") as db:
-                    await RAGDocumentService(db).fail_ingestion(doc_id, error_message=str(e))
+                try:
+                    async with system_session("command line: rag") as db:
+                        await RAGDocumentService(db).fail_ingestion(
+                            doc_id, error_message=IngestionFailure.INTERNAL
+                        )
+                except NotFoundError:
+                    # Keelstone: deleted meanwhile; the other files go on.
+                    pass
 
     async with system_session("command line: rag") as db:
         await RAGSyncService(db).complete_sync(

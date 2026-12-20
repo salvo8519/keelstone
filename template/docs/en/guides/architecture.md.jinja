@@ -133,10 +133,10 @@ The project supports two authentication methods, both always available:
    - WebSocket auth passes the JWT as a query parameter (`?token=<jwt>`) or cookie.
 {%- if use_api_key %}
 
-2. **API Key** -- Used for server-to-server and programmatic access.
+2. **Organization API keys** -- Used for server-to-server and programmatic access.
+   - Created, rotated and revoked per organization through `/api/v1/api-keys`.
    - Passed via the `X-API-Key` header (configurable via `API_KEY_HEADER`).
-   - A single shared key set via the `API_KEY` environment variable.
-   - Uses constant-time comparison (`secrets.compare_digest`) to prevent timing attacks.
+   - Stored as a keyed hash, limited to their scopes (`require_api_scopes`) and audited.
 {%- endif %}
 
 ### Roles

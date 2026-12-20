@@ -17,9 +17,11 @@ cp backend/.env.example backend/.env
 Then in `backend/.env`:
 
 - [ ] **`SECRET_KEY`** — replace with a fresh value: `openssl rand -hex 32`
+{%- if websocket_auth_api_key %}
 - [ ] **`API_KEY`** — replace with a fresh value: `openssl rand -hex 32`
+{%- endif %}
 
-These are used to sign JWTs and authenticate service-to-service calls. Rotate at every environment promotion (dev → staging → prod each get their own).
+These are used to sign JWTs and the secrets of organization API keys. Rotate at every environment promotion (dev → staging → prod each get their own).
 
 ## Licence and security contact
 

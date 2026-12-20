@@ -2484,60 +2484,6 @@ export type RegistrationAccepted = {
 };
 
 /**
- * StripeEventList
- */
-export type StripeEventList = {
-    /**
-     * Items
-     */
-    items: Array<StripeEventRead>;
-    /**
-     * Total
-     */
-    total: number;
-};
-
-/**
- * StripeEventRead
- */
-export type StripeEventRead = {
-    /**
-     * Created At
-     */
-    created_at: string;
-    /**
-     * Updated At
-     */
-    updated_at?: string | null;
-    /**
-     * Id
-     */
-    id: string;
-    /**
-     * Stripe Event Id
-     */
-    stripe_event_id: string;
-    /**
-     * Event Type
-     */
-    event_type: string;
-    /**
-     * Status
-     */
-    status: string;
-    /**
-     * Error
-     */
-    error?: string | null;
-    /**
-     * Payload
-     */
-    payload?: {
-        [key: string]: unknown;
-    };
-};
-
-/**
  * SupportedFormatsResponse
  */
 export type SupportedFormatsResponse = {
@@ -5045,14 +4991,7 @@ export type ragSearchDocumentsData = {
         'x-organization-id'?: string | null;
     };
     path?: never;
-    query?: {
-        /**
-         * Use Reranker
-         *
-         * Whether to use reranking (if configured)
-         */
-        use_reranker?: boolean;
-    };
+    query?: never;
     url: '/api/v1/rag/search';
 };
 
@@ -7549,40 +7488,6 @@ export type adminStatsGetAdminStatsResponses = {
 };
 
 export type adminStatsGetAdminStatsResponse = adminStatsGetAdminStatsResponses[keyof adminStatsGetAdminStatsResponses];
-
-export type adminStatsListStripeEventsData = {
-    body?: never;
-    path?: never;
-    query?: {
-        /**
-         * Skip
-         */
-        skip?: number;
-        /**
-         * Limit
-         */
-        limit?: number;
-    };
-    url: '/api/v1/admin/stripe-events';
-};
-
-export type adminStatsListStripeEventsErrors = {
-    /**
-     * Validation Error
-     */
-    422: HTTPValidationError;
-};
-
-export type adminStatsListStripeEventsError = adminStatsListStripeEventsErrors[keyof adminStatsListStripeEventsErrors];
-
-export type adminStatsListStripeEventsResponses = {
-    /**
-     * Successful Response
-     */
-    200: StripeEventList;
-};
-
-export type adminStatsListStripeEventsResponse = adminStatsListStripeEventsResponses[keyof adminStatsListStripeEventsResponses];
 
 export type orgIntegrationsListOrgIntegrationsData = {
     body?: never;

@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models.rag_document import RAGDocument
 from app.db.session import _managed_session
 from app.services.rag.ingestion import IngestionService
+from app.services.rag.models import IngestionResult, IngestionStatus
 from app.services.rag_document import RAGDocumentService
 from app.services.stored_object import StoredObjectService
 from app.worker.tasks import rag_tasks
@@ -45,7 +46,7 @@ async def test_a_document_deleted_during_ingestion_leaves_no_vectors(monkeypatch
             async with worker_session() as session:
                 await RAGDocumentService(session).delete_document(str(document.id), ingestion)
             store.delete_document.assert_not_awaited()
-            return MagicMock(document_id="vectors-1")
+            return IngestionResult(status=IngestionStatus.DONE, document_id="vectors-1", chunk_count=1)
 
         monkeypatch.setattr(ingestion, "ingest_file", ingest_file)
         monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: ingestion)

@@ -170,6 +170,8 @@ async def mark_ingested(
             vector_document_id=vector_document_id,
             chunk_count=chunk_count,
             completed_at=completed_at,
+            # Keelstone: a retry that succeeds leaves no failure behind.
+            error_message=None,
         )
         .execution_options(synchronize_session=False)
     )

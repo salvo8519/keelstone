@@ -230,15 +230,16 @@ RAG operates on a **global** access model:
 
 ### API Key Authentication
 
-For programmatic access, clients can authenticate via API key:
+For programmatic access, an organization administrator creates an API key
+(`POST /api/v1/api-keys`) with the scopes it needs, and clients send it in a header:
 
 ```
-X-API-Key: your-api-key-here
+X-API-Key: <key>
 ```
 
-The `verify_api_key` dependency validates the key using constant-time comparison.
-API key auth grants full access (no role distinction). Use it for trusted
-server-to-server communication.
+A key acts for its organization only, within its scopes: routes declare them
+with `require_api_scopes`. Keys can be rotated and revoked, and every use that is
+refused is audited.
 {%- endif %}
 
 ## Creating Users

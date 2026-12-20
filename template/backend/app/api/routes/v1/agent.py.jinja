@@ -13,8 +13,18 @@ from uuid import UUID
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect{%- if websocket_auth_api_key %}, Query{%- endif %}
 
 from app.core.config import settings
+{%- if websocket_auth_jwt %}
+from app.core.i18n import LanguageSource, negotiate, set_language
+{%- endif %}
 from app.schemas.base import AgentModelsResponse
-from app.services.agent import AgentConnectionManager, send_event, starts_turn, turn_options_problem
+from app.services.agent import (
+    AgentConnectionManager,
+    AgentError,
+    send_error,
+    send_event,
+    starts_turn,
+    turn_options_problem,
+)
 {%- if enable_rate_limiting and websocket_auth_jwt %}
 from app.core.exceptions import RateLimitError
 from app.db.models.user import UserRole
@@ -84,6 +94,10 @@ async def agent_websocket(
     if user is None:
         await websocket.close(code=4001, reason="Unauthorized")
         return
+    # Keelstone: the messages of this connection (errors included) are in the user's language,
+    # else in the handshake's; the HTTP language middleware does not see WebSockets.
+    set_language(negotiate(websocket.headers.get("Accept-Language")), LanguageSource.HEADER)
+    set_language(getattr(user, "locale", None), LanguageSource.USER)
 {%- endif %}
 
     await manager.connect(websocket)
@@ -127,11 +141,11 @@ async def agent_websocket(
                         user_id=str(user.id),
                         is_admin=user.has_role(UserRole.ADMIN),
                     )
-                except RateLimitError as error:
-                    problem = error.message
+                except RateLimitError:
+                    problem = AgentError.RATE_LIMITED
 {%- endif %}
             if problem is not None:
-                await send_event(websocket, "error", {"message": problem})
+                await send_error(websocket, problem)
                 continue
             await session.handle_frame(data)
     finally:
@@ -166,6 +180,9 @@ async def project_chat_websocket(
 
     context: PydanticDeepContext = {}
 {%- if websocket_auth_jwt %}
+    # Keelstone: the messages of this connection are in the user's language, as on /ws/agent.
+    set_language(negotiate(websocket.headers.get("Accept-Language")), LanguageSource.HEADER)
+    set_language(getattr(user, "locale", None), LanguageSource.USER)
     context["user_id"] = str(user.id) if user else None
     context["user_name"] = user.email if user else None
 {%- endif %}
@@ -222,7 +239,7 @@ async def project_chat_websocket(
             user_message = data.get("message", "")
 
             if not user_message:
-                await send_event(websocket, "error", {"message": "Empty message"})
+                await send_error(websocket, AgentError.EMPTY_MESSAGE)
                 continue
 
             await send_event(websocket, "user_prompt", {"content": user_message})
@@ -302,7 +319,7 @@ async def project_chat_websocket(
                 break
             except Exception as exc:
                 logger.exception("Error in project chat: %s", exc)
-                await send_event(websocket, "error", {"message": str(exc)})
+                await send_error(websocket, AgentError.TURN_FAILED)
 
     except WebSocketDisconnect:
         pass

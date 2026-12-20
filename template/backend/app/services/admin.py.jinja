@@ -123,14 +123,11 @@ class AdminService:
             "mrr_cents": mrr_cents,
         }
 
+{%- if enable_billing %}
     async def list_stripe_events(
         self, *, skip: int = 0, limit: int = 50
     ) -> tuple[list[Any], int]:
-        """Page through the Stripe webhook idempotency log.
-
-        Returns ([], 0) when billing is disabled in this deployment.
-        """
-{%- if enable_billing %}
+        """Page through the Stripe webhook idempotency log."""
         try:
             total = (await self.db.execute(select(func.count(StripeEvent.id)))).scalar_one()
             rows = (
@@ -145,6 +142,4 @@ class AdminService:
         except Exception:  # noqa: BLE001
             logger.exception("admin_stats_stripe_event_query_failed")
             return [], 0
-{%- else %}
-        return [], 0
 {%- endif %}

@@ -10,9 +10,9 @@ from typing import Annotated, Literal
 from urllib.parse import quote
 
 {% if use_database or enable_redis or enable_rag -%}
-from pydantic import computed_field, field_validator, model_validator{% if use_jwt or (enable_admin_panel and admin_require_auth) or enable_oauth or enable_cors %}, ValidationInfo{% endif %}
+from pydantic import {% if use_pydantic_ai %}PositiveFloat, {% endif %}computed_field, field_validator, model_validator{% if use_jwt or (enable_admin_panel and admin_require_auth) or enable_oauth or enable_cors %}, ValidationInfo{% endif %}
 {% else -%}
-from pydantic import field_validator, model_validator{% if use_jwt or (enable_admin_panel and admin_require_auth) or enable_oauth or enable_cors %}, ValidationInfo{% endif %}
+from pydantic import {% if use_pydantic_ai %}PositiveFloat, {% endif %}field_validator, model_validator{% if use_jwt or (enable_admin_panel and admin_require_auth) or enable_oauth or enable_cors %}, ValidationInfo{% endif %}
 {% endif -%}
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 {%- if enable_mcp_client %}
@@ -83,7 +83,9 @@ class McpServerConfig(BaseModel):
 # from a project, and optional ones left unset (None), are skipped.
 SECRETS_WHEN_DEPLOYED = (
     "SECRET_KEY",
+{%- if websocket_auth_api_key %}
     "API_KEY",
+{%- endif %}
     # Qdrant, where it is the vector store: without a key, any container that reaches it reads
     # and writes the vectors of every tenant (the production stack starts it with this key).
     "QDRANT_API_KEY",
@@ -411,7 +413,10 @@ class Settings(BaseSettings):
     # own OpenID Connect token, a JSON list; see app/core/workload_identity.py.
     WORKLOAD_IDENTITIES: list[WorkloadTrust] = []
 
+{%- if websocket_auth_api_key %}
     API_KEY: str = "change-me-in-production"
+{%- endif %}
+    # Keelstone: the header of the organization API keys (app/core/api_keys.py).
     API_KEY_HEADER: str = "X-API-Key"
 {%- endif %}
 
@@ -553,6 +558,11 @@ class Settings(BaseSettings):
     AI_TEMPERATURE: float = 0.7
     AI_THINKING_ENABLED: bool = False
     AI_THINKING_EFFORT: str = "medium"  # "low", "medium", "high"
+{%- if use_pydantic_ai %}
+    # Keelstone: how long a chat turn waits for the answers to the agent's clarifying questions
+    # (ask_user) before it ends with a "complete" event whose reason is "ask_user_timeout".
+    AGENT_ASK_USER_TIMEOUT_SECONDS: PositiveFloat = 600.0
+{%- endif %}
 {%- if use_all_providers %}
     AI_AVAILABLE_MODELS: list[str] = [
         "openai/gpt-5.5",
@@ -778,7 +788,9 @@ class Settings(BaseSettings):
     RAG_TOP_K: int = 10
     RAG_CHUNKING_STRATEGY: str = "recursive"  # recursive, markdown, or fixed
     RAG_HYBRID_SEARCH: bool = False  # Enable BM25 + vector hybrid search
-    RAG_ENABLE_OCR: bool = False  # OCR fallback for scanned PDFs (requires tesseract)
+{%- if rag_ocr %}
+    RAG_ENABLE_OCR: bool = False  # OCR fallback for scanned PDF pages
+{%- endif %}
     # Keelstone: the only directory POST /rag/sync/local may read, into the application's
     # knowledge bases. Unset: local sync is refused in staging and production, and reads any
     # path in local and development.
@@ -968,7 +980,9 @@ class Settings(BaseSettings):
             chunk_overlap=self.RAG_CHUNK_OVERLAP,
             chunking_strategy=self.RAG_CHUNKING_STRATEGY,
             enable_hybrid_search=self.RAG_HYBRID_SEARCH,
+{%- if rag_ocr %}
             enable_ocr=self.RAG_ENABLE_OCR,
+{%- endif %}
             embeddings_config=EmbeddingsConfig(model=self.EMBEDDING_MODEL),
             document_parser=DocumentParser(),
             pdf_parser=pdf_parser,

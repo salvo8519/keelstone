@@ -202,7 +202,9 @@ async def search_documents(
 {%- elif use_jwt %}
     user: CurrentUser,
 {%- endif %}
+{%- if enable_reranker %}
     use_reranker: bool = Query(False, description="Whether to use reranking (if configured)"),
+{%- endif %}
 ) -> Any:
     """Search for relevant document chunks. Supports multi-collection search."""
     # Keelstone: second barrier, in the vector store: only vectors of the reader's tenants.
@@ -229,7 +231,9 @@ async def search_documents(
             tenants=tenants,
             limit=request.limit,
             min_score=request.min_score,
+{%- if enable_reranker %}
             use_reranker=use_reranker,
+{%- endif %}
         )
     else:
         collection = (
@@ -242,7 +246,9 @@ async def search_documents(
             limit=request.limit,
             min_score=request.min_score,
             filter=request.filter or "",
+{%- if enable_reranker %}
             use_reranker=use_reranker,
+{%- endif %}
         )
     api_results = [RAGSearchResult(**hit.model_dump()) for hit in results]
     return RAGSearchResponse(results=api_results)

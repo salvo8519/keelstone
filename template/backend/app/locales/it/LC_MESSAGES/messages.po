@@ -577,3 +577,42 @@ msgstr "Tipo di connettore sconosciuto"
 
 msgid "Reserved collection name"
 msgstr "Nome di collection riservato"
+
+msgid "Empty message"
+msgstr "Messaggio vuoto"
+
+msgid "Model not available"
+msgstr "Modello non disponibile"
+
+msgid "Thinking effort not available"
+msgstr "Livello di ragionamento non disponibile"
+
+msgid "This conversation is not available to you."
+msgstr "Questa conversazione non è disponibile per te."
+
+msgid "The agent could not complete this turn. Try again."
+msgstr "L'agente non ha potuto completare questo turno. Riprova."
+
+msgid "There is no pending action to resume."
+msgstr "Non ci sono azioni in sospeso da riprendere."
+
+msgid "The decisions do not match the pending actions."
+msgstr "Le decisioni non corrispondono alle azioni in sospeso."
+
+msgid "The file could not be read: it is damaged or its format does not match its extension."
+msgstr "Il file non si può leggere: è danneggiato o il suo formato non corrisponde all'estensione."
+
+msgid "The file contains no text to index."
+msgstr "Il file non contiene testo da indicizzare."
+
+msgid "The document could not be indexed: the embedding service or the vector store failed. Retry later."
+msgstr "Non è stato possibile indicizzare il documento: il servizio di embedding o il database vettoriale non hanno risposto. Riprova più tardi."
+
+msgid "The document could not be processed. Retry later."
+msgstr "Non è stato possibile elaborare il documento. Riprova più tardi."
+
+msgid "The sync could not be completed. Retry later."
+msgstr "Non è stato possibile completare la sincronizzazione. Riprova più tardi."
+
+msgid "The source is not configured correctly: check its connector, its path and its knowledge base."
+msgstr "La sorgente non è configurata correttamente: controlla il connettore, il percorso e la knowledge base."

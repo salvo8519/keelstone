@@ -108,13 +108,17 @@ class TestRefusedTurn:
         with (
             patch("app.services.agent_session.persist_user_turn", AsyncMock(side_effect=refusal)),
             patch("app.services.agent_session.send_event", _send_event),
+            patch("app.services.agent.send_event", _send_event),
             patch("app.services.agent_session.persist_assistant_turn", AsyncMock()) as persisted,
         ):
             await session.process_message(
                 {"message": "hello", "conversation_id": str(uuid.uuid4())}
             )
 
-        assert events == [("error", {"message": refusal.message})]
+        # Keelstone: one stable code for both refusals, with no detail from the exception.
+        assert events == [
+            ("error", {"code": "conversation_not_available", "message": "This conversation is not available to you."})
+        ]
         persisted.assert_not_called()
 {%- else %}
 """Conversation write access over the WebSocket - needs a database and JWT auth."""

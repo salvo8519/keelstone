@@ -38,6 +38,8 @@ enable_logfire = "{{ enable_logfire }}" == "True"
 enable_langsmith = "{{ enable_langsmith }}" == "True"
 enable_rag = "{{ enable_rag }}" == "True"
 enable_rag_image_description = "{{ enable_rag_image_description }}" == "True"
+# Keelstone: the reranker module is dead code without the reranker option.
+enable_reranker = "{{ enable_reranker }}" == "True"
 enable_google_drive_ingestion = "{{ enable_google_drive_ingestion }}" == "True"
 enable_s3_ingestion = "{{ enable_s3_ingestion }}" == "True"
 enable_web_search = "{{ enable_web_search }}" == "True"
@@ -451,6 +453,8 @@ else:
     rag_dir = os.path.join(backend_app, "services", "rag")
     if not enable_rag_image_description:
         remove_file(os.path.join(rag_dir, "image_describer.py"))
+    if not enable_reranker:
+        remove_file(os.path.join(rag_dir, "reranker.py"))
     if not enable_google_drive_ingestion:
         remove_file(os.path.join(rag_dir, "sources", "google_drive.py"))
         remove_file(os.path.join(rag_dir, "connectors", "google_drive.py"))

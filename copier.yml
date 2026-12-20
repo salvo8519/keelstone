@@ -383,3 +383,12 @@ generated_at:
   default: ""
 
 --- !include copier/vstorm.yml
+---
+# Computed from the upstream variables above, so it follows them.
+rag_ocr:
+  type: bool
+  when: false
+  # Single source of whether a project can OCR scanned pages: the upstream PDF parsers that do
+  # it (LiteParse, or PyMuPDF with an image describer). Without one, the OCR setting is not
+  # rendered, because it would have no effect.
+  default: "{{ use_liteparse or use_all_pdf_parsers or enable_rag_image_description }}"

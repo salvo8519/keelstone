@@ -148,11 +148,7 @@ must also satisfy the rule of [Secrets in staging and production](#secrets-in-st
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `API_KEY` | `change-me-in-production` | Shared API key for programmatic access |
-| `API_KEY_HEADER` | `X-API-Key` | HTTP header name for API key |
-
-Validation: in staging and production `API_KEY` must satisfy the rule of
-[Secrets in staging and production](#secrets-in-staging-and-production).
+| `API_KEY_HEADER` | `X-API-Key` | Header of the organization API keys (`/api/v1/api-keys`) |
 {%- endif %}
 
 {%- if enable_oauth_google %}
@@ -235,6 +231,9 @@ Computed properties:
 | `AI_TEMPERATURE` | `0.7` | LLM temperature (0.0 = deterministic, 1.0 = creative) |
 | `AI_THINKING_ENABLED` | `false` | Ask the model to reason before it answers |
 | `AI_THINKING_EFFORT` | `medium` | Reasoning effort: `low`, `medium` or `high` |
+{%- if use_pydantic_ai %}
+| `AGENT_ASK_USER_TIMEOUT_SECONDS` | `600` | How long a chat turn waits for the answers to the agent's questions; then it ends with a `complete` event whose `reason` is `ask_user_timeout` |
+{%- endif %}
 | `AI_AVAILABLE_MODELS` | (auto-configured) | JSON list of models shown in the UI model selector |
 | `AI_FRAMEWORK` | `{{ ai_framework }}` | AI framework (informational) |
 | `LLM_PROVIDER` | `{{ llm_provider }}` | LLM provider (informational) |
@@ -390,7 +389,9 @@ removed). OpenRouter serves the embeddings, with `OPENROUTER_API_KEY`, under the
 | `RAG_DEFAULT_COLLECTION` | `documents` | Default collection for search (used by agent tool) |
 | `RAG_TOP_K` | `10` | Default number of results to return |
 | `RAG_HYBRID_SEARCH` | `false` | Enable BM25 + vector hybrid search |
-| `RAG_ENABLE_OCR` | `false` | OCR fallback for scanned PDFs (requires `tesseract-ocr`) |
+{%- if rag_ocr %}
+| `RAG_ENABLE_OCR` | `false` | OCR fallback for scanned PDF pages |
+{%- endif %}
 
 ### Document Parsing
 
@@ -599,7 +600,7 @@ Before deploying to production, ensure these variables are properly set:
 {%- if use_jwt %}
 1. `SECRET_KEY` -- Generate a unique 64-character hex key: `openssl rand -hex 32`
 {%- endif %}
-{%- if use_api_key %}
+{%- if websocket_auth_api_key %}
 2. `API_KEY` -- Generate a unique key: `openssl rand -hex 32`
 {%- endif %}
 3. `ENVIRONMENT` -- Set to `production`

@@ -5,7 +5,6 @@ import hashlib
 import logging
 import time
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
 
 from app.services.rag.models import SearchResult
 from app.services.rag.tenancy import TenantFilter
@@ -14,9 +13,6 @@ from app.services.rag.config import RAGSettings
 
 {%- if enable_reranker %}
 from app.services.rag.reranker import RerankService
-{%- else %}
-if TYPE_CHECKING:
-    from app.services.rag.reranker import RerankService
 {%- endif %}
 
 logger = logging.getLogger(__name__)
@@ -61,12 +57,16 @@ class RetrievalService(BaseRetrievalService):
         self,
         vector_store: BaseVectorStore,
         settings: RAGSettings,
+{%- if enable_reranker %}
         rerank_service: RerankService | None = None,
+{%- endif %}
     ):
         self.store = vector_store
         self.settings = settings
+{%- if enable_reranker %}
         self.rerank_service = rerank_service
         self._reranker_enabled = rerank_service is not None and rerank_service.is_enabled
+{%- endif %}
         self._hybrid_enabled = settings.enable_hybrid_search
 
     @staticmethod
@@ -148,12 +148,21 @@ class RetrievalService(BaseRetrievalService):
         limit: int = 5,
         min_score: float = 0.0,
         filter: str = "",
+{%- if enable_reranker %}
         use_reranker: bool = False,
+{%- endif %}
     ) -> list[SearchResult]:
+{%- if enable_reranker %}
         should_rerank = use_reranker and self._reranker_enabled
 
         # Fetch 3x when reranking: gives the reranker room to eliminate weak candidates
         fetch_multiplier = 3 if should_rerank else 2
+{%- else %}
+        # Keelstone: no reranker in this project (the upstream option is off), so no
+        # `use_reranker` flag that would do nothing.
+        should_rerank = False
+        fetch_multiplier = 2
+{%- endif %}
 
         logger.info(
             "[RETRIEVAL] Query: '%.50s...', collection: %s, limit: %d, filter: '%s', rerank: %s",
@@ -188,6 +197,7 @@ class RetrievalService(BaseRetrievalService):
                 i + 1, r.score, r.content,
             )
 
+{%- if enable_reranker %}
         if should_rerank and self.rerank_service:
             logger.info("[RETRIEVAL] Applying reranking...")
             rerank_start = time.time()
@@ -206,6 +216,7 @@ class RetrievalService(BaseRetrievalService):
             logger.warning(
                 "[RETRIEVAL] Reranking requested but not configured - skipping"
             )
+{%- endif %}
 
         filtered_results = [
             res for res in pipeline_results
@@ -250,7 +261,9 @@ class RetrievalService(BaseRetrievalService):
         tenants: TenantFilter,
         limit: int = 5,
         min_score: float = 0.0,
+{%- if enable_reranker %}
         use_reranker: bool = False,
+{%- endif %}
     ) -> list[SearchResult]:
         all_results: list[SearchResult] = []
         for name in collection_names:
@@ -261,7 +274,9 @@ class RetrievalService(BaseRetrievalService):
                     tenants=tenants,
                     limit=limit,
                     min_score=min_score,
+{%- if enable_reranker %}
                     use_reranker=use_reranker,
+{%- endif %}
                 )
                 # Tag results with collection name in metadata
                 for r in results:
@@ -290,15 +305,17 @@ class RetrievalService(BaseRetrievalService):
         *,
         tenants: TenantFilter,
         limit: int = 3,
+{%- if enable_reranker %}
         use_reranker: bool = False,
+{%- endif %}
     ) -> list[SearchResult]:
         """Retrieve chunks restricted to a single document."""
         # Sanitize document_id to prevent filter injection
         sanitized_id = document_id.replace('"', "").replace("\\", "")
         filter_expr = f'parent_doc_id == "{sanitized_id}"'
         logger.info(
-            "[RETRIEVAL] Retrieve by document: doc_id=%s, query='%.30s...', limit=%d, rerank=%s",
-            document_id, query, limit, use_reranker,
+            "[RETRIEVAL] Retrieve by document: doc_id=%s, query='%.30s...', limit=%d",
+            document_id, query, limit,
         )
         return await self.retrieve(
             query=query,
@@ -306,7 +323,9 @@ class RetrievalService(BaseRetrievalService):
             tenants=tenants,
             limit=limit,
             filter=filter_expr,
+{%- if enable_reranker %}
             use_reranker=use_reranker,
+{%- endif %}
         )
 
 {%- endif %}

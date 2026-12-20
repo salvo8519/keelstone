@@ -535,16 +535,21 @@ class PyMuPDFParser(BaseDocumentParser):
     - Text extraction with layout preservation (blocks)
     - Table detection → markdown tables
     - Header/footer detection and removal
-    - OCR fallback for scanned pages (optional, requires tesseract)
+{%- if rag_ocr %}
+    - OCR fallback for scanned pages (optional, through the image describer)
+{%- endif %}
     - Image extraction for LLM-based description
     - Document metadata (author, title, TOC)
     """
+
+{%- if rag_ocr %}
 
     MIN_TEXT_LENGTH = 50  # below this → likely a scan, try OCR
 
     def __init__(self, enable_ocr: bool = False, image_describer: Any = None):
         self.enable_ocr = enable_ocr
         self._image_describer = image_describer
+{%- endif %}
 
     def _detect_repeated_content(self, doc: Any) -> set[str]:
         """Detect headers/footers — text appearing on >70% of pages."""
@@ -589,6 +594,7 @@ class PyMuPDFParser(BaseDocumentParser):
         except Exception:
             return ""
 
+{%- if rag_ocr %}
     def _ocr_page(self, page: Any, image_describer: Any = None) -> str:
         """OCR a scanned page by rendering it as image and sending to LLM vision."""
         if not image_describer:
@@ -606,6 +612,7 @@ class PyMuPDFParser(BaseDocumentParser):
         except Exception as e:
             logger.warning("LLM OCR failed for page %d: %s", page.number + 1, e)
             return ""
+{%- endif %}
 
 {%- if enable_rag_image_description %}
     def _extract_images(self, doc: Any, page: Any) -> list["DocumentImage"]:
@@ -645,11 +652,14 @@ class PyMuPDFParser(BaseDocumentParser):
             if tables_md:
                 text = text + "\n\n" + tables_md if text.strip() else tables_md
 
+{%- if rag_ocr %}
+
             if self.enable_ocr and len(text.strip()) < self.MIN_TEXT_LENGTH:
                 ocr_text = self._ocr_page(page, self._image_describer)
                 if len(ocr_text.strip()) > len(text.strip()):
                     text = ocr_text
                     logger.info("OCR fallback used for page %d", page.number + 1)
+{%- endif %}
 
 {%- if enable_rag_image_description %}
             images = self._extract_images(doc, page)
@@ -837,7 +847,7 @@ class DocumentProcessor:
     Supported file types:
     - TXT, MD: TextDocumentParser (Python native)
     - DOCX: DocxDocumentParser (Python native)
-    - PDF: PyMuPDFParser (local, tables, OCR fallback)
+    - PDF: PyMuPDFParser (local, tables{% if rag_ocr %}, OCR fallback{% endif %})
 {%- endif %}
     """
 
@@ -849,6 +859,9 @@ class DocumentProcessor:
         """
         self.settings = settings
         self.splitter = self._create_splitter(settings)
+        # Keelstone: heading-based sections are split again by size, so a long section does not
+        # become one chunk beyond the embedding model's input limit.
+        self.section_splitter = self._size_splitter(settings)
 
         # Always use Python native parser for plain text
         self.text_parser = TextDocumentParser()
@@ -885,7 +898,7 @@ class DocumentProcessor:
             image_describer=self.image_describer,
         )
         {%- else %}
-        self.pdf_parser = PyMuPDFParser(enable_ocr=False)
+        self.pdf_parser = PyMuPDFParser()
         {%- endif %}
         {%- endif %}
 
@@ -913,6 +926,11 @@ class DocumentProcessor:
             )
 
         # Default: recursive (smart splitting by paragraphs, sentences, words)
+        return DocumentProcessor._size_splitter(settings)
+
+    @staticmethod
+    def _size_splitter(settings: RAGSettings) -> RecursiveCharacterTextSplitter:
+        """Split by paragraphs, sentences and words into chunks of the configured size."""
         return RecursiveCharacterTextSplitter(
             chunk_size=settings.chunk_size,
             chunk_overlap=settings.chunk_overlap,
@@ -1000,7 +1018,11 @@ class DocumentProcessor:
             if is_markdown_splitter:
                 # MarkdownHeaderTextSplitter returns Document objects
                 md_docs = self.splitter.split_text(page.content)
-                chunks = [doc.page_content for doc in md_docs]
+                chunks = [
+                    part
+                    for doc in md_docs
+                    for part in self.section_splitter.split_text(doc.page_content)
+                ]
             else:
                 chunks = self.splitter.split_text(page.content)
             for chunk_num, chunk in enumerate(chunks):

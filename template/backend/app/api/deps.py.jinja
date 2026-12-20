@@ -808,38 +808,18 @@ async def actor_still_current(claims: SessionClaims) -> bool:
 
 {%- if use_api_key %}
 
-import secrets
-
 from fastapi.security import APIKeyHeader
-
-from app.core.exceptions import AuthenticationError, AuthorizationError
-
-api_key_header = APIKeyHeader(name=settings.API_KEY_HEADER, auto_error=False)
-
-
-async def verify_api_key(
-    api_key: Annotated[str | None, Depends(api_key_header)],
-) -> str:
-    """Verify API key from header.
-
-    Uses constant-time comparison to prevent timing attacks.
-
-    Raises:
-        AuthenticationError: If API key is missing.
-        AuthorizationError: If API key is invalid.
-    """
-    if api_key is None:
-        raise AuthenticationError(message="API Key header missing")
-    if not secrets.compare_digest(api_key, settings.API_KEY):
-        raise AuthorizationError(message="Invalid API Key")
-    return api_key
-
-
-ValidAPIKey = Annotated[str, Depends(verify_api_key)]
 {%- if enable_teams and use_postgresql %}
 
-# Keelstone: per-organization API keys with scopes (app/core/api_keys.py). The single static
-# key above stays for compatibility with the upstream template; prefer these.
+from app.core.exceptions import AuthenticationError, AuthorizationError
+{%- endif %}
+
+# Keelstone: the header of the organization API keys below. Upstream's single static key
+# (`API_KEY`, `verify_api_key`) was configured but guarded no route: it is removed.
+api_key_header = APIKeyHeader(name=settings.API_KEY_HEADER, auto_error=False)
+{%- if enable_teams and use_postgresql %}
+
+# Keelstone: per-organization API keys with scopes (app/core/api_keys.py).
 from dataclasses import dataclass
 from datetime import datetime
 

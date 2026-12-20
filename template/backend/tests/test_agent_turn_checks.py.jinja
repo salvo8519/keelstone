@@ -16,7 +16,7 @@ from app.api.routes.v1 import agent as agent_route
 from app.core.config import settings
 from app.db.models.user import User
 from app.main import app
-from app.services.agent import turn_options_problem
+from app.services.agent import AGENT_ERROR_MESSAGES, AgentError, turn_options_problem
 
 MODEL = settings.AI_AVAILABLE_MODELS[0]
 
@@ -26,11 +26,11 @@ MODEL = settings.AI_AVAILABLE_MODELS[0]
     [
         ({"message": "hi"}, None),
         ({"message": "hi", "model": MODEL, "thinking_effort": "high"}, None),
-        ({"message": "hi", "model": "someone/most-expensive"}, "Model not available"),
-        ({"message": "hi", "thinking_effort": "maximum"}, "Thinking effort not available"),
+        ({"message": "hi", "model": "someone/most-expensive"}, AgentError.MODEL_NOT_AVAILABLE),
+        ({"message": "hi", "thinking_effort": "maximum"}, AgentError.THINKING_EFFORT_NOT_AVAILABLE),
     ],
 )
-def test_turn_options_are_those_the_deployment_offers(frame: dict[str, Any], problem: str | None) -> None:
+def test_turn_options_are_those_the_deployment_offers(frame: dict[str, Any], problem: AgentError | None) -> None:
     assert turn_options_problem(frame) == problem
 
 
@@ -68,7 +68,10 @@ def frames(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 def test_a_model_the_deployment_does_not_offer_never_reaches_the_agent(frames: list[dict[str, Any]]) -> None:
     with TestClient(app).websocket_connect(f"{settings.API_V1_STR}/ws/agent") as websocket:
         websocket.send_json({"message": "hi", "model": "someone/most-expensive"})
-        assert websocket.receive_json() == {"type": "error", "data": {"message": "Model not available"}}
+        assert websocket.receive_json() == {
+            "type": "error",
+            "data": {"code": "model_not_available", "message": "Model not available"},
+        }
         websocket.send_json({"message": "hi", "model": MODEL})
         assert websocket.receive_json()["type"] == "reached_agent"
     assert [frame.get("model") for frame in frames] == [MODEL]
@@ -135,11 +138,12 @@ def test_turns_over_the_quota_never_reach_the_agent(
         raise RateLimitError(message="Rate limit exceeded")
 
     monkeypatch.setattr(agent_route, "check_rate_limit", exhausted)
+    rate_limited = {"code": "rate_limited", "message": AGENT_ERROR_MESSAGES[AgentError.RATE_LIMITED]}
     with TestClient(app).websocket_connect(f"{settings.API_V1_STR}/ws/agent") as websocket:
         websocket.send_json({"message": "hi"})
-        assert websocket.receive_json() == {"type": "error", "data": {"message": "Rate limit exceeded"}}
+        assert websocket.receive_json() == {"type": "error", "data": rate_limited}
         websocket.send_json({"message": "", "file_ids": [str(uuid.uuid4())]})
-        assert websocket.receive_json() == {"type": "error", "data": {"message": "Rate limit exceeded"}}
+        assert websocket.receive_json() == {"type": "error", "data": rate_limited}
         websocket.send_json({"type": "stop"})
         assert websocket.receive_json()["type"] == "reached_agent"
     assert frames == [{"type": "stop"}]
