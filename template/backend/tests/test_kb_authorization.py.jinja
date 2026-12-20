@@ -345,6 +345,28 @@ def test_a_safe_path_keeps_its_directories_and_refuses_escapes(tmp_path: Path) -
     for escape in ("../x", "/etc/passwd", "docs/../../x"):
         with pytest.raises(ValueError):
             validate_safe_path(tmp_path, escape)
+
+
+@pytest.mark.anyio
+async def test_an_invalid_connector_configuration_is_a_translatable_bad_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The message is static (the catalog translates it); the connector's reason is a detail."""
+    from app.schemas.sync_source import SyncSourceCreate
+    from app.services import sync_source as sync_source_module
+
+    class Refusing:
+        async def validate_config(self, config: dict[str, object]) -> tuple[bool, str]:
+            return False, "Missing required field: Bucket"
+
+    monkeypatch.setitem(sync_source_module.CONNECTOR_REGISTRY, "refusing", Refusing)
+    service = sync_source_module.SyncSourceService(MagicMock())
+    with pytest.raises(BadRequestError) as raised:
+        await service.create_source(SyncSourceCreate(name="n", connector_type="refusing", config={}))
+    assert raised.value.message == "Invalid connector configuration"
+    assert raised.value.details == {"connector_type": "refusing", "reason": "Missing required field: Bucket"}
+
+
 {%- else %}
 """Knowledge base authorization tests - not configured."""
 {%- endif %}
