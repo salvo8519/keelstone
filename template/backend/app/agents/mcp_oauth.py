@@ -88,7 +88,8 @@ async def _send(client: httpx2.AsyncClient, request: httpx2.Request) -> httpx2.R
         try:
             response = await client.send(request)
         except ValueError as exc:  # SSRFBlockedError, or a URL without a host
-            logger.warning("Blocked MCP OAuth request to %s: %s", request.url, exc)
+            # The host only: the path and query of an OAuth request can carry codes.
+            logger.warning("Blocked MCP OAuth request to %s: %s", request.url.host, exc)
             raise OAuthError("This server pointed the OAuth flow at a blocked address.") from exc
         if response.next_request is None:
             return response

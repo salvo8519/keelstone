@@ -16,7 +16,9 @@ of its own.
 """
 
 import asyncio
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import httpx
@@ -29,13 +31,40 @@ MAX_ADDRESSES_TRIED = 3
 # Longest wait for the name resolution of one request. The lookup runs in a thread, which
 # is abandoned (not stopped) when the wait ends.
 DNS_TIMEOUT_SECONDS = 5.0
+# Resolutions of outbound host names running at once, abandoned ones included. They run on
+# their own threads ("outbound-dns"), never on the event loop's default executor, which
+# also resolves the database and Redis hosts: a tenant's slow DNS cannot stall them.
+MAX_CONCURRENT_RESOLUTIONS = 8
 # Connections a transport may open at once; none is kept idle (see ``without_keepalive``).
 MAX_CONNECTIONS = 100
 
 
+_resolver = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_RESOLUTIONS, thread_name_prefix="outbound-dns")
+_resolutions_lock = threading.Lock()
+_resolutions_running = 0
+
+
+def _resolution_finished(_future: object) -> None:
+    global _resolutions_running
+    with _resolutions_lock:
+        _resolutions_running -= 1
+
+
 async def _resolve(url: str) -> tuple[str, ...]:
+    """Resolve on the dedicated pool; refuse at once when every resolver thread is busy.
+
+    Admission counts threads, not waiting requests: a lookup abandoned after
+    ``DNS_TIMEOUT_SECONDS`` keeps its thread, and its slot, until it returns.
+    """
+    global _resolutions_running
+    with _resolutions_lock:
+        if _resolutions_running >= MAX_CONCURRENT_RESOLUTIONS:
+            raise SSRFBlockedError("Too many host names are being resolved: try again later")
+        _resolutions_running += 1
+    future = _resolver.submit(resolve_public_addresses, url)
+    future.add_done_callback(_resolution_finished)
     try:
-        return await asyncio.wait_for(asyncio.to_thread(resolve_public_addresses, url), DNS_TIMEOUT_SECONDS)
+        return await asyncio.wait_for(asyncio.wrap_future(future), DNS_TIMEOUT_SECONDS)
     except TimeoutError as err:
         raise SSRFBlockedError("The host name could not be resolved in time") from err
 
@@ -44,8 +73,9 @@ class PinnedAddressMixin:
     """Send each request to a validated address of its host; mix in before an HTTP transport.
 
     At most ``MAX_ADDRESSES_TRIED`` addresses are tried, and together they share the request's
-    connect timeout: each attempt gets what is left of it, so unreachable addresses cannot hold
-    a worker beyond one connect timeout. ``connect_errors`` names the exceptions after which
+    connect timeout: each attempt gets what is left of it. Before the response, a request waits
+    at most ``DNS_TIMEOUT_SECONDS`` for the resolution plus one connect timeout for the
+    addresses tried. ``connect_errors`` names the exceptions after which
     the next address is tried; ``connect_timeout_error`` is raised when the time is spent.
     """
 

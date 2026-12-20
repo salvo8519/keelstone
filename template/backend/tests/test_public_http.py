@@ -9,6 +9,7 @@ import asyncio
 import datetime
 import itertools
 import ssl
+import threading
 import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
@@ -22,7 +23,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from app.core.public_http import MAX_ADDRESSES_TRIED, PublicHTTPTransport
+from app.core import public_http
+from app.core.public_http import MAX_ADDRESSES_TRIED, MAX_CONCURRENT_RESOLUTIONS, PublicHTTPTransport
 from app.core.sanitize import SSRFBlockedError, validate_webhook_url
 
 pytestmark = pytest.mark.anyio
@@ -425,3 +427,54 @@ async def test_environment_proxies_are_not_used(monkeypatch: pytest.MonkeyPatch)
 
     assert response.text == "ok"
     assert connections == [f"public.example:{port}"]
+
+
+async def test_slow_outbound_dns_does_not_stall_other_resolutions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Outbound lookups run on their own bounded pool: the default executor, which also
+    resolves the database and Redis hosts, stays free, and an extra lookup is refused at once."""
+    release = threading.Event()
+    threads: list[str] = []
+
+    def stuck(url: str) -> tuple[str, ...]:
+        threads.append(threading.current_thread().name)
+        release.wait(10)
+        return (PUBLIC,)
+
+    assert await _resolver_idle()
+    monkeypatch.setattr("app.core.public_http.resolve_public_addresses", stuck)
+    monkeypatch.setattr("app.core.public_http.DNS_TIMEOUT_SECONDS", 0.2)
+    send = AsyncMock(return_value=httpx.Response(200))
+    loop = asyncio.get_running_loop()
+    try:
+        with patch.object(httpx.AsyncHTTPTransport, "handle_async_request", send):
+            async with httpx.AsyncClient(transport=PublicHTTPTransport()) as client:
+                # Every resolver thread is taken; the waits end, the threads stay busy.
+                results = await asyncio.gather(
+                    *(client.get(f"https://slow{n}.example/") for n in range(MAX_CONCURRENT_RESOLUTIONS)),
+                    return_exceptions=True,
+                )
+                assert all(isinstance(result, SSRFBlockedError) for result in results)
+                assert len(threads) == MAX_CONCURRENT_RESOLUTIONS
+                assert all(name.startswith("outbound-dns") for name in threads)
+
+                started = time.monotonic()
+                await loop.getaddrinfo("localhost", 80)
+                assert time.monotonic() - started < 1.0
+
+                started = time.monotonic()
+                with pytest.raises(SSRFBlockedError, match="Too many"):
+                    await client.get("https://one-more.example/")
+                assert time.monotonic() - started < 0.1
+                send.assert_not_awaited()
+    finally:
+        release.set()
+    # The slots come back when the lookups return.
+    assert await _resolver_idle()
+
+
+async def _resolver_idle(seconds: float = 5.0) -> bool:
+    """Wait for lookups abandoned by earlier tests to return their resolver slots."""
+    deadline = time.monotonic() + seconds
+    while public_http._resolutions_running and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    return public_http._resolutions_running == 0

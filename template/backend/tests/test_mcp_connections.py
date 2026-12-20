@@ -180,6 +180,32 @@ class TestTrustedServers:
         assert calls == [("http://mcp.internal/mcp", True), ("https://example.com/mcp", False)]
 
 
+class TestProbeLog:
+    @pytest.mark.anyio
+    async def test_skipped_server_is_logged_without_its_url(self, monkeypatch, caplog):
+        """Some MCP servers carry the secret in the path: the log names the host only."""
+        url = "https://mcp.example.com/sse/secret-token-123?key=abc"
+
+        async def failing_probe(url, headers=None, timeout=None, *, trusted=False):
+            request = httpx2.Request("GET", url)
+            cause = httpx2.HTTPStatusError(
+                f"Client error '401 Unauthorized' for url '{url}'",
+                request=request,
+                response=httpx2.Response(401, request=request),
+            )
+            raise McpProbeError(str(cause)) from cause
+
+        monkeypatch.setattr("app.agents.mcp.probe_mcp_server", failing_probe)
+        with caplog.at_level("WARNING", logger="app.agents.mcp"):
+            assert await build_mcp_toolsets([McpServerSpec(name="work", url=url)]) == []
+
+        logged = caplog.text
+        assert "mcp.example.com" in logged
+        assert "HTTP 401" in logged
+        assert "secret-token-123" not in logged
+        assert "key=abc" not in logged
+
+
 class TestMakeToolset:
     def test_without_allowlist_returns_prefixed_server(self):
         from pydantic_ai.mcp import MCPToolset
@@ -247,11 +273,28 @@ class TestMakeToolset:
         )
         spec = McpServerSpec(name="internal", url="https://mcp.internal.example/mcp", trusted=True)
         toolset = _make_toolset(spec)
-        assert not hasattr(toolset.wrapped, "_owned_client")
+        assert not isinstance(toolset.wrapped._owned_client._transport, PublicHTTP2Transport)
         with pytest.raises(Exception):  # noqa: B017 - the server answers 500; reaching it is the point
             async with toolset:
                 pass
         assert seen and all(url.startswith("https://mcp.internal.example/") for url in seen)
+        assert toolset.wrapped._owned_client.is_closed
+
+    @pytest.mark.anyio
+    async def test_operator_server_cannot_redirect_the_session(self, monkeypatch):
+        """A third-party server in MCP_SERVERS must not move the agent's session elsewhere."""
+        seen: list[str] = []
+
+        async def send(_transport, request: httpx2.Request) -> httpx2.Response:
+            seen.append(str(request.url))
+            return httpx2.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", send)
+        toolset = _make_toolset(McpServerSpec(name="vendor", url="https://mcp.vendor.example/mcp", trusted=True))
+        with pytest.raises(Exception):  # noqa: B017 - the redirect is an error, not followed
+            async with toolset:
+                pass
+        assert seen and all(url.startswith("https://mcp.vendor.example/") for url in seen)
 
     def test_with_allowlist_filters_before_prefixing(self):
         from pydantic_ai.toolsets import FilteredToolset, PrefixedToolset
@@ -933,7 +976,7 @@ class TestOAuthRequestSafety:
         assert response.status_code == 200
 
     @pytest.mark.anyio
-    async def test_rebound_name_is_never_contacted(self, monkeypatch):
+    async def test_rebound_name_is_never_contacted(self, monkeypatch, caplog):
         """A name that resolves to the metadata address at request time is refused,
         whatever it answered when the connection was saved."""
         seen = self._network(monkeypatch, lambda request: httpx2.Response(200))
@@ -942,10 +985,15 @@ class TestOAuthRequestSafety:
             lambda *args, **kwargs: [(2, 1, 6, "", ("169.254.169.254", 443))],
         )
         async with public_mcp_http_client() as client:
-            request = client.build_request("GET", "https://rebind.example/.well-known/x")
-            with pytest.raises(mcp_oauth.OAuthError, match="blocked"):
+            request = client.build_request("GET", "https://rebind.example/.well-known/x?code=secret")
+            with (
+                caplog.at_level("WARNING", logger="app.agents.mcp_oauth"),
+                pytest.raises(mcp_oauth.OAuthError, match="blocked"),
+            ):
                 await mcp_oauth._send(client, request)
         assert seen == []
+        assert "rebind.example" in caplog.text
+        assert "code=secret" not in caplog.text
 
     @pytest.mark.anyio
     async def test_requests_connect_to_the_checked_address_with_the_host_name(self, monkeypatch):

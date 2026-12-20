@@ -24,6 +24,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx2
 from mcp.shared._httpx_utils import MCP_DEFAULT_SSE_READ_TIMEOUT, MCP_DEFAULT_TIMEOUT
@@ -218,6 +219,28 @@ def probe_error_message(exc: BaseException) -> str:
     return str(exc) or exc.__class__.__name__
 
 
+def _host(url: str) -> str:
+    return urlsplit(url).hostname or "unknown host"
+
+
+def _log_reason(exc: BaseException) -> str:
+    """The reason of a failed probe for the log, without any URL.
+
+    The message of an HTTP status error names the full URL; the log keeps its status,
+    other failures keep their type.
+    """
+    root: BaseException = exc.__cause__ if isinstance(exc, McpProbeError) and exc.__cause__ else exc
+    while isinstance(root, BaseExceptionGroup) and root.exceptions:
+        root = root.exceptions[0]
+    response = getattr(root, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is not None:
+        return f"HTTP {status}"
+    if isinstance(root, TimeoutError):
+        return "timed out"
+    return type(root).__name__
+
+
 def _tool_prefix(name: str) -> str:
     """Connection name → tool prefix, e.g. "github-work" → "github_work"."""
     return re.sub(r"[^a-z0-9_]", "_", name.lower()).strip("_") or "mcp"
@@ -231,23 +254,18 @@ def _make_toolset(spec: McpServerSpec) -> Any:
     allowlist filter runs before prefixing, so it compares against the
     unprefixed names the user picked in the UI.
     """
-    from pydantic_ai.mcp import MCPToolset
+    from mcp.client.streamable_http import create_mcp_http_client
 
-    server: Any
-    if spec.trusted:
-        server = MCPToolset(
-            spec.url,
-            headers=spec.headers or None,
-            id=f"mcp:{spec.name}",
-            init_timeout=settings.MCP_CONNECT_TIMEOUT_SECS,
-        )
-    else:
-        server = _client_owning_toolset_class()(
-            spec.url,
-            owned_client=public_mcp_http_client(headers=spec.headers or None),
-            id=f"mcp:{spec.name}",
-            init_timeout=settings.MCP_CONNECT_TIMEOUT_SECS,
-        )
+    # Both kinds own a client the run closes. Trusted servers (MCP_SERVERS) get the SDK
+    # client, which may reach the internal network; both clients leave redirects off, so
+    # a server cannot send the session elsewhere (FastMCP's own client would follow them).
+    client_factory = create_mcp_http_client if spec.trusted else public_mcp_http_client
+    server: Any = _client_owning_toolset_class()(
+        spec.url,
+        owned_client=client_factory(headers=spec.headers or None),
+        id=f"mcp:{spec.name}",
+        init_timeout=settings.MCP_CONNECT_TIMEOUT_SECS,
+    )
     if spec.allowed_tools is not None:
         allowed = set(spec.allowed_tools)
         server = server.filtered(lambda _ctx, tool: tool.name in allowed)
@@ -321,8 +339,12 @@ async def build_mcp_toolsets(specs: list[McpServerSpec]) -> list[Any]:
         try:
             await probe_mcp_server(spec.url, spec.headers, trusted=spec.trusted)
         except Exception as exc:
+            # The host only: a connection URL can carry a secret in its path or query.
             logger.warning(
-                "Skipping MCP server %r for this turn: %s", spec.name, probe_error_message(exc)
+                "Skipping MCP server %r (%s) for this turn: %s",
+                spec.name,
+                _host(spec.url),
+                _log_reason(exc),
             )
             return None
         return _make_toolset(spec)
