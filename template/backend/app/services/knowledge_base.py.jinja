@@ -33,9 +33,15 @@ def stored_knowledge_base_ids(stored: list[str]) -> set[UUID]:
     nothing. A value that is not an id selects nothing.
     """
     ids: set[UUID] = set()
+    discarded = 0
     for value in stored:
-        with contextlib.suppress(ValueError):
+        try:
             ids.add(UUID(str(value)))
+        except ValueError:
+            discarded += 1
+    if discarded:
+        # A selection of names or other text answers without documents: visible in the logs.
+        logger.warning("knowledge_base_ids_discarded", extra={"count": discarded})
     return ids
 
 

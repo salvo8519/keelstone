@@ -8,6 +8,7 @@ import json
 import logging
 import tempfile
 from pathlib import Path
+from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
@@ -27,7 +28,7 @@ from app.services.rag.config import DocumentExtensions, rag_status_channel
 from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.ingestion import IngestionService
-from app.services.rag.models import IngestionFailure, IngestionStatus
+from app.services.rag.models import IngestionFailure
 from app.services.knowledge_base import collection_tenant, source_tenant
 from app.services.sync_source import SyncSourceService
 from app.services.rag.vectorstore import build_vector_store
@@ -38,6 +39,19 @@ logger = logging.getLogger(__name__)
 def _build_ingestion_service() -> IngestionService:
     processor = DocumentProcessor(settings=settings.rag)
     return IngestionService(processor=processor, vector_store=build_vector_store())
+
+
+async def _with_ingestion_service(
+    run: Callable[..., Awaitable[dict[str, Any]]], *args: Any
+) -> dict[str, Any]:
+    """Run ``run(service, *args)`` and close the service's vector store afterwards (Keelstone).
+
+    Each task built a store (a client or a connection pool) and never closed it: a long-running
+    worker kept their connections until garbage collection.
+    """
+    service = _build_ingestion_service()
+    async with service.vector_store:
+        return await run(service, *args)
 
 
 {%- if use_celery %}
@@ -232,9 +246,14 @@ async def check_scheduled_syncs_flow() -> None:
 
 
 async def _run_ingestion(rag_document_id: str, collection_name: str, stored_object_id: str, source_path: str, replace: bool) -> dict[str, Any]:
+    return await _with_ingestion_service(
+        _ingest, rag_document_id, collection_name, stored_object_id, source_path, replace
+    )
+
+
+async def _ingest(ingestion_service: IngestionService, rag_document_id: str, collection_name: str, stored_object_id: str, source_path: str, replace: bool) -> dict[str, Any]:
     from app.services.rag_document import RAGDocumentService
     from app.services.stored_object import StoredObjectService
-    ingestion_service = _build_ingestion_service()
 
     try:
         async with get_worker_db_context() as db:
@@ -268,9 +287,12 @@ async def _run_ingestion(rag_document_id: str, collection_name: str, stored_obje
 
 
 async def _run_sync(sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
+    return await _with_ingestion_service(_sync, sync_log_id, source, collection_name, mode, path)
+
+
+async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
     from app.services.rag_document import RAGDocumentService
     from app.services.rag_sync import RAGSyncService
-    ingestion_service = _build_ingestion_service()
 
     from app.services.rag_sync import local_sync_files
 
@@ -394,6 +416,10 @@ async def _update_sync_log(sync_log_id: str, status: str, error_message: str | N
 
 
 async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> dict[str, Any]:
+    return await _with_ingestion_service(_source_sync, source_id, sync_log_id)
+
+
+async def _source_sync(ingestion_svc: IngestionService, source_id: str, sync_log_id: str | None = None) -> dict[str, Any]:
     """Core sync logic for connector-based sources (shared between all task frameworks).
 
     Fetches files from a remote connector (e.g. Google Drive, S3), downloads them
@@ -438,7 +464,6 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
             log_id = str(log.id)
 
     connector = connector_cls()
-    ingestion_svc = _build_ingestion_service()
 
     ingested = skipped = failed = total = 0
 

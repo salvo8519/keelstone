@@ -14,7 +14,7 @@ from app.core.config import settings
 from app.core.exceptions import BadRequestError, ExternalServiceError, NotFoundError
 from app.db.models.rag_document import RAGDocument
 from app.services.rag.config import get_supported_formats
-from app.services.rag.models import IngestionFailure, IngestionResult, IngestionStatus
+from app.services.rag.models import IngestionFailure, IngestionResult
 from app.repositories import rag_document_repo
 from app.schemas.rag import RAGIngestResponse, RAGTrackedDocumentItem, RAGTrackedDocumentList
 from app.services.file_storage import AsyncReadable, ObjectTooLargeError, iter_readable

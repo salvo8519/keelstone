@@ -1,7 +1,8 @@
 import logging
 import re
 from abc import ABC, abstractmethod
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 from app.core.exceptions import BadRequestError
 from app.services.rag.models import CollectionInfo, Document, DocumentPageChunk, SearchResult, DocumentInfo
@@ -111,6 +112,19 @@ class BaseVectorStore(ABC):
     @abstractmethod
     async def aclose(self) -> None:
         """Release the store's connections (application shutdown)."""
+
+    # Keelstone: a store built for one task (worker, outbox) is closed when the task ends;
+    # each one holds a client or a connection pool.
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.aclose()
 
     async def get_document_list(self, collection_name: str) -> RAGDocumentList:
         docs = await self.get_documents(collection_name)

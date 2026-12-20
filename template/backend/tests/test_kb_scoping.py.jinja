@@ -8,7 +8,7 @@ import pytest
 
 from app.core.exceptions import AuthorizationError, BadRequestError, NotFoundError
 from app.schemas.knowledge_base import KnowledgeBaseCreate
-from app.services.knowledge_base import KnowledgeBaseService
+from app.services.knowledge_base import KnowledgeBaseService, stored_knowledge_base_ids
 
 
 def _kb(scope: str, owner_user_id=None, organization_id=None, is_default: bool = False):
@@ -164,6 +164,18 @@ class TestKBAccessControl:
             _, kwargs = mock_list.call_args
             assert kwargs.get("user_id") == user_id
             assert kwargs.get("organization_id") == org_id
+
+
+
+
+def test_a_stored_value_that_is_not_an_id_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """A selection of names answers without documents: it must show in the logs."""
+    kept = uuid.uuid4()
+    with caplog.at_level("WARNING", logger="app.services.knowledge_base"):
+        ids = stored_knowledge_base_ids([str(kept).upper(), "handbook", ""])
+    assert ids == {kept}
+    [record] = [r for r in caplog.records if r.getMessage() == "knowledge_base_ids_discarded"]
+    assert record.count == 2
 
 
 {%- else %}
