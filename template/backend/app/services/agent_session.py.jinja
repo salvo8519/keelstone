@@ -70,6 +70,19 @@ from app.services.research import RESEARCH_TOOL_NAMES, ResearchToolkit
 logger = logging.getLogger(__name__)
 
 
+
+def _caused_by_timeout(exc: BaseException) -> bool:
+    """Whether ``exc`` is, or was raised from, a TimeoutError: frameworks may wrap the one that
+    ends an unanswered clarifying question (Keelstone)."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, TimeoutError):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
 class AgentSession:
     """One WebSocket session with the AI agent."""
 
@@ -418,9 +431,10 @@ class AgentSession:
 {%- endif %}
         except WebSocketDisconnect:
             raise
-        except Exception:
-            if self._turn_end_reason is not None:
-                # Keelstone: a clarifying question left unanswered ends the turn cleanly.
+        except Exception as exc:
+            if self._turn_end_reason is not None and _caused_by_timeout(exc):
+                # Keelstone: a clarifying question left unanswered ends the turn cleanly. Any
+                # other failure, after a timeout the framework absorbed, is still an error.
                 await send_event(
                     self.websocket,
                     "complete",

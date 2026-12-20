@@ -613,3 +613,6 @@ msgstr "Non è stato possibile elaborare il documento. Riprova più tardi."
 
 msgid "The sync could not be completed. Retry later."
 msgstr "Non è stato possibile completare la sincronizzazione. Riprova più tardi."
+
+msgid "The source is not configured correctly: check its connector, its path and its knowledge base."
+msgstr "La sorgente non è configurata correttamente: controlla il connettore, il percorso e la knowledge base."

@@ -386,7 +386,10 @@ class RAGDocumentService:
             collection_name=doc.collection_name,
             stored_object_id=str(doc.stored_object_id),
             filename=doc.filename,
-            replace=True,
+            # Keelstone: a failed ingestion leaves no vectors (IngestionService.ingest_file), so
+            # a retry has nothing to replace; replacing would match another document of the same
+            # name or content and delete its vectors.
+            replace=False,
         )
         return updated
 

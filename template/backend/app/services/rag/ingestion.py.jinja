@@ -5,6 +5,8 @@ import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+import httpx
+
 from app.core.config import settings
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.embeddings import EmbeddingService
@@ -21,6 +23,10 @@ from app.services.rag.vectorstore import PgVectorStore as VectorStore
 {%- endif %}
 
 logger = logging.getLogger(__name__)
+
+# Keelstone: failures of the infrastructure around a parser (network, remote parsing services,
+# timeouts), as opposed to a file the parser rejects.
+_TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (OSError, TimeoutError, httpx.HTTPError)
 
 
 class IngestionService:
@@ -104,6 +110,11 @@ class IngestionService:
         """
         try:
             document: Document = await self.processor.process_file(filepath)
+        except _TRANSIENT_ERRORS:
+            # Keelstone: a parser service out of reach or a timeout is not a damaged file: the
+            # owner is told to retry, not to replace the file.
+            logger.exception("Ingestion of %s failed: the parser could not run", filepath.name)
+            return self._failed(filepath, IngestionFailure.INTERNAL)
         except Exception:
             logger.exception("Ingestion of %s failed: the file could not be parsed", filepath.name)
             return self._failed(filepath, IngestionFailure.UNREADABLE)

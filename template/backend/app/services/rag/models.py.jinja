@@ -106,6 +106,7 @@ class IngestionFailure(StrEnum):
     INDEXING = "indexing"
     INTERNAL = "internal"
     SYNC = "sync"
+    SOURCE_MISCONFIGURED = "source_misconfigured"
 
 
 INGESTION_FAILURE_MESSAGES: dict[IngestionFailure, str] = {
@@ -118,6 +119,9 @@ INGESTION_FAILURE_MESSAGES: dict[IngestionFailure, str] = {
     ),
     IngestionFailure.INTERNAL: N_("The document could not be processed. Retry later."),
     IngestionFailure.SYNC: N_("The sync could not be completed. Retry later."),
+    IngestionFailure.SOURCE_MISCONFIGURED: N_(
+        "The source is not configured correctly: check its connector, its path and its knowledge base."
+    ),
 }
 
 

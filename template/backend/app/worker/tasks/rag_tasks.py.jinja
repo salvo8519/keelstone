@@ -50,8 +50,12 @@ def ingest_document_task(self: Any, rag_document_id: str, collection_name: str, 
     try:
         return asyncio.run(_run_ingestion(rag_document_id, collection_name, stored_object_id, source_path, replace))
     except Exception as exc:
-        logger.error("Ingestion failed: %s", exc)
-        asyncio.run(_update_status(rag_document_id, "error", error_message=IngestionFailure.INTERNAL))
+        logger.exception("Ingestion failed")
+        # Keelstone: the document becomes an error only when no retry is left; meanwhile it stays
+        # processing, so a user's retry cannot run a second ingestion beside the automatic one.
+        if self.request.retries >= self.max_retries:
+            asyncio.run(_update_status(rag_document_id, "error", error_message=IngestionFailure.INTERNAL))
+            raise
         raise self.retry(exc=exc, countdown=30) from exc
 
 
@@ -271,8 +275,10 @@ async def _run_sync(sync_log_id: str, source: str, collection_name: str, mode: s
     from app.services.rag_sync import local_sync_files
 
     if not Path(path).exists():
-        await _update_sync_log(sync_log_id, "error", error_message=f"Path not found: {path}")
-        return {"status": "error", "message": f"Path not found: {path}"}
+        # Keelstone: the server's path stays in the log, not in the sync log users read.
+        logger.error("Path not found: %s", path)
+        await _update_sync_log(sync_log_id, "error", error_message=IngestionFailure.SOURCE_MISCONFIGURED)
+        return {"status": "error", "message": "Path not found"}
     # Keelstone: only files inside RAG_LOCAL_SYNC_ROOT, symbolic links included.
     files = local_sync_files(path)
 
@@ -404,7 +410,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
             )
             # Keelstone: the log opened by the trigger is closed, not left running.
             if sync_log_id:
-                await _update_sync_log(sync_log_id, "error", f"Unknown connector: {source.connector_type}")
+                await _update_sync_log(sync_log_id, "error", IngestionFailure.SOURCE_MISCONFIGURED)
             return {"status": "error", "message": f"Unknown connector: {source.connector_type}"}
 
         raw_config = source.config if isinstance(source.config, dict) else json.loads(source.config)
@@ -416,7 +422,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
             message = "The source does not feed a knowledge base of its organization"
             await source_svc.update_after_sync(source_id, "error", message)
             if sync_log_id:
-                await _update_sync_log(sync_log_id, "error", message)
+                await _update_sync_log(sync_log_id, "error", IngestionFailure.SOURCE_MISCONFIGURED)
             return {"status": "error", "message": message}
         tenant = found
 
@@ -452,11 +458,11 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                         ingested += 1
                     else:
                         failed += 1
-                except Exception as e:
-                    logger.warning("Failed to sync %s: %s", remote_file.name, e)
+                except Exception:
+                    logger.exception("Failed to sync %s", remote_file.name)
                     failed += 1
-    except Exception as e:
-        logger.error("Source sync failed for %s: %s", source_id, e)
+    except Exception:
+        logger.exception("Source sync failed for %s", source_id)
         failed = max(failed, 1)
 
     async with get_worker_db_context() as db:
@@ -470,6 +476,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                 ingested=ingested,
                 skipped=skipped,
                 failed=failed,
+                error_message=IngestionFailure.SYNC if failed else None,
             )
             await source_svc.update_after_sync(
                 source_id,
@@ -477,7 +484,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                 error=f"{failed} files failed" if failed else None,
             )
         except Exception:
-            logger.error("Failed to update sync status for source %s", source_id)
+            logger.exception("Failed to update sync status for source %s", source_id)
 
     logger.info(
         "Source sync complete: %s — total=%d, ingested=%d, skipped=%d, failed=%d",
