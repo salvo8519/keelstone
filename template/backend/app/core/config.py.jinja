@@ -837,6 +837,14 @@ class Settings(BaseSettings):
     # endpoint is chosen by a tenant and requested from inside the network (SSRF); boto3
     # cannot pin a validated address, so only endpoints listed by the deployment are used.
     S3_RAG_ALLOWED_ENDPOINTS: list[str] = []
+
+    @field_validator("S3_RAG_ALLOWED_ENDPOINTS")
+    @classmethod
+    def normalize_s3_allowed_endpoints(cls, v: list[str]) -> list[str]:
+        """Bare http or https origins only, in canonical form; a malformed entry stops the start."""
+        from app.core.sanitize import normalize_endpoint_url
+
+        return [normalize_endpoint_url(endpoint) for endpoint in v]
     S3_RAG_ACCESS_KEY: str = ""
     S3_RAG_SECRET_KEY: str = ""
     S3_RAG_BUCKET: str = "{{ project_slug }}-rag"

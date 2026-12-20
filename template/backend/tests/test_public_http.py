@@ -7,7 +7,9 @@ real TLS handshake.
 
 import asyncio
 import datetime
+import itertools
 import ssl
+import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -20,7 +22,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from app.core.public_http import PublicHTTPTransport
+from app.core.public_http import MAX_ADDRESSES_TRIED, PublicHTTPTransport
 from app.core.sanitize import SSRFBlockedError, validate_webhook_url
 
 pytestmark = pytest.mark.anyio
@@ -285,3 +287,141 @@ async def test_tls_refuses_a_certificate_for_another_host(tmp_path: Path) -> Non
             async with httpx.AsyncClient(transport=PublicHTTPTransport(verify=client_context)) as client:
                 with pytest.raises(httpx.ConnectError, match=r"[Hh]ostname mismatch"):
                     await client.get(f"https://public.example:{port}/")
+
+
+# Limits: unreachable addresses, slow resolvers, connection reuse and proxies.
+
+
+async def test_unreachable_addresses_share_one_connect_timeout() -> None:
+    """A host with many unreachable addresses holds the request for one connect timeout."""
+    attempts: list[float] = []
+
+    async def unreachable(request: httpx.Request) -> httpx.Response:
+        budget = request.extensions["timeout"]["connect"]
+        attempts.append(budget)
+        await asyncio.sleep(min(budget, 0.25))
+        raise httpx.ConnectTimeout("timed out")
+
+    addresses = tuple(f"93.184.216.{n}" for n in range(1, 31))
+    connect_timeout = 0.6
+    with (
+        patch("app.core.public_http.resolve_public_addresses", return_value=addresses),
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", AsyncMock(side_effect=unreachable)),
+    ):
+        async with httpx.AsyncClient(
+            transport=PublicHTTPTransport(), timeout=httpx.Timeout(30.0, connect=connect_timeout)
+        ) as client:
+            started = time.monotonic()
+            with pytest.raises(httpx.ConnectTimeout):
+                await client.get("https://many.example/")
+            elapsed = time.monotonic() - started
+
+    assert len(attempts) <= MAX_ADDRESSES_TRIED
+    assert elapsed < connect_timeout + 0.2
+    # Each attempt gets what is left of the budget, never a full connect timeout again.
+    assert all(later < earlier for earlier, later in itertools.pairwise(attempts))
+
+
+async def test_at_most_three_addresses_are_tried() -> None:
+    send = AsyncMock(side_effect=httpx.ConnectError("refused"))
+    addresses = tuple(f"93.184.216.{n}" for n in range(1, 31))
+    with (
+        patch("app.core.public_http.resolve_public_addresses", return_value=addresses),
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", send),
+    ):
+        async with httpx.AsyncClient(transport=PublicHTTPTransport()) as client:
+            with pytest.raises(httpx.ConnectError):
+                await client.get("https://many.example/")
+
+    assert send.await_count == MAX_ADDRESSES_TRIED == 3
+
+
+async def test_read_timeout_is_left_to_the_connection() -> None:
+    send = AsyncMock(return_value=httpx.Response(200))
+    with (
+        patch("app.core.public_http.resolve_public_addresses", return_value=(PUBLIC,)),
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", send),
+    ):
+        async with httpx.AsyncClient(
+            transport=PublicHTTPTransport(), timeout=httpx.Timeout(30.0, connect=2.0)
+        ) as client:
+            await client.get("https://example.com/")
+
+    timeouts = send.call_args.args[0].extensions["timeout"]
+    assert timeouts["read"] == 30.0
+    assert 0 < timeouts["connect"] <= 2.0
+
+
+async def test_slow_resolution_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow(*_args: object, **_kwargs: object) -> list[tuple]:
+        time.sleep(0.5)
+        return _addrinfo(PUBLIC)
+
+    monkeypatch.setattr("app.core.public_http.DNS_TIMEOUT_SECONDS", 0.05)
+    send = AsyncMock()
+    with (
+        patch("app.core.sanitize.socket.getaddrinfo", side_effect=slow),
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", send),
+    ):
+        async with httpx.AsyncClient(transport=PublicHTTPTransport()) as client:
+            with pytest.raises(SSRFBlockedError):
+                await client.get("https://slow.example/")
+    send.assert_not_awaited()
+
+
+@asynccontextmanager
+async def _http_server(connections: list[str]) -> AsyncGenerator[int]:
+    """A plain HTTP server on loopback that records the Host header of every connection."""
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            host = next(
+                line.split(b":", 1)[1].strip().decode()
+                for line in head.split(b"\r\n")
+                if line.lower().startswith(b"host:")
+            )
+            connections.append(host)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            await writer.drain()
+            # Keep the connection open, as a server allowing keep-alive would.
+            await reader.read()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        yield server.sockets[0].getsockname()[1]
+    finally:
+        server.close()
+
+
+async def test_no_connection_is_reused_across_host_names() -> None:
+    """Two names on one address get two connections: the pool keeps none idle."""
+    connections: list[str] = []
+    async with _http_server(connections) as port:
+        with patch("app.core.public_http.resolve_public_addresses", return_value=("127.0.0.1",)):
+            async with httpx.AsyncClient(transport=PublicHTTPTransport()) as client:
+                await client.get(f"http://first.example:{port}/")
+                await client.get(f"http://second.example:{port}/")
+                await client.get(f"http://first.example:{port}/")
+
+    assert connections == [f"first.example:{port}", f"second.example:{port}", f"first.example:{port}"]
+
+
+async def test_environment_proxies_are_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A proxy would resolve the name again: the request goes straight to the pinned address."""
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.setenv(name, "http://proxy.invalid:3128")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    connections: list[str] = []
+    async with _http_server(connections) as port:
+        with patch("app.core.public_http.resolve_public_addresses", return_value=("127.0.0.1",)):
+            async with httpx.AsyncClient(transport=PublicHTTPTransport(), timeout=5.0) as client:
+                response = await client.get(f"http://public.example:{port}/")
+
+    assert response.text == "ok"
+    assert connections == [f"public.example:{port}"]

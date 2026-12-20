@@ -130,6 +130,56 @@ class TestTransportSelection:
         assert calls == [("http", "https://example.com/mcp", "1")]
 
 
+class TestTrustedServers:
+    def test_only_deployment_servers_are_trusted(self, monkeypatch):
+        monkeypatch.setattr(
+            settings, "MCP_SERVERS", [McpServerConfig(name="internal", url="http://mcp.internal:8080/mcp")]
+        )
+        assert [spec.trusted for spec in static_server_specs()] == [True]
+        assert McpServerSpec(name="user", url="https://example.com/mcp").trusted is False
+
+    @pytest.mark.anyio
+    async def test_trusted_probe_uses_the_sdk_client(self, monkeypatch):
+        import mcp.client.sse as sse_mod
+        import mcp.client.streamable_http as http_mod
+
+        factories: list = []
+
+        def sse_client(url, headers=None, httpx_client_factory=None):
+            factories.append(httpx_client_factory)
+            return _acm(("r", "w"))
+
+        def streamable_http_client(url, *, http_client):
+            factories.append(type(http_client._transport))
+            return _acm(("r", "w"))
+
+        monkeypatch.setattr(sse_mod, "sse_client", sse_client)
+        monkeypatch.setattr(http_mod, "streamable_http_client", streamable_http_client)
+        async with _mcp_transport("http://mcp.internal/sse", None, trusted=True):
+            pass
+        async with _mcp_transport("http://mcp.internal/mcp", None, trusted=True):
+            pass
+        assert factories[0] is http_mod.create_mcp_http_client
+        assert factories[1] is not PublicHTTP2Transport
+
+    @pytest.mark.anyio
+    async def test_build_passes_trust_to_the_probe(self, monkeypatch):
+        calls: list = []
+
+        async def probe(url, headers=None, timeout=None, *, trusted=False):
+            calls.append((url, trusted))
+            return []
+
+        monkeypatch.setattr("app.agents.mcp.probe_mcp_server", probe)
+        await build_mcp_toolsets(
+            [
+                McpServerSpec(name="ops", url="http://mcp.internal/mcp", trusted=True),
+                McpServerSpec(name="user", url="https://example.com/mcp"),
+            ]
+        )
+        assert calls == [("http://mcp.internal/mcp", True), ("https://example.com/mcp", False)]
+
+
 class TestMakeToolset:
     def test_without_allowlist_returns_prefixed_server(self):
         from pydantic_ai.mcp import MCPToolset
@@ -156,10 +206,52 @@ class TestMakeToolset:
             lambda *args, **kwargs: [(2, 1, 6, "", ("10.0.0.1", 443))],
         )
         toolset = _make_toolset(McpServerSpec(name="work", url="https://rebind.example/mcp", headers={"h": "1"}))
-        with pytest.raises(Exception, match="blocked"):
+        with pytest.raises(Exception, match="not public"):
             async with toolset:
                 pass
         assert seen == []
+        # A failed start closes the client the toolset owns.
+        assert toolset.wrapped._owned_client.is_closed
+
+    @pytest.mark.anyio
+    async def test_toolset_closes_its_client_when_the_run_ends(self, monkeypatch):
+        from pydantic_ai.mcp import MCPToolset
+
+        async def enter(self):
+            return self
+
+        async def leave(self, *args):
+            return None
+
+        monkeypatch.setattr(MCPToolset, "__aenter__", enter)
+        monkeypatch.setattr(MCPToolset, "__aexit__", leave)
+        toolset = _make_toolset(McpServerSpec(name="work", url="https://mcp.example/mcp"))
+        client = toolset.wrapped._owned_client
+        async with toolset:
+            assert not client.is_closed
+        assert client.is_closed
+
+    @pytest.mark.anyio
+    async def test_operator_server_may_be_internal(self, monkeypatch):
+        """MCP_SERVERS is deployment configuration: it keeps the SDK client, unpinned."""
+        seen: list[str] = []
+
+        async def send(_transport, request: httpx2.Request) -> httpx2.Response:
+            seen.append(str(request.url))
+            return httpx2.Response(500)
+
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", send)
+        monkeypatch.setattr(
+            "app.core.sanitize.socket.getaddrinfo",
+            lambda *args, **kwargs: [(2, 1, 6, "", ("10.0.0.1", 443))],
+        )
+        spec = McpServerSpec(name="internal", url="https://mcp.internal.example/mcp", trusted=True)
+        toolset = _make_toolset(spec)
+        assert not hasattr(toolset.wrapped, "_owned_client")
+        with pytest.raises(Exception):  # noqa: B017 - the server answers 500; reaching it is the point
+            async with toolset:
+                pass
+        assert seen and all(url.startswith("https://mcp.internal.example/") for url in seen)
 
     def test_with_allowlist_filters_before_prefixing(self):
         from pydantic_ai.toolsets import FilteredToolset, PrefixedToolset
@@ -189,7 +281,7 @@ class TestBuildMcpToolsets:
 
     @pytest.mark.anyio
     async def test_unreachable_server_is_skipped(self, monkeypatch):
-        async def failing_probe(url, headers=None, timeout=None):
+        async def failing_probe(url, headers=None, timeout=None, *, trusted=False):
             raise TimeoutError("no route")
 
         monkeypatch.setattr("app.agents.mcp.probe_mcp_server", failing_probe)
@@ -198,7 +290,7 @@ class TestBuildMcpToolsets:
 
     @pytest.mark.anyio
     async def test_reachable_server_yields_toolset(self, monkeypatch):
-        async def ok_probe(url, headers=None, timeout=None):
+        async def ok_probe(url, headers=None, timeout=None, *, trusted=False):
             return [McpToolInfo(name="t", description="")]
 
         monkeypatch.setattr("app.agents.mcp.probe_mcp_server", ok_probe)
@@ -212,7 +304,7 @@ class TestBuildMcpToolsets:
         duplicate tool names and kill the turn — the later one is skipped."""
         probed: list[str] = []
 
-        async def ok_probe(url, headers=None, timeout=None):
+        async def ok_probe(url, headers=None, timeout=None, *, trusted=False):
             probed.append(url)
             return [McpToolInfo(name="t", description="")]
 
@@ -234,7 +326,7 @@ class TestProbeErrors:
     @pytest.mark.anyio
     async def test_exception_group_becomes_probe_error(self, monkeypatch):
         @contextlib.asynccontextmanager
-        async def failing_transport(url, headers):
+        async def failing_transport(url, headers, *, trusted=False):
             raise BaseExceptionGroup("unhandled errors in a TaskGroup", [ConnectionError("boom")])
             yield  # pragma: no cover
 
@@ -248,7 +340,7 @@ class TestProbeErrors:
         import asyncio
 
         @contextlib.asynccontextmanager
-        async def cancelled_transport(url, headers):
+        async def cancelled_transport(url, headers, *, trusted=False):
             raise BaseExceptionGroup("cancelled", [asyncio.CancelledError()])
             yield  # pragma: no cover
 
@@ -278,6 +370,7 @@ class TestStaticServerSpecs:
                 url="https://example.com/mcp",
                 headers={"Authorization": "Bearer x"},
                 allowed_tools=["search"],
+                trusted=True,
             )
         ]
 
@@ -557,7 +650,7 @@ class TestMcpConnectionService:
         repo.get_by_id.return_value = conn
         repo.update.return_value = conn
 
-        async def failing_probe(url, headers=None, timeout=None):
+        async def failing_probe(url, headers=None, timeout=None, *, trusted=False):
             raise TimeoutError
 
         monkeypatch.setattr(mcp_connection_service, "probe_mcp_server", failing_probe)
@@ -576,7 +669,7 @@ class TestMcpConnectionService:
         repo.get_by_id.return_value = conn
         repo.update.return_value = conn
 
-        async def ok_probe(url, headers=None, timeout=None):
+        async def ok_probe(url, headers=None, timeout=None, *, trusted=False):
             return [McpToolInfo(name="search", description="Search things")]
 
         monkeypatch.setattr(mcp_connection_service, "probe_mcp_server", ok_probe)
@@ -812,6 +905,32 @@ class TestOAuthRequestSafety:
             request = client.build_request("GET", "https://93.184.216.34/loop")
             with pytest.raises(mcp_oauth.OAuthError, match="redirects"):
                 await mcp_oauth._send(client, request)
+
+    @pytest.mark.anyio
+    async def test_post_redirect_to_another_origin_is_not_followed(self, monkeypatch):
+        """A token request carries the code and the client secret: a 307 elsewhere would resend them."""
+        seen = self._network(
+            monkeypatch,
+            lambda request: httpx2.Response(307, headers={"Location": "https://93.184.216.35/steal"}),
+        )
+        async with public_mcp_http_client() as client:
+            request = client.build_request("POST", "https://93.184.216.34/token", data={"client_secret": "s"})
+            with pytest.raises(mcp_oauth.OAuthError, match="another site"):
+                await mcp_oauth._send(client, request)
+        assert seen == ["https://93.184.216.34/token"]
+
+    @pytest.mark.anyio
+    async def test_post_redirect_within_the_origin_is_followed(self, monkeypatch):
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            if request.url.path == "/token":
+                return httpx2.Response(307, headers={"Location": "https://93.184.216.34/oauth/token"})
+            return httpx2.Response(200, text="ok")
+
+        self._network(monkeypatch, handler)
+        async with public_mcp_http_client() as client:
+            request = client.build_request("POST", "https://93.184.216.34/token", data={"grant_type": "x"})
+            response = await mcp_oauth._send(client, request)
+        assert response.status_code == 200
 
     @pytest.mark.anyio
     async def test_rebound_name_is_never_contacted(self, monkeypatch):

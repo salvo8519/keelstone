@@ -616,3 +616,6 @@ msgstr "Non è stato possibile completare la sincronizzazione. Riprova più tard
 
 msgid "The source is not configured correctly: check its connector, its path and its knowledge base."
 msgstr "La sorgente non è configurata correttamente: controlla il connettore, il percorso e la knowledge base."
+
+msgid "The webhook URL must be a public http or https address"
+msgstr "L'URL del webhook deve essere un indirizzo http o https pubblico"

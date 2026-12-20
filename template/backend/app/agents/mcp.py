@@ -17,6 +17,7 @@ SSE-only servers such as Atlassian/Jira work alongside streamable-HTTP ones.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import re
 from collections.abc import AsyncGenerator
@@ -62,6 +63,7 @@ class PublicHTTP2Transport(PinnedAddressMixin, httpx2.AsyncHTTPTransport):
     """
 
     connect_errors = (httpx2.ConnectError, httpx2.ConnectTimeout)
+    connect_timeout_error = httpx2.ConnectTimeout
 
     def __init__(self, **options: Any) -> None:
         super().__init__(**without_keepalive(options, httpx2.Limits))
@@ -75,8 +77,9 @@ def public_mcp_http_client(
     """An MCP HTTP client (the SDK's ``McpHttpClientFactory``) on the pinned transport.
 
     Same defaults as the SDK's ``create_mcp_http_client``: redirects off, 30 s for
-    connect and write, 300 s to read a stream. Every MCP server URL comes from a user
-    or from a remote server, so every MCP request uses this client.
+    connect and write, 300 s to read a stream. Used for every URL a user or a remote
+    server chose (user connections, OAuth); servers of ``MCP_SERVERS`` are deployment
+    configuration and keep the SDK client, so they may live on the internal network.
     """
     return httpx2.AsyncClient(
         headers=headers,
@@ -103,6 +106,10 @@ class McpServerSpec:
     headers: dict[str, str] = field(default_factory=dict)
     # None = expose every tool the server offers.
     allowed_tools: list[str] | None = None
+    # Keelstone: True only for MCP_SERVERS (deployment configuration, trusted like the
+    # other operator settings): such a server may be internal and uses the SDK client.
+    # Every other spec comes from a user and goes through the pinned client.
+    trusted: bool = False
 
 
 def static_server_specs() -> list[McpServerSpec]:
@@ -113,6 +120,7 @@ def static_server_specs() -> list[McpServerSpec]:
             url=cfg.url,
             headers=cfg.headers,
             allowed_tools=cfg.allowed_tools,
+            trusted=True,
         )
         for cfg in settings.MCP_SERVERS
     ]
@@ -120,7 +128,7 @@ def static_server_specs() -> list[McpServerSpec]:
 
 @asynccontextmanager
 async def _mcp_transport(
-    url: str, headers: dict[str, str] | None
+    url: str, headers: dict[str, str] | None, *, trusted: bool = False
 ) -> AsyncGenerator[tuple[Any, Any]]:
     """Open the right client transport for *url*, yielding ``(read, write)``.
 
@@ -129,12 +137,14 @@ async def _mcp_transport(
     like Atlassian/Jira), everything else uses streamable HTTP, whose headers
     ride on the HTTP client it is handed.
     """
+    from mcp.client.streamable_http import create_mcp_http_client
     from pydantic_ai.mcp import infer_transport_type_from_url
 
+    client_factory = create_mcp_http_client if trusted else public_mcp_http_client
     if infer_transport_type_from_url(url) == "sse":
         from mcp.client.sse import sse_client
 
-        async with sse_client(url, headers=headers or None, httpx_client_factory=public_mcp_http_client) as (
+        async with sse_client(url, headers=headers or None, httpx_client_factory=client_factory) as (
             read,
             write,
         ):
@@ -143,7 +153,7 @@ async def _mcp_transport(
         from mcp.client.streamable_http import streamable_http_client
 
         async with (
-            public_mcp_http_client(headers=headers or None) as http_client,
+            client_factory(headers=headers or None) as http_client,
             streamable_http_client(url, http_client=http_client) as (read, write),
         ):
             yield read, write
@@ -153,6 +163,8 @@ async def probe_mcp_server(
     url: str,
     headers: dict[str, str] | None = None,
     timeout: float | None = None,
+    *,
+    trusted: bool = False,
 ) -> list[McpToolInfo]:
     """Connect to an MCP server and list its tools.
 
@@ -169,7 +181,7 @@ async def probe_mcp_server(
     try:
         async with asyncio.timeout(timeout or settings.MCP_CONNECT_TIMEOUT_SECS):
             async with (
-                _mcp_transport(url, headers) as (read, write),
+                _mcp_transport(url, headers, trusted=trusted) as (read, write),
                 ClientSession(read, write) as session,
             ):
                 await session.initialize()
@@ -221,18 +233,58 @@ def _make_toolset(spec: McpServerSpec) -> Any:
     """
     from pydantic_ai.mcp import MCPToolset
 
-    # The toolset borrows the client and never closes it; the pinned transport keeps
-    # no idle connection, so an unclosed client holds no socket after the run.
-    server: Any = MCPToolset(
-        spec.url,
-        http_client=public_mcp_http_client(headers=spec.headers or None),
-        id=f"mcp:{spec.name}",
-        init_timeout=settings.MCP_CONNECT_TIMEOUT_SECS,
-    )
+    server: Any
+    if spec.trusted:
+        server = MCPToolset(
+            spec.url,
+            headers=spec.headers or None,
+            id=f"mcp:{spec.name}",
+            init_timeout=settings.MCP_CONNECT_TIMEOUT_SECS,
+        )
+    else:
+        server = _client_owning_toolset_class()(
+            spec.url,
+            owned_client=public_mcp_http_client(headers=spec.headers or None),
+            id=f"mcp:{spec.name}",
+            init_timeout=settings.MCP_CONNECT_TIMEOUT_SECS,
+        )
     if spec.allowed_tools is not None:
         allowed = set(spec.allowed_tools)
         server = server.filtered(lambda _ctx, tool: tool.name in allowed)
     return server.prefixed(_tool_prefix(spec.name))
+
+
+@functools.cache
+def _client_owning_toolset_class() -> type[Any]:
+    """``MCPToolset`` that closes its pinned client when its last run exits.
+
+    The toolset borrows a client and never closes it. Toolsets of user connections are
+    built for one turn (``build_toolsets_for_user``), so the client is closed when that
+    turn's run leaves the toolset; entering it again afterwards fails loudly.
+    """
+    from pydantic_ai.mcp import MCPToolset
+
+    class ClientOwningMCPToolset(MCPToolset):
+        def __init__(self, *args: Any, owned_client: httpx2.AsyncClient, **kwargs: Any) -> None:
+            super().__init__(*args, http_client=owned_client, **kwargs)
+            self._owned_client = owned_client
+
+        async def __aenter__(self) -> Any:
+            try:
+                return await super().__aenter__()
+            except BaseException:
+                if not self.is_running:
+                    await self._owned_client.aclose()
+                raise
+
+        async def __aexit__(self, *args: Any) -> bool | None:
+            try:
+                return await super().__aexit__(*args)
+            finally:
+                if not self.is_running:
+                    await self._owned_client.aclose()
+
+    return ClientOwningMCPToolset
 
 
 def _dedupe_by_prefix(specs: list[McpServerSpec]) -> list[McpServerSpec]:
@@ -267,7 +319,7 @@ async def build_mcp_toolsets(specs: list[McpServerSpec]) -> list[Any]:
 
     async def _try(spec: McpServerSpec) -> Any | None:
         try:
-            await probe_mcp_server(spec.url, spec.headers)
+            await probe_mcp_server(spec.url, spec.headers, trusted=spec.trusted)
         except Exception as exc:
             logger.warning(
                 "Skipping MCP server %r for this turn: %s", spec.name, probe_error_message(exc)

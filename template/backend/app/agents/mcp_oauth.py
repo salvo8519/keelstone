@@ -92,8 +92,17 @@ async def _send(client: httpx2.AsyncClient, request: httpx2.Request) -> httpx2.R
             raise OAuthError("This server pointed the OAuth flow at a blocked address.") from exc
         if response.next_request is None:
             return response
+        if request.method != "GET" and _origin(response.next_request.url) != _origin(request.url):
+            # A registration or token request carries the client secret and the code:
+            # they stay with the origin the flow chose.
+            logger.warning("Refused MCP OAuth redirect of a %s request to another origin", request.method)
+            raise OAuthError("This server redirected an OAuth request to another site.")
         request = response.next_request
     raise OAuthError("Too many redirects while talking to this server.")
+
+
+def _origin(url: httpx2.URL) -> tuple[str, str, int | None]:
+    return url.scheme, url.host, url.port
 
 
 class McpOAuthPayload(BaseModel):

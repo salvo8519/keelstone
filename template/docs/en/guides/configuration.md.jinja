@@ -577,6 +577,15 @@ Documents and chat files are stored objects; see `docs/en/concepts/document-stor
 | `S3_PRESIGN_TTL_SECONDS` | `300` | Lifetime of a presigned URL |
 {%- endif %}
 
+## Outbound requests to user addresses
+
+Requests to an address that a user, a tenant or a remote server chose (webhook deliveries,
+the fetch-URL tool, MCP connections of users and their OAuth flow) resolve the host name once,
+refuse internal addresses and connect to the checked address. They do not use `HTTPS_PROXY`,
+`HTTP_PROXY` or `ALL_PROXY`: a proxy would resolve the name again, after the check. A deployment
+that must send all traffic through an egress proxy enforces its own allowlist there. Servers of
+`MCP_SERVERS` and the other addresses of this page are deployment settings and may be internal.
+
 {%- if enable_docker %}
 
 ## Docker / Production
