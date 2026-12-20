@@ -1,0 +1,124 @@
+{%- if enable_rag %}
+"""Retrieval evaluation (Keelstone): measure whether search finds the documents that answer a
+question, so that every change to chunking, embeddings or ranking is compared with a baseline.
+
+A dataset is a JSON file of cases: a question and the file names of the documents that answer
+it. The metrics need no language model:
+
+- hit rate at k: the share of questions with at least one expected document in the first k
+  results;
+- recall at k: the share of expected documents found in the first k results, averaged over the
+  questions;
+- mean reciprocal rank: the average of 1 / rank of the first expected document (0 when none is
+  found).
+
+A run writes a report; ``compare`` refuses a run whose metrics fall below a baseline report by
+more than a tolerance.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Protocol
+
+from app.services.rag.models import SearchResult
+from app.services.rag.tenancy import TenantFilter
+
+METRICS = ("hit_rate", "recall", "mrr")
+
+
+class Retriever(Protocol):
+    async def retrieve(
+        self, query: str, collection_name: str, *, tenants: TenantFilter, limit: int = 5
+    ) -> list[SearchResult]: ...
+
+
+@dataclass(frozen=True)
+class EvaluationCase:
+    question: str
+    expected: tuple[str, ...]
+
+
+@dataclass
+class CaseResult:
+    question: str
+    expected: list[str]
+    found: list[str]
+    first_rank: int | None
+
+
+@dataclass
+class EvaluationReport:
+    collection: str
+    top_k: int
+    cases: int
+    hit_rate: float
+    recall: float
+    mrr: float
+    results: list[CaseResult] = field(default_factory=list)
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=2, ensure_ascii=False)
+
+
+def load_cases(path: Path) -> list[EvaluationCase]:
+    """The cases of a dataset file: ``{"cases": [{"question": ..., "expected": [file, ...]}]}``."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    cases = [
+        EvaluationCase(question=item["question"], expected=tuple(item["expected"]))
+        for item in data["cases"]
+    ]
+    if not cases or any(not case.question or not case.expected for case in cases):
+        raise ValueError(f"{path}: every case needs a question and at least one expected document")
+    return cases
+
+
+def _source(result: SearchResult) -> str:
+    """The file a result comes from, without its folders."""
+    name = result.metadata.get("filename") or result.metadata.get("source_path") or ""
+    return Path(str(name)).name
+
+
+async def evaluate(
+    retriever: Retriever,
+    cases: list[EvaluationCase],
+    *,
+    collection: str,
+    tenants: TenantFilter,
+    top_k: int = 5,
+) -> EvaluationReport:
+    """Run every case against the collection and compute the metrics."""
+    results: list[CaseResult] = []
+    hits = recall = reciprocal = 0.0
+    for case in cases:
+        retrieved = await retriever.retrieve(case.question, collection, tenants=tenants, limit=top_k)
+        ranked = [_source(result) for result in retrieved[:top_k]]
+        expected = set(case.expected)
+        found = [name for name in dict.fromkeys(ranked) if name in expected]
+        first_rank = next((rank for rank, name in enumerate(ranked, 1) if name in expected), None)
+        hits += 1.0 if found else 0.0
+        recall += len(found) / len(expected)
+        reciprocal += 1.0 / first_rank if first_rank else 0.0
+        results.append(CaseResult(case.question, sorted(expected), found, first_rank))
+    count = len(cases)
+    return EvaluationReport(
+        collection=collection,
+        top_k=top_k,
+        cases=count,
+        hit_rate=round(hits / count, 4),
+        recall=round(recall / count, 4),
+        mrr=round(reciprocal / count, 4),
+        results=results,
+    )
+
+
+def compare(report: EvaluationReport, baseline: dict[str, float], *, tolerance: float) -> list[str]:
+    """The metrics that fell below the baseline by more than ``tolerance`` (absolute)."""
+    return [
+        f"{metric}: {getattr(report, metric):.4f} < baseline {baseline[metric]:.4f} - {tolerance}"
+        for metric in METRICS
+        if metric in baseline and getattr(report, metric) < baseline[metric] - tolerance
+    ]
+{%- endif %}

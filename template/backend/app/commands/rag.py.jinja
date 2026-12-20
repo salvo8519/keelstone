@@ -6,6 +6,7 @@ Commands:
     rag-collections   - List collections with stats
     rag-ingest        - Ingest file/directory
     rag-search        - Search knowledge base
+    rag-eval          - Measure retrieval quality on an evaluation set (Keelstone)
     rag-drop          - Drop collection
     rag-stats         - Overall RAG system statistics
     rag-sources       - List configured sync sources
@@ -28,6 +29,7 @@ from app.schemas.sync_source import SyncSourceCreate
 from app.services.rag.config import DocumentExtensions, RAGSettings
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.embeddings import EmbeddingService
+from app.services.rag.evaluation import compare, evaluate, load_cases
 from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import IngestionFailure, ingestion_failure_message
 from app.services.knowledge_base import collection_tenant
@@ -402,6 +404,91 @@ def rag_search(query: str, collection: str, top_k: int) -> None:
     _, _, _, retrieval, _ = get_rag_services()
     asyncio.run(search_async(query, collection, top_k, retrieval))
 
+
+# Keelstone: the sample evaluation set shipped with the project (rag_eval/).
+EVALUATION_DIR = Path(__file__).resolve().parents[2] / "rag_eval"
+
+
+async def evaluate_async(
+    dataset: Path,
+    collection: str,
+    top_k: int,
+    retrieval: RetrievalService,
+    output: Path | None,
+    baseline: Path | None,
+    tolerance: float,
+) -> bool:
+    """Run the evaluation set, print and save the report, and compare it with a baseline."""
+    cases = load_cases(dataset)
+    # Administration: the evaluation sees every tenant of the collection, as rag-search does.
+    report = await evaluate(retrieval, cases, collection=collection, tenants=TenantFilter.everything(), top_k=top_k)
+    info(f"Evaluated {report.cases} questions on '{collection}' (top {top_k})")
+    click.echo(f"  hit rate:             {report.hit_rate:.4f}")
+    click.echo(f"  recall:               {report.recall:.4f}")
+    click.echo(f"  mean reciprocal rank: {report.mrr:.4f}")
+    for result in report.results:
+        if not result.found:
+            warning(f"  not found: {result.question} (expected {', '.join(result.expected)})")
+    if output is not None:
+        output.write_text(report.to_json() + "\n", encoding="utf-8")
+        success(f"Report written to {output}")
+    if baseline is None:
+        return True
+    regressions = compare(report, json.loads(baseline.read_text(encoding="utf-8")), tolerance=tolerance)
+    for regression in regressions:
+        error(f"  regression: {regression}")
+    if not regressions:
+        success(f"No regression against {baseline}")
+    return not regressions
+
+
+@command("rag-eval", help="Measure retrieval quality on an evaluation set")
+@click.option(
+    "--dataset",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=EVALUATION_DIR / "questions.json",
+    show_default=True,
+    help="JSON file of questions and the documents that answer them",
+)
+@click.option("--collection", "-c", default="rag_eval", show_default=True, help="Collection to evaluate")
+@click.option(
+    "--ingest",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="Ingest this folder into the collection first (the sample corpus: rag_eval/corpus)",
+)
+@click.option("--top-k", "-k", default=5, show_default=True, type=int, help="Results considered per question")
+@click.option("--output", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Write the report here")
+@click.option(
+    "--baseline",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="A previous report: fail when a metric falls below it by more than the tolerance",
+)
+@click.option("--tolerance", default=0.02, show_default=True, type=float, help="Allowed drop of each metric")
+def rag_eval(
+    dataset: Path,
+    collection: str,
+    ingest: Path | None,
+    top_k: int,
+    output: Path | None,
+    baseline: Path | None,
+    tolerance: float,
+) -> None:
+    """
+    Measure whether search finds the documents that answer each question of a dataset: hit
+    rate, recall and mean reciprocal rank at k. Save a report as the baseline, then compare
+    every change of chunking, parser, embeddings or ranking with it.
+
+    Example:
+        project cmd rag-eval --ingest rag_eval/corpus --output rag_eval/baseline.json
+        project cmd rag-eval --baseline rag_eval/baseline.json
+    """
+    _, vector_store, processor, retrieval, ingestion = get_rag_services()
+    if ingest is not None:
+        asyncio.run(ingest_path_async(str(ingest), collection, False, vector_store, processor, ingestion))
+    if not asyncio.run(evaluate_async(dataset, collection, top_k, retrieval, output, baseline, tolerance)):
+        raise SystemExit(1)
 
 async def drop_collection_async(collection: str, yes: bool, vector_store: BaseVectorStore) -> None:
     """Drop a collection.
