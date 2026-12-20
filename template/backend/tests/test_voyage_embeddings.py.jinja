@@ -1,0 +1,26 @@
+{%- if enable_rag and use_voyage_embeddings %}
+"""The Voyage AI key comes from the settings, as for the other providers (Keelstone)."""
+
+import pytest
+
+from app.core.config import settings
+from app.services.rag import embeddings
+from app.services.rag.config import RAGSettings
+
+
+def test_the_embedding_service_passes_the_configured_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A key in .env reaches the client; upstream let the SDK read the process environment."""
+    received: dict[str, str | None] = {}
+
+    class _Client:
+        def __init__(self, api_key: str | None = None) -> None:
+            received["api_key"] = api_key
+
+    monkeypatch.delenv("VOYAGE_API_KEY", raising=False)
+    monkeypatch.setattr(embeddings, "Client", _Client)
+    monkeypatch.setattr(settings, "VOYAGE_API_KEY", "test-voyage")
+
+    embeddings.EmbeddingService(RAGSettings())
+
+    assert received == {"api_key": "test-voyage"}
+{%- endif %}

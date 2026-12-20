@@ -528,8 +528,7 @@ if not (
 if "{{ use_openai_compatible }}" != "True":
     remove_file(os.path.join(os.getcwd(), "backend", "tests", "test_openai_compatible.py"))
 if "{{ use_gemini_embeddings }}" != "True":
-    remove_file(os.path.join(os.getcwd(), "backend", "tests", "test_gemini_embeddings.py"))
-# Model selection tests: every provider but the OpenAI-compatible endpoint (its own tests).
+    remove_file(os.path.join(os.getcwd(), "backend", "tests", "test_gemini_embeddings.py"))# Model selection tests: every provider but the OpenAI-compatible endpoint (its own tests).
 if not use_ai or "{{ use_openai_compatible }}" == "True":
     remove_file(os.path.join(os.getcwd(), "backend", "tests", "test_model_selection.py"))
 
@@ -576,6 +575,14 @@ for root, _dirs, files in os.walk(backend_app):
             continue
         filepath = os.path.join(root, fname)
         if is_stub_file(filepath):
+            remove_file(filepath)
+
+# Keelstone: test modules whose whole body sits behind a feature gate render empty without the
+# feature; they are removed too (tests/__init__.py, empty by design, is kept).
+for root, _dirs, files in os.walk(backend_tests):
+    for fname in files:
+        filepath = os.path.join(root, fname)
+        if fname.startswith("test_") and fname.endswith(".py") and not read_text(filepath).strip():
             remove_file(filepath)
 
 # Same idea for docs and frontend modules: a file whose whole body sits behind

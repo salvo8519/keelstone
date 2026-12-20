@@ -73,10 +73,17 @@ author_email:
   help: Author contact email
   default: you@example.com
 
+# Computed: single source of whether the author's address is the placeholder of the default
+# answers, which is published neither as the security contact nor as the API contact.
+author_email_is_placeholder:
+  type: bool
+  when: false
+  default: "{{ author_email.endswith('@example.com') }}"
+
 security_contact:
   type: str
   help: Address that receives vulnerability reports (SECURITY.md); empty for private advisories only
-  default: "{{ '' if author_email.endswith('@example.com') else author_email }}"
+  default: "{{ '' if author_email_is_placeholder else author_email }}"
 
 timezone:
   type: str

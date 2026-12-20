@@ -1,0 +1,84 @@
+{%- if enable_rag %}
+"""Every retrieval setting has an effect, and the environment example names each one once.
+
+A setting that the application never reads is a promise without effect: an operator changes it
+and nothing happens. Upstream shipped several (`RAG_TOP_K`, `RAG_ENABLE_OCR` without a parser
+that can OCR, the reranker keys without the reranker); this test keeps new ones out (Keelstone).
+"""
+
+import ast
+import re
+from pathlib import Path
+
+from app.core.config import Settings
+
+BACKEND = Path(__file__).resolve().parents[1]
+APP = BACKEND / "app"
+ENV_EXAMPLE = BACKEND / ".env.example"
+
+# The settings of retrieval: ingestion, parsing, embeddings and the vector store.
+RAG_PREFIXES = (
+    "RAG_",
+    "EMBEDDING_",
+    "VOYAGE_",
+    "COHERE_",
+    "CROSS_ENCODER_",
+    "HF_TOKEN",
+    "PDF_PARSER",
+    "CHAT_PDF_PARSER",
+    "LLAMAPARSE_",
+    "LITEPARSE_",
+    "QDRANT_",
+    "S3_RAG_",
+    "GOOGLE_DRIVE_",
+)
+
+
+def _is_rag(name: str) -> bool:
+    return name.startswith(RAG_PREFIXES)
+
+
+def _names_read_by_the_application() -> set[str]:
+    """Attributes read anywhere in app/, and names read with getattr and a literal name."""
+    read: set[str] = set()
+    for path in APP.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Attribute):
+                read.add(node.attr)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                read.add(node.args[1].value)
+    return read
+
+
+def _env_example_names() -> list[str]:
+    pattern = re.compile(r"^([A-Z][A-Z0-9_]*)=")
+    lines = ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
+    return [match.group(1) for line in lines if (match := pattern.match(line))]
+
+
+def test_every_rag_setting_is_read_by_the_application() -> None:
+    rag_settings = sorted(name for name in Settings.model_fields if _is_rag(name))
+    assert rag_settings, "no retrieval setting found: the prefixes no longer match the settings"
+    unread = [name for name in rag_settings if name not in _names_read_by_the_application()]
+    assert unread == [], f"retrieval settings without effect: {unread}"
+
+
+def test_env_example_assigns_each_variable_once() -> None:
+    names = _env_example_names()
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    assert repeated == [], f"assigned more than once in .env.example: {repeated}"
+
+
+def test_every_rag_variable_of_env_example_is_a_setting() -> None:
+    unknown = [
+        name for name in _env_example_names() if _is_rag(name) and name not in Settings.model_fields
+    ]
+    assert unknown == [], f"retrieval variables in .env.example that no setting reads: {unknown}"
+{%- endif %}
