@@ -82,6 +82,14 @@ class FakeVectorStore:
         self._held = {name: set(documents) for name, documents in held.items()}
         self.dropped: list[str] = []
         self.documents: list[tuple[str, str]] = []
+        self.closed = 0
+
+    # Each deletion uses its store as a context and closes it (BaseVectorStore).
+    async def __aenter__(self) -> "FakeVectorStore":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.closed += 1
 
     @property
     def collections(self) -> set[str]:

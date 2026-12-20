@@ -226,6 +226,7 @@ async def test_the_owner_deletes_the_organization_with_everything_in_it(client, 
     with patch("app.services.vector_cleanup.build_vector_store", return_value=store):
         assert (await outbox.drain(database.system, ids=events)).delivered == len(events) == 3
     assert store.dropped == ["kb_team"]
+    assert store.closed == len(events)  # each delivery closes the store it built
     assert store.collections == {"kb_bob", "kb_other", "loose"}
     assert store.vectors == {("kb_bob", "v3"), ("kb_other", "v4")}
 {%- endif %}
