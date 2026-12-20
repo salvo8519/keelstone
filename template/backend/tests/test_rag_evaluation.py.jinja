@@ -1,18 +1,30 @@
 {%- if enable_rag %}
-"""Retrieval evaluation: the metrics, the comparison with a baseline, and the sample set."""
+"""Retrieval evaluation: the metrics, the dataset and baseline checks, the command."""
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
-from app.services.rag.evaluation import EvaluationCase, compare, evaluate, load_cases
+from app.commands import rag as rag_commands
+from app.services.rag.evaluation import (
+    EVALUATION_DIR,
+    EvaluationCase,
+    EvaluationError,
+    compare,
+    evaluate,
+    load_baseline,
+    load_cases,
+)
 from app.services.rag.models import SearchResult
 from app.services.rag.tenancy import TenantFilter
 
-EVALUATION_DIR = Path(__file__).resolve().parents[1] / "rag_eval"
-
 pytestmark = pytest.mark.anyio
+
+MODEL = "test-embedding"
 
 
 class _Ranked:
@@ -22,23 +34,31 @@ class _Ranked:
         self.rankings = rankings
         self.limits: list[int] = []
 
-    async def retrieve(self, query: str, collection_name: str, *, tenants: TenantFilter, limit: int = 5) -> list[SearchResult]:
+    async def retrieve(
+        self, query: str, collection_name: str, *, tenants: TenantFilter, limit: int = 5
+    ) -> list[SearchResult]:
         self.limits.append(limit)
         return [
-            SearchResult(content="", score=1.0, metadata={"filename": f"folder/{name}"})
-            for name in self.rankings[query]
+            SearchResult(content="", score=1.0, metadata={"filename": Path(path).name, "source_path": path})
+            for path in self.rankings[query]
         ]
 
 
+def _case(question: str, *expected: str) -> EvaluationCase:
+    return EvaluationCase(question=question, expected=list(expected))
+
+
+async def _evaluate(retriever: _Ranked, cases: list[EvaluationCase], top_k: int = 5) -> Any:
+    return await evaluate(
+        retriever, cases, collection="kb", tenants=TenantFilter.everything(), embedding_model=MODEL, top_k=top_k
+    )
+
+
 async def test_the_metrics_follow_their_definitions() -> None:
-    cases = [
-        EvaluationCase("first", ("a.md",)),  # found at rank 1
-        EvaluationCase("second", ("b.md", "c.md")),  # one of two, at rank 2
-        EvaluationCase("third", ("d.md",)),  # not found
-    ]
+    cases = [_case("first", "a.md"), _case("second", "b.md", "c.md"), _case("third", "d.md")]
     retriever = _Ranked({"first": ["a.md", "x.md"], "second": ["x.md", "b.md", "b.md"], "third": ["x.md"]})
 
-    report = await evaluate(retriever, cases, collection="kb", tenants=TenantFilter.everything(), top_k=3)
+    report = await _evaluate(retriever, cases, top_k=3)
 
     assert report.hit_rate == pytest.approx(2 / 3, abs=1e-4)
     assert report.recall == pytest.approx((1 + 0.5 + 0) / 3, abs=1e-4)
@@ -48,28 +68,72 @@ async def test_the_metrics_follow_their_definitions() -> None:
 
 
 async def test_results_beyond_k_do_not_count() -> None:
-    retriever = _Ranked({"q": ["x.md", "y.md", "a.md"]})
-
-    report = await evaluate(retriever, [EvaluationCase("q", ("a.md",))], collection="kb", tenants=TenantFilter.everything(), top_k=2)
+    report = await _evaluate(_Ranked({"q": ["x.md", "y.md", "a.md"]}), [_case("q", "a.md")], top_k=2)
 
     assert (report.hit_rate, report.recall, report.mrr) == (0.0, 0.0, 0.0)
 
 
+async def test_same_named_files_in_different_folders_are_reported_as_ambiguous() -> None:
+    report = await _evaluate(_Ranked({"q": ["one/README.md", "two/README.md"]}), [_case("q", "README.md")])
+
+    assert report.ambiguous == ["README.md"]
+
+
+async def test_an_empty_evaluation_is_refused() -> None:
+    with pytest.raises(EvaluationError):
+        await _evaluate(_Ranked({}), [])
+
+
 async def test_a_drop_beyond_the_tolerance_is_a_regression() -> None:
-    retriever = _Ranked({"q": ["x.md", "a.md"]})
-    report = await evaluate(retriever, [EvaluationCase("q", ("a.md",))], collection="kb", tenants=TenantFilter.everything())
+    report = await _evaluate(_Ranked({"q": ["x.md", "a.md"]}), [_case("q", "a.md")])
+    measured = json.loads(report.to_json())
 
-    assert compare(report, {"hit_rate": 1.0, "recall": 1.0, "mrr": 0.51}, tolerance=0.02) == []
-    regressions = compare(report, {"hit_rate": 1.0, "recall": 1.0, "mrr": 0.6}, tolerance=0.02)
+    assert compare(report, measured, tolerance=0.0) == []
+    assert compare(report, {**measured, "mrr": 0.51}, tolerance=0.02) == []
+    regressions = compare(report, {**measured, "mrr": 0.6}, tolerance=0.02)
     assert len(regressions) == 1 and regressions[0].startswith("mrr")
-    # A report can be stored and read back as a baseline.
-    assert compare(report, json.loads(report.to_json()), tolerance=0.0) == []
 
 
-def test_a_case_without_an_expected_document_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "change", [{"top_k": 10}, {"collection": "other"}, {"cases": 7}, {"embedding_model": "another-model"}]
+)
+async def test_a_baseline_measured_on_something_else_is_refused(change: dict[str, Any]) -> None:
+    report = await _evaluate(_Ranked({"q": ["a.md"]}), [_case("q", "a.md")])
+
+    with pytest.raises(EvaluationError, match="measured on something else"):
+        compare(report, {**json.loads(report.to_json()), **change}, tolerance=0.0)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"cases": [{"question": "q", "expected": ["a.md"]}]}"',  # truncated JSON
+        "[]",
+        '{"cases": []}',  # the dataset itself is not a report
+    ],
+)
+def test_a_file_that_is_not_a_report_is_not_a_baseline(tmp_path: Path, content: str) -> None:
+    path = tmp_path / "baseline.json"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(EvaluationError):
+        load_baseline(path)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"question": "q", "expected": []},
+        {"question": "q", "expected": "a.md"},
+        {"question": "q", "expected": ["docs/a.md"]},
+        {"question": " ", "expected": ["a.md"]},
+        {"expected": ["a.md"]},
+        "q",
+    ],
+)
+def test_an_invalid_case_is_refused(tmp_path: Path, case: Any) -> None:
     dataset = tmp_path / "questions.json"
-    dataset.write_text(json.dumps({"cases": [{"question": "q", "expected": []}]}), encoding="utf-8")
-    with pytest.raises(ValueError, match="expected document"):
+    dataset.write_text(json.dumps({"cases": [case]}), encoding="utf-8")
+    with pytest.raises(EvaluationError):
         load_cases(dataset)
 
 
@@ -78,4 +142,56 @@ def test_the_sample_set_names_documents_of_the_sample_corpus() -> None:
     corpus = {path.name for path in (EVALUATION_DIR / "corpus").iterdir()}
     assert len(cases) >= 10
     assert {name for case in cases for name in case.expected} <= corpus
+
+
+def _command(monkeypatch: pytest.MonkeyPatch, rankings: dict[str, list[str]], *, ingest_failures: int = 0) -> None:
+    settings = SimpleNamespace(embeddings_config=SimpleNamespace(model=MODEL))
+    monkeypatch.setattr(rag_commands, "get_rag_services", lambda: (settings, None, None, _Ranked(rankings), None))
+
+    async def ingest(*args: Any) -> int:
+        return ingest_failures
+
+    async def feeds(collection: str) -> bool:
+        return False
+
+    monkeypatch.setattr(rag_commands, "ingest_path_async", ingest)
+    monkeypatch.setattr(rag_commands, "_feeds_a_knowledge_base", feeds)
+
+
+def _dataset(tmp_path: Path) -> Path:
+    dataset = tmp_path / "questions.json"
+    dataset.write_text(json.dumps({"cases": [{"question": "q", "expected": ["a.md"]}]}), encoding="utf-8")
+    return dataset
+
+
+def test_the_command_writes_a_report_and_fails_on_a_regression(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dataset, report = _dataset(tmp_path), tmp_path / "report.json"
+    runner = CliRunner()
+
+    _command(monkeypatch, {"q": ["a.md"]})
+    first = runner.invoke(rag_commands.rag_eval, ["--dataset", str(dataset), "--output", str(report)])
+    assert first.exit_code == 0, first.output
+    assert json.loads(report.read_text(encoding="utf-8"))["hit_rate"] == 1.0
+
+    _command(monkeypatch, {"q": ["x.md"]})
+    worse = runner.invoke(rag_commands.rag_eval, ["--dataset", str(dataset), "--baseline", str(report)])
+    assert worse.exit_code == 1, worse.output
+
+
+def test_the_command_refuses_a_failed_ingestion_and_an_unusable_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dataset = _dataset(tmp_path)
+    runner = CliRunner()
+
+    _command(monkeypatch, {"q": ["a.md"]}, ingest_failures=2)
+    failed = runner.invoke(rag_commands.rag_eval, ["--dataset", str(dataset), "--ingest", str(tmp_path)])
+    assert failed.exit_code == 1 and "ingestion failed" in failed.output
+
+    _command(monkeypatch, {"q": ["a.md"]})
+    wrong = runner.invoke(rag_commands.rag_eval, ["--dataset", str(dataset), "--baseline", str(dataset)])
+    assert wrong.exit_code == 1 and "not a report" in wrong.output
+
+    zero = runner.invoke(rag_commands.rag_eval, ["--dataset", str(dataset), "--top-k", "0"])
+    assert zero.exit_code == 2
 {%- endif %}

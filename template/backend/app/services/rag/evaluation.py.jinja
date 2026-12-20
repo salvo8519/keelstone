@@ -1,6 +1,7 @@
 {%- if enable_rag %}
 """Retrieval evaluation (Keelstone): measure whether search finds the documents that answer a
-question, so that every change to chunking, embeddings or ranking is compared with a baseline.
+question, so that every change to chunking, parsing, embeddings or ranking is compared with a
+baseline.
 
 A dataset is a JSON file of cases: a question and the file names of the documents that answer
 it. The metrics need no language model:
@@ -12,8 +13,11 @@ it. The metrics need no language model:
 - mean reciprocal rank: the average of 1 / rank of the first expected document (0 when none is
   found).
 
-A run writes a report; ``compare`` refuses a run whose metrics fall below a baseline report by
-more than a tolerance.
+Documents are matched by file name: two files with the same name in different folders cannot be
+told apart, and a run reports such names as ambiguous. A report records what it was measured
+on (collection, k, number of questions, embedding model); ``compare`` refuses a baseline
+measured on something else, and reports the metrics that fell below it by more than a
+tolerance.
 """
 
 from __future__ import annotations
@@ -21,12 +25,22 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Annotated, Any, Protocol
+
+from pydantic import BaseModel, Field, StringConstraints, ValidationError, field_validator
 
 from app.services.rag.models import SearchResult
 from app.services.rag.tenancy import TenantFilter
 
 METRICS = ("hit_rate", "recall", "mrr")
+# What a baseline must share with a run to be compared with it.
+COMPARABLE = ("collection", "top_k", "cases", "embedding_model")
+# The sample set shipped with the project, in the backend's source tree.
+EVALUATION_DIR = Path(__file__).resolve().parents[3] / "rag_eval"
+
+
+class EvaluationError(ValueError):
+    """A dataset or a baseline that cannot be used, with the reason."""
 
 
 class Retriever(Protocol):
@@ -35,10 +49,21 @@ class Retriever(Protocol):
     ) -> list[SearchResult]: ...
 
 
-@dataclass(frozen=True)
-class EvaluationCase:
-    question: str
-    expected: tuple[str, ...]
+class EvaluationCase(BaseModel):
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    expected: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = Field(min_length=1)
+
+    @field_validator("expected")
+    @classmethod
+    def _file_names(cls, names: list[str]) -> list[str]:
+        folders = [name for name in names if "/" in name or "\\" in name]
+        if folders:
+            raise ValueError(f"expected documents are file names, without folders: {folders}")
+        return names
+
+
+class _Dataset(BaseModel):
+    cases: list[EvaluationCase] = Field(min_length=1)
 
 
 @dataclass
@@ -54,9 +79,11 @@ class EvaluationReport:
     collection: str
     top_k: int
     cases: int
+    embedding_model: str
     hit_rate: float
     recall: float
     mrr: float
+    ambiguous: list[str] = field(default_factory=list)
     results: list[CaseResult] = field(default_factory=list)
 
     def to_json(self) -> str:
@@ -65,20 +92,16 @@ class EvaluationReport:
 
 def load_cases(path: Path) -> list[EvaluationCase]:
     """The cases of a dataset file: ``{"cases": [{"question": ..., "expected": [file, ...]}]}``."""
-    data = json.loads(path.read_text(encoding="utf-8"))
-    cases = [
-        EvaluationCase(question=item["question"], expected=tuple(item["expected"]))
-        for item in data["cases"]
-    ]
-    if not cases or any(not case.question or not case.expected for case in cases):
-        raise ValueError(f"{path}: every case needs a question and at least one expected document")
-    return cases
+    try:
+        return _Dataset.model_validate_json(path.read_text(encoding="utf-8")).cases
+    except ValidationError as exc:
+        raise EvaluationError(f"{path} is not a valid evaluation set: {exc}") from exc
 
 
-def _source(result: SearchResult) -> str:
-    """The file a result comes from, without its folders."""
-    name = result.metadata.get("filename") or result.metadata.get("source_path") or ""
-    return Path(str(name)).name
+def _source(result: SearchResult) -> tuple[str, str]:
+    """The file name a result comes from, and the path it was ingested from."""
+    path = str(result.metadata.get("source_path") or result.metadata.get("filename") or "")
+    return Path(path).name, path
 
 
 async def evaluate(
@@ -87,14 +110,23 @@ async def evaluate(
     *,
     collection: str,
     tenants: TenantFilter,
+    embedding_model: str,
     top_k: int = 5,
 ) -> EvaluationReport:
     """Run every case against the collection and compute the metrics."""
+    if not cases:
+        raise EvaluationError("an evaluation needs at least one case")
+    if top_k < 1:
+        raise EvaluationError("k is at least 1")
     results: list[CaseResult] = []
+    paths: dict[str, set[str]] = {}
     hits = recall = reciprocal = 0.0
     for case in cases:
         retrieved = await retriever.retrieve(case.question, collection, tenants=tenants, limit=top_k)
-        ranked = [_source(result) for result in retrieved[:top_k]]
+        sources = [_source(result) for result in retrieved[:top_k]]
+        for name, path in sources:
+            paths.setdefault(name, set()).add(path)
+        ranked = [name for name, _ in sources]
         expected = set(case.expected)
         found = [name for name in dict.fromkeys(ranked) if name in expected]
         first_rank = next((rank for rank, name in enumerate(ranked, 1) if name in expected), None)
@@ -107,18 +139,43 @@ async def evaluate(
         collection=collection,
         top_k=top_k,
         cases=count,
+        embedding_model=embedding_model,
         hit_rate=round(hits / count, 4),
         recall=round(recall / count, 4),
         mrr=round(reciprocal / count, 4),
+        ambiguous=sorted(name for name, found_in in paths.items() if len(found_in) > 1),
         results=results,
     )
 
 
-def compare(report: EvaluationReport, baseline: dict[str, float], *, tolerance: float) -> list[str]:
-    """The metrics that fell below the baseline by more than ``tolerance`` (absolute)."""
+def load_baseline(path: Path) -> dict[str, Any]:
+    """A report saved by a previous run."""
+    try:
+        baseline = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise EvaluationError(f"{path} cannot be read as a report: {exc}") from exc
+    if not isinstance(baseline, dict):
+        raise EvaluationError(f"{path} is not a report")
+    missing = [key for key in (*METRICS, *COMPARABLE) if key not in baseline]
+    if missing or not all(isinstance(baseline[metric], int | float) for metric in METRICS):
+        raise EvaluationError(f"{path} is not a report of rag-eval (missing or invalid: {missing or 'metrics'})")
+    return baseline
+
+
+def compare(report: EvaluationReport, baseline: dict[str, Any], *, tolerance: float) -> list[str]:
+    """The metrics that fell below the baseline by more than ``tolerance`` (absolute).
+
+    Raises:
+        EvaluationError: The baseline was measured on another collection, k, number of
+            questions or embedding model.
+    """
+    different = [key for key in COMPARABLE if baseline[key] != getattr(report, key)]
+    if different:
+        details = ", ".join(f"{key} {baseline[key]!r} != {getattr(report, key)!r}" for key in different)
+        raise EvaluationError(f"the baseline was measured on something else: {details}")
     return [
         f"{metric}: {getattr(report, metric):.4f} < baseline {baseline[metric]:.4f} - {tolerance}"
         for metric in METRICS
-        if metric in baseline and getattr(report, metric) < baseline[metric] - tolerance
+        if getattr(report, metric) < baseline[metric] - tolerance
     ]
 {%- endif %}
