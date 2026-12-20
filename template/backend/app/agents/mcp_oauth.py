@@ -20,8 +20,9 @@ the SDK's own client; the token grant/refresh POSTs are issued here so the
 flow can be split across requests and persisted between them.
 
 Every URL reached from here — discovery candidates, the token endpoint, and
-each redirect hop — is SSRF-checked (see :func:`_send`), because discovery
-means the remote server, not the user, picks most of the addresses we call.
+each redirect hop — is SSRF-checked and pinned by the client's transport
+(:func:`app.agents.mcp.public_mcp_http_client`), because discovery means the
+remote server, not the user, picks most of the addresses we call.
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ from mcp.client.auth.oauth2 import (
 from mcp.shared.auth import OAuthClientMetadata, OAuthMetadata, OAuthToken
 from pydantic import AnyUrl, BaseModel
 
-from app.agents.mcp import validate_mcp_url
+from app.agents.mcp import public_mcp_http_client, validate_mcp_url
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,8 @@ TOKEN_EXPIRY_SKEW_SECS = 60.0
 # than sit in the database indefinitely.
 FLOW_TTL_SECS = 600.0
 
-# Redirects are followed by hand (see _send) so every hop is SSRF-checked.
+# Redirects are followed by hand (see _send) to bound their number; the transport
+# checks every hop.
 _MAX_REDIRECTS = 5
 
 _HTTP_TIMEOUT = httpx2.Timeout(
@@ -73,25 +75,35 @@ class OAuthError(Exception):
 
 
 async def _send(client: httpx2.AsyncClient, request: httpx2.Request) -> httpx2.Response:
-    """Send *request*, SSRF-checking every hop, redirects included.
+    """Send *request* on a pinned client, following at most ``_MAX_REDIRECTS`` redirects.
 
     Discovery and token endpoints are chosen by the remote server, so the URL
-    the user typed is not the URL we end up talking to. The client has
-    redirects turned off and we follow them here, one validated hop at a time —
-    otherwise a server could answer with ``302 http://169.254.169.254/`` and we
-    would fetch it from inside the network.
+    the user typed is not the URL we end up talking to. The client's transport
+    resolves and checks the address of every hop, redirects included, and
+    connects to that address — otherwise a server could answer with
+    ``302 http://169.254.169.254/`` or rebind its name, and we would fetch the
+    metadata service from inside the network.
     """
     for _ in range(_MAX_REDIRECTS + 1):
         try:
-            await validate_mcp_url(str(request.url))
-        except ValueError as exc:
-            logger.warning("Blocked MCP OAuth request to %s: %s", request.url, exc)
+            response = await client.send(request)
+        except ValueError as exc:  # SSRFBlockedError, or a URL without a host
+            # The host only: the path and query of an OAuth request can carry codes.
+            logger.warning("Blocked MCP OAuth request to %s: %s", request.url.host, exc)
             raise OAuthError("This server pointed the OAuth flow at a blocked address.") from exc
-        response = await client.send(request)
         if response.next_request is None:
             return response
+        if request.method != "GET" and _origin(response.next_request.url) != _origin(request.url):
+            # A registration or token request carries the client secret and the code:
+            # they stay with the origin the flow chose.
+            logger.warning("Refused MCP OAuth redirect of a %s request to another origin", request.method)
+            raise OAuthError("This server redirected an OAuth request to another site.")
         request = response.next_request
     raise OAuthError("Too many redirects while talking to this server.")
+
+
+def _origin(url: httpx2.URL) -> tuple[str, str, int | None]:
+    return url.scheme, url.host, url.port
 
 
 class McpOAuthPayload(BaseModel):
@@ -142,7 +154,7 @@ def client_metadata(redirect_uri: str, scope: str | None) -> OAuthClientMetadata
         redirect_uris=[AnyUrl(redirect_uri)],
         grant_types=["authorization_code", "refresh_token"],
         response_types=["code"],
-        token_endpoint_auth_method="client_secret_post",
+        token_endpoint_auth_method="client_secret_post",  # noqa: S106 - an OAuth method name, not a secret
         scope=scope,
     )
 
@@ -154,7 +166,7 @@ async def discover(server_url: str) -> DiscoveredServer:
     metadata (from the ``WWW-Authenticate`` header if present, else well-known
     URIs), then the authorization-server metadata (RFC 8414, OIDC fallbacks).
     """
-    async with httpx2.AsyncClient(timeout=_HTTP_TIMEOUT, follow_redirects=False) as client:
+    async with public_mcp_http_client(timeout=_HTTP_TIMEOUT) as client:
         # 1. Probe the server unauthenticated to surface the WWW-Authenticate hint.
         www_auth_url: str | None = None
         try:
@@ -256,7 +268,7 @@ async def register_client(server: DiscoveredServer, redirect_uri: str) -> tuple[
     request = create_client_registration_request(
         server.metadata, metadata, server.authorization_endpoint
     )
-    async with httpx2.AsyncClient(timeout=_HTTP_TIMEOUT, follow_redirects=False) as client:
+    async with public_mcp_http_client(timeout=_HTTP_TIMEOUT) as client:
         try:
             info = await handle_registration_response(await _send(client, request))
         except httpx2.HTTPError as exc:
@@ -349,7 +361,7 @@ async def refresh_tokens(
 
 
 async def _token_request(token_endpoint: str, data: dict[str, str]) -> OAuthToken:
-    async with httpx2.AsyncClient(timeout=_HTTP_TIMEOUT, follow_redirects=False) as client:
+    async with public_mcp_http_client(timeout=_HTTP_TIMEOUT) as client:
         try:
             response = await _send(
                 client,

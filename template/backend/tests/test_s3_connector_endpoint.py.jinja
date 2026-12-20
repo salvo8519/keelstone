@@ -1,0 +1,64 @@
+{%- if enable_rag and enable_s3_ingestion %}
+"""A sync source reaches only the S3 endpoints the deployment allows (Keelstone, issue #68)."""
+
+import pytest
+
+from app.core.config import Settings, settings
+from app.services.rag.connectors.s3 import S3Connector
+
+CONFIG = {"bucket": "docs", "access_key_id": "AKIAEXAMPLE", "secret_access_key": "secret"}
+
+
+@pytest.fixture
+def endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "S3_RAG_ENDPOINT", "https://s3.eu-west-1.amazonaws.com")
+    monkeypatch.setattr(
+        settings, "S3_RAG_ALLOWED_ENDPOINTS", Settings.normalize_s3_allowed_endpoints(["HTTPS://MinIO.example.com:443/"])
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://169.254.169.254",
+        "http://localhost:9000",
+        "http://redis:6379",
+        "https://attacker.example",
+        "https://minio.example.com:8443",
+        "http://minio.example.com",
+        "https://user@minio.example.com",
+        "https://minio.example.com/bucket",
+        "https://minio.example.com.attacker.example",
+        "not a url",
+    ],
+)
+async def test_endpoint_outside_the_allowlist_is_refused(endpoints: None, endpoint: str) -> None:
+    valid, error = await S3Connector().validate_config({**CONFIG, "endpoint_url": endpoint})
+    assert valid is False
+    assert "S3_RAG_ALLOWED_ENDPOINTS" in (error or "")
+    with pytest.raises(ValueError):
+        S3Connector()._get_s3_client({**CONFIG, "endpoint_url": endpoint})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("endpoint", "expected"),
+    [
+        ("", "https://s3.eu-west-1.amazonaws.com"),
+        ("https://minio.example.com", "https://minio.example.com"),
+        ("https://MINIO.example.com:443/", "https://minio.example.com"),
+        ("https://s3.eu-west-1.amazonaws.com/", "https://s3.eu-west-1.amazonaws.com"),
+    ],
+)
+async def test_allowed_endpoints_are_used(endpoints: None, endpoint: str, expected: str) -> None:
+    config = {**CONFIG, "endpoint_url": endpoint}
+    assert await S3Connector().validate_config(config) == (True, None)
+    assert S3Connector._endpoint(config) == expected
+
+
+@pytest.mark.parametrize("entry", ["https://minio.example.com/bucket", "ftp://minio.example.com", "minio:9000"])
+def test_a_malformed_allowed_endpoint_stops_the_settings(entry: str) -> None:
+    with pytest.raises(ValueError):
+        Settings.normalize_s3_allowed_endpoints([entry])
+{%- endif %}

@@ -11,13 +11,14 @@ Note: SQL injection is prevented by using SQLAlchemy ORM with parameterized quer
 
 import html
 import ipaddress
+import logging
 import os
 import re
 import socket
 import unicodedata
 from pathlib import Path
 from typing import TypeVar
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 DEFAULT_ALLOWED_TAGS = frozenset({
     "a", "abbr", "acronym", "b", "blockquote", "br", "code",
@@ -37,6 +38,12 @@ WEBHOOK_ALLOWED_SCHEMES = frozenset({"http", "https"})
 # so we block it explicitly. Covers cloud metadata endpoints like
 # Alibaba Cloud's 100.100.100.200.
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+logger = logging.getLogger(__name__)
+
+# The message of every refused address: the resolved address goes to the log only, never
+# to the user, the model or a stored delivery (it would map the internal network).
+BLOCKED_ADDRESS_MESSAGE = "The address is not public: requests to internal networks are not allowed"
 
 
 class SSRFBlockedError(ValueError):
@@ -164,6 +171,14 @@ def validate_safe_path(
 def _is_ip_blocked(ip_str: str) -> bool:
     """Check if an IP address is private, reserved, loopback, or link-local.
 
+    The one rule for outbound addresses: validation and the pinned transport
+    (``app/core/public_http.py``) both use it. An IPv4-mapped IPv6 address is
+    judged as its IPv4 address (Python leaves ``::ffff:100.64.0.0/106`` public);
+    IPv6 site-local addresses and any address with a zone (scope id) are refused.
+    The 6to4 (``2002::/16``), Teredo (``2001::/32``) and NAT64 (``64:ff9b::/96``)
+    prefixes need no decoding: Python 3.13 classifies them as private or reserved,
+    so they are refused whole.
+
     Args:
         ip_str: The IP address string to check.
 
@@ -176,6 +191,11 @@ def _is_ip_blocked(ip_str: str) -> bool:
         # If we can't parse it, block it to be safe
         return True
 
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.scope_id or addr.is_site_local:
+            return True
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
     return (
         addr.is_private
         or addr.is_reserved
@@ -191,34 +211,35 @@ def validate_webhook_url(
     url: str,
     allowed_schemes: frozenset[str] | None = None,
 ) -> str:
-    """Validate a webhook URL to prevent SSRF attacks.
+    """Check the syntax and the current DNS answers of a URL before it is saved.
 
-    Checks that the URL:
-    - Uses an allowed scheme (http/https only by default)
-    - Does not contain userinfo (credentials in the URL)
-    - Does not point to private, reserved, loopback, or link-local IP addresses
-    - Resolves via DNS to a public IP at validation time. This does not stop DNS rebinding:
-      the HTTP client resolves the name again when it connects, and a name with a short TTL
-      can then point at a private address. Callers that fetch user-supplied URLs must also
-      connect to the validated address (or go through an egress proxy). Keelstone keeps those
-      callers disabled (webhooks, MCP client, fetch-URL tool); see PROVENANCE.md.
-
-    Args:
-        url: The webhook URL to validate.
-        allowed_schemes: Allowed URL schemes. Defaults to {"http", "https"}.
-
-    Returns:
-        The validated URL string.
+    This does not protect the request itself: DNS can answer differently when
+    the client connects (DNS rebinding). Every outbound request to a URL chosen
+    by a user, a tenant or a remote server goes through
+    ``app.core.public_http.PublicHTTPTransport``, which resolves once and
+    connects to the address it checked.
 
     Raises:
         SSRFBlockedError: If the URL is blocked by SSRF protection.
         ValueError: If the URL is malformed.
+    """
+    resolve_public_addresses(url, allowed_schemes)
+    return url
 
-    Example:
-        >>> validate_webhook_url("https://example.com/webhook")
-        "https://example.com/webhook"
-        >>> validate_webhook_url("http://169.254.169.254/latest/meta-data/")
-        Raises SSRFBlockedError
+
+def resolve_public_addresses(
+    url: str,
+    allowed_schemes: frozenset[str] | None = None,
+) -> tuple[str, ...]:
+    """Resolve the host of ``url`` and return its addresses, only if every one is public.
+
+    Checks the scheme (http and https by default), refuses userinfo, and refuses
+    a host with any private, reserved, loopback, link-local or IPv4-embedding
+    address (``_is_ip_blocked``). Blocking I/O: call it from a thread in async code.
+
+    Raises:
+        SSRFBlockedError: If the URL is blocked by SSRF protection.
+        ValueError: If the URL is malformed.
     """
     if allowed_schemes is None:
         allowed_schemes = WEBHOOK_ALLOWED_SCHEMES
@@ -249,11 +270,9 @@ def validate_webhook_url(
     try:
         addr = ipaddress.ip_address(hostname)
         if _is_ip_blocked(str(addr)):
-            raise SSRFBlockedError(
-                f"Webhook URL blocked: {hostname!r} resolves to a private/internal "
-                f"address. SSRF protection does not allow requests to internal networks."
-            )
-        return url
+            logger.warning("outbound_address_refused", extra={"host": hostname, "address": str(addr)})
+            raise SSRFBlockedError(BLOCKED_ADDRESS_MESSAGE)
+        return (str(addr),)
     except SSRFBlockedError:
         raise
     except ValueError:
@@ -263,31 +282,54 @@ def validate_webhook_url(
     default_port = 443 if parsed.scheme == "https" else 80
     port = parsed.port or default_port
 
-    # TODO: socket.getaddrinfo() is blocking I/O — in async code paths
-    # (PostgreSQL, MongoDB) consider using loop.getaddrinfo() or run_in_executor.
     try:
         addr_infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
     except socket.gaierror as err:
-        raise SSRFBlockedError(
-            f"Webhook URL blocked: unable to resolve hostname {hostname!r}"
-        ) from err
+        raise SSRFBlockedError(f"The host name {hostname!r} could not be resolved") from err
 
     if not addr_infos:
-        raise SSRFBlockedError(
-            f"Webhook URL blocked: hostname {hostname!r} did not resolve to any address"
-        )
+        raise SSRFBlockedError(f"The host name {hostname!r} could not be resolved")
 
-    for _family, _type, _proto, _canonname, sockaddr in addr_infos:
-        ip_str = str(sockaddr[0])
-        if _is_ip_blocked(ip_str):
-            raise SSRFBlockedError(
-                f"Webhook URL blocked: {hostname!r} resolves to private/internal "
-                f"address {ip_str!r}. SSRF protection does not allow requests to "
-                f"internal networks."
-            )
+    addresses = tuple(dict.fromkeys(str(info[4][0]) for info in addr_infos))
+    # An IPv6 answer may carry its zone in the socket address rather than the text.
+    zoned = any(len(info[4]) > 3 and info[4][3] for info in addr_infos)
+    blocked = [address for address in addresses if _is_ip_blocked(address)]
+    if blocked or zoned:
+        logger.warning("outbound_address_refused", extra={"host": hostname, "address": ", ".join(blocked) or "zoned"})
+        raise SSRFBlockedError(BLOCKED_ADDRESS_MESSAGE)
 
-    return url
+    return addresses
 
+
+
+def normalize_endpoint_url(url: str) -> str:
+    """The canonical form of a service endpoint: ``scheme://host[:port]``.
+
+    Lower-case scheme and host, the default port dropped, IPv6 hosts in brackets.
+    Refuses anything but http and https, user information, a path other than
+    "/", a query and a fragment, so two spellings of one endpoint compare equal
+    and an endpoint cannot smuggle a second address.
+
+    Raises:
+        ValueError: If the URL is not a bare http or https endpoint.
+    """
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError as err:
+        raise ValueError(f"Invalid endpoint URL: {url!r}") from err
+    scheme = parts.scheme.lower()
+    if scheme not in WEBHOOK_ALLOWED_SCHEMES or not parts.hostname:
+        raise ValueError(f"Invalid endpoint URL: {url!r} (an http or https URL with a host is required)")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"Invalid endpoint URL: {url!r} (user information is not allowed)")
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise ValueError(f"Invalid endpoint URL: {url!r} (no path, query or fragment)")
+    host = parts.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    default_port = 443 if scheme == "https" else 80
+    return f"{scheme}://{host}" + (f":{port}" if port is not None and port != default_port else "")
 
 def sanitize_string(
     value: str,

@@ -233,6 +233,11 @@ S3_RAG_REGION=us-east-1                    # required for AWS, optional for MinI
 For MinIO, the endpoint is typically `http://minio:9000` (Docker) or
 `http://localhost:9000` (local).
 
+A source may name its own endpoint only if the deployment lists it in
+`S3_RAG_ALLOWED_ENDPOINTS` (a JSON list) or it equals `S3_RAG_ENDPOINT`: the
+endpoint is requested from inside your network, so an endpoint chosen by a
+tenant could reach internal services.
+
 ### 2. S3 connector config fields
 
 | Field | Type | Required | Default | Description |

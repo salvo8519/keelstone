@@ -1,0 +1,50 @@
+{%- if enable_webhooks and use_database %}
+"""Webhook deliveries connect only to the address that was checked (Keelstone, issue #68)."""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from app.core.sanitize import BLOCKED_ADDRESS_MESSAGE
+from app.services import webhook as webhook_module
+from app.services.webhook import WebhookService
+
+pytestmark = pytest.mark.anyio
+
+
+async def _deliver(monkeypatch: pytest.MonkeyPatch, send: AsyncMock, address: str) -> SimpleNamespace:
+    delivery = SimpleNamespace(response_status=None, error_message=None, success=None)
+    monkeypatch.setattr(webhook_module.webhook_repo, "create_delivery", AsyncMock(return_value=delivery))
+    monkeypatch.setattr(webhook_module.webhook_repo, "save_delivery", AsyncMock())
+    webhook = SimpleNamespace(id=uuid4(), url="https://hooks.example/receive", secret="s" * 32)
+    with (
+        patch("app.core.sanitize.socket.getaddrinfo", return_value=[(2, 1, 6, "", (address, 443))]),
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", send),
+    ):
+        await WebhookService(MagicMock())._deliver(webhook, "test.event", {"a": 1})
+    return delivery
+
+
+async def test_delivery_is_sent_to_the_checked_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    send = AsyncMock(return_value=httpx.Response(200, text="ok"))
+    delivery = await _deliver(monkeypatch, send, "93.184.216.34")
+
+    assert delivery.success is True
+    pinned = send.call_args.args[0]
+    assert pinned.url.host == "93.184.216.34"
+    assert pinned.headers["host"] == "hooks.example"
+
+
+async def test_delivery_to_a_rebound_name_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The URL was public when saved; the name now answers with the metadata address."""
+    send = AsyncMock()
+    delivery = await _deliver(monkeypatch, send, "169.254.169.254")
+
+    send.assert_not_awaited()
+    assert delivery.success is False
+    assert delivery.error_message == BLOCKED_ADDRESS_MESSAGE
+    assert "169.254.169.254" not in delivery.error_message
+{%- endif %}
