@@ -36,6 +36,9 @@ from app.core.config import settings
 from app.core.exceptions import NotFoundError
 from app.services.rag.config import get_supported_formats
 from app.services.rag.tenancy import TenantFilter
+{%- if enable_teams and use_jwt %}
+from app.services.knowledge_base import ORGANIZATION_INTEGRATIONS
+{%- endif %}
 from app.schemas.rag import (
     RAGCollectionInfo,
     RAGCollectionList,
@@ -453,8 +456,7 @@ async def create_sync_source(
     that can later be cloned into one or more knowledge bases.
     """
 {%- if enable_teams and use_jwt %}
-    if data.collection_name is not None:
-        await _require_writable_collection(data.collection_name, admin, active_org, kb_svc)
+    await _require_writable_collection(data.collection_name, admin, active_org, kb_svc)
     return await sync_source_svc.create_source(data, organization_id=active_org.id)
 {%- else %}
     return await sync_source_svc.create_source(data)
@@ -504,11 +506,13 @@ async def _writable_collections(
 
 
 async def _require_writable_collection(
-    collection_name: str, admin: CurrentAdmin, active_org: ActiveOrg, kb_svc: KnowledgeBaseSvc
+    collection_name: str | None, admin: CurrentAdmin, active_org: ActiveOrg, kb_svc: KnowledgeBaseSvc
 ) -> None:
     """A sync source feeds a knowledge base the administrator may change in the active
-    organization, never another organization's (Keelstone)."""
-    if collection_name not in await _writable_collections(admin, active_org, kb_svc):
+    organization, never another organization's, or is an integration of an organization the
+    administrator writes in (Keelstone)."""
+    key = ORGANIZATION_INTEGRATIONS if collection_name is None else collection_name
+    if key not in await _writable_collections(admin, active_org, kb_svc):
         raise NotFoundError(message="Knowledge base not found", details={"collection_name": collection_name})
 {%- endif %}
 

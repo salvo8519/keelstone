@@ -20,6 +20,11 @@ from app.services.rag_document import RAGDocumentService
 logger = logging.getLogger(__name__)
 
 
+# Keelstone: the key of ``KnowledgeBaseService.manageable_collections`` for the organization's
+# integrations that feed no knowledge base yet. No collection is named "" (vectorstore rules).
+ORGANIZATION_INTEGRATIONS = ""
+
+
 async def collection_tenant(db: AsyncSession, collection_name: str) -> str:
     """Tenant of the vectors written to ``collection_name``: its knowledge base's (Keelstone).
 
@@ -38,10 +43,14 @@ async def source_tenant(db: AsyncSession, collection_name: str, organization_id:
     """Tenant of the vectors a sync source of ``organization_id`` writes, or None when the
     source must not run (Keelstone).
 
-    A source runs only into a knowledge base of its own organization, or into the
-    application's. Without this check a source left behind by a deleted knowledge base would
-    write into whatever later takes its collection name, or under the application's tenant.
+    A source of an organization runs only into a knowledge base of that organization, or into
+    the application's. Without this check a source left behind by a deleted knowledge base would
+    write into whatever later takes its collection name, or under the application's tenant. A
+    source without an organization is the administration's (the command line): it keeps
+    ``collection_tenant``.
     """
+    if organization_id is None:
+        return await collection_tenant(db, collection_name)
     kb = await knowledge_base_repo.get_by_collection_name(db, collection_name)
     if kb is None:
         return None
@@ -273,17 +282,26 @@ class KnowledgeBaseService:
         (``_check_write_access``): the owner of a personal knowledge base, the writers
         (``ORG_WRITER_ROLES``) of the active organization for its knowledge bases, platform
         administrators for the application's. The scope lets a copy stay in the scope of its
-        origin (``SyncSourceService.clone_source``).
+        origin (``SyncSourceService.clone_source``). Personal knowledge bases count in the
+        organization they were created in only. The organization's integrations without a
+        knowledge base appear under ``ORGANIZATION_INTEGRATIONS`` for its writers.
         """
         kbs = await self.list_accessible(user_id=user_id, organization_id=organization_id)
         org_writer = await self._is_org_writer(organization_id, user_id)
-        return {
+        manageable = {
             kb.collection_name: kb.scope
             for kb in kbs
-            if (kb.scope == KBScope.PERSONAL.value and kb.owner_user_id == user_id)
+            if (
+                kb.scope == KBScope.PERSONAL.value
+                and kb.owner_user_id == user_id
+                and kb.organization_id == organization_id
+            )
             or (kb.scope == KBScope.ORG.value and kb.organization_id == organization_id and org_writer)
             or (kb.scope == KBScope.APP.value and is_app_admin)
         }
+        if org_writer:
+            manageable[ORGANIZATION_INTEGRATIONS] = KBScope.ORG.value
+        return manageable
 
     async def create(
         self,

@@ -28,10 +28,12 @@ from app.core.security import issue_session_tokens
 from app.db.models.user import User
 from app.main import app
 from app.repositories import user_repo
-from app.services.knowledge_base import _derive_collection_name, source_tenant
+from app.services.knowledge_base import ORGANIZATION_INTEGRATIONS, _derive_collection_name, source_tenant
 from app.services.organization import OrganizationService
 from app.services.sync_source import _SECRET_MASK
-from app.services.rag.vectorstore import COLLECTION_NAME_MAX_LENGTH, is_valid_collection_name
+from app.core.exceptions import BadRequestError
+from app.services.rag.vectorstore import COLLECTION_NAME_MAX_LENGTH, is_valid_collection_name, require_valid_collection_name
+from app.services.sync_source import clone_allowed
 {%- if use_pgvector %}
 from app.services.rag.tenancy import TENANT_FIELD
 from app.services.rag.vectorstore import PgVectorStore
@@ -295,6 +297,8 @@ async def test_a_source_runs_only_into_a_knowledge_base_of_its_organization(
         assert await source_tenant(db, "kb_app", world["alpha"]) is not None
         assert await source_tenant(db, "kb_beta", world["alpha"]) is None
         assert await source_tenant(db, "orphan_collection", world["alpha"]) is None
+        # A source of the administration (the command line) keeps the application's tenant.
+        assert await source_tenant(db, "orphan_collection", None) is not None
 
 
 class _NoCollections:
@@ -310,6 +314,48 @@ async def test_a_deleted_knowledge_base_takes_its_sources_with_it(
     response = await client.delete(f"{API}/kb/{world['kb_alpha']}", headers=_as(world["ada"], world["alpha"]))
     assert response.status_code == 204, response.text
     assert world["source"] not in await _sources(database)
+
+async def test_detaching_a_source_keeps_its_scope(
+    client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
+) -> None:
+    """Detached, an application source would become an integration of the organization that
+    its writers copy, with the platform's credentials."""
+    before = await _sources(database)
+    response = await client.patch(f"{API}/rag/sync/sources/{world['app_source']}", json={"collection_name": None},
+                                  headers=_as(world["root"], world["alpha"]))
+    assert response.status_code == 404, response.text
+    assert await _sources(database) == before
+
+
+async def test_the_integrations_offered_to_a_knowledge_base_are_the_ones_it_accepts(
+    client: AsyncClient, world: dict[str, Any]
+) -> None:
+    in_alpha = _as(world["root"], world["alpha"])
+    offered = await client.get(f"{API}/kb/{world['kb_root_personal']}/sync-sources/org-integrations", headers=in_alpha)
+    assert offered.status_code == 200, offered.text
+    assert str(world["source"]) not in {item["id"] for item in offered.json()["items"]}
+
+
+def test_the_scope_rule() -> None:
+    writer = {ORGANIZATION_INTEGRATIONS: "org", "kb_org": "org", "kb_app": "app", "kb_me": "personal"}
+    assert clone_allowed(None, "kb_org", writer)
+    assert not clone_allowed(None, "kb_app", writer) and not clone_allowed(None, "kb_me", writer)
+    assert not clone_allowed("kb_app", "kb_org", writer) and not clone_allowed("kb_org", None, writer)
+    # Without the writer's key, an integration of the organization is not the caller's to copy.
+    viewer = {k: v for k, v in writer.items() if k != ORGANIZATION_INTEGRATIONS}
+    assert not clone_allowed(None, "kb_org", viewer)
+
+
+def test_an_invalid_collection_name_is_a_bad_request() -> None:
+    too_long = "c" * (COLLECTION_NAME_MAX_LENGTH + 1)
+    for name in ("reports\n", too_long, "1reports", "all", "re-ports"):
+        with pytest.raises(BadRequestError):
+            require_valid_collection_name(name)
+{%- if use_pgvector %}
+    with pytest.raises(BadRequestError):
+        require_valid_collection_name("Reports")
+{%- endif %}
+    assert require_valid_collection_name("reports") == "reports"
 
 async def test_a_malformed_source_id_is_not_found(client: AsyncClient, world: dict[str, Any]) -> None:
     response = await client.patch(f"{API}/rag/sync/sources/not-an-id", json={"name": "x"},

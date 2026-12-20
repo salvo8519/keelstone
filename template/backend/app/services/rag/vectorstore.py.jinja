@@ -20,11 +20,15 @@ _RESERVED_COLLECTION_NAMES = frozenset({"all"})
 # collection's table, vectors_<name>_embedding_idx.
 _PGVECTOR_TABLE_PREFIX = "vectors_"
 COLLECTION_NAME_MAX_LENGTH = 63 - len(_PGVECTOR_TABLE_PREFIX) - len("_embedding_idx")
+# A collection named before this rule is addressable while its table name fits (its indexes may
+# carry truncated names, as they did).
+_ADDRESSABLE_NAME_MAX_LENGTH = 63 - len(_PGVECTOR_TABLE_PREFIX)
 # PostgreSQL folds unquoted identifiers to lower case: Reports and reports would share a table,
 # so a new collection is named in lower case.
 _NEW_COLLECTION_NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
 {%- else %}
 COLLECTION_NAME_MAX_LENGTH = 64
+_ADDRESSABLE_NAME_MAX_LENGTH = COLLECTION_NAME_MAX_LENGTH
 _NEW_COLLECTION_NAME_RE = _COLLECTION_NAME_RE
 {%- endif %}
 
@@ -38,7 +42,7 @@ def is_valid_collection_name(name: str) -> bool:
 def is_addressable_collection_name(name: str) -> bool:
     """A name the vector store can address safely, collections named before the rule included:
     the whole string matches (no trailing newline) and fits its identifiers."""
-    return len(name) <= COLLECTION_NAME_MAX_LENGTH and _COLLECTION_NAME_RE.fullmatch(name) is not None
+    return len(name) <= _ADDRESSABLE_NAME_MAX_LENGTH and _COLLECTION_NAME_RE.fullmatch(name) is not None
 
 
 def require_valid_collection_name(name: str) -> str:

@@ -14,6 +14,7 @@ from app.core.exceptions import BadRequestError, NotFoundError
 from app.db.models.knowledge_base import KBScope
 from app.db.models.sync_log import SyncLog
 from app.db.models.sync_source import SyncSource
+from app.services.knowledge_base import ORGANIZATION_INTEGRATIONS
 from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.repositories import sync_log as sync_log_repo
 from app.repositories import sync_source as sync_source_repo
@@ -107,26 +108,29 @@ def _source_scope(source: SyncSource, manageable: dict[str, str]) -> str:
 
 def _collection_scope(collection_name: str | None, manageable: dict[str, str]) -> str | None:
     """The scope a source of this collection belongs to, or None when the caller may not
-    change its knowledge base."""
-    return KBScope.ORG.value if collection_name is None else manageable.get(collection_name)
+    change it. A source without a knowledge base is an integration of the organization, which
+    its writers change (``ORGANIZATION_INTEGRATIONS``)."""
+    return manageable.get(ORGANIZATION_INTEGRATIONS if collection_name is None else collection_name)
 
 
 def clone_allowed(source_collection: str | None, target: str | None, manageable: dict[str, str]) -> bool:
-    """Whether a source of ``source_collection`` may be copied or moved to ``target``
-    (Keelstone): both knowledge bases are ones the caller may change, of the same scope."""
+    """Whether a source of ``source_collection`` may be copied to ``target`` (Keelstone): both
+    are ones the caller may change, of the same scope; a copy targets a knowledge base."""
     scope = _collection_scope(source_collection, manageable)
-    return scope is not None and target is not None and manageable.get(target) == scope
+    return scope is not None and target is not None and _collection_scope(target, manageable) == scope
 
 
 def _require_same_scope(target: str | None, scope: str, manageable: dict[str, str]) -> None:
-    """A source moves or is copied only to a knowledge base the caller may change, of the same
-    scope (Keelstone): never an organization's data into a personal knowledge base or into the
-    application's, which every organization reads.
+    """A source moves only to a knowledge base the caller may change, or to no knowledge base
+    (an integration of the organization), of the same scope (Keelstone): never an
+    organization's data into a personal knowledge base or into the application's, which every
+    organization reads, nor platform or personal credentials into the organization's
+    integrations.
 
     Raises:
         NotFoundError: The target is not such a knowledge base.
     """
-    if target is None or manageable.get(target) != scope:
+    if _collection_scope(target, manageable) != scope:
         raise NotFoundError(message="Knowledge base not found", details={"collection_name": target})
 
 class SyncSourceService:
@@ -289,6 +293,8 @@ class SyncSourceService:
             NotFoundError: The source or the target is not one the caller may use.
         """
         existing = await self.get_source_for_org(source_id, organization_id)
+        if data.collection_name is None:
+            raise NotFoundError(message="Knowledge base not found", details={"collection_name": None})
         _require_same_scope(data.collection_name, _source_scope(existing, manageable), manageable)
         re_encrypted = _copy_config(_raw_config(existing), existing.connector_type)
 
@@ -323,9 +329,13 @@ class SyncSourceService:
         """
         existing = await self._get(source_id, organization_id, manageable)
         updates = data.model_dump(exclude_unset=True)
-        new_collection = updates.get("collection_name")
-        if manageable is not None and new_collection is not None and new_collection != existing.collection_name:
-            _require_same_scope(new_collection, _source_scope(existing, manageable), manageable)
+        # Keelstone: a move, detaching included (collection_name null), keeps the scope.
+        if (
+            manageable is not None
+            and "collection_name" in updates
+            and updates["collection_name"] != existing.collection_name
+        ):
+            _require_same_scope(updates["collection_name"], _source_scope(existing, manageable), manageable)
 
         if "config" in updates and updates["config"] is not None:
             raw_existing = _raw_config(existing)
