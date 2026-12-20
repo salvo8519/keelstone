@@ -25,6 +25,9 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.api.exception_handlers import register_exception_handlers
 from app.api.router import api_router
+{%- if use_ai %}
+from app.api.routes.v1.agent import AGENT_WEBSOCKET_PATH
+{%- endif %}
 from app.core.config import settings
 from app.db.session import close_db, get_db_context
 {%- if enable_logfire %}
@@ -349,6 +352,13 @@ def custom_generate_unique_id(route: APIRoute) -> str:
     return f"{tag}-{route.name}"
 
 
+# The keys of an OpenAPI path item that hold operations; the others (parameters, summary,
+# servers) do not carry tags.
+OPENAPI_OPERATION_METHODS = frozenset(
+    {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
+)
+
+
 def without_unused_tags(schema: dict[str, Any]) -> dict[str, Any]:
     """Drop the tags that have no operation in the schema (Keelstone).
 
@@ -357,8 +367,9 @@ def without_unused_tags(schema: dict[str, Any]) -> dict[str, Any]:
     """
     used = {
         tag
-        for operations in schema.get("paths", {}).values()
-        for operation in operations.values()
+        for path_item in schema.get("paths", {}).values()
+        for method, operation in path_item.items()
+        if method in OPENAPI_OPERATION_METHODS
         for tag in operation.get("tags", [])
     }
     if "tags" in schema:
@@ -431,7 +442,10 @@ def create_app() -> FastAPI:
 {%- if use_ai %}
         {
             "name": "agent",
-            "description": f"Models a chat turn may use; the chat runs over the WebSocket {settings.API_V1_STR}/ws/agent",
+            "description": (
+                "Models a chat turn may use; the chat runs over the WebSocket "
+                f"{settings.API_V1_STR}{AGENT_WEBSOCKET_PATH}"
+            ),
         },
 {%- endif %}
 {%- if enable_rag %}

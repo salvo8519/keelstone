@@ -23,6 +23,7 @@ from pathlib import Path
 import click
 
 from app.commands import command, error, info, success, warning
+from app.core.config import settings as app_settings
 from app.core.exceptions import NotFoundError
 from app.db.session import system_session
 from app.repositories import knowledge_base_repo
@@ -71,7 +72,7 @@ def get_rag_services() -> tuple[
 
     Creates and returns all necessary RAG service components:
     - Settings (RAG configuration)
-    - Vector store (Milvus)
+    - Vector store
     - Document processor
     - Retrieval service
     - Ingestion service
@@ -79,7 +80,10 @@ def get_rag_services() -> tuple[
     Returns:
         Tuple of (settings, vector_store, processor, retrieval, ingestion) services.
     """
-    settings = RAGSettings()
+    # Keelstone: the configured values, as the API and the worker use them. Upstream built
+    # RAGSettings() with its defaults, so the commands ignored RAG_CHUNK_SIZE, EMBEDDING_MODEL and
+    # the other retrieval settings, and could write vectors of another model into a collection.
+    settings = app_settings.rag
     embedder = EmbeddingService(settings=settings)
 {%- if use_milvus %}
     vector_store = MilvusVectorStore(settings=settings, embedding_service=embedder)

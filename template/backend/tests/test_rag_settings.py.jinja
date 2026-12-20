@@ -1,19 +1,31 @@
 {%- if enable_rag %}
-"""Every retrieval setting has an effect, and the environment example names each one once.
+"""Retrieval settings reach the code that uses them (Keelstone).
 
-A setting that the application never reads is a promise without effect: an operator changes it
-and nothing happens. Upstream shipped several (`RAG_TOP_K`, `RAG_ENABLE_OCR` without a parser
-that can OCR, the reranker keys without the reranker); this test keeps new ones out (Keelstone).
+What this test guarantees, by reading the source (it cannot prove behaviour):
+
+- every retrieval setting is read in app/ outside the settings module, or is forwarded by
+  ``Settings.rag`` to fields of ``RAGSettings`` that are read, on an object named like a
+  configuration, outside the two configuration modules;
+- ``RAGSettings`` is built only by ``Settings.rag``, so no caller runs with its defaults instead
+  of the configured values;
+- the command line builds its services from the configured values;
+- ``.env.example`` assigns each variable once, and each retrieval variable in it is a setting.
 """
 
 import ast
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
-from app.core.config import Settings
+import pytest
+
+from app.commands import rag as rag_commands
+from app.core.config import Settings, settings
 
 BACKEND = Path(__file__).resolve().parents[1]
 APP = BACKEND / "app"
+SETTINGS_MODULE = APP / "core" / "config.py"
+RAG_CONFIG_MODULE = APP / "services" / "rag" / "config.py"
 ENV_EXAMPLE = BACKEND / ".env.example"
 
 # The settings of retrieval: ingestion, parsing, embeddings and the vector store.
@@ -38,11 +50,19 @@ def _is_rag(name: str) -> bool:
     return name.startswith(RAG_PREFIXES)
 
 
-def _names_read_by_the_application() -> set[str]:
-    """Attributes read anywhere in app/, and names read with getattr and a literal name."""
+def _modules(excluded: tuple[Path, ...]) -> list[tuple[Path, ast.Module]]:
+    return [
+        (path, ast.parse(path.read_text(encoding="utf-8")))
+        for path in sorted(APP.rglob("*.py"))
+        if path not in excluded
+    ]
+
+
+def _names_read(excluded: tuple[Path, ...]) -> set[str]:
+    """Attributes read, and names read with getattr and a literal, outside ``excluded``."""
     read: set[str] = set()
-    for path in APP.rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    for _, tree in _modules(excluded):
+        for node in ast.walk(tree):
             if isinstance(node, ast.Attribute):
                 read.add(node.attr)
             elif (
@@ -57,17 +77,117 @@ def _names_read_by_the_application() -> set[str]:
     return read
 
 
+def _fields_read_on_settings(excluded: tuple[Path, ...]) -> set[str]:
+    """Attributes read on an object named like a configuration (``settings``, ``rag_settings``,
+    ``self.settings``) outside ``excluded``: how the code reads RAGSettings fields. Generic names
+    such as ``collection_name`` are read on many other objects, so a bare name would not do."""
+    read: set[str] = set()
+    for _, tree in _modules(excluded):
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Attribute):
+                continue
+            owner = node.value
+            owner_name = (
+                owner.id
+                if isinstance(owner, ast.Name)
+                else owner.attr
+                if isinstance(owner, ast.Attribute)
+                else ""
+            )
+            if owner_name.endswith("settings"):
+                read.add(node.attr)
+    return read
+
+
+def _settings_in(node: ast.AST, assigned: dict[str, ast.AST]) -> set[str]:
+    """The ``self.<NAME>`` settings an expression uses, following local variables."""
+    names: set[str] = set()
+    for child in ast.walk(node):
+        if (
+            isinstance(child, ast.Attribute)
+            and isinstance(child.value, ast.Name)
+            and child.value.id == "self"
+        ):
+            names.add(child.attr)
+        elif isinstance(child, ast.Name) and child.id in assigned:
+            names |= _settings_in(assigned[child.id], {})
+    return names
+
+
+def _is_rag_settings_call(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and (
+        (isinstance(node.func, ast.Name) and node.func.id == "RAGSettings")
+        or (isinstance(node.func, ast.Attribute) and node.func.attr == "RAGSettings")
+    )
+
+
+def _forwarded_settings() -> dict[str, set[str]]:
+    """Each setting that ``Settings.rag`` forwards, with the RAGSettings fields it feeds."""
+    tree = ast.parse(SETTINGS_MODULE.read_text(encoding="utf-8"))
+    rag = next(
+        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "rag"
+    )
+    assigned: dict[str, ast.AST] = {
+        target.id: node.value
+        for node in ast.walk(rag)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    forwarded: dict[str, set[str]] = {}
+    for node in ast.walk(rag):
+        if isinstance(node, ast.Call) and _is_rag_settings_call(node):
+            for keyword in node.keywords:
+                for name in _settings_in(keyword.value, assigned):
+                    forwarded.setdefault(name, set()).add(str(keyword.arg))
+    return forwarded
+
+
+def test_every_rag_setting_reaches_the_code_that_uses_it() -> None:
+    rag_settings = sorted(name for name in Settings.model_fields if _is_rag(name))
+    assert rag_settings, "no retrieval setting found: the prefixes no longer match the settings"
+    read_outside_settings = _names_read((SETTINGS_MODULE,))
+    fields_read = _fields_read_on_settings((SETTINGS_MODULE, RAG_CONFIG_MODULE))
+    forwarded = _forwarded_settings()
+    without_effect = [
+        name
+        for name in rag_settings
+        if name not in read_outside_settings
+        and not (forwarded.get(name) and forwarded[name] <= fields_read)
+    ]
+    assert without_effect == [], f"retrieval settings without effect: {without_effect}"
+
+
+def test_the_retrieval_configuration_is_built_only_from_the_settings() -> None:
+    builders = [
+        f"{path.relative_to(BACKEND)}:{node.lineno}"
+        for path, tree in _modules((SETTINGS_MODULE,))
+        for node in ast.walk(tree)
+        if _is_rag_settings_call(node)
+    ]
+    assert builders == [], f"RAGSettings built with its defaults, not settings.rag: {builders}"
+
+
+def test_the_command_line_uses_the_configured_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "RAG_CHUNK_SIZE", 321)
+    monkeypatch.setattr(settings, "EMBEDDING_MODEL", "configured-embedding-model")
+    monkeypatch.setattr(rag_commands, "EmbeddingService", lambda settings: SimpleNamespace())
+    for name in dir(rag_commands):
+        if name.endswith("VectorStore") and name != "BaseVectorStore":
+            monkeypatch.setattr(
+                rag_commands, name, lambda settings, embedding_service: SimpleNamespace()
+            )
+
+    rag_settings, *_ = rag_commands.get_rag_services()
+
+    assert rag_settings.chunk_size == 321
+    assert rag_settings.embeddings_config.model == "configured-embedding-model"
+
+
 def _env_example_names() -> list[str]:
     pattern = re.compile(r"^([A-Z][A-Z0-9_]*)=")
     lines = ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
     return [match.group(1) for line in lines if (match := pattern.match(line))]
-
-
-def test_every_rag_setting_is_read_by_the_application() -> None:
-    rag_settings = sorted(name for name in Settings.model_fields if _is_rag(name))
-    assert rag_settings, "no retrieval setting found: the prefixes no longer match the settings"
-    unread = [name for name in rag_settings if name not in _names_read_by_the_application()]
-    assert unread == [], f"retrieval settings without effect: {unread}"
 
 
 def test_env_example_assigns_each_variable_once() -> None:

@@ -13,13 +13,20 @@ All extend `AppException`. Always pass `message` and `details`:
 raise NotFoundError(message="User not found", details={"user_id": str(user_id)})
 raise AlreadyExistsError(message="Email already registered", details={"email": email})
 raise AuthenticationError(message="Invalid or expired token")
-raise AuthorizationError(message="Role 'admin' required for this action")
+raise AuthorizationError(
+    message="Your role does not allow this action",
+    details={"required_role": UserRole.ADMIN.value},
+)
 ```
+
+The message is a static string: the catalog (`app/locales`, `make i18n-extract`) translates it
+into the reader's language, and an f-string cannot be translated (`make i18n-check` warns).
+Values (ids, names, limits, roles) go in `details`.
 
 Exception handlers in `api/exception_handlers.py` automatically:
 - Map to HTTP status codes
 - Log with structured context (path, method, error code)
-- Return consistent JSON error format
+- Return a Problem Details document (RFC 9457) with the translated message
 - Add `WWW-Authenticate: Bearer` header on 401
 
 ## Security Patterns
@@ -56,7 +63,10 @@ class RoleChecker:
 
     async def __call__(self, user: Annotated[User, Depends(get_current_user)]) -> User:
         if not user.has_role(self.required_role):
-            raise AuthorizationError(message=f"Role '{self.required_role.value}' required")
+            raise AuthorizationError(
+                message="Your role does not allow this action",
+                details={"required_role": self.required_role.value},
+            )
         return user
 
 CurrentAdmin = Annotated[User, Depends(RoleChecker(UserRole.ADMIN))]

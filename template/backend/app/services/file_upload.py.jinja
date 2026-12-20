@@ -39,27 +39,23 @@ class FileUploadService:
         self.db = db
 
     @staticmethod
-    def validate_upload(content_type: str | None, size: int) -> tuple[bool, str | None]:
-        """Validate file type and size.
-
-        Returns:
-            Tuple of (is_valid, error_message).
-        """
-        if content_type not in ALLOWED_MIME_TYPES:
-            return False, f"File type '{content_type}' is not supported."
-        if size > MAX_UPLOAD_SIZE:
-            return False, f"File too large. Maximum size is {MAX_UPLOAD_SIZE // (1024 * 1024)}MB."
-        return True, None
-
-    def check_upload(self, content_type: str | None, size: int) -> None:
+    def check_upload(content_type: str | None, size: int) -> None:
         """Refuse an upload by its type and size.
+
+        Keelstone: static messages, so the catalog translates them, with the values in details
+        (the messages of knowledge base uploads); upstream returned formatted text.
 
         Raises:
             BadRequestError: If file type or size is invalid.
         """
-        is_valid, error = self.validate_upload(content_type, size)
-        if not is_valid:
-            raise BadRequestError(message=error or "Invalid file")
+        if content_type not in ALLOWED_MIME_TYPES:
+            raise BadRequestError(
+                message="File type not supported", details={"content_type": content_type}
+            )
+        if size > MAX_UPLOAD_SIZE:
+            raise BadRequestError(
+                message="File too large", details={"max_mb": MAX_UPLOAD_SIZE // (1024 * 1024)}
+            )
 
     @staticmethod
     def classify_file(mime_type: str, filename: str) -> str:

@@ -55,6 +55,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# Keelstone: one source for the chat path, also named by the API description (app/main.py).
+AGENT_WEBSOCKET_PATH = "/ws/agent"
+
 manager = AgentConnectionManager()
 
 
@@ -77,7 +80,7 @@ async def verify_api_key(api_key: str) -> bool:
 {%- endif %}
 
 
-@router.websocket("/ws/agent")
+@router.websocket(AGENT_WEBSOCKET_PATH)
 async def agent_websocket(
     websocket: WebSocket,
 {%- if websocket_auth_jwt %}

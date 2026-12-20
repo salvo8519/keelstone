@@ -234,6 +234,14 @@ def test_weak_data_encryption_keys_are_refused() -> None:
 # (look-alike substitutions undone), published values, the project's name, runs of neighbouring
 # characters, repetitions, doubled characters. Built at run time where they look like secrets
 # (the pipeline's secret scan).
+def _at_deployed_length(value: str) -> str:
+    """Stretched with a well-known word to the deployed minimum, whatever the project name's
+    length: the guess must fail the word rule, not the length rule."""
+    while len(value) < MIN_DEPLOYED_SECRET_LENGTH:
+        value += "-secret"
+    return value
+
+
 GUESSABLE_SECRETS = [
     "-".join(("password", "password", "password", "12345")),
     "_".join(("P@ssw0rd", "P@ssw0rd", "P@ssw0rd", "1234567")),
@@ -243,7 +251,7 @@ GUESSABLE_SECRETS = [
     "fedcba9876543210fedcba9876543210",
     "1q2w3e4r5t6y7u8i9o0p1q2w3e4r5t6y",
     "development-only-development-only",
-    f"{PROJECT_SECRET_WORD}-production-secret-key",
+    _at_deployed_length(f"{PROJECT_SECRET_WORD}-production-secret-key"),
     "-".join(("Admin", "Admin", "7q2z", "Kx9w", "4r", "letmein")),
     "-".join(("s3cr3t", "s3cr3t", "s3cr3t", "key", "2025", "01")),
     "_".join(("adm1n", "adm1n", "adm1n", "adm1n", "2025!!!!")),

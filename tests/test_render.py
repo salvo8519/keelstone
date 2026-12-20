@@ -1133,3 +1133,28 @@ def test_the_end_to_end_suite_runs_in_ci_against_the_development_stack(
     for name in ("vite.config.ts", "playwright.config.ts"):
         text = (frontend / name).read_text(encoding="utf-8")
         assert re.search(r"""import \{ DEV_SERVER_PORT \} from ["']\./dev-server["']""", text), name
+
+
+@pytest.mark.parametrize(
+    ("author_email", "published"),
+    [("security@acme.test", True), ("you@example.com", False)],
+)
+def test_author_address_is_published_only_when_real(
+    tmp_path: Path, author_email: str, published: bool
+) -> None:
+    """The placeholder of the default answers is neither the API contact nor the security
+    contact (computed answer author_email_is_placeholder)."""
+    run_copy(
+        str(ROOT),
+        tmp_path,
+        data={"project_name": "acme_service", "author_email": author_email},
+        defaults=True,
+        unsafe=True,
+        vcs_ref="HEAD",
+        quiet=True,
+        skip_tasks=True,
+    )
+    main = (tmp_path / "backend" / "app" / "main.py").read_text(encoding="utf-8")
+    security = (tmp_path / "SECURITY.md").read_text(encoding="utf-8")
+    assert (f'"email": "{author_email}"' in main) is published
+    assert (f"Email: **{author_email}**" in security) is published

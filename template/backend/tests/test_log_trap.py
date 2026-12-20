@@ -461,8 +461,15 @@ def test_a_port_and_an_address_in_a_url_are_not_taken_for_a_password() -> None:
 
 def test_the_settings_in_extra_do_not_write_the_database_password() -> None:
     """model_dump includes the computed DATABASE_URL, which carries the password."""
-    from app.core.config import settings
+    from app.core.config import settings as configured
 
+    # Its own passwords, so the test does not depend on POSTGRES_PASSWORD in the environment.
+    settings = configured.model_copy(
+        update={
+            "POSTGRES_PASSWORD": "-".join(("trap", "database", "login")),
+            "POSTGRES_APP_PASSWORD": "-".join(("trap", "application", "login")),
+        }
+    )
     in_url = f":{quote(settings.POSTGRES_PASSWORD, safe='')}@"
     assert in_url in settings.DATABASE_URL, "the URL carries the password: the test is not vacuous"
     loaded = json.loads(_json_line(lambda log: log.info("settings", extra={"loaded": settings})))[

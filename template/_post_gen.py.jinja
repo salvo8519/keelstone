@@ -528,7 +528,8 @@ if not (
 if "{{ use_openai_compatible }}" != "True":
     remove_file(os.path.join(os.getcwd(), "backend", "tests", "test_openai_compatible.py"))
 if "{{ use_gemini_embeddings }}" != "True":
-    remove_file(os.path.join(os.getcwd(), "backend", "tests", "test_gemini_embeddings.py"))# Model selection tests: every provider but the OpenAI-compatible endpoint (its own tests).
+    remove_file(os.path.join(os.getcwd(), "backend", "tests", "test_gemini_embeddings.py"))
+# Model selection tests: every provider but the OpenAI-compatible endpoint (its own tests).
 if not use_ai or "{{ use_openai_compatible }}" == "True":
     remove_file(os.path.join(os.getcwd(), "backend", "tests", "test_model_selection.py"))
 
