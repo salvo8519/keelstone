@@ -32,10 +32,8 @@ def test_default_project_backend_passes_its_checks(render: Render) -> None:
     _run(["uv", "run", "ty", "check"], backend)
     _run(["uv", "run", "python", "-m", "app.core.i18n_catalog", "check"], backend)
     # With coverage, as the generated CI runs it: its threshold (fail_under) is a gate too.
-    summary = _run(
-        ["uv", "run", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "--cov=app", "--cov-report="],
-        backend,
-    )
+    pytest = ["uv", "run", "pytest", "-q", "-rs", "-p", "no:cacheprovider"]
+    summary = _run([*pytest, "--cov=app", "--cov-report="], backend)
     # The PostgreSQL tests (row level security, API keys, migrations) skip themselves without a
     # database; here a skip means the check did not run.
     assert "skipped" not in summary.splitlines()[-1], summary[-3000:]
