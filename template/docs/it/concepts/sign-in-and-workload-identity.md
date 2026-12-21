@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 70218691bfd7 -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 05fa094f1467 -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -207,8 +207,22 @@ incrementata, chiudendo ogni sessione emessa prima, da:
 - una disattivazione (un account riattivato non riottiene le vecchie sessioni);
 - `POST /api/v1/auth/logout-all`, l'uscita da tutti i dispositivi.
 
-Un accesso apre una sessione, con un id (`sid`) che ogni token di refresh della sessione porta
-con sé. Un refresh ruota il token: il client riceve un nuovo token di refresh, e quello
+L'incremento della versione chiude anche le righe dell'utente nel registro delle sessioni (un
+trigger su `users`), così l'elenco delle sessioni non ne mostra nessuna.
+
+Un accesso apre una sessione: una riga di `user_sessions` in PostgreSQL, il cui id (`sid`) è
+portato da ogni token di accesso e di refresh della sessione. La riga conserva l'inizio della
+sessione, l'ultimo uso, la scadenza assoluta, la scadenza per inattività, la chiusura e chi
+l'ha chiusa, lo user agent e la rete dell'indirizzo da cui è partita (una /24 per IPv4, una /48
+per IPv6, mai l'indirizzo completo). Ogni refresh viene rifiutato quando la sessione è chiusa, è
+più vecchia della sua durata assoluta (`SESSION_ABSOLUTE_LIFETIME_MINUTES`, 30 giorni per
+impostazione predefinita) per quanto spesso sia stata rinnovata, o non è stata usata per la sua
+durata di inattività (`REFRESH_TOKEN_EXPIRE_MINUTES`, 7 giorni per impostazione predefinita);
+altrimenti sposta in avanti la scadenza per inattività, mai oltre quella assoluta, e il nuovo
+token di refresh scade non dopo la sessione. Le sessioni aperte prima che il registro esistesse
+non hanno una riga: i loro utenti accedono di nuovo una volta.
+
+Un refresh ruota anche il token: il client riceve un nuovo token di refresh, e quello
 presentato viene registrato in Redis come già scambiato. Un token scambiato una volta e
 presentato di nuovo significa che qualcun altro ne ha una copia, quindi l'intera sessione si
 chiude (rilevamento del riuso, RFC 9700, sezione 4.14.2) e ogni suo token viene rifiutato,
@@ -225,12 +239,20 @@ volta.
 
 L'uscita (`POST /api/v1/auth/session/logout` nel browser, `POST /api/v1/auth/logout` con il
 token di refresh per i programmi) chiude solo quella sessione, con tutti i token di refresh per
-cui è passata con le rotazioni: l'id della sessione resta in Redis per la durata di un token di
-refresh, e un refresh in quella sessione viene rifiutato. Un token copiato prima di una
-rotazione si chiude quindi con la sessione. I token di accesso della sessione non sono
-confrontati con l'elenco: scadono da soli, ed è per questo che `ACCESS_TOKEN_EXPIRE_MINUTES` non
-può superare 60 in staging e in produzione. Quando Redis non risponde, un refresh fallisce
-invece di rinnovare una sessione che potrebbe essere chiusa (vedi il guasto più sotto).
+cui è passata con le rotazioni: la chiusura viene scritta nella riga della sessione, e un
+refresh in quella sessione viene rifiutato. Un token copiato prima di una rotazione si chiude
+quindi con la sessione. Redis conserva le sessioni chiuse come cache, riempita di nuovo dalla
+tabella ogni volta che la tabella rifiuta una sessione che la cache aveva dimenticato: una
+sessione chiusa prima di un riavvio di Redis resta chiusa. I token di accesso della sessione non
+sono confrontati con l'elenco: scadono da soli, ed è per questo che
+`ACCESS_TOKEN_EXPIRE_MINUTES` non può superare 60 in staging e in produzione.
+
+`GET /api/v1/sessions` elenca le sessioni ancora valide dell'utente collegato, dalla più
+recentemente usata, con quella della richiesta marcata `is_current`. `DELETE
+/api/v1/sessions/{id}` fa uscire un dispositivo (`404` per una sessione che non è dell'utente o
+è già chiusa). La sicurezza a livello di riga permette a un utente di leggere e chiudere solo le
+proprie sessioni; i proprietari e gli amministratori di un'organizzazione non vedono le sessioni
+dei suoi membri.
 
 Una WebSocket verifica di nuovo la sua sessione prima di ogni turno di una chat: una connessione
 la cui versione di sessione è cambiata dall'apertura, o il cui utente è stato disattivato, viene
@@ -258,13 +280,11 @@ sono servite senza limite. Entrambi i casi sono registrati nel log come
 audit al massimo una volta al minuto per chiave, contati in ogni replica delle API finché Redis
 non risponde.
 
-Anche i registri dei token di refresh e i codici monouso del single sign-on sono in Redis,
-quindi durante il guasto le sessioni non si rinnovano, le uscite non vengono registrate e il
-single sign-on non si completa: un refresh e lo scambio di un codice di single sign-on
-rispondono `503` con il codice `SESSION_STORE_UNAVAILABLE` e un'intestazione `Retry-After`.
-Entrambe le route di uscita rispondono `503` con `revocation_recorded` a false: il token di
-refresh resta valido fino alla scadenza. `POST /api/v1/auth/session/logout` rimuove comunque i
-cookie del browser, che esce. I token di accesso continuano a funzionare fino alla scadenza (al
+Anche i registri dei token di refresh già scambiati e i codici monouso del single sign-on sono
+in Redis, quindi durante il guasto le sessioni non si rinnovano e il single sign-on non si
+completa: un refresh e lo scambio di un codice di single sign-on rispondono `503` con il codice
+`SESSION_STORE_UNAVAILABLE` e un'intestazione `Retry-After`. Le uscite vengono comunque
+registrate, in PostgreSQL. I token di accesso continuano a funzionare fino alla scadenza (al
 massimo 60 minuti in staging e in produzione), dopo di che i loro utenti accedono di nuovo
 quando Redis risponde.
 

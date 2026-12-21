@@ -44,6 +44,8 @@ from contextlib import asynccontextmanager, contextmanager  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
 from typing import Any  # noqa: E402
 
+import jwt  # noqa: E402
+
 from sqlalchemy import text  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine  # noqa: E402
 
@@ -105,6 +107,30 @@ async def insert_row(session: AsyncSession, table: str, **values: object) -> uui
     values.setdefault("id", uuid.uuid4())
     await session.execute(Base.metadata.tables[table].insert().values(**values))
     return values["id"]  # type: ignore[return-value]
+
+
+async def started_session(
+    database: SegregatedDatabase, user: Any, *, signed_in_at: int | None = None
+) -> tuple[str, str]:
+    """The access and refresh token of a session registered as a sign-in registers it
+    (app/services/session.py); ``signed_in_at`` backdates the sign-in time the tokens carry."""
+    from datetime import UTC, datetime
+
+    from starlette.requests import Request
+
+    from app.core.security import issue_session_tokens
+    from app.services.session import SessionRegistry
+    from tests.fakes import MemoryRedis
+
+    request = Request({"type": "http", "headers": [], "client": None})
+    async with database.system() as db:
+        access, refresh = await SessionRegistry(db, MemoryRedis()).start(user, request)
+        await db.commit()
+    if signed_in_at is None:
+        return access, refresh
+    claims = jwt.decode(refresh, options={"verify_signature": False})
+    expires_at = datetime.fromtimestamp(claims["exp"], UTC)
+    return issue_session_tokens(user, claims["sid"], signed_in_at, session_expires_at=expires_at)
 
 
 @contextmanager

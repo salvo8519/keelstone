@@ -49,11 +49,7 @@ from app.core.security import (
 )
 from app.db.models.user import User, UserRole
 from app.db.session import system_session
-{%- if enable_session_management and use_jwt %}
-from app.repositories import session_repo, user_repo
-{%- else %}
 from app.repositories import user_repo
-{%- endif %}
 from app.schemas.user import UserCreate, UserMe, UserRead, UserRegister, UserUpdate, UserUpdateMe
 from app.services.file_storage import AVATAR_MAX_BYTES, AVATAR_TYPES, avatar_folder, avatar_path, replace_avatar
 {%- if enable_memory %}
@@ -648,12 +644,6 @@ class UserService:
             db_user=user,
             update_data=_claiming_address(user, _ending_sessions({"hashed_password": hashed})),
         )
-{%- if enable_session_management and use_jwt %}
-        # Revoke any active sessions so a previously-issued refresh token cannot
-        # outlive a password reset. The current request returns no tokens — the
-        # user must log in again.
-        await session_repo.deactivate_all_user_sessions(self.db, user.id)
-{%- endif %}
         return user
 
     async def issue_magic_link_token(

@@ -5,7 +5,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import jwt
 from pwdlib import PasswordHash
@@ -117,6 +117,9 @@ def verify_idp_token(token: str) -> dict[str, Any] | None:
 # Every token of a session also carries the time its user signed in (``auth_time``, as in
 # OpenID Connect), unchanged by rotations: a sensitive change can ask for a recent sign-in.
 # Impersonation tokens carry none, so they never count as a recent sign-in of the user.
+# The session id is the id of the session's row in the registry (``user_sessions``,
+# app/services/session.py), which starts sessions; access tokens carry it too, so that a request
+# knows its session (``is_current`` in the list of sessions).
 ACCESS = "access"
 REFRESH = "refresh"
 
@@ -133,15 +136,19 @@ def create_access_token(
     expires_delta: timedelta | None = None,
     actor: Any | None = None,
     signed_in_at: int | None = None,
+    session_id: str | None = None,
 ) -> str:
     """Create a JWT access token for the session ``version`` of the user ``subject``.
 
     ``actor`` is the administrator of an impersonation (a user): the token names them and the
-    session version they are in. ``signed_in_at`` is the time the session started.
+    session version they are in. ``signed_in_at`` is the time the session started and
+    ``session_id`` its id.
     """
     claims: dict[str, Any] = {"sub": str(subject), "type": ACCESS, "ver": version}
     if signed_in_at is not None:
         claims["auth_time"] = signed_in_at
+    if session_id is not None:
+        claims["sid"] = session_id
     if actor is not None:
         claims["act"] = {"sub": str(actor.id), "ver": actor.token_epoch}
     lifetime = expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
@@ -166,7 +173,7 @@ def create_refresh_token(
         "type": REFRESH,
         "ver": version,
         "jti": secrets.token_urlsafe(16),
-        "sid": session_id or secrets.token_urlsafe(16),
+        "sid": session_id or str(uuid4()),
     }
     if signed_in_at is not None:
         claims["auth_time"] = signed_in_at
@@ -175,20 +182,35 @@ def create_refresh_token(
 
 
 def issue_session_tokens(
-    user: Any, session_id: str | None = None, signed_in_at: int | None = None
+    user: Any,
+    session_id: str | None = None,
+    signed_in_at: int | None = None,
+    *,
+    session_expires_at: datetime | None = None,
 ) -> tuple[str, str]:
     """A new access and refresh token for ``user``, in its current session version.
 
-    Without ``session_id`` a session starts now (a sign-in). When a refresh token is rotated,
-    ``session_id`` and ``signed_in_at`` are those of the presented token: the new one stays in
-    its session, and a rotation never makes the sign-in look more recent.
+    Without ``session_id`` a session starts now (a sign-in; the registry passes the id and the
+    time of the session it started). When a refresh token is rotated, ``session_id`` and
+    ``signed_in_at`` are those of the presented token: the new one stays in its session, and a
+    rotation never makes the sign-in look more recent. The refresh
+    token expires after the idle lifetime, or at ``session_expires_at`` (the absolute end of the
+    session) when that comes first.
     """
     if session_id is None:
-        signed_in_at = int(datetime.now(UTC).timestamp())
+        session_id, signed_in_at = str(uuid4()), int(datetime.now(UTC).timestamp())
+    idle = timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)
+    lifetime = idle if session_expires_at is None else min(idle, session_expires_at - datetime.now(UTC))
     return (
-        create_access_token(user.id, version=user.token_epoch, signed_in_at=signed_in_at),
+        create_access_token(
+            user.id, version=user.token_epoch, signed_in_at=signed_in_at, session_id=session_id
+        ),
         create_refresh_token(
-            user.id, version=user.token_epoch, session_id=session_id, signed_in_at=signed_in_at
+            user.id,
+            version=user.token_epoch,
+            session_id=session_id,
+            signed_in_at=signed_in_at,
+            expires_delta=lifetime,
         ),
     )
 

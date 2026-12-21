@@ -1,36 +1,34 @@
 {%- if enable_session_management and use_jwt %}
-"""Session schemas."""
+"""Session schemas (Keelstone: the session registry, adapted from upstream)."""
 
 from datetime import datetime
+from ipaddress import IPv4Network, IPv6Network
 from uuid import UUID
 
 from app.schemas.base import BaseSchema
 
 
 class SessionRead(BaseSchema):
-    """Session response schema."""
+    """A session in force: one signed-in device of the user."""
 
     id: UUID
-    device_name: str | None = None
-    device_type: str | None = None
-    ip_address: str | None = None
+    user_agent: str | None = None
+    # The network the session started from, truncated (/24 for IPv4, /48 for IPv6).
+    ip_prefix: IPv4Network | IPv6Network | None = None
+    # The session of the request that lists them.
     is_current: bool = False
     created_at: datetime
-    last_used_at: datetime
+    last_seen_at: datetime
+    # The absolute end of the session; idle_expires_at, the end if it is not used before.
+    expires_at: datetime
+    idle_expires_at: datetime
 
 
 class SessionListResponse(BaseSchema):
-    """Response for list of sessions."""
+    """The sessions in force of the current user."""
 
     sessions: list[SessionRead]
     total: int
-
-
-class LogoutAllResponse(BaseSchema):
-    """Response for logout all sessions."""
-
-    message: str
-    sessions_logged_out: int
 {%- else %}
 """Session schemas - not configured."""
 {%- endif %}

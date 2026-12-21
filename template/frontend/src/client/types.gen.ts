@@ -2484,6 +2484,62 @@ export type RegistrationAccepted = {
 };
 
 /**
+ * SessionListResponse
+ *
+ * The sessions in force of the current user.
+ */
+export type SessionListResponse = {
+    /**
+     * Sessions
+     */
+    sessions: Array<SessionRead>;
+    /**
+     * Total
+     */
+    total: number;
+};
+
+/**
+ * SessionRead
+ *
+ * A session in force: one signed-in device of the user.
+ */
+export type SessionRead = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * User Agent
+     */
+    user_agent?: string | null;
+    /**
+     * Ip Prefix
+     */
+    ip_prefix?: string | string | null;
+    /**
+     * Is Current
+     */
+    is_current?: boolean;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Last Seen At
+     */
+    last_seen_at: string;
+    /**
+     * Expires At
+     */
+    expires_at: string;
+    /**
+     * Idle Expires At
+     */
+    idle_expires_at: string;
+};
+
+/**
  * SupportedFormatsResponse
  */
 export type SupportedFormatsResponse = {
@@ -4089,6 +4145,52 @@ export type oauthExchangeCodeResponses = {
 };
 
 export type oauthExchangeCodeResponse = oauthExchangeCodeResponses[keyof oauthExchangeCodeResponses];
+
+export type sessionsListSessionsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/sessions';
+};
+
+export type sessionsListSessionsResponses = {
+    /**
+     * Successful Response
+     */
+    200: SessionListResponse;
+};
+
+export type sessionsListSessionsResponse = sessionsListSessionsResponses[keyof sessionsListSessionsResponses];
+
+export type sessionsEndSessionData = {
+    body?: never;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/v1/sessions/{session_id}';
+};
+
+export type sessionsEndSessionErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type sessionsEndSessionError = sessionsEndSessionErrors[keyof sessionsEndSessionErrors];
+
+export type sessionsEndSessionResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type sessionsEndSessionResponse = sessionsEndSessionResponses[keyof sessionsEndSessionResponses];
 
 export type conversationsExportConversationsData = {
     body?: never;

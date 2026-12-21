@@ -10,9 +10,9 @@ from app.schemas.token import Token, TokenPayload
 from app.schemas.user import UserCreate, UserRead, UserUpdate
 {%- endif %}
 {%- if enable_session_management and use_jwt %}
-{%- set _ = schemas.extend(["SessionRead", "SessionListResponse", "LogoutAllResponse"]) %}
+{%- set _ = schemas.extend(["SessionRead", "SessionListResponse"]) %}
 
-from app.schemas.session import SessionRead, SessionListResponse, LogoutAllResponse
+from app.schemas.session import SessionRead, SessionListResponse
 {%- endif %}
 {%- if use_ai %}
 {%- set _ = schemas.extend(["ConversationCreate", "ConversationRead", "ConversationUpdate", "MessageCreate", "MessageRead", "ToolCallRead"]) %}

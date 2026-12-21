@@ -337,7 +337,7 @@ enable_sentry:
 enable_session_management:
   type: bool
   when: false
-  default: false
+  default: true
 enable_skills:
   type: bool
   when: false

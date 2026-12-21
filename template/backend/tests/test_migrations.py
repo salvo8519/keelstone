@@ -451,6 +451,27 @@ class TestMigrations:
             self._alembic("upgrade", "head")
             self._sql("DELETE FROM organizations WHERE id = :o", o=org)
 
+    def test_session_registry_migration_and_its_downgrade(self):
+        """Keelstone (block B, k0020): the registry, its row level security and the trigger that
+        ends its rows with the session version come with the migration and go with its downgrade."""
+        from app.db.tenancy import SESSION_VERSION_TRIGGER
+
+        def state() -> tuple[object, object]:
+            return self._sql(
+                "SELECT (SELECT relrowsecurity FROM pg_class WHERE oid = to_regclass('user_sessions')),"
+                " (SELECT count(*) FROM pg_trigger WHERE tgname = :t AND NOT tgisinternal)",
+                t=SESSION_VERSION_TRIGGER,
+            )[0]
+
+        self._alembic("upgrade", "head")
+        assert state() == (True, 1)
+        try:
+            self._alembic("downgrade", "k0015_audit_subject_search")
+            assert state() == (None, 0)
+        finally:
+            self._alembic("upgrade", "head")
+        assert state() == (True, 1)
+
     def test_audit_search_indexes_migration_and_its_downgrade(self):
         """Keelstone (issue #28, k0015): the indexes of the search of the entries about an
         account, and the function the details index uses, come and go with the migration."""

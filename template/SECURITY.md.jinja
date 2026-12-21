@@ -30,7 +30,7 @@ We aim to acknowledge within 48h and ship a fix within 7 days for high-severity 
 - **OAuth 2.0 (Google)** — auth-code flow. Token validated server-side, internal user record looked up/created by email.
 {%- endif %}
 {%- if enable_session_management %}
-- **Session management** — DB-backed sessions with revocation. Each refresh-token issuance creates a session row; `/sessions` endpoint lets users see + revoke devices.
+- **Session registry** — every sign-in is a row of `user_sessions` in PostgreSQL, under row level security. A refresh is refused when the session was ended, is past its absolute lifetime (`SESSION_ABSOLUTE_LIFETIME_MINUTES`) or was idle longer than `REFRESH_TOKEN_EXPIRE_MINUTES`; Redis only caches ended sessions, so an ending survives a Redis restart. `/api/v1/sessions` lets users see their devices and sign one out. Addresses are kept as a /24 or /48 network.
 {%- endif %}
 {%- endif %}
 {%- if use_api_key %}
@@ -113,6 +113,6 @@ SOC 2 to the code and tests that implement them, and lists what remains with the
 - **No 2FA / MFA** for password accounts. Sign-in through an identity provider can enforce it there.
 - **No SAML.** Single sign-on uses OpenID Connect (Google, Microsoft Entra ID, Keycloak, any issuer); an identity provider that speaks only SAML needs a broker such as Keycloak.
 - **Log redaction is pattern-based** — passwords, tokens, keys and e-mail addresses are recognised by their name or format; a secret without either (a bare value in free text) is not. Keep secrets out of log calls.
-{%- if use_jwt and not enable_session_management %}
-- **No server-side session revocation** — JWTs valid until expiry. Compromised tokens require `SECRET_KEY` rotation (invalidates ALL sessions). Enable `--session-management` for selective revocation.
+{%- if use_jwt %}
+- **Access tokens outlive the end of their session** — signing a device out stops its refresh token at once; its access token stays valid until it expires (`ACCESS_TOKEN_EXPIRE_MINUTES`, at most 60 in staging and production). Ending every session (`/auth/logout-all`, a password change) stops access tokens too.
 {%- endif %}

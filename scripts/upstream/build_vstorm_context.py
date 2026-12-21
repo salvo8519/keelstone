@@ -72,6 +72,9 @@ FIXED_OPTIONS: dict[str, Any] = {
     # Upstream's S3 settings and boto3; Keelstone adds the object store behind them
     # (app/services/file_storage.py, docs/en/concepts/document-storage.md).
     "enable_file_storage": True,
+    # Upstream's session table and routes, adapted into the session registry of decision record
+    # 0001 (user_sessions, app/services/session.py).
+    "enable_session_management": True,
 }
 
 # Context keys that come straight from Copier questions, not from this file.

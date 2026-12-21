@@ -15,10 +15,10 @@ from app.api.deps import (
     AdminUserSvc,
     CurrentAdmin,
     CurrentUser,
+    Sessions,
     UserSvc,
 )
 from app.core.exceptions import BadRequestError, NotFoundError
-from app.core.security import issue_session_tokens
 from app.core.session_cookies import ACCESS_COOKIE, clear_session_cookies, set_session_cookies
 from app.core.user_content import avatar_response
 from app.schemas.user import (
@@ -130,6 +130,7 @@ async def update_current_user_password(
     body: UpdatePassword,
     current_user: CurrentUser,
     user_service: UserSvc,
+    sessions: Sessions,
 ) -> None:
     """Change the current user's password; the current password is required.
 
@@ -137,9 +138,10 @@ async def update_current_user_password(
     change keeps its own session: it receives new session cookies.
     """
     await user_service.change_password(current_user, body.current_password, body.new_password)
-    # Keelstone: the browser session (cookie, no bearer token) is renewed in the new version.
+    # Keelstone: the browser session (cookie, no bearer token) continues as a new session in the
+    # new version; the change ended the others, the one of this browser included.
     if request.cookies.get(ACCESS_COOKIE) and "authorization" not in request.headers:
-        set_session_cookies(response, *issue_session_tokens(current_user))
+        set_session_cookies(response, *await sessions.start(current_user, request))
 
 
 {%- if enable_teams and use_postgresql %}

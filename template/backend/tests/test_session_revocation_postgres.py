@@ -22,6 +22,7 @@ from app.db.models.organization import OrganizationMember, OrgRole
 from app.db.models.user import User
 from app.main import app
 from app.repositories import user_repo
+from app.schemas.organization import OrganizationCreate
 from app.services.organization import OrganizationService
 from tests.fakes import MemoryRedis
 from tests.postgres import SegregatedDatabase, require_postgres, segregated_database, serving
@@ -446,7 +447,8 @@ async def test_an_avatar_is_served_to_the_members_of_a_shared_organization(
     bob = await _user(database, "bob@example.com")
     await _user(database, "eve@example.com")
     async with database.system() as db:
-        team = await OrganizationService(db).create_personal_org(ada.id, "team@example.com")
+        # A team, not a second personal organization: a user has one (the sign-in reads it).
+        team = await OrganizationService(db).create(OrganizationCreate(name="Team"), ada.id)
         db.add(OrganizationMember(organization_id=team.id, user_id=bob.id, role=OrgRole.MEMBER.value))
         await db.commit()
     ada_tokens = await _sign_in(client, "ada@example.com")

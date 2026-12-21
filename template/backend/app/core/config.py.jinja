@@ -323,7 +323,13 @@ class Settings(BaseSettings):
 {%- if use_jwt %}
 
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30  # 30 minutes
-    REFRESH_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
+    # Keelstone: the idle lifetime of a session. Each refresh token lives this long and each
+    # renewal extends the session by as much (user_sessions.idle_expires_at), never past its
+    # absolute lifetime.
+    REFRESH_TOKEN_EXPIRE_MINUTES: int = Field(default=60 * 24 * 7, gt=0)  # 7 days
+    # Keelstone: the absolute lifetime of a session, from its sign-in (user_sessions.expires_at):
+    # past it the session is refused even if it was renewed every day, and the user signs in again.
+    SESSION_ABSOLUTE_LIFETIME_MINUTES: int = Field(default=60 * 24 * 30, gt=0)  # 30 days
     # Keelstone: the tokens are signed with SECRET_KEY, so only HMAC algorithms are accepted.
     ALGORITHM: Literal["HS256", "HS384", "HS512"] = "HS256"
 {%- endif %}

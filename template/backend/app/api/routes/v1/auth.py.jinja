@@ -25,26 +25,15 @@ from fastapi import APIRouter{% if not use_delegated_auth %}, Depends, Request, 
 from fastapi.security import OAuth2PasswordRequestForm
 {%- endif %}
 
-{%- if enable_session_management %}
-from app.api.deps import AuthUserSvc, CurrentUser, Redis, SessionSvc, UserSvc
-{%- elif not use_delegated_auth %}
-from app.api.deps import AuthUserSvc, CurrentUser, Redis, UserSvc
+{%- if not use_delegated_auth %}
+from app.api.deps import AuthUserSvc, CurrentUser, Redis, Sessions, UserSvc
 {%- else %}
 from app.api.deps import CurrentUser
 {%- endif %}
 {%- if not use_delegated_auth %}
-from app.core.exceptions import AuthenticationError, NotFoundError, StoreUnavailableError
-{%- if not enable_session_management %}
-from app.api.exception_handlers import app_exception_handler
-{%- endif %}
-from app.core.revoked_tokens import is_revoked, revoke, rotate
-from app.core.security import (
-    REFRESH,
-    SessionClaims,
-    ensure_can_sign_in,
-    issue_session_tokens,
-    read_session_token,
-)
+from app.core.exceptions import AuthenticationError, NotFoundError
+from app.core.revoked_tokens import is_revoked, rotate
+from app.core.security import REFRESH, ensure_can_sign_in, issue_session_tokens, read_session_token
 {%- endif %}
 {%- if enable_email and not use_delegated_auth %}
 from app.schemas.password_reset import (
@@ -66,9 +55,9 @@ from app.core.session_cookies import (
     require_trusted_origin,
     set_session_cookies,
 )
-from app.db.models.user import User
 from app.schemas.token import RefreshTokenRequest, Token
 from app.schemas.user import RegistrationAccepted, UserRead, UserRegister
+from app.services.session import SessionRegistry
 from app.services.user import UserService
 {%- else %}
 from app.schemas.user import UserRead
@@ -117,9 +106,7 @@ async def login(
     response: Response,
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
     user_service: AuthUserSvc,
-{%- if enable_session_management %}
-    session_service: SessionSvc,
-{%- endif %}
+    sessions: Sessions,
 ) -> Any:
     """OAuth2 password login.
 
@@ -130,18 +117,8 @@ async def login(
     # choice (login CSRF). Programs send no Origin and no Referer and are accepted.
     refuse_foreign_origin(request)
     user = await user_service.authenticate(form_data.username, form_data.password)
-    access_token, refresh_token = issue_session_tokens(user)
-{%- if enable_session_management %}
-
-    # Track this login as a server-side session (enables remote logout).
-    await session_service.create_session(
-        user_id=user.id,
-        refresh_token=refresh_token,
-        ip_address=request.client.host if request.client else None,
-        user_agent=request.headers.get("User-Agent"),
-    )
-{%- endif %}
-    return _issued_session(request, response, access_token, refresh_token)
+    # Keelstone: the session is registered before its tokens exist (app/services/session.py).
+    return _issued_session(request, response, *await sessions.start(user, request))
 
 
 @router.post(
@@ -165,16 +142,18 @@ async def register(
     return RegistrationAccepted()
 
 
-async def _refreshing_user(
-    request: Request, token: str | None, user_service: UserService, redis: Redis
-) -> tuple[User, SessionClaims]:
-    """Keelstone: the user of a refresh token (body or cookie) that is still in force, rotated.
+async def _renewed_session(
+    request: Request, token: str | None, user_service: UserService, redis: Redis, sessions: SessionRegistry
+) -> tuple[str, str]:
+    """Keelstone: renew the session of a refresh token (body or cookie) still in force; its new
+    access and refresh token.
 
     A refresh token is refused when it is invalid, of an earlier session version (password
     change, sign-out from every device), signed out or already exchanged
-    (app/core/revoked_tokens.py), or when its user is gone or disabled. The caller issues the
-    new tokens in the session of the claims. Refreshes are limited per user; invalid tokens
-    count against the per-IP limit of the sign-in routes.
+    (app/core/revoked_tokens.py), when its session is ended, past its absolute lifetime or idle
+    past its idle lifetime (app/services/session.py), or when its user is gone or disabled.
+    Refreshes are limited per user; invalid tokens count against the per-IP limit of the
+    sign-in routes.
     """
     claims = read_session_token(token, REFRESH)
 {%- if enable_rate_limiting %}
@@ -198,8 +177,12 @@ async def _refreshing_user(
         raise AuthenticationError(message=INVALID_REFRESH)
     if not await rotate(redis, claims):
         logger.warning("refresh_token_reused", extra={"user_id": str(user.id)})
+        await sessions.end(claims)
         raise AuthenticationError(message=INVALID_REFRESH)
-    return user, claims
+    expires_at = await sessions.renew(claims)
+    if expires_at is None:
+        raise AuthenticationError(message=INVALID_REFRESH)
+    return issue_session_tokens(user, claims.session_id, claims.signed_in_at, session_expires_at=expires_at)
 
 
 @router.post("/refresh", response_model=Token)
@@ -209,9 +192,7 @@ async def refresh_token(
     body: RefreshTokenRequest,
     user_service: AuthUserSvc,
     redis: Redis,
-{%- if enable_session_management %}
-    session_service: SessionSvc,
-{%- endif %}
+    sessions: Sessions,
 ) -> Any:
     """Exchange a refresh token for a new access and refresh token.
 
@@ -223,64 +204,31 @@ async def refresh_token(
     refuse_foreign_origin(request)
     # Keelstone: the token is checked and rotated first, so a rotated token presented again ends
     # its session (reuse detection) even when its tracked session is already closed.
-    user, claims = await _refreshing_user(request, body.refresh_token, user_service, redis)
-{%- if enable_session_management %}
-    session = await session_service.validate_refresh_token(body.refresh_token)
-    if not session:
-        raise AuthenticationError(message=INVALID_REFRESH)
-{%- endif %}
-    access_token, new_refresh_token = issue_session_tokens(user, claims.session_id, claims.signed_in_at)
-{%- if enable_session_management %}
-
-    await session_service.logout_by_refresh_token(body.refresh_token)
-    await session_service.create_session(
-        user_id=user.id,
-        refresh_token=new_refresh_token,
-        ip_address=request.client.host if request.client else None,
-        user_agent=request.headers.get("User-Agent"),
-    )
-{%- endif %}
-    return _issued_session(request, response, access_token, new_refresh_token)
+    tokens = await _renewed_session(request, body.refresh_token, user_service, redis, sessions)
+    return _issued_session(request, response, *tokens)
 
 
-async def _end_refresh(token: str | None, redis: Redis) -> None:
+async def _end_refresh(token: str | None, sessions: SessionRegistry) -> None:
     """Sign out the session of a refresh token, if it is one (no answer tells either way).
 
-    Keelstone: when the session store does not answer, the 503 says that the sign-out was not
-    recorded (``revocation_recorded`` false): the refresh token stays valid until it expires.
+    Keelstone: the end is recorded in PostgreSQL (app/services/session.py), so a sign-out holds
+    when Redis does not answer.
     """
     claims = read_session_token(token, REFRESH)
-    if claims is None:
-        return
-    try:
-        await revoke(redis, claims)
-    except StoreUnavailableError as unavailable:
-        unavailable.details = {**(unavailable.details or {}), "revocation_recorded": False}
-        raise
+    if claims is not None:
+        await sessions.end(claims)
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
-async def logout(
-    body: RefreshTokenRequest,
-    redis: Redis,
-{%- if enable_session_management %}
-    session_service: SessionSvc,
-{%- endif %}
-) -> None:
+async def logout(body: RefreshTokenRequest, sessions: Sessions) -> None:
     """Sign out: the refresh token, and every one its session rotated through, can no longer
     be exchanged.
-
-    When the session cannot be ended (its store does not answer), the answer is 503 with
-    ``revocation_recorded`` false: the refresh token stays valid until it expires.
 
     \f
     Keelstone: upstream did nothing without session tracking, so the token kept working for
     its whole lifetime.
     """
-{%- if enable_session_management %}
-    await session_service.logout_by_refresh_token(body.refresh_token)
-{%- endif %}
-    await _end_refresh(body.refresh_token, redis)
+    await _end_refresh(body.refresh_token, sessions)
 
 
 @router.post("/logout-all", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
@@ -292,12 +240,11 @@ async def logout_everywhere(
     """Sign out of every device: every access and refresh token issued so far stops working."""
     await user_service.end_all_sessions(current_user)
     clear_session_cookies(response)
-{%- if not enable_session_management %}
 
 
 @router.post("/session/refresh", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
 async def refresh_session(
-    request: Request, response: Response, user_service: AuthUserSvc, redis: Redis
+    request: Request, response: Response, user_service: AuthUserSvc, redis: Redis, sessions: Sessions
 ) -> None:
     """Browsers: renew the session from the refresh cookie.
 
@@ -305,33 +252,18 @@ async def refresh_session(
     the page cannot obtain them.
     """
     require_trusted_origin(request)
-    user, claims = await _refreshing_user(
-        request, request.cookies.get(REFRESH_COOKIE), user_service, redis
+    set_session_cookies(
+        response,
+        *await _renewed_session(request, request.cookies.get(REFRESH_COOKIE), user_service, redis, sessions),
     )
-    set_session_cookies(response, *issue_session_tokens(user, claims.session_id, claims.signed_in_at))
 
 
 @router.post("/session/logout", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
-async def end_session(request: Request, response: Response, redis: Redis) -> Response | None:
-    """Browsers: sign out. The refresh cookie's session ends and the cookies are removed.
-
-    When the session cannot be ended (its store does not answer), the cookies are removed all
-    the same and the answer is 503 with ``revocation_recorded`` false: this browser is signed
-    out, but the refresh token stays valid until it expires.
-    """
+async def end_session(request: Request, response: Response, sessions: Sessions) -> None:
+    """Browsers: sign out. The refresh cookie's session ends and the cookies are removed."""
     refuse_foreign_origin(request)
-    try:
-        await _end_refresh(request.cookies.get(REFRESH_COOKIE), redis)
-    except StoreUnavailableError as unavailable:
-        # Keelstone: raising would lose the removal of the cookies set on ``response``.
-        failed = await app_exception_handler(request, unavailable)
-        if failed is None:  # never for an HTTP request
-            raise
-        clear_session_cookies(failed)
-        return failed
+    await _end_refresh(request.cookies.get(REFRESH_COOKIE), sessions)
     clear_session_cookies(response)
-    return None
-{%- endif %}
 {%- endif %}
 
 
@@ -417,9 +349,7 @@ async def verify_magic_link(
     response: Response,
     body: MagicLinkVerifyRequest,
     user_service: AuthUserSvc,
-{%- if enable_session_management %}
-    session_service: SessionSvc,
-{%- endif %}
+    sessions: Sessions,
 ) -> Any:
     """Exchange a magic-link token for a session, as a password sign-in does.
 
@@ -432,14 +362,5 @@ async def verify_magic_link(
     """
     refuse_foreign_origin(request)
     user = await user_service.consume_magic_link_token(body.token)
-    access_token, refresh_token = issue_session_tokens(user)
-{%- if enable_session_management %}
-    await session_service.create_session(
-        user_id=user.id,
-        refresh_token=refresh_token,
-        ip_address=request.client.host if request.client else None,
-        user_agent=request.headers.get("User-Agent"),
-    )
-{%- endif %}
-    return _issued_session(request, response, access_token, refresh_token)
+    return _issued_session(request, response, *await sessions.start(user, request))
 {%- endif %}

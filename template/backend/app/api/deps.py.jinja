@@ -62,7 +62,7 @@ Redis = Annotated[RedisClient, Depends(get_redis)]
 
 from app.services.user import UserService
 {%- if enable_session_management %}
-from app.services.session import SessionService
+from app.services.session import SessionRegistry, SessionService
 {%- endif %}
 {%- endif %}
 {%- if enable_webhooks and use_database %}
@@ -86,9 +86,11 @@ def get_user_service(db: DBSession, background: BackgroundTasks) -> UserService:
 {%- if enable_session_management %}
 
 
-def get_session_service(db: DBSession) -> SessionService:
-    """Create SessionService instance with database session."""
-    return SessionService(db)
+def get_session_service(db: DBSession, redis: Redis) -> SessionService:
+    """The signed-in user's sessions, under row level security (Keelstone)."""
+    return SessionService(db, redis)
+
+
 {%- endif %}
 
 
@@ -115,11 +117,19 @@ def get_auth_user_service(db: SystemDBSession, background: BackgroundTasks) -> U
 
 
 AuthUserSvc = Annotated[UserService, Depends(get_auth_user_service)]
+{%- if enable_session_management %}
+
+
+def get_session_registry(db: SystemDBSession, redis: Redis) -> SessionRegistry:
+    """Keelstone: the sessions of the sign-in routes, in the transaction of the sign-in."""
+    return SessionRegistry(db, redis)
+{%- endif %}
 {%- else %}
 AuthUserSvc = UserSvc
 {%- endif %}
 {%- if enable_session_management %}
 SessionSvc = Annotated[SessionService, Depends(get_session_service)]
+Sessions = Annotated[SessionRegistry, Depends(get_session_registry)]
 {%- endif %}
 {%- endif %}
 

@@ -554,43 +554,6 @@ async def test_a_failed_lookup_of_a_revocation_is_not_a_valid_token(users, user)
     assert "access_token" not in response.text
 
 
-async def test_signing_out_while_redis_is_down_says_the_session_was_not_ended(users, user) -> None:
-    """A program learns that its sign-out was not recorded; a browser is signed out all the
-    same (its cookies are removed) and learns that the refresh token was not revoked."""
-    from httpx import ASGITransport
-
-    from app.core.i18n import gettext
-    from app.core.security import issue_session_tokens
-    from tests.fakes import DownRedis
-
-    _, refresh = issue_session_tokens(user)
-    app.dependency_overrides[deps.get_redis] = DownRedis
-    try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-        ) as ac:
-            program = await ac.post(f"{API}/auth/logout", json={"refresh_token": refresh})
-            browser = await ac.post(
-                f"{API}/auth/session/logout",
-                headers={"Cookie": f"{REFRESH_COOKIE}={refresh}", "Origin": TRUSTED, "Accept-Language": "it"},
-            )
-    finally:
-        app.dependency_overrides.pop(deps.get_redis, None)
-
-    for response in (program, browser):
-        assert response.status_code == 503, response.text
-        assert response.json()["code"] == "SESSION_STORE_UNAVAILABLE"
-        assert int(response.headers["Retry-After"]) > 0
-    for response in (program, browser):
-        assert response.json()["details"]["revocation_recorded"] is False
-    assert browser.json()["detail"] == gettext(
-        "Sessions cannot be renewed or ended right now. Try again in a few minutes.", "it"
-    )
-    cleared = " ".join(browser.headers.get_list("set-cookie"))
-    for cookie in (ACCESS_COOKIE, REFRESH_COOKIE):
-        assert f'{cookie}=""' in cleared or f"{cookie}=;" in cleared, cleared
-
-
 async def test_a_token_without_ids_counts_as_revoked() -> None:
     from dataclasses import replace
 

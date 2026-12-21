@@ -444,12 +444,13 @@ async def test_a_refresh_does_not_make_a_sign_in_recent(client, database, mailbo
     """A rotation keeps the sign-in time of the session: renewing does not count as signing in."""
     import time
 
-    from app.core.security import REFRESH, create_refresh_token, read_session_token
+    from app.core.security import REFRESH, read_session_token
     from app.services.user import REAUTHENTICATION_WINDOW
+    from tests.postgres import started_session
 
     sso = await _user(database, "sso@example.com", hashed_password=None)
     long_ago = int(time.time() - REAUTHENTICATION_WINDOW.total_seconds() - 60)
-    old_refresh = create_refresh_token(sso.id, version=sso.token_epoch, signed_in_at=long_ago)
+    _, old_refresh = await started_session(database, sso, signed_in_at=long_ago)
 
     renewed = await client.post(f"{API}/auth/refresh", json={"refresh_token": old_refresh})
     assert renewed.status_code == 200, renewed.text

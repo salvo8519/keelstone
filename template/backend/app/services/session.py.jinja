@@ -1,122 +1,159 @@
 {%- if enable_session_management and use_jwt %}
-"""Session service (PostgreSQL async)."""
+"""The session registry (Keelstone, decision record 0001; upstream's session service, adapted).
 
-import hashlib
+A sign-in starts a session: a row in ``user_sessions`` whose id is the ``sid`` of the session's
+refresh tokens. Each refresh renews the row, and is refused when the session was ended, is past
+its absolute lifetime (``SESSION_ABSOLUTE_LIFETIME_MINUTES``, however often it was renewed) or
+was not used for its idle lifetime (``REFRESH_TOKEN_EXPIRE_MINUTES``). Ending a session is a
+database write; Redis caches the ended sessions (app/core/revoked_tokens.py) and is refilled
+from the table, so a session stays ended when Redis loses its keys.
+
+``SessionRegistry`` serves the sign-in routes, before anyone is authenticated, in the system
+session of the request: a session starts in the transaction of the sign-in that grants it (a
+sign-in link locks its user until then), committed before the answer. An ending is a system
+session of its own, so an ending recorded on the way to a refusal (a reused refresh token) is
+kept. ``SessionService`` serves the signed-in user, under row level security: the list of their
+sessions and the end of one of them.
+"""
+
+import logging
 from datetime import UTC, datetime, timedelta
+from ipaddress import IPv4Network, IPv6Network, IPv6Address, ip_address, ip_network
+from typing import Any
 from uuid import UUID
 
+from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.exceptions import NotFoundError
-from app.db.models.session import Session
-from app.repositories import session_repo
+from app.core.exceptions import NotFoundError, StoreUnavailableError
+from app.core.revoked_tokens import TokenStore, remember_ended
+from app.core.security import SessionClaims, issue_session_tokens
+from app.db.models.session import USER_AGENT_LENGTH
+from app.db.session import system_session
+from app.repositories import member_repo, organization_repo, session_repo
 from app.schemas.session import SessionListResponse, SessionRead
 
+logger = logging.getLogger(__name__)
 
-def _hash_token(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()
+# The network kept of the address a session starts from (personal data is limited to it).
+IPV4_PREFIX = 24
+IPV6_PREFIX = 48
+ORGANIZATION_HEADER = "X-Organization-Id"
 
 
-def _parse_user_agent(user_agent: str | None) -> tuple[str | None, str | None]:
-    if not user_agent:
-        return None, None
+def ip_prefix(address: str | None) -> IPv4Network | IPv6Network | None:
+    """The /24 (IPv4) or /48 (IPv6) network of ``address``; None when it is not an address."""
+    try:
+        ip = ip_address(address or "")
+    except ValueError:
+        return None
+    if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip_network(f"{ip}/{IPV4_PREFIX if ip.version == 4 else IPV6_PREFIX}", strict=False)
 
-    user_agent_lower = user_agent.lower()
 
-    if "mobile" in user_agent_lower or "android" in user_agent_lower:
-        device_type = "mobile"
-    elif "tablet" in user_agent_lower or "ipad" in user_agent_lower:
-        device_type = "tablet"
-    else:
-        device_type = "desktop"
+def _session_uuid(session_id: str | None) -> UUID | None:
+    try:
+        return UUID(str(session_id))
+    except ValueError:
+        return None
 
-    if "chrome" in user_agent_lower:
-        device_name = "Chrome"
-    elif "firefox" in user_agent_lower:
-        device_name = "Firefox"
-    elif "safari" in user_agent_lower:
-        device_name = "Safari"
-    elif "edge" in user_agent_lower:
-        device_name = "Edge"
-    else:
-        device_name = "Unknown Browser"
 
-    return device_name, device_type
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _idle() -> timedelta:
+    return timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)
+
+
+async def _cache_ended(store: TokenStore, session_id: str) -> None:
+    """Refill the cache of ended sessions. The table already holds the ending: a Redis that does
+    not answer changes nothing for the session, only the next refusal reads the table again."""
+    try:
+        await remember_ended(store, session_id)
+    except StoreUnavailableError:
+        logger.warning("session_end_not_cached", extra={"session_id": session_id})
+
+
+async def _starting_organization(db: AsyncSession, user_id: UUID, header: str | None) -> UUID | None:
+    """The organization named by the request when the user is a member of it, else the personal one."""
+    requested = _session_uuid(header) if header else None
+    if requested and await member_repo.get(db, organization_id=requested, user_id=user_id):
+        return requested
+    personal = await organization_repo.get_personal_for_user(db, user_id)
+    return personal.id if personal else None
+
+
+class SessionRegistry:
+    """Sessions of the sign-in routes: start, renew, end (system sessions)."""
+
+    def __init__(self, db: AsyncSession, store: TokenStore) -> None:
+        self.db = db
+        self.store = store
+
+    async def start(self, user: Any, request: Request) -> tuple[str, str]:
+        """Start a session for ``user`` (a sign-in) and issue its access and refresh token."""
+        user_agent = request.headers.get("User-Agent")
+        organization_id = await _starting_organization(self.db, user.id, request.headers.get(ORGANIZATION_HEADER))
+        session = await session_repo.create(
+            self.db,
+            user_id=user.id,
+            organization_id=organization_id,
+            now=_now(),
+            absolute=timedelta(minutes=settings.SESSION_ABSOLUTE_LIFETIME_MINUTES),
+            idle=_idle(),
+            user_agent=user_agent[:USER_AGENT_LENGTH] if user_agent else None,
+            ip_prefix=ip_prefix(request.client.host if request.client else None),
+        )
+        return issue_session_tokens(
+            user,
+            str(session.id),
+            int(session.created_at.timestamp()),
+            session_expires_at=session.expires_at,
+        )
+
+    async def renew(self, claims: SessionClaims) -> datetime | None:
+        """Renew the session of a refresh token; its absolute expiry, or None when it is refused."""
+        session_id = _session_uuid(claims.session_id)
+        expires_at = None
+        if session_id is not None:
+            expires_at = await session_repo.renew(self.db, session_id, user_id=claims.user_id, now=_now(), idle=_idle())
+        if expires_at is None and claims.session_id:
+            await _cache_ended(self.store, claims.session_id)
+        return expires_at
+
+    async def end(self, claims: SessionClaims) -> None:
+        """End the session of a refresh token (a sign-out, or a reuse detected), committed at once."""
+        session_id = _session_uuid(claims.session_id)
+        if session_id is None or claims.session_id is None:
+            return
+        async with system_session("sessions: sign-out") as db:
+            await session_repo.revoke(db, session_id, user_id=claims.user_id, by=None, now=_now())
+        await _cache_ended(self.store, claims.session_id)
 
 
 class SessionService:
-    def __init__(self, db: AsyncSession):
+    """The sessions of the signed-in user, under row level security."""
+
+    def __init__(self, db: AsyncSession, store: TokenStore) -> None:
         self.db = db
+        self.store = store
 
-    async def create_session(
-        self,
-        user_id: UUID,
-        refresh_token: str,
-        ip_address: str | None = None,
-        user_agent: str | None = None,
-    ) -> Session:
-        device_name, device_type = _parse_user_agent(user_agent)
-        expires_at = datetime.now(UTC) + timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)
+    async def list_sessions(self, user_id: UUID, current_session_id: str | None) -> SessionListResponse:
+        sessions = await session_repo.list_in_force(self.db, user_id, now=_now())
+        items = [
+            SessionRead.model_validate(session).model_copy(update={"is_current": str(session.id) == current_session_id})
+            for session in sessions
+        ]
+        return SessionListResponse(sessions=items, total=len(items))
 
-        return await session_repo.create(
-            self.db,
-            user_id=user_id,
-            refresh_token_hash=_hash_token(refresh_token),
-            expires_at=expires_at,
-            device_name=device_name,
-            device_type=device_type,
-            ip_address=ip_address,
-            user_agent=user_agent,
-        )
-
-    async def get_user_sessions(self, user_id: UUID) -> list[Session]:
-        return await session_repo.get_user_sessions(self.db, user_id, active_only=True)
-
-    async def validate_refresh_token(self, refresh_token: str) -> Session | None:
-        token_hash = _hash_token(refresh_token)
-        session = await session_repo.get_by_refresh_token_hash(self.db, token_hash)
-
-        if session and session.expires_at > datetime.now(UTC):
-            await session_repo.update_last_used(self.db, session.id)
-            return session
-
-        return None
-
-    async def logout_session(self, session_id: UUID, user_id: UUID) -> Session:
-        session = await session_repo.get_by_id(self.db, session_id)
-        if not session or session.user_id != user_id:
-            raise NotFoundError(message="Session not found")
-
-        await session_repo.deactivate(self.db, session_id)
-        return session
-
-    async def logout_all_sessions(self, user_id: UUID) -> int:
-        return await session_repo.deactivate_all_user_sessions(self.db, user_id)
-
-    async def logout_by_refresh_token(self, refresh_token: str) -> Session | None:
-        token_hash = _hash_token(refresh_token)
-        return await session_repo.deactivate_by_refresh_token_hash(self.db, token_hash)
-
-    async def list_sessions(self, user_id: UUID) -> SessionListResponse:
-        sessions = await self.get_user_sessions(user_id)
-        return SessionListResponse(
-            sessions=[
-                SessionRead(
-                    id=s.id,
-                    device_name=s.device_name,
-                    device_type=s.device_type,
-                    ip_address=s.ip_address,
-                    is_current=False,
-                    created_at=s.created_at,
-                    last_used_at=s.last_used_at,
-                )
-                for s in sessions
-            ],
-            total=len(sessions),
-        )
-
-
+    async def end_session(self, session_id: UUID, user_id: UUID) -> None:
+        """End one session of the user (sign out a device); 404 when none of theirs is open."""
+        if not await session_repo.revoke(self.db, session_id, user_id=user_id, by=user_id, now=_now()):
+            raise NotFoundError(message="Session not found", details={"session_id": str(session_id)})
+        await _cache_ended(self.store, str(session_id))
 {%- else %}
 """Session service - not configured."""
 {%- endif %}

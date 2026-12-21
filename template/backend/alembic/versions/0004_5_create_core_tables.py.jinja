@@ -130,22 +130,7 @@ def upgrade() -> None:
 {%- endif %}
 {%- if enable_session_management and use_jwt %}
 
-    op.create_table(
-        "sessions",
-        _id_col(),
-        _user_fk(nullable=False),
-        sa.Column("refresh_token_hash", sa.String(255), nullable=False),
-        sa.Column("device_name", sa.String(255), nullable=True),
-        sa.Column("device_type", sa.String(50), nullable=True),
-        sa.Column("ip_address", sa.String(45), nullable=True),
-        sa.Column("user_agent", sa.Text(), nullable=True),
-        sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.Column("last_used_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
-    )
-    op.create_index("ix_sessions_user_id", "sessions", ["user_id"])
-    op.create_index("ix_sessions_refresh_token_hash", "sessions", ["refresh_token_hash"])
+    # Keelstone: upstream's sessions table is the session registry, created by k0020_user_sessions.
 {%- endif %}
 {%- if enable_rag %}
 
@@ -277,9 +262,6 @@ def downgrade() -> None:
     op.drop_table("sync_logs")
     op.drop_table("sync_sources")
     op.drop_table("rag_documents")
-{%- endif %}
-{%- if enable_session_management and use_jwt %}
-    op.drop_table("sessions")
 {%- endif %}
 {%- if use_jwt %}
     op.drop_table("message_ratings")

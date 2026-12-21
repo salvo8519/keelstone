@@ -16,6 +16,11 @@ Ending every session of a user is done by raising the user's session version ins
 short-lived (``MAX_DEPLOYED_ACCESS_TOKEN_MINUTES``) and browsers lose their cookie when
 signing out.
 
+Keelstone (block B): PostgreSQL holds the sessions (``user_sessions``, app/services/session.py)
+and is the source of truth: a session ended there stays ended when Redis loses its keys. The
+ended sessions here are a cache of that table (``remember_ended``), written when a session ends
+and again whenever the table refuses a session the cache had forgotten.
+
 Every decision is taken from Redis alone, so that replicas of the API cannot disagree: the first
 exchange of a token is recorded with an atomic ``SET NX`` (two exchanges at the same moment
 cannot both be the first), and the grace window is measured with the clock of Redis
@@ -90,10 +95,16 @@ def _key_lifetime(claims: SessionClaims, now: float) -> int:
     return max(claims.expires_at - int(now), 0) + _skew()
 
 
+async def remember_ended(store: TokenStore, session_id: str) -> None:
+    """Cache that the session ``session_id`` ended: its refresh tokens are refused without a
+    database read until every one of them has expired."""
+    await ask_store(store.set(SESSION_PREFIX + session_id, "1", ttl=_session_lifetime()))
+
+
 async def revoke(store: TokenStore, claims: SessionClaims) -> None:
     """End the session of a refresh token: the token and every other one of its session."""
     if claims.session_id:
-        await ask_store(store.set(SESSION_PREFIX + claims.session_id, "1", ttl=_session_lifetime()))
+        await remember_ended(store, claims.session_id)
     if claims.token_id:
         now = await ask_store(store.time())
         await ask_store(store.set(KEY_PREFIX + claims.token_id, "1", ttl=_key_lifetime(claims, now)))

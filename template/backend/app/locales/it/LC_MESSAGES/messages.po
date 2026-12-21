@@ -634,3 +634,6 @@ msgstr "Il tuo ruolo non consente questa azione"
 
 msgid "Email template not found"
 msgstr "Modello di e-mail non trovato"
+
+msgid "Session not found"
+msgstr "Sessione non trovata"

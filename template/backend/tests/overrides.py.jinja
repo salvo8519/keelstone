@@ -3,12 +3,14 @@
 With database segregation a route gets its UserService from one of three providers: the
 caller's own session, the sign-in session that acts before anyone is known, or the platform
 administration's session (app/api/deps.py). A test that mocks the service mocks all three,
-so it does not depend on which one a route uses.
+so it does not depend on which one a route uses. It also gets a session registry without a
+database (tests/fakes.py), since the users it signs in exist only in the mock.
 """
 
 from typing import Any
 
-from app.api.deps import get_user_service
+from app.api.deps import get_session_registry, get_user_service
+from tests.fakes import MemorySessionRegistry
 {%- if enable_teams and use_postgresql and use_jwt %}
 from app.api.deps import get_admin_user_service, get_auth_user_service
 {%- endif %}
@@ -23,6 +25,8 @@ USER_SERVICE_PROVIDERS = (
 
 
 def override_user_service(app: Any, service: Any) -> None:
-    """Make every UserService provider return ``service``."""
+    """Make every UserService provider return ``service``, with a registry of its sessions."""
     for provider in USER_SERVICE_PROVIDERS:
         app.dependency_overrides[provider] = lambda: service
+    registry = MemorySessionRegistry()
+    app.dependency_overrides[get_session_registry] = lambda: registry

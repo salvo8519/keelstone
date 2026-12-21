@@ -222,8 +222,14 @@ class User(Base, TimestampMixin):
 
 {%- if enable_session_management %}
 
+    # Keelstone: a session also names who ended it (revoked_by); its rows go with the user, in
+    # the database (ON DELETE CASCADE), without loading them.
     sessions: Mapped[list["Session"]] = relationship(
-        "Session", back_populates="user", cascade="all, delete-orphan"
+        "Session",
+        back_populates="user",
+        foreign_keys="Session.user_id",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 {%- endif %}
 
