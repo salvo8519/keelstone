@@ -24,7 +24,7 @@ from starlette.responses import Response
 if TYPE_CHECKING:
     from app.services.rag.ingestion import IngestionService
 {%- if use_arq %}
-from app.worker.arq_pool import get_arq_pool
+from app.worker.telemetry import enqueue
 {%- elif not (use_celery or use_taskiq or use_prefect) %}
 from app.worker.background import fire_and_forget
 from app.worker.background.rag import ingest_document_in_background
@@ -253,8 +253,7 @@ class RAGDocumentService:
             replace=replace,
         )
 {%- elif use_arq %}
-        pool = await get_arq_pool()
-        await pool.enqueue_job(
+        await enqueue(
             "ingest_document_task",
             doc_id,
             collection_name,

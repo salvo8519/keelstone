@@ -1,0 +1,741 @@
+"""Logs and traces name the organization, user, session, conversation and turn (Keelstone).
+
+Acceptance of block B (#69): logs and traces can be filtered by organization and by
+conversation; a job queued by a request (an upload) runs in the request's trace.
+"""
+
+import asyncio
+import json
+import logging
+import sys
+from collections.abc import Awaitable, Callable, Iterator
+from typing import Any, TypeVar
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import ReadableSpan
+from starlette.requests import Request
+
+from app.api import deps
+from app.core import telemetry_context
+from app.core.logging import setup_logging
+from app.core.security import ACCESS, REFRESH, issue_session_tokens, read_session_token
+from app.core.telemetry_context import CARRIER_KEY, SPAN_ATTRIBUTES, PrincipalType
+from app.services.agent import in_turn, send_event
+from tests.tracing import current_spans, global_spans
+
+T = TypeVar("T")
+
+
+async def _isolated(work: Callable[[], Awaitable[T]]) -> T:
+    """Run ``work`` in a task of its own: what it binds does not reach the other tests."""
+    return await asyncio.create_task(work())
+
+
+def _log(capsys: pytest.CaptureFixture[str], message: str, **extra: Any) -> dict[str, Any]:
+    setup_logging("INFO", "json")
+    logging.getLogger("app.example").warning(message, extra=extra)
+    return json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+
+def _attributes(span: ReadableSpan) -> dict[str, Any]:
+    return dict(span.attributes or {})
+
+
+# Context, logs and spans ----------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_log_lines_and_spans_carry_the_bound_identifiers(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    spans = global_spans()
+    organization_id, conversation_id = uuid4(), uuid4()
+
+    async def work() -> dict[str, Any]:
+        with trace.get_tracer(__name__).start_as_current_span("request"):
+            telemetry_context.bind(organization_id=organization_id, sid="s-1")
+            with trace.get_tracer(__name__).start_as_current_span("query"):
+                telemetry_context.bind(conversation_id=conversation_id)
+                return _log(capsys, "answered")
+
+    entry = await _isolated(work)
+    assert entry["organization_id"] == str(organization_id)
+    assert entry["conversation_id"] == str(conversation_id)
+    # The session id is an identifier: the redaction of fields named like secrets keeps it.
+    assert entry["sid"] == "s-1"
+    by_name = {span.name: _attributes(span) for span in spans.get_finished_spans()}
+    # Bound inside the request span (set on it) and before the child span starts (copied to it).
+    for name in ("request", "query"):
+        assert by_name[name][SPAN_ATTRIBUTES["organization_id"]] == str(organization_id)
+        assert by_name[name][SPAN_ATTRIBUTES["sid"]] == "s-1"
+    assert by_name["query"][SPAN_ATTRIBUTES["conversation_id"]] == str(conversation_id)
+    assert telemetry_context.current().organization_id is None, "the binding stays in its task"
+
+
+def test_an_explicit_identifier_wins_over_the_context(capsys: pytest.CaptureFixture[str]) -> None:
+    async def work() -> dict[str, Any]:
+        telemetry_context.bind(organization_id="org-of-the-request")
+        return _log(capsys, "other organization", organization_id="org-named-by-the-line")
+
+    entry = asyncio.run(work())
+    assert entry["organization_id"] == "org-named-by-the-line"
+
+
+# Principal resolution -------------------------------------------------------------------------
+
+
+def _user() -> MagicMock:
+    return MagicMock(
+        id=uuid4(), is_active=True, token_epoch=3, deletion_requested_at=None, locale=None
+    )
+
+
+@pytest.mark.anyio
+async def test_authentication_binds_the_user_and_the_session() -> None:
+    user = _user()
+    access, refresh = issue_session_tokens(user)
+    service = MagicMock(get_by_id=AsyncMock(return_value=user))
+    request = Request({"type": "http", "headers": [], "method": "GET", "path": "/"})
+
+    async def work() -> telemetry_context.TelemetryContext:
+        await deps.get_current_user(request, access, service)
+        return telemetry_context.current()
+
+    bound = await _isolated(work)
+    assert bound.user_id == str(user.id)
+    assert bound.principal_type == PrincipalType.USER
+    # The access token names the session of its refresh token.
+    refresh_claims = read_session_token(refresh, REFRESH)
+    assert refresh_claims is not None and refresh_claims.session_id
+    assert bound.sid == refresh_claims.session_id
+    access_claims = read_session_token(access, ACCESS)
+    assert access_claims is not None and access_claims.session_id == refresh_claims.session_id
+{%- if enable_teams %}
+
+
+@pytest.mark.anyio
+async def test_the_active_organization_is_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    organization = MagicMock(id=uuid4(), default_locale=None)
+    monkeypatch.setattr(
+        deps.organization_repo, "get_personal_for_user", AsyncMock(return_value=organization)
+    )
+
+    async def work() -> telemetry_context.TelemetryContext:
+        await deps.get_active_organization(_user(), MagicMock(), None)
+        return telemetry_context.current()
+
+    assert (await _isolated(work)).organization_id == str(organization.id)
+{%- endif %}
+
+
+{%- if use_api_key and enable_teams and use_postgresql %}
+
+
+@pytest.mark.anyio
+async def test_a_ci_job_is_bound_with_its_workload_trust(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    from app.core import workload_identity
+
+    organization_id = uuid4()
+    credential = workload_identity.WorkloadCredential(
+        trust="deploy-prod",
+        organization_id=organization_id,
+        scopes=frozenset({"knowledge:read"}),
+        expires_at=datetime.now(UTC),
+    )
+    monkeypatch.setattr(workload_identity, "read", lambda *_: credential)
+    monkeypatch.setattr(deps, "check_rate_limit", AsyncMock(), raising=False)
+    request = Request(
+        {"type": "http", "headers": [], "method": "GET", "path": "/", "client": ("203.0.113.1", 1)}
+    )
+
+    async def work() -> telemetry_context.TelemetryContext:
+        await deps.get_api_key_principal(
+            request, MagicMock(), workload_identity.CREDENTIAL_PREFIX + "credential"
+        )
+        return telemetry_context.current()
+
+    bound = await _isolated(work)
+    assert bound.principal_type == PrincipalType.WORKLOAD
+    assert bound.workload == "deploy-prod"
+    assert bound.organization_id == str(organization_id)
+    assert bound.api_key_id is None
+{%- endif %}
+
+
+# Agent turns ----------------------------------------------------------------------------------
+
+
+class _Socket:
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    async def send_json(self, event: dict[str, Any]) -> None:
+        self.sent.append(event)
+
+
+@pytest.mark.anyio
+async def test_each_turn_has_an_id_in_its_events_logs_and_spans(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    spans = global_spans()
+    socket = _Socket()
+    conversation_id = str(uuid4())
+    lines: list[dict[str, Any]] = []
+
+    async def turn() -> None:
+        # What persist_user_turn binds once the conversation is resolved.
+        telemetry_context.bind(conversation_id=conversation_id)
+        await send_event(socket, "user_prompt", {"content": "hello"})  # type: ignore[arg-type]
+        lines.append(_log(capsys, "turn step"))
+
+    async def connection() -> None:
+        await asyncio.create_task(in_turn(turn()))
+        await asyncio.create_task(in_turn(turn()))
+        await send_event(socket, "outside", {})  # type: ignore[arg-type]
+
+    await _isolated(connection)
+    first, second, outside = socket.sent
+    assert first["turn_id"] != second["turn_id"], "every turn has its own id"
+    assert "turn_id" not in outside
+    assert [line["turn_id"] for line in lines] == [first["turn_id"], second["turn_id"]]
+    assert all(line["conversation_id"] == conversation_id for line in lines)
+    turns = [span for span in spans.get_finished_spans() if span.name == telemetry_context.TURN_SPAN]
+    assert [_attributes(span)[SPAN_ATTRIBUTES["turn_id"]] for span in turns] == [
+        first["turn_id"],
+        second["turn_id"],
+    ]
+    assert all(
+        _attributes(span)[SPAN_ATTRIBUTES["conversation_id"]] == conversation_id for span in turns
+    )
+
+
+# Jobs -----------------------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_a_job_without_a_carrier_starts_its_own_trace() -> None:
+    spans = global_spans()
+    with telemetry_context.job("scheduled", None):
+        pass
+    (span,) = spans.get_finished_spans()
+    assert span.parent is None
+    assert span.name == telemetry_context.JOB_SPAN.format(name="scheduled")
+
+
+def _assert_job_continues_the_upload(
+    upload: trace.Span, organization_id: str, job_line: dict[str, Any], job_name: str
+) -> None:
+    spans = current_spans().get_finished_spans()
+    (job_span,) = [
+        span for span in spans if span.name == telemetry_context.JOB_SPAN.format(name=job_name)
+    ]
+    upload_context = upload.get_span_context()
+    assert job_span.context is not None and job_span.parent is not None
+    assert job_span.context.trace_id == upload_context.trace_id
+    assert job_span.parent.span_id == upload_context.span_id
+    assert _attributes(job_span)[SPAN_ATTRIBUTES["organization_id"]] == organization_id
+    assert job_line["trace_id"] == format(upload_context.trace_id, "032x")
+    assert job_line["organization_id"] == organization_id
+    assert job_line["principal_type"] == PrincipalType.USER
+{%- if enable_rag and (use_taskiq or use_celery or use_arq) %}
+
+
+@pytest.mark.anyio
+async def test_an_ingestion_job_runs_in_the_trace_of_its_upload(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], restore_propagator: None
+) -> None:
+    from app.services.rag_document import RAGDocumentService
+
+    # The process reads no inbound trace context (the default): the job continues the upload's
+    # trace through its own carrier, not through the global propagator.
+    telemetry_context.configure_propagation(trust_inbound=False)
+    global_spans()
+    organization_id = str(uuid4())
+{%- if use_taskiq %}
+    from taskiq import TaskiqResult
+
+    from app.worker.taskiq_app import broker
+    from app.worker.telemetry import TelemetryMiddleware
+
+    sent: list[Any] = []
+    monkeypatch.setattr(broker, "kick", AsyncMock(side_effect=sent.append))
+{%- elif use_celery %}
+    from types import SimpleNamespace
+
+    from app.worker import telemetry
+    from app.worker.tasks import rag_tasks
+
+    sent: list[dict[str, Any]] = []
+
+    def publish(**kwargs: Any) -> None:
+        # What Celery does on publish: the signal fills the headers of the message.
+        headers: dict[str, Any] = {}
+        telemetry.before_publish(headers=headers)
+        sent.append(headers)
+
+    monkeypatch.setattr(rag_tasks.ingest_document_task, "delay", publish)
+{%- elif use_arq %}
+    from app.worker import telemetry
+
+    pool = MagicMock(enqueue_job=AsyncMock())
+    monkeypatch.setattr(telemetry, "get_arq_pool", AsyncMock(return_value=pool))
+{%- endif %}
+
+    async def upload() -> trace.Span:
+        telemetry_context.bind(organization_id=organization_id, principal_type=PrincipalType.USER)
+        with trace.get_tracer(__name__).start_as_current_span("POST /rag/upload") as span:
+            await RAGDocumentService(MagicMock())._enqueue_ingestion(
+                doc_id="d", collection_name="kb", stored_object_id="o", filename="a.txt", replace=False
+            )
+            return span
+
+    upload_span = await _isolated(upload)
+    lines: list[dict[str, Any]] = []
+{%- if use_taskiq %}
+    (middleware,) = [m for m in broker.middlewares if isinstance(m, TelemetryMiddleware)]
+    message = broker.formatter.loads(sent[0].message)
+    job_name = message.task_name
+
+    async def worker() -> None:
+        middleware.pre_execute(message)
+        lines.append(_log(capsys, "ingesting"))
+        middleware.post_execute(
+            message, TaskiqResult(is_err=False, log=None, return_value=None, execution_time=0.0)
+        )
+{%- elif use_celery %}
+    job_name = rag_tasks.ingest_document_task.name
+    task = SimpleNamespace(name=job_name, request=SimpleNamespace(**sent[0]))
+
+    async def worker() -> None:
+        telemetry.before_run("t-1", task)
+        lines.append(_log(capsys, "ingesting"))
+        telemetry.after_run("t-1", state="SUCCESS")
+{%- elif use_arq %}
+    args, kwargs = pool.enqueue_job.await_args.args, pool.enqueue_job.await_args.kwargs
+    assert args[0] == "ingest_document_task"
+
+    async def ingest_document_task(ctx: dict[str, Any], *job_args: Any) -> None:
+        assert job_args == args[1:], "the job gets its arguments, without the carrier"
+        lines.append(_log(capsys, "ingesting"))
+
+    # The span is named after the job function (a local one here).
+    job_name = ingest_document_task.__qualname__
+
+    async def worker() -> None:
+        await telemetry.traced(ingest_document_task)({}, *args[1:], **kwargs)
+{%- endif %}
+
+    await _isolated(worker)
+    _assert_job_continues_the_upload(upload_span, organization_id, lines[0], job_name)
+{%- endif %}
+
+
+def test_the_carrier_holds_identifiers_and_trace_context_only() -> None:
+    async def work() -> dict[str, str]:
+        telemetry_context.bind(user_id="u-1", conversation_id="c-1")
+        with trace.get_tracer(__name__).start_as_current_span("request"):
+            return telemetry_context.carrier()
+
+    global_spans()
+    values = asyncio.run(work())
+    assert set(values) <= set(SPAN_ATTRIBUTES) | {"traceparent", "tracestate"}
+    assert values["user_id"] == "u-1" and values["traceparent"]
+    assert CARRIER_KEY == "telemetry_context"
+{%- if use_pydantic_ai %}
+
+
+# GenAI spans (threat model: no prompt text in spans or logs) ---------------------------------
+
+
+@pytest.mark.anyio
+async def test_model_calls_are_genai_spans_without_the_prompt(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from pydantic_ai import Agent
+    from pydantic_ai.models.test import TestModel
+
+    from app.agents.telemetry import instrument_agents
+    from tests.tracing import provider_with
+
+    exporter = InMemorySpanExporter()
+    # instrument_agents sets the default of every agent: restored after the test.
+    monkeypatch.setattr(Agent, "_instrument_default", Agent._instrument_default)
+    instrument_agents(provider_with(exporter))
+    agent = Agent(TestModel(custom_output_text="the answer"))
+    prompt = "confidential prompt text 7f3a"
+    setup_logging("INFO", "json")
+
+    async def work() -> None:
+        telemetry_context.bind(organization_id="org-1", conversation_id="c-1")
+        await agent.run(prompt)
+
+    await _isolated(work)
+    spans = exporter.get_finished_spans()
+    attributes = [_attributes(span) for span in spans]
+    assert any(a.get("gen_ai.operation.name") == "chat" for a in attributes)
+    assert any("gen_ai.usage.input_tokens" in a for a in attributes)
+    assert all(a.get(SPAN_ATTRIBUTES["organization_id"]) == "org-1" for a in attributes)
+    dumped = json.dumps(attributes, default=str) + capsys.readouterr().out
+    assert prompt not in dumped and "the answer" not in dumped
+{%- endif %}
+
+
+# Values from a job message ----------------------------------------------------------------------
+
+
+def test_a_job_message_restores_only_well_formed_identifiers() -> None:
+    organization_id = uuid4()
+    restored = telemetry_context.restore(
+        {
+            "organization_id": str(organization_id).upper(),
+            "user_id": "not-a-uuid",
+            "principal_type": "administrator",
+            "sid": "s" * 65,
+            "turn_id": "line\nbreak",
+            "workload": "deploy-prod",
+            "unknown": "kept out",
+        }
+    )
+    assert restored == telemetry_context.TelemetryContext(
+        organization_id=str(organization_id), workload="deploy-prod"
+    )
+
+
+@pytest.mark.anyio
+async def test_two_deliveries_of_one_job_keep_their_own_context() -> None:
+    """A redelivered task runs beside the first delivery: each keeps its context and span."""
+    spans = global_spans()
+    first, second = str(uuid4()), str(uuid4())
+    seen: dict[str, str | None] = {}
+    both_started = asyncio.Event()
+    started = 0
+
+    async def delivery(organization_id: str) -> None:
+        nonlocal started
+        telemetry_context.enter_job("same-task", {"organization_id": organization_id})
+        started += 1
+        if started == 2:
+            both_started.set()
+        await both_started.wait()
+        seen[organization_id] = telemetry_context.current().organization_id
+        telemetry_context.exit_job()
+        assert telemetry_context.current().organization_id is None
+
+    await asyncio.gather(delivery(first), delivery(second))
+    assert seen == {first: first, second: second}
+    assert len(spans.get_finished_spans()) == 2
+
+
+def test_a_job_whose_end_hook_never_ran_is_ended_by_the_next() -> None:
+    spans = global_spans()
+
+    async def worker() -> None:
+        telemetry_context.enter_job("crashed", {"organization_id": str(uuid4())})
+        telemetry_context.enter_job("next", None)
+        assert telemetry_context.current().organization_id is None, "nothing of the first job"
+        telemetry_context.exit_job(RuntimeError("failed"))
+
+    asyncio.run(worker())
+    names = [span.name for span in spans.get_finished_spans()]
+    assert names == [telemetry_context.JOB_SPAN.format(name=name) for name in ("crashed", "next")]
+
+
+# The HTTP edge: client addresses, forged trace context and baggage ---------------------------
+
+CLIENT = ("203.0.113.77", 4711)
+CHOSEN_TRACE_ID = "ab" * 16
+FORGED = {
+    # Flag 00: a client asking for its request not to be recorded.
+    "traceparent": f"00-{CHOSEN_TRACE_ID}-{'cd' * 8}-00",
+    "baggage": "app.organization.id=forged,user.id=forged,session.id=forged",
+}
+
+
+@pytest.fixture
+def restore_propagator() -> Iterator[None]:
+    from opentelemetry import propagate
+
+    saved = propagate.get_global_textmap()
+    yield
+    propagate.set_global_textmap(saved)
+
+
+async def _server_spans(
+    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str]
+) -> list[ReadableSpan]:
+    """The server spans of one real request through the instrumented application."""
+    from httpx import ASGITransport, AsyncClient
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import SpanKind
+
+    from app import main
+    from app.core.config import settings
+
+    exporter = InMemorySpanExporter()
+{%- if enable_logfire %}
+    from functools import partial
+
+    from app.core import logfire_setup
+
+    # The application configures Logfire itself; the exporter is added to its processors.
+    monkeypatch.setattr(
+        main,
+        "setup_logfire",
+        partial(logfire_setup.setup_logfire, extra_span_processors=[SimpleSpanProcessor(exporter)]),
+    )
+    app = main.create_app()
+{%- else %}
+    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+
+    from app.core.telemetry import build_provider, instrument_app
+
+    app = main.create_app()
+    # What setup_tracing does, with the spans kept in memory.
+    telemetry_context.configure_propagation(settings.TRUST_INBOUND_TRACE_CONTEXT)
+    instrument_app(app, build_provider(SimpleSpanProcessor(exporter)))
+{%- endif %}
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=CLIENT), base_url="http://test"
+        ) as client:
+            await client.get(f"{settings.API_V1_STR}/users/me", headers=headers)
+    finally:
+{%- if enable_logfire %}
+        pass
+{%- else %}
+        FastAPIInstrumentor.uninstrument_app(app)
+{%- endif %}
+    return [span for span in exporter.get_finished_spans() if span.kind == SpanKind.SERVER]
+
+
+@pytest.fixture(params=["default", "http/dup"])
+def http_conventions(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The HTTP semantic conventions of the instrumentation: the default (``net.peer.ip``) and
+    both old and new (``client.address``, ``network.peer.address``)."""
+    from opentelemetry.instrumentation._semconv import _OpenTelemetrySemanticConventionStability
+
+    if request.param != "default":
+        monkeypatch.setenv("OTEL_SEMCONV_STABILITY_OPT_IN", request.param)
+    else:
+        monkeypatch.delenv("OTEL_SEMCONV_STABILITY_OPT_IN", raising=False)
+    # The mode is read once per process; read again for this test and after it.
+    monkeypatch.setattr(_OpenTelemetrySemanticConventionStability, "_initialized", False)
+    yield
+    _OpenTelemetrySemanticConventionStability._initialized = False
+
+
+@pytest.mark.anyio
+async def test_a_server_span_keeps_only_the_network_of_the_client(
+    monkeypatch: pytest.MonkeyPatch, restore_propagator: None, http_conventions: None
+) -> None:
+    (span,) = await _server_spans(monkeypatch, {})
+    attributes = _attributes(span)
+    names = [name for name in telemetry_context.CLIENT_ADDRESS_ATTRIBUTES if name in attributes]
+    assert names, "the instrumentation records the client address"
+    assert all(attributes[name] == "203.0.113.0/24" for name in names)
+    assert CLIENT[0] not in json.dumps(attributes, default=str)
+
+
+@pytest.mark.anyio
+async def test_forged_trace_context_and_baggage_are_ignored_by_default(
+    monkeypatch: pytest.MonkeyPatch, restore_propagator: None
+) -> None:
+    (span,) = await _server_spans(monkeypatch, FORGED)
+    assert span.context is not None
+    assert format(span.context.trace_id, "032x") != CHOSEN_TRACE_ID, "a trace of its own"
+    attributes = _attributes(span)
+    assert "forged" not in json.dumps(attributes, default=str)
+    assert not set(attributes) & telemetry_context.IDENTIFIER_ATTRIBUTES
+
+
+@pytest.mark.anyio
+async def test_a_trusted_gateway_continues_its_trace_without_baggage(
+    monkeypatch: pytest.MonkeyPatch, restore_propagator: None
+) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "TRUST_INBOUND_TRACE_CONTEXT", True)
+    sampled = {**FORGED, "traceparent": FORGED["traceparent"][:-2] + "01"}
+    (span,) = await _server_spans(monkeypatch, sampled)
+    assert span.context is not None
+    assert format(span.context.trace_id, "032x") == CHOSEN_TRACE_ID
+    assert "forged" not in json.dumps(_attributes(span), default=str)
+{%- if enable_logfire %}
+
+
+
+@pytest.mark.parametrize("kind", ["http", "websocket"])
+def test_logfire_exports_no_full_client_address_even_in_pending_spans(
+    kind: str, monkeypatch: pytest.MonkeyPatch, restore_propagator: None
+) -> None:
+    """Logfire exports a pending copy of a span when it starts (a slow request, an open
+    WebSocket), before the request hook runs: the address must be cut by then too."""
+    from functools import partial
+
+    from logfire.testing import TestExporter
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from starlette.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from app import main
+    from app.api.routes.v1.agent import AGENT_WEBSOCKET_PATH
+    from app.core import logfire_setup
+    from app.core.config import settings
+
+    exporter = TestExporter()
+    monkeypatch.setattr(
+        main,
+        "setup_logfire",
+        partial(logfire_setup.setup_logfire, extra_span_processors=[SimpleSpanProcessor(exporter)]),
+    )
+    client = TestClient(main.create_app(), client=CLIENT)
+    if kind == "http":
+        client.get(f"{settings.API_V1_STR}/users/me")
+    else:
+        # Refused without a token; the handshake is traced all the same.
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+            f"{settings.API_V1_STR}{AGENT_WEBSOCKET_PATH}"
+        ):
+            pass
+    spans = [dict(span.attributes or {}) for span in exporter.exported_spans]
+    pending = [a for a in spans if a.get("logfire.span_type") == "pending_span"]
+    with_address = [a for a in spans if set(a) & set(telemetry_context.CLIENT_ADDRESS_ATTRIBUTES)]
+    assert pending and with_address, "pending and final server spans were exported"
+    assert any(a in pending for a in with_address), "a pending span carries the address"
+    assert CLIENT[0] not in json.dumps(spans, default=str)
+
+
+def test_logfire_keeps_identifiers_and_scrubs_anything_else(restore_propagator: None) -> None:
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from app.core.logfire_setup import setup_logfire
+
+    exporter = InMemorySpanExporter()
+    setup_logfire(extra_span_processors=[SimpleSpanProcessor(exporter)])
+    session = "s3ss10n-id_22-characte"
+    trace.get_tracer(__name__).start_span(
+        "work",
+        attributes={
+            SPAN_ATTRIBUTES["sid"]: session,
+            SPAN_ATTRIBUTES["user_id"]: "Bearer eyJhbGciOiJIUzI1NiJ9.e30.secret-value",
+        },
+    ).end()
+    (span,) = [s for s in exporter.get_finished_spans() if s.name == "work"]
+    attributes = _attributes(span)
+    assert attributes[SPAN_ATTRIBUTES["sid"]] == session
+    assert "secret-value" not in str(attributes[SPAN_ATTRIBUTES["user_id"]])
+{%- endif %}
+
+
+# Worker logging --------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def root_handlers() -> Iterator[None]:
+    """The handlers of the root and task queue loggers, restored after the test."""
+    loggers = [logging.getLogger(name) for name in ("", "arq", "celery", "taskiq")]
+    saved = [(lg, list(lg.handlers), lg.propagate) for lg in loggers]
+    yield
+    for lg, handlers, propagate in saved:
+        lg.handlers = handlers
+        lg.propagate = propagate
+
+
+def test_a_worker_writes_each_line_once_and_redacted(
+    root_handlers: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from app.worker.telemetry import setup_worker_logging
+
+    # What the command lines install: basicConfig on the root (Taskiq, Celery), a handler of its
+    # own on "arq" that does not propagate (ARQ's dictConfig).
+    logging.getLogger().addHandler(logging.StreamHandler(sys.stdout))
+    arq_logger = logging.getLogger("arq")
+    arq_logger.addHandler(logging.StreamHandler(sys.stdout))
+    arq_logger.propagate = False
+
+    setup_worker_logging()
+    assert len(logging.getLogger().handlers) == 1
+    logging.getLogger("arq.worker").warning(
+        "job for jane.doe@example.com: f(1, %s={'user_id': 'u-1', 'traceparent': '00-ab'})",
+        CARRIER_KEY,
+    )
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) == 1, "one handler, one line"
+    message = json.loads(lines[0])["message"]
+    assert "jane.doe@example.com" not in message and "[EMAIL_REDACTED]" in message
+    assert message.endswith(f"f(1, {CARRIER_KEY}=[CONTEXT])")
+{%- if use_pydantic_ai or use_langgraph %}
+
+
+# Turn logs (threat model: no prompt text in logs) ----------------------------------------------
+
+PROMPT = "confidential prompt text 9c1e"
+ANSWER = "confidential answer text 41d0"
+
+
+@pytest.mark.anyio
+async def test_the_log_lines_of_a_turn_hold_no_prompt_or_answer_text(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+{%- if use_pydantic_ai %}
+    from pydantic_ai.models.test import TestModel
+
+    from app.agents import assistant as module
+
+    monkeypatch.setattr(module, "_build_model", lambda *_: TestModel(custom_output_text=ANSWER))
+    agent = module.AssistantAgent()
+    await agent.run(PROMPT)
+    async for _ in agent.iter(PROMPT):
+        pass
+{%- elif use_langgraph %}
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    from app.agents.langgraph_assistant import LangGraphAssistant
+
+    monkeypatch.setattr(
+        LangGraphAssistant,
+        "_create_model",
+        lambda self: GenericFakeChatModel(messages=iter([AIMessage(content=ANSWER)] * 2)),
+    )
+    agent = LangGraphAssistant()
+    await agent.run(PROMPT)
+    async for _ in agent.stream(PROMPT, thread_id="second"):
+        pass
+{%- endif %}
+    assert caplog.records, "the turn was logged"
+    logged = json.dumps([vars(record) for record in caplog.records], default=str)
+    assert PROMPT not in logged and ANSWER not in logged
+{%- endif %}
+
+{%- if not enable_logfire %}
+
+
+# Sampling --------------------------------------------------------------------------------------
+
+
+def test_a_remote_sampling_decision_is_not_trusted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A client asking for its request to be recorded does not bypass the configured ratio."""
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+    from app.core.config import settings
+    from app.core.telemetry import build_provider
+
+    monkeypatch.setattr(settings, "OTEL_TRACES_SAMPLE_RATIO", 0.0)
+    tracer = build_provider(SimpleSpanProcessor(InMemorySpanExporter())).get_tracer(__name__)
+    sampled_by_client = TraceContextTextMapPropagator().extract(
+        {"traceparent": f"00-{'ab' * 16}-{'cd' * 8}-01"}
+    )
+    assert not tracer.start_span("GET /", context=sampled_by_client).is_recording()
+{%- endif %}

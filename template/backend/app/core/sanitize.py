@@ -447,3 +447,22 @@ def escape_sql_like(pattern: str, escape_char: str = "\\") -> str:
     pattern = pattern.replace("%", escape_char + "%")
     pattern = pattern.replace("_", escape_char + "_")
     return pattern
+
+
+# Keelstone: how much of a client address is kept where an address is stored or traced (span
+# attributes, the session registry): the network, not the host, to limit personal data.
+IPV4_PREFIX_LENGTH = 24
+IPV6_PREFIX_LENGTH = 48
+
+
+def ip_prefix(address: str) -> str | None:
+    """The network of ``address`` (``203.0.113.0/24``, ``2001:db8:1::/48``), None if it is not
+    an IP address (a host name or a socket path)."""
+    try:
+        ip = ipaddress.ip_address(address.strip())
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    length = IPV4_PREFIX_LENGTH if ip.version == 4 else IPV6_PREFIX_LENGTH
+    return str(ipaddress.ip_network(f"{ip}/{length}", strict=False))

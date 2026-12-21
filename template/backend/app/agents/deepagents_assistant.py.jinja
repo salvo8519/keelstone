@@ -421,7 +421,7 @@ class DeepAgentsAssistant:
 
         agent_context: AgentContext = context if context is not None else {}
 
-        logger.info("Running DeepAgents with user input: %s...", user_input[:100])
+        logger.info("Running DeepAgents: user input of %d characters", len(user_input))
 
         config = {
             "configurable": {
@@ -564,7 +564,7 @@ class DeepAgentsAssistant:
         if files:
             input_data["files"] = files
 
-        logger.info("Starting DeepAgents stream for user input: %s...", user_input[:100])
+        logger.info("Starting DeepAgents stream: user input of %d characters", len(user_input))
 
         final_state: dict[str, Any] = {}
 

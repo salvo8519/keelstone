@@ -77,9 +77,8 @@ async def purge_deleted_accounts_task(ctx: dict[str, Any], ids: list[str] | None
 
 async def enqueue_purge(ids: list[str]) -> None:
     """Queue the purge of ``ids``."""
-    from app.worker.arq_pool import get_arq_pool
+    from app.worker.telemetry import enqueue
 
-    pool = await asyncio.wait_for(get_arq_pool(), ENQUEUE_TIMEOUT)
-    await asyncio.wait_for(pool.enqueue_job("purge_deleted_accounts_task", ids), ENQUEUE_TIMEOUT)
+    await asyncio.wait_for(enqueue("purge_deleted_accounts_task", ids), ENQUEUE_TIMEOUT)
 {%- endif %}
 {%- endif %}

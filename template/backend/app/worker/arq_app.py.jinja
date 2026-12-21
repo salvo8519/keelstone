@@ -7,6 +7,7 @@ from typing import Any
 from arq import cron
 
 from app.worker.arq_pool import REDIS_SETTINGS
+from app.worker.telemetry import setup_worker, shutdown_worker, traced
 {%- if enable_rag %}
 from app.worker.tasks.rag_tasks import (
     check_scheduled_syncs,
@@ -35,12 +36,15 @@ logger = logging.getLogger(__name__)
 
 async def startup(ctx: dict[str, Any]) -> None:
     """Initialize resources on worker startup."""
+    # Keelstone: the worker logs and traces as the API does (app/worker/telemetry.py).
+    setup_worker()
     logger.info("ARQ worker starting up...")
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
     """Cleanup resources on worker shutdown."""
     logger.info("ARQ worker shutting down...")
+    shutdown_worker()
 
 
 class WorkerSettings:
@@ -48,51 +52,52 @@ class WorkerSettings:
 
     redis_settings = REDIS_SETTINGS
 
+    # Keelstone: every job runs in the trace and context of the request that queued it.
     functions = [
 {%- if enable_rag %}
         # Keelstone: the jobs the API enqueues by name are registered (upstream registered only
         # the sync of one source, so uploads and local syncs never ran).
-        ingest_document_task,
-        sync_collection_task,
-        sync_single_source_task,
+        traced(ingest_document_task),
+        traced(sync_collection_task),
+        traced(sync_single_source_task),
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
-        migrate_object_task,
-        cleanup_storage_task,
-        drain_outbox_task,
-        prune_outbox_task,
-        purge_deleted_accounts_task,
+        traced(migrate_object_task),
+        traced(cleanup_storage_task),
+        traced(drain_outbox_task),
+        traced(prune_outbox_task),
+        traced(purge_deleted_accounts_task),
 {%- endif %}
 {%- if enable_email and enable_billing %}
-        send_trial_reminders_task,
+        traced(send_trial_reminders_task),
 {%- endif %}
 {%- if enable_email and enable_credits_system %}
-        send_low_credits_alerts_task,
+        traced(send_low_credits_alerts_task),
 {%- endif %}
 {%- if enable_credits_system %}
-        cleanup_usage_events_task,
+        traced(cleanup_usage_events_task),
 {%- endif %}
     ]
 
     cron_jobs = [
 {%- if enable_rag %}
-        cron(check_scheduled_syncs),
+        cron(traced(check_scheduled_syncs)),
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
-        cron(cleanup_storage_task, hour=4, minute=30),
+        cron(traced(cleanup_storage_task), hour=4, minute=30),
         # Every minute (second 0 of each minute).
-        cron(drain_outbox_task),
-        cron(prune_outbox_task, hour=4, minute=45),
-        cron(purge_deleted_accounts_task, minute=20),
+        cron(traced(drain_outbox_task)),
+        cron(traced(prune_outbox_task), hour=4, minute=45),
+        cron(traced(purge_deleted_accounts_task), minute=20),
 {%- endif %}
 {%- if enable_email and enable_billing %}
-        cron(send_trial_reminders_task, hour=9, minute=0),
+        cron(traced(send_trial_reminders_task), hour=9, minute=0),
 {%- endif %}
 {%- if enable_email and enable_credits_system %}
-        cron(send_low_credits_alerts_task, minute=0),
+        cron(traced(send_low_credits_alerts_task), minute=0),
 {%- endif %}
 {%- if enable_credits_system %}
-        cron(cleanup_usage_events_task, weekday=0, hour=3, minute=0),
+        cron(traced(cleanup_usage_events_task), weekday=0, hour=3, minute=0),
 {%- endif %}
     ]
 

@@ -417,7 +417,7 @@ class AssistantAgent:
     ) -> tuple[str, list[ToolCallPart | ToolReturnPart], Deps]:
         agent_deps = deps if deps is not None else Deps()
 
-        logger.info("Running agent with user input: %s...", user_input[:100])
+        logger.info("Running agent: user input of %d characters", len(user_input))
         result = await self.agent.run(
             user_input,
             deps=agent_deps,

@@ -1,27 +1,62 @@
 {%- if enable_logfire %}
 """Logfire observability configuration."""
 
+from collections.abc import Sequence
 from typing import Any
 
 import logfire
+from opentelemetry.sdk.trace import SpanProcessor
 
 from app.core.config import settings
+from app.core.telemetry_context import (
+    FIELD_OF_ATTRIBUTE,
+    ContextSpanProcessor,
+    configure_propagation,
+    truncate_client_address,
+    valid_identifier,
+)
 
 
-def setup_logfire() -> None:
-    """Configure Logfire instrumentation."""
+def keep_identifiers(match: logfire.ScrubMatch) -> Any:
+    """Keelstone: Logfire scrubs attributes whose name contains "session" or "api key", so
+    ``session.id`` and ``app.api_key.id`` would be lost. An identifier attribute is kept when its
+    value has the form of that identifier; anything else (a token under ``user.id``) is
+    scrubbed."""
+    if len(match.path) == 2 and match.path[0] == "attributes":
+        field = FIELD_OF_ATTRIBUTE.get(str(match.path[1]))
+        if field is not None:
+            return valid_identifier(field, match.value)
+    return None
+
+
+def setup_logfire(extra_span_processors: Sequence[SpanProcessor] = ()) -> None:
+    """Configure Logfire instrumentation.
+
+    ``extra_span_processors`` receive the spans too (tests keep them in memory).
+    """
+    # Keelstone: W3C trace context only, read from callers only behind a trusted gateway; set
+    # before Logfire, which wraps the global propagator.
+    configure_propagation(settings.TRUST_INBOUND_TRACE_CONTEXT)
     logfire.configure(
         token=settings.LOGFIRE_TOKEN,
         service_name=settings.LOGFIRE_SERVICE_NAME,
         environment=settings.LOGFIRE_ENVIRONMENT,
         send_to_logfire="if-token-present",
+        # Keelstone: every span carries the organization, user, conversation and turn ids.
+        additional_span_processors=[ContextSpanProcessor(), *extra_span_processors],
+        scrubbing=logfire.ScrubbingOptions(callback=keep_identifiers),
+        # Keelstone: a client's baggage never becomes span attributes, and incoming trace context
+        # is ignored unless the deployment trusts its callers.
+        add_baggage_to_attributes=False,
+        distributed_tracing=settings.TRUST_INBOUND_TRACE_CONTEXT,
     )
 
 
 def instrument_app(app: Any) -> None:
     """Instrument FastAPI app with Logfire."""
 {%- if logfire_fastapi %}
-    logfire.instrument_fastapi(app)
+    # Keelstone: the client address is kept as its network (personal data).
+    logfire.instrument_fastapi(app, server_request_hook=truncate_client_address)
 {%- else %}
     pass
 {%- endif %}
@@ -68,7 +103,8 @@ def instrument_httpx() -> None:
 
 def instrument_pydantic_ai() -> None:
     """Instrument PydanticAI for AI agent observability."""
-    logfire.instrument_pydantic_ai()
+    # Keelstone: prompts and answers stay out of the spans (threat model, decision record 0003).
+    logfire.instrument_pydantic_ai(include_content=False, include_binary_content=False)
 {%- endif %}
 {%- else %}
 """Logfire is disabled for this project."""

@@ -282,6 +282,7 @@ BillingSvc = Annotated[BillingService, Depends(get_billing_service)]
 {%- if use_jwt %}
 from app.core.exceptions import AuthenticationError, AuthorizationError, NotFoundError
 from app.core.logging import acting_admin_var
+from app.core.telemetry_context import PrincipalType, bind as bind_telemetry
 from app.core.security import ACCESS, SessionClaims, ensure_can_sign_in, read_session_token
 from app.db.models.user import User, UserRole
 from app.core.session_cookies import ACCESS_COOKIE, require_trusted_origin, trusted_origin
@@ -326,6 +327,7 @@ async def get_current_user(
     )
     if not user.is_active:
         raise AuthenticationError(message="User account is disabled")
+    bind_telemetry(user_id=user.id, principal_type=PrincipalType.USER)
     # Keelstone: this mode sets no ``request.state.session_claims``, so no request carries a
     # sign-in time. ``UserService.confirm_identity`` would then refuse every account without a
     # password (all of them here) with recent_sign_in_required: an address change or a deletion
@@ -381,6 +383,8 @@ async def get_current_user(
             raise AuthenticationError(message="Invalid or expired token")
         acting_admin_var.set(claims.actor_id)
         request.state.acting_admin_id = claims.actor_id
+    # Keelstone: logs and spans of the request name its user and session (telemetry_context).
+    bind_telemetry(user_id=user.id, principal_type=PrincipalType.USER, sid=claims.session_id)
 
     # Keelstone: the user's language wins over the organization's and the header's.
     set_language(getattr(user, "locale", None), LanguageSource.USER)
@@ -479,6 +483,7 @@ async def get_active_organization(
         await bind_organization(db, org.id)
 {%- endif %}
         set_language(getattr(org, "default_locale", None), LanguageSource.ORGANIZATION)
+        bind_telemetry(organization_id=org.id)
         return org
 
     membership = await member_repo.get(db, organization_id=x_organization_id, user_id=user.id)
@@ -494,6 +499,7 @@ async def get_active_organization(
     await bind_organization(db, org.id)
 {%- endif %}
     set_language(getattr(org, "default_locale", None), LanguageSource.ORGANIZATION)
+    bind_telemetry(organization_id=org.id)
     return org
 
 
@@ -712,6 +718,7 @@ async def get_current_user_ws(
 
         if not user.is_active:
             raise WebSocketException(code=4001, reason="User account is disabled")
+        bind_telemetry(user_id=user.id, principal_type=PrincipalType.USER)
 
         # Eagerly load all columns, then detach from session to avoid
         # "instance not bound to a Session" errors after the context manager exits
@@ -748,6 +755,8 @@ async def get_current_user_ws(
             acting_admin_var.set(claims.actor_id)
         # Keelstone: the route checks the session again before every turn (session_still_current).
         websocket.state.session_claims = claims
+        # The connection's logs and spans, and those of its turns, name the user and session.
+        bind_telemetry(user_id=user.id, principal_type=PrincipalType.USER, sid=claims.session_id)
 
         # Eagerly load all columns, then detach from session to avoid
         # "instance not bound to a Session" errors after the context manager exits
@@ -867,10 +876,12 @@ async def get_api_key_principal(
     """Authenticate the request by its API key and bind it to the key's organization."""
     if api_key is None:
         raise AuthenticationError(message="API key header missing")
+    workload_trust: str | None = None
     if api_key.startswith(workload_identity.CREDENTIAL_PREFIX):
         workload = workload_identity.read(api_key, settings.SECRET_KEY, settings.WORKLOAD_IDENTITIES)
         if workload is None:
             raise AuthenticationError(message="Invalid or expired workload credential")
+        workload_trust = workload.trust
         principal = ApiKeyPrincipal(
             key=None,
             label=f"workload:{workload.trust}",
@@ -900,6 +911,12 @@ async def get_api_key_principal(
         )
     # The request acts as the organization (a service principal, not a person).
     await bind_service(db, principal.organization_id)
+    bind_telemetry(
+        organization_id=principal.organization_id,
+        principal_type=PrincipalType.API_KEY if principal.key is not None else PrincipalType.WORKLOAD,
+        api_key_id=principal.key.id if principal.key is not None else None,
+        workload=workload_trust,
+    )
 {%- if enable_rate_limiting %}
     await check_rate_limit(
         category=RateLimitCategory.API_KEY,
