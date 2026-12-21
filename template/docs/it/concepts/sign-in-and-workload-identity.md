@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: e7d9b7ce605f -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: f695bdd276a5 -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -246,8 +246,8 @@ generazione corrente e non sposta l'inizio, così ogni scheda che rinnova nello 
 mantiene la sessione, in qualunque ordine il browser salvi le risposte. Qualunque token più
 vecchio è un riuso: la sessione si chiude, anche dopo un riavvio di Redis. Il frontend fa
 inoltre rinnovare le sue schede una alla volta (`src/lib/renewal.ts`). Il rinnovo, e la chiusura
-di una sessione riusata, avvengono in un'unica transazione; le istruzioni delle API attendono un
-lock al massimo `DB_LOCK_TIMEOUT_MS` e durano al massimo `DB_STATEMENT_TIMEOUT_MS`.
+di una sessione riusata, avvengono in un'unica transazione, così rinnovi concorrenti non si
+attendono mai a vicenda in un ciclo.
 
 L'uscita (`POST /api/v1/auth/session/logout` nel browser, `POST /api/v1/auth/logout` con il
 token di refresh per i programmi) chiude solo quella sessione, con tutti i token di refresh per

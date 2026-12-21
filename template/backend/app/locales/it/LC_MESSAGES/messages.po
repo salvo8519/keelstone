@@ -640,3 +640,6 @@ msgstr "Sessione non trovata"
 
 msgid "An administrator acting as a user cannot sign the user's devices out"
 msgstr "Un amministratore che agisce come utente non può far uscire i dispositivi dell'utente"
+
+msgid "The service is busy right now. Try again in a few seconds."
+msgstr "Il servizio è occupato in questo momento. Riprova tra qualche secondo."

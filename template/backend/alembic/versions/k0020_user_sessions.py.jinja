@@ -15,7 +15,9 @@ on its own.
 Sessions signed in before this migration have no row, so their next refresh is refused and
 their users sign in again, once.
 
-The downgrade drops the table with every session and every ending it records: sign-outs and
+The downgrade gives every audit entry without an actor the user named in its details, and stops
+without changing anything when an entry names none that is a UUID. It drops the table with every
+session and every ending it records: sign-outs and
 revocations recorded only there are lost, and refresh tokens of ended sessions are refused
 again only through Redis (while it remembers them) or the session version.
 """
@@ -24,7 +26,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-from app.db.models.audit_log import AppAdminAuditLog
+from app.db.models.audit_log import SUBJECT_DETAIL, SYSTEM_ENTRY_CHECK, SYSTEM_ENTRY_CONSTRAINT, AppAdminAuditLog
 from app.db.models.session import USER_AGENT_LENGTH
 from app.db.tenancy import SESSION_VERSION, SESSION_VERSION_TRIGGER, segregation_statements
 
@@ -35,6 +37,8 @@ depends_on = None
 
 TABLE = SESSION_VERSION[2]
 AUDIT_TABLE = AppAdminAuditLog.__tablename__
+AUDIT_CHECK = f"{AUDIT_TABLE}_{SYSTEM_ENTRY_CONSTRAINT}_check"
+UUID_PATTERN = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 
 
 def upgrade() -> None:
@@ -65,23 +69,38 @@ def upgrade() -> None:
     op.create_index(
         "user_sessions_active_idx", TABLE, ["user_id"], postgresql_where=sa.text("revoked_at IS NULL")
     )
-    # An audit entry of the system acting on its own (a reused session ended) names no actor.
+    # An audit entry of the system acting on its own (a reused session ended) names no actor, and
+    # names the user it concerns in its details; the policies keep such entries to the system.
     op.alter_column(AUDIT_TABLE, "actor_user_id", existing_type=postgresql.UUID(as_uuid=True), nullable=True)
+    op.create_check_constraint(op.f(AUDIT_CHECK), AUDIT_TABLE, SYSTEM_ENTRY_CHECK)
     op.execute("SET LOCAL check_function_bodies = off")
-    for statement in segregation_statements({TABLE, SESSION_VERSION[0]}):
+    for statement in segregation_statements({TABLE, SESSION_VERSION[0], AUDIT_TABLE}):
         op.execute(statement)
 
 
 def downgrade() -> None:
-    # Entries without an actor are about a user, named in their details: they become its own.
+    # Entries without an actor are about a user, named in their details: they become its own. An
+    # entry whose user is not a UUID cannot name an actor: the downgrade stops and leaves the
+    # database as it is, rather than delete or invent audit history.
     audit = sa.table(
         AUDIT_TABLE, sa.column("actor_user_id", postgresql.UUID(as_uuid=True)), sa.column("details", postgresql.JSONB())
     )
+    subject = audit.c.details[SUBJECT_DETAIL].astext
+    unnamed = op.get_bind().scalar(
+        sa.select(sa.func.count())
+        .select_from(audit)
+        .where(audit.c.actor_user_id.is_(None), sa.not_(subject.op("~")(UUID_PATTERN)))
+    )
+    if unnamed:
+        raise RuntimeError(
+            f"{unnamed} audit entries without an actor name no user id: give them an actor before downgrading"
+        )
     op.execute(
         audit.update()
         .where(audit.c.actor_user_id.is_(None))
-        .values(actor_user_id=sa.cast(audit.c.details["user_id"].astext, postgresql.UUID(as_uuid=True)))
+        .values(actor_user_id=sa.cast(subject, postgresql.UUID(as_uuid=True)))
     )
+    op.drop_constraint(op.f(AUDIT_CHECK), AUDIT_TABLE, type_="check")
     op.alter_column(AUDIT_TABLE, "actor_user_id", existing_type=postgresql.UUID(as_uuid=True), nullable=False)
     op.execute(f'DROP TRIGGER IF EXISTS {SESSION_VERSION_TRIGGER} ON "{SESSION_VERSION[0]}"')
     op.drop_table(TABLE)

@@ -35,6 +35,7 @@ from app.core.config import settings
 from app.core.exceptions import NotFoundError, StoreUnavailableError
 from app.core.revoked_tokens import REUSE_GRACE, TokenStore, remember_ended
 from app.core.security import SessionClaims, issue_session_tokens
+from app.db.models.audit_log import SUBJECT_DETAIL
 from app.db.models.session import USER_AGENT_LENGTH, Session
 from app.db.session import system_session
 from app.repositories import member_repo, organization_repo, session_repo
@@ -115,7 +116,7 @@ async def _audit_end(db: AsyncSession, session: Session, *, actor_id: UUID | Non
         organization_id=session.organization_id,
         target_type="session",
         target_id=str(session.id),
-        details={"reason": reason, "user_id": str(session.user_id)},
+        details={"reason": reason, SUBJECT_DETAIL: str(session.user_id)},
     )
 
 

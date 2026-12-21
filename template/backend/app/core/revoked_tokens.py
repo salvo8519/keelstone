@@ -124,8 +124,8 @@ async def is_revoked(store: TokenStore, claims: SessionClaims) -> bool:
 
 async def rotate(store: TokenStore, claims: SessionClaims) -> bool:
     """Record the exchange of a refresh token; False when it is a reuse, which the caller ends in
-    the registry (``SessionRegistry.end``: the database first, then this cache), so a Redis that
-    fails after the reuse was read cannot lose the end.
+    the registry (``SessionRegistry.end_reused``: the database first, then this cache), so a Redis
+    that fails after the reuse was read cannot lose the end.
 
     The first exchange of a token records the time of Redis, only if no exchange was recorded
     (``SET NX``); any other exchange compares the recorded time with the time of Redis: within

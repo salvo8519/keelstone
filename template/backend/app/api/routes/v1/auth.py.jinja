@@ -31,8 +31,8 @@ from app.api.deps import AuthUserSvc, CurrentUser, Redis, Sessions, UserSvc
 from app.api.deps import CurrentUser
 {%- endif %}
 {%- if not use_delegated_auth %}
-from app.api.exception_handlers import app_exception_handler, unhandled_exception_handler
-from app.core.exceptions import AppException, AuthenticationError, NotFoundError
+from app.api.exception_handlers import error_response
+from app.core.exceptions import AuthenticationError, NotFoundError
 from app.core.revoked_tokens import is_revoked, rotate
 from app.core.security import REFRESH, ensure_can_sign_in, issue_session_tokens, read_session_token
 {%- endif %}
@@ -271,10 +271,7 @@ async def end_session(request: Request, response: Response, sessions: Sessions) 
         await _end_refresh(request.cookies.get(REFRESH_COOKIE), sessions)
     except Exception as error:
         # Keelstone: raising would lose the removal of the cookies set on ``response``.
-        if isinstance(error, AppException):
-            failed = await app_exception_handler(request, error)
-        else:
-            failed = await unhandled_exception_handler(request, error)
+        failed = await error_response(request, error)
         if failed is None:  # never for an HTTP request
             raise
         clear_session_cookies(failed)

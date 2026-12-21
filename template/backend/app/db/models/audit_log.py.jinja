@@ -45,7 +45,7 @@ class AppAdminAuditLog(TimestampMixin, SQLModel, table=True):
 import uuid
 from typing import Any
 
-from sqlalchemy import DDL, Boolean, Index, String, event, text
+from sqlalchemy import DDL, Boolean, CheckConstraint, Index, String, event, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -74,6 +74,10 @@ DETAIL_STRINGS_DDL = (
     " WHERE pg_catalog.octet_length(s.value) OPERATOR(pg_catalog.<=) " + str(DETAIL_STRING_MAX_BYTES) + " $$"
 )
 DETAIL_STRINGS_INDEX = "app_admin_audit_logs_detail_strings_idx"
+# The detail that names the user of an entry without an actor, and the check that requires it.
+SUBJECT_DETAIL = "user_id"
+SYSTEM_ENTRY_CONSTRAINT = "actor_or_subject"
+SYSTEM_ENTRY_CHECK = f"actor_user_id IS NOT NULL OR details ? '{SUBJECT_DETAIL}'"
 TARGET_INDEX = "app_admin_audit_logs_target_id_idx"
 
 
@@ -84,6 +88,9 @@ class AppAdminAuditLog(Base, TimestampMixin):
     __table_args__ = (
         Index(TARGET_INDEX, "target_id"),
         Index(DETAIL_STRINGS_INDEX, text(f"{DETAIL_STRINGS_FUNCTION}(details)"), postgresql_using="gin"),
+        # Keelstone: an entry without an actor (the system acting on its own) names in its details
+        # the user it concerns.
+        CheckConstraint(SYSTEM_ENTRY_CHECK, name=SYSTEM_ENTRY_CONSTRAINT),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

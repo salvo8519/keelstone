@@ -607,6 +607,20 @@ async def _seed(world: World, table: str, **values: object) -> uuid.UUID:
     return created
 
 
+async def test_only_the_system_writes_audit_entries_without_an_actor(world: World) -> None:
+    """Keelstone (block B): an entry without an actor is the system's own and names its user; an
+    API key of the organization cannot write one."""
+    key = Principal(organization_id=world.org_a, service=True)
+    await _refused_insert(world, key, "app_admin_audit_logs", actor_user_id=None, action="session.ended",
+                          organization_id=world.org_a, details={"user_id": str(world.a1)})
+    await _allowed_insert(world, key, "app_admin_audit_logs", actor_user_id=world.a1, action="api_key.used",
+                          organization_id=world.org_a)
+    with pytest.raises(DBAPIError, match="actor_or_subject"):
+        await _seed(world, "app_admin_audit_logs", actor_user_id=None, action="session.ended", details={})
+    await _seed(world, "app_admin_audit_logs", actor_user_id=None, action="session.ended",
+                details={"user_id": str(world.a1)})
+
+
 async def test_sessions_are_read_and_ended_by_their_user_only(world: World) -> None:
     """Keelstone (block B): not by another organization, nor by an owner of the user's own."""
     later = datetime.now(UTC) + timedelta(days=1)

@@ -51,7 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 import app.db.models  # noqa: E402, F401  (registers every table on the metadata)
 from app.db.base import Base  # noqa: E402
-from app.db.session import REQUEST_SESSION, timeout_settings  # noqa: E402
+from app.db.session import ENGINE_SETTINGS, REQUEST_SESSION  # noqa: E402
 from app.db.tenancy import TENANT_ROLE, Principal, _principal, segregation_statements  # noqa: E402
 
 
@@ -73,9 +73,10 @@ async def segregated_database() -> AsyncIterator[SegregatedDatabase]:
     admin = create_async_engine(settings.DATABASE_URL)
     async with admin.begin() as connection:
         await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-    # The lock and statement timeouts of the application's engines (app/db/session.py).
+    # Each login with the settings of its engine in the application (app/db/session.py).
     system_engine = create_async_engine(
-        settings.DATABASE_URL, connect_args={"server_settings": {"search_path": schema, **timeout_settings()}}
+        settings.DATABASE_URL,
+        connect_args={"server_settings": {"search_path": schema, **ENGINE_SETTINGS["system"]}},
     )
     async with system_engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
@@ -84,7 +85,7 @@ async def segregated_database() -> AsyncIterator[SegregatedDatabase]:
             await connection.execute(text(statement))
     app_engine = create_async_engine(
         settings.DATABASE_URL,
-        connect_args={"server_settings": {"search_path": schema, "role": TENANT_ROLE, **timeout_settings()}},
+        connect_args={"server_settings": {"search_path": schema, "role": TENANT_ROLE, **ENGINE_SETTINGS["application"]}},
     )
     try:
         yield SegregatedDatabase(

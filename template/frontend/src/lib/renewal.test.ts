@@ -2,7 +2,12 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 
-import { RENEWED_AT, type RenewalLocks, renewOnce } from "./renewal.ts"
+import {
+  RENEWED_AT,
+  type RenewalLocks,
+  renewalEndsSession,
+  renewOnce,
+} from "./renewal.ts"
 
 // One lock for every tab, as the browser's: each callback waits for the previous one.
 function sharedLock(): RenewalLocks {
@@ -83,5 +88,57 @@ describe("renewOnce", () => {
       { since: 1_000, storage: memoryStorage() },
     )
     assert.equal(renewals, 1)
+  })
+
+  test("a renewal that does not answer fails and frees the lock", async () => {
+    const locks = sharedLock()
+    const storage = memoryStorage()
+    const hung = () => new Promise<never>(() => {})
+    let renewals = 0
+    const [stuck, next] = await Promise.allSettled([
+      renewOnce(hung, { since: 1_000, locks, storage, timeoutMs: 20 }),
+      renewOnce(
+        async () => {
+          renewals += 1
+        },
+        { since: 1_000, locks, storage },
+      ),
+    ])
+    assert.equal(stuck.status, "rejected")
+    assert.equal(next.status, "fulfilled")
+    assert.equal(renewals, 1)
+  })
+
+  test("a storage that refuses does not undo a successful renewal", async () => {
+    const refusing = {
+      getItem: () => {
+        throw new Error("storage unavailable")
+      },
+      setItem: () => {
+        throw new Error("storage unavailable")
+      },
+    }
+    let renewals = 0
+    await renewOnce(
+      async () => {
+        renewals += 1
+      },
+      { since: 1_000, storage: refusing },
+    )
+    assert.equal(renewals, 1)
+  })
+})
+
+describe("renewalEndsSession", () => {
+  test("only a refusal of the renewal ends the session", () => {
+    assert.equal(renewalEndsSession({ response: { status: 401 } }), true)
+    for (const error of [
+      { response: { status: 503 } },
+      { response: { status: 500 } },
+      new Error("Network Error"),
+      null,
+    ]) {
+      assert.equal(renewalEndsSession(error), false)
+    }
   })
 })

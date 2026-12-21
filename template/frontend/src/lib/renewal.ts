@@ -6,6 +6,9 @@
 
 export const RENEWAL_LOCK = "session_renewal"
 export const RENEWED_AT = "session_renewed_at"
+// A renewal that has not answered by then fails, so that a hung API does not hold the lock, and
+// with it every tab, for ever.
+export const RENEWAL_TIMEOUT_MS = 15_000
 
 export interface RenewalLocks {
   request<T>(name: string, callback: () => Promise<T>): Promise<T>
@@ -18,17 +21,58 @@ export interface RenewalOptions {
   locks?: RenewalLocks
   storage: Pick<Storage, "getItem" | "setItem">
   now?: () => number
+  timeoutMs?: number
+}
+
+// Storage may refuse to answer (privacy modes, a full quota): the tab then decides alone.
+function renewedAt(storage: RenewalOptions["storage"]): number {
+  try {
+    return Number(storage.getItem(RENEWED_AT) ?? 0)
+  } catch {
+    return 0
+  }
+}
+
+function recordRenewal(storage: RenewalOptions["storage"], at: number): void {
+  try {
+    storage.setItem(RENEWED_AT, String(at))
+  } catch {
+    // The renewal succeeded; only the other tabs lose the hint.
+  }
+}
+
+function timeout(signal: AbortSignal): Promise<never> {
+  return new Promise((_, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), {
+      once: true,
+    })
+  })
 }
 
 export async function renewOnce(
-  renew: () => Promise<unknown>,
-  { since, locks, storage, now = Date.now }: RenewalOptions,
+  renew: (signal: AbortSignal) => Promise<unknown>,
+  {
+    since,
+    locks,
+    storage,
+    now = Date.now,
+    timeoutMs = RENEWAL_TIMEOUT_MS,
+  }: RenewalOptions,
 ): Promise<void> {
   const turn = async () => {
-    if (Number(storage.getItem(RENEWED_AT) ?? 0) >= since) return
-    await renew()
-    storage.setItem(RENEWED_AT, String(now()))
+    if (renewedAt(storage) >= since) return
+    const signal = AbortSignal.timeout(timeoutMs)
+    await Promise.race([renew(signal), timeout(signal)])
+    recordRenewal(storage, now())
   }
   if (!locks) return turn()
   return locks.request(RENEWAL_LOCK, turn)
+}
+
+/** Only the API refusing the renewal (401) ends the session; an error of the server (5xx, a busy
+ * database) or of the network leaves it, and the request fails on its own. */
+export function renewalEndsSession(error: unknown): boolean {
+  const response = (error as { response?: { status?: number } } | null)
+    ?.response
+  return response?.status === 401
 }

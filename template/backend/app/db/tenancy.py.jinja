@@ -364,7 +364,9 @@ POLICIES: dict[str, list[Policy]] = {
         Policy(
             "INSERT",
             check=f"actor_user_id = {ME}"
-            f" OR ({S}.is_service() AND organization_id = {S}.current_organization_id())",
+            # Keelstone: an entry without an actor is the system's own (k0020), never a service's.
+            f" OR ({S}.is_service() AND actor_user_id IS NOT NULL"
+            f" AND organization_id = {S}.current_organization_id())",
         )
     ],
 }

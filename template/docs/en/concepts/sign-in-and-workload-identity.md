@@ -229,8 +229,8 @@ generation within `REUSE_GRACE` of that start receives a token of the current ge
 does not move the start, so every tab that renews at once keeps the session, whatever order the
 browser stores their answers in. Any older token is a reuse: the session ends, also after a
 restart of Redis. The frontend also lets its tabs renew one at a time (`src/lib/renewal.ts`). The
-renewal, and the end of a reused session, happen in one transaction; the statements of the API
-wait for a lock at most `DB_LOCK_TIMEOUT_MS` and run at most `DB_STATEMENT_TIMEOUT_MS`.
+renewal, and the end of a reused session, happen in one transaction, so concurrent renewals
+never wait for each other in a cycle.
 
 Signing out (`POST /api/v1/auth/session/logout` in the browser, `POST /api/v1/auth/logout`
 with the refresh token for programs) ends that session only, with every refresh token it

@@ -14,7 +14,7 @@ import { ThemeProvider } from "./components/theme-provider"
 import { Toaster } from "./components/ui/sonner"
 import { currentLanguage } from "./i18n"
 import { API_URL, presentsCredential } from "./lib/api"
-import { renewOnce } from "./lib/renewal"
+import { renewalEndsSession, renewOnce } from "./lib/renewal"
 import { clearOnAccountChange, session, withOrganization } from "./lib/session"
 import "./index.css"
 import "./brand.css"
@@ -37,7 +37,7 @@ client.instance.interceptors.request.use((config) => {
 })
 
 // Keelstone: an expired access token is renewed once from the refresh cookie, and the request is
-// sent again; when renewal fails the session is over. One renewal serves concurrent requests.
+// sent again; when the API refuses the renewal the session is over. One renewal serves concurrent requests.
 let renewal: Promise<unknown> | null = null
 client.instance.interceptors.response.use(undefined, async (error) => {
   const request = error.config
@@ -53,15 +53,18 @@ client.instance.interceptors.response.use(undefined, async (error) => {
   // Marked, not recognised by its address: a refused renewal must never wait for itself. The
   // tabs of the browser take turns (src/lib/renewal.ts).
   renewal ??= renewOnce(
-    () => AuthService.refreshSession({ sessionRenewal: true }),
+    (signal) => AuthService.refreshSession({ sessionRenewal: true, signal }),
     { since: Date.now(), locks: navigator.locks, storage: localStorage },
   ).finally(() => {
     renewal = null
   })
   try {
     await renewal
-  } catch {
-    return Promise.reject(error)
+  } catch (renewalError) {
+    // A refused renewal (401) ends the session; any other failure only fails this request.
+    return Promise.reject(
+      renewalEndsSession(renewalError) ? error : renewalError,
+    )
   }
   request._renewed = true
   return client.instance.request(request)

@@ -179,8 +179,16 @@ must also satisfy the rule of [Secrets in staging and production](#secrets-in-st
 | `DB_POOL_SIZE` | `{{ db_pool_size }}` | Connection pool size |
 | `DB_MAX_OVERFLOW` | `{{ db_max_overflow }}` | Max overflow connections |
 | `DB_POOL_TIMEOUT` | `{{ db_pool_timeout }}` | Pool timeout in seconds |
-| `DB_LOCK_TIMEOUT_MS` | `10000` | Longest wait of an API statement for a lock, in milliseconds (0: no limit) |
-| `DB_STATEMENT_TIMEOUT_MS` | `60000` | Longest run of an API statement, in milliseconds (0: no limit) |
+| `DB_LOCK_TIMEOUT_MS` | `10000` | Longest wait for a lock of a statement of a request, on the application login, in milliseconds (0: no limit). Answered with 503 `DATABASE_BUSY` |
+| `DB_STATEMENT_TIMEOUT_MS` | `60000` | Longest run of a statement of a request, on the application login, in milliseconds (0: no limit). Answered with 503 `DATABASE_BUSY` |
+
+The two timeouts apply to the application login only. System work on the owner login (sign-in,
+the command line, the workers, the deletion of an organization) is not limited: a long statement
+is its normal case. They are sent as startup parameters of each connection. A connection pooler
+in transaction mode (PgBouncer) refuses or ignores startup parameters it does not track: behind
+one, set them on the role instead, for example
+`ALTER ROLE <POSTGRES_APP_USER> SET lock_timeout = '10s'` and
+`ALTER ROLE <POSTGRES_APP_USER> SET statement_timeout = '60s'`.
 
 Computed properties:
 - `DATABASE_URL` -- async connection string (`postgresql+asyncpg://...`)
