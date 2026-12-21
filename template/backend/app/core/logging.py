@@ -2,7 +2,8 @@
 
 Every record carries the request id and, when a trace is active, the OpenTelemetry trace and
 span ids, so a log line leads to its trace and to the ``request_id`` of a Problem Details
-error.
+error; and the identifiers of the work in progress (organization, user, principal, API key,
+session, conversation, turn: ``app/core/telemetry_context.py``).
 """
 
 import dataclasses
@@ -17,6 +18,8 @@ from typing import Any, ClassVar
 
 from opentelemetry import trace
 from pydantic import BaseModel
+
+from app.core import telemetry_context
 
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 # Keelstone: the platform administrator acting through an impersonation token, named in every
@@ -473,11 +476,16 @@ def without_secrets(value: Any) -> Any:
 
 
 class ContextFilter(logging.Filter):
-    """Adds the request id and the current trace and span ids to every record."""
+    """Adds the request id, the current trace and span ids and the identifiers of the work in
+    progress to every record."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         record.request_id = request_id_var.get()
         record.acting_admin_id = acting_admin_var.get()
+        # An identifier passed with ``extra=`` names what the line is about and is kept.
+        for name, value in telemetry_context.current().items():
+            if getattr(record, name, None) is None:
+                setattr(record, name, value)
         context = trace.get_current_span().get_span_context()
         record.trace_id = format(context.trace_id, "032x") if context.is_valid else None
         record.span_id = format(context.span_id, "016x") if context.is_valid else None

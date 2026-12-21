@@ -32,6 +32,9 @@ from app.services.rag.models import IngestionFailure
 from app.services.knowledge_base import collection_tenant, source_tenant
 from app.services.sync_source import SyncSourceService
 from app.services.rag.vectorstore import build_vector_store
+{%- if use_arq %}
+from app.worker.telemetry import enqueue
+{%- endif %}
 
 logger = logging.getLogger(__name__)
 
@@ -191,9 +194,8 @@ async def check_scheduled_syncs(ctx: dict) -> None:
     """Periodic task: find sources due for sync and dispatch individual tasks."""
     async with get_worker_db_context() as db:
         sources = await sync_source_repo.get_due_for_sync(db)
-        pool = ctx["redis"]
         for source in sources:
-            await pool.enqueue_job("sync_single_source_task", str(source.id))
+            await enqueue("sync_single_source_task", str(source.id))
         logger.info("Scheduled sync check: dispatched %d source(s)", len(sources))
 
 {%- elif use_prefect %}

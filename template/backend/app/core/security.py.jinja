@@ -117,8 +117,16 @@ def verify_idp_token(token: str) -> dict[str, Any] | None:
 # Every token of a session also carries the time its user signed in (``auth_time``, as in
 # OpenID Connect), unchanged by rotations: a sensitive change can ask for a recent sign-in.
 # Impersonation tokens carry none, so they never count as a recent sign-in of the user.
+# The access tokens of a session carry its ``sid`` too, so that the logs and spans of a request
+# name the session (``app/core/telemetry_context.py``); a ``sid`` is an identifier, not a
+# credential, and revocation still reads it from the refresh token only.
 ACCESS = "access"
 REFRESH = "refresh"
+
+
+def new_session_id() -> str:
+    """The id of a new sign-in session (``sid``)."""
+    return secrets.token_urlsafe(16)
 
 
 def _encode(claims: dict[str, Any], lifetime: timedelta) -> str:
@@ -133,13 +141,17 @@ def create_access_token(
     expires_delta: timedelta | None = None,
     actor: Any | None = None,
     signed_in_at: int | None = None,
+    session_id: str | None = None,
 ) -> str:
     """Create a JWT access token for the session ``version`` of the user ``subject``.
 
     ``actor`` is the administrator of an impersonation (a user): the token names them and the
-    session version they are in. ``signed_in_at`` is the time the session started.
+    session version they are in. ``signed_in_at`` is the time the session started and
+    ``session_id`` its id (``sid``).
     """
     claims: dict[str, Any] = {"sub": str(subject), "type": ACCESS, "ver": version}
+    if session_id is not None:
+        claims["sid"] = session_id
     if signed_in_at is not None:
         claims["auth_time"] = signed_in_at
     if actor is not None:
@@ -166,7 +178,7 @@ def create_refresh_token(
         "type": REFRESH,
         "ver": version,
         "jti": secrets.token_urlsafe(16),
-        "sid": session_id or secrets.token_urlsafe(16),
+        "sid": session_id or new_session_id(),
     }
     if signed_in_at is not None:
         claims["auth_time"] = signed_in_at
@@ -184,9 +196,12 @@ def issue_session_tokens(
     its session, and a rotation never makes the sign-in look more recent.
     """
     if session_id is None:
+        session_id = new_session_id()
         signed_in_at = int(datetime.now(UTC).timestamp())
     return (
-        create_access_token(user.id, version=user.token_epoch, signed_in_at=signed_in_at),
+        create_access_token(
+            user.id, version=user.token_epoch, signed_in_at=signed_in_at, session_id=session_id
+        ),
         create_refresh_token(
             user.id, version=user.token_epoch, session_id=session_id, signed_in_at=signed_in_at
         ),

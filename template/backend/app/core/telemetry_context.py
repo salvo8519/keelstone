@@ -1,0 +1,177 @@
+"""Who and what a log line or a span belongs to (Keelstone).
+
+One context variable holds the identifiers of the work in progress: organization, user, kind of
+principal, API key, sign-in session, conversation and agent turn. They are bound where they
+become known: authentication where it resolves the principal (``app/api/deps.py``), the agent
+where it starts a turn and resolves its conversation (``app/services/agent.py``), a worker where
+it starts a job (``app/worker/telemetry.py``). Every log record carries them
+(``app/core/logging.py``) and every span gets them as attributes when it starts
+(``ContextSpanProcessor``), so logs and traces can be filtered by organization or conversation.
+
+Identifiers only: never a name, an address or content (threat model, decision record 0003).
+"""
+
+from collections.abc import Generator, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, fields, replace
+from enum import StrEnum
+from uuid import UUID, uuid4
+
+from opentelemetry import context as otel_context
+from opentelemetry import trace
+from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
+from opentelemetry.trace import SpanKind, Status, StatusCode
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+
+class PrincipalType(StrEnum):
+    """Who acts: a person, an organization API key, or a CI job by workload identity."""
+
+    USER = "user"
+    API_KEY = "api_key"
+    WORKLOAD = "workload"
+
+
+@dataclass(frozen=True)
+class TelemetryContext:
+    """The identifiers of the work in progress; a field is None until it is known.
+
+    ``sid`` is the ``sid`` claim of the session's tokens (the id of the sign-in session): an
+    identifier, not a credential, named as the claim because the log redaction hides any field
+    called ``session_id`` (``app/core/logging.py``).
+    """
+
+    organization_id: str | None = None
+    user_id: str | None = None
+    principal_type: str | None = None
+    api_key_id: str | None = None
+    sid: str | None = None
+    conversation_id: str | None = None
+    turn_id: str | None = None
+
+    def items(self) -> Iterator[tuple[str, str]]:
+        """The known identifiers, by log field name."""
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if value is not None:
+                yield field.name, value
+
+
+# Log field name (the field of TelemetryContext) and the span attribute it becomes. Standard
+# OpenTelemetry names where they exist (user, session, GenAI conversation), ``app.`` otherwise.
+SPAN_ATTRIBUTES: Mapping[str, str] = {
+    "organization_id": "app.organization.id",
+    "user_id": "user.id",
+    "principal_type": "app.principal.type",
+    "api_key_id": "app.api_key.id",
+    "sid": "session.id",
+    "conversation_id": "gen_ai.conversation.id",
+    "turn_id": "app.turn.id",
+}
+
+# The name under which a job carries the context to the worker: a Taskiq label, a Celery
+# message header, an ARQ keyword argument.
+CARRIER_KEY = "telemetry_context"
+
+# Spans of agent turns and of jobs, named by their kind (OpenTelemetry: low cardinality).
+TURN_SPAN = "agent turn"
+JOB_SPAN = "job {name}"
+
+# Immutable (frozen), so one instance can be the default of every context.
+_NOTHING_KNOWN = TelemetryContext()
+_context: ContextVar[TelemetryContext] = ContextVar("telemetry_context", default=_NOTHING_KNOWN)
+# W3C trace context only: the global propagator also sends baggage, which outgoing HTTP calls
+# would forward to third parties.
+_propagator = TraceContextTextMapPropagator()
+
+
+def current() -> TelemetryContext:
+    return _context.get()
+
+
+def _span_attributes(values: Iterator[tuple[str, str]]) -> dict[str, str]:
+    return {SPAN_ATTRIBUTES[name]: value for name, value in values}
+
+
+def bind(**values: UUID | str | None) -> None:
+    """Add identifiers to the work in progress, its current span included.
+
+    None leaves a field as it is. The change stays in the current task and the tasks it starts.
+    """
+    known = {name: str(value) for name, value in values.items() if value is not None}
+    _context.set(replace(_context.get(), **known))
+    span = trace.get_current_span()
+    if known and span.is_recording():
+        span.set_attributes(_span_attributes(iter(known.items())))
+
+
+class ContextSpanProcessor(SpanProcessor):
+    """Gives every span the identifiers known when it starts."""
+
+    def on_start(self, span: Span, parent_context: otel_context.Context | None = None) -> None:
+        attributes = _span_attributes(current().items())
+        if attributes:
+            span.set_attributes(attributes)
+
+    def on_end(self, span: ReadableSpan) -> None:
+        return None
+
+
+def _tracer() -> trace.Tracer:
+    # Looked up at every use: the provider is installed after this module is imported.
+    return trace.get_tracer(__name__)
+
+
+@contextmanager
+def agent_turn() -> Generator[str]:
+    """One turn of an agent: a new turn id in the context and a span around the turn."""
+    turn_id = str(uuid4())
+    token = _context.set(replace(_context.get(), turn_id=turn_id))
+    try:
+        with _tracer().start_as_current_span(TURN_SPAN):
+            yield turn_id
+    finally:
+        _context.reset(token)
+
+
+def carrier() -> dict[str, str]:
+    """What a job takes to the worker: the identifiers and the W3C trace context."""
+    values = dict(current().items())
+    _propagator.inject(values)
+    return values
+
+
+@contextmanager
+def job(name: str, values: Mapping[str, object] | None) -> Generator[trace.Span]:
+    """Run a job in the context of the request that queued it.
+
+    The identifiers of ``values`` (a ``carrier()``) are restored and the job's span continues
+    the trace of the request; without them (a scheduled job) the job starts a trace of its own.
+    """
+    received = {key: value for key, value in (values or {}).items() if isinstance(value, str)}
+    restored = TelemetryContext(**{key: received[key] for key in SPAN_ATTRIBUTES if key in received})
+    token = _context.set(restored)
+    try:
+        with _tracer().start_as_current_span(
+            JOB_SPAN.format(name=name), context=_propagator.extract(received), kind=SpanKind.CONSUMER
+        ) as span:
+            yield span
+    finally:
+        _context.reset(token)
+
+
+def enter_job(name: str, values: Mapping[str, object] | None) -> ExitStack:
+    """``job`` for task queues that start and end a job in two hooks; end it with ``exit_job``."""
+    stack = ExitStack()
+    stack.enter_context(job(name, values))
+    return stack
+
+
+def exit_job(stack: ExitStack, error: BaseException | None = None) -> None:
+    """End a job started by ``enter_job``; ``error`` marks its span as failed."""
+    if error is not None:
+        span = trace.get_current_span()
+        span.record_exception(error)
+        span.set_status(Status(StatusCode.ERROR, type(error).__name__))
+    stack.close()

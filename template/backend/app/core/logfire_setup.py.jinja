@@ -6,6 +6,7 @@ from typing import Any
 import logfire
 
 from app.core.config import settings
+from app.core.telemetry_context import ContextSpanProcessor
 
 
 def setup_logfire() -> None:
@@ -15,6 +16,8 @@ def setup_logfire() -> None:
         service_name=settings.LOGFIRE_SERVICE_NAME,
         environment=settings.LOGFIRE_ENVIRONMENT,
         send_to_logfire="if-token-present",
+        # Keelstone: every span carries the organization, user, conversation and turn ids.
+        additional_span_processors=[ContextSpanProcessor()],
     )
 
 
@@ -68,7 +71,8 @@ def instrument_httpx() -> None:
 
 def instrument_pydantic_ai() -> None:
     """Instrument PydanticAI for AI agent observability."""
-    logfire.instrument_pydantic_ai()
+    # Keelstone: prompts and answers stay out of the spans (threat model, decision record 0003).
+    logfire.instrument_pydantic_ai(include_content=False, include_binary_content=False)
 {%- endif %}
 {%- else %}
 """Logfire is disabled for this project."""

@@ -24,6 +24,15 @@ Logs are JSON lines on standard output, ready for Loki, Elasticsearch or CloudWa
 `message`, any `extra=` fields, the `request_id` of the HTTP request and, when tracing is on,
 `trace_id` and `span_id`. E-mail addresses, tokens and passwords are redacted for every logger.
 
+Each record also names the work it belongs to, with the fields known at that point:
+`organization_id`, `user_id`, `principal_type` (`user`, `api_key` or `workload`),
+`api_key_id`, `sid` (the sign-in session, the `sid` claim of its tokens), `conversation_id`
+and `turn_id` (one turn of the agent). Authentication sets them where it resolves the caller,
+the agent where it starts a turn and resolves its conversation, so the lines of one tenant or
+one conversation can be selected with a filter on the field. A field passed with `extra=`
+keeps its own value. They are identifiers only: names, addresses, prompts and documents
+never reach logs or spans.
+
 The `request_id` is the `X-Request-ID` response header and the `request_id` field of Problem
 Details errors, so an error reported by a client leads to its log lines. A request id sent by
 the client is kept only when it is a plain identifier (letters, digits, `._:-`, at most 128
@@ -33,12 +42,28 @@ characters).
 
 With `OTEL_EXPORTER_OTLP_ENDPOINT` set (for example `http://otel-collector:4318`), traces are
 exported over OTLP/HTTP to any OpenTelemetry backend: incoming requests (health checks and
-metrics excluded), SQL queries, outgoing httpx calls and Redis commands.
+metrics excluded), SQL queries, outgoing httpx calls, Redis commands, agent turns and model
+calls. Every span carries the identifiers of the logs as attributes: `app.organization.id`,
+`user.id`, `app.principal.type`, `app.api_key.id`, `session.id`, `gen_ai.conversation.id` and
+`app.turn.id`. With Pydantic AI, each model call is a span with the OpenTelemetry semantic
+conventions for generative AI (`gen_ai.*`: operation, model, token usage), without the prompt
+or the answer; the other frameworks have no model spans yet.
 `OTEL_TRACES_SAMPLE_RATIO` samples a share of the traces, following the caller's decision
 when the request carries one. Without an endpoint nothing is instrumented.
 
+Background jobs continue the trace of the request that queued them, on Taskiq, Celery and
+ARQ alike: the message carries the W3C trace context and the identifiers, and the worker runs
+the job under a `job <task name>` span of the same trace, with the same fields in its log
+lines. An ingestion job is found in the trace of its upload. Scheduled jobs start their own
+trace. Workers write the same JSON lines as the API.
+
+The WebSocket events of the agent carry the `turn_id` of their turn, the value found in the
+turn's logs and spans; it becomes the `runId` of the AG-UI events when the agent stream adopts
+that protocol.
+
 Projects generated with `logfire` use Logfire for tracing instead, which is itself built on
-OpenTelemetry.
+OpenTelemetry; the same identifiers are attached to its spans, and model call spans leave out
+the prompt and the answer.
 
 ## Metrics
 

@@ -1,0 +1,133 @@
+"""Logs and traces of the task workers (Keelstone).
+
+A job runs in the context of the request that queued it: the API puts the W3C trace context and
+the identifiers of the request (``app/core/telemetry_context.py``) in the message, and the
+worker restores them around the job, under a span that continues the request's trace. An
+ingestion job appears in the trace of its upload, and its log lines name the organization and
+the user of the upload. Scheduled jobs start a trace of their own.
+
+Upstream started the workers without the application's logging set-up: their lines were neither
+JSON nor redacted. ``setup_worker`` configures both, and tracing, when a worker starts.
+"""
+{%- if use_arq %}
+
+import functools
+from typing import Any
+
+from arq.jobs import Job
+from arq.typing import WorkerCoroutine
+{%- else %}
+
+from contextlib import ExitStack
+from typing import Any
+{%- endif %}
+{%- if use_taskiq %}
+
+from taskiq import TaskiqMessage, TaskiqMiddleware, TaskiqResult
+{%- endif %}
+
+from app.core import telemetry_context
+from app.core.config import settings
+{%- if enable_logfire %}
+from app.core.logfire_setup import setup_logfire
+{%- endif %}
+from app.core.logging import setup_logging
+{%- if not enable_logfire %}
+from app.core.telemetry import setup_tracing, shutdown_tracing
+{%- endif %}
+{%- if use_arq %}
+from app.worker.arq_pool import get_arq_pool
+{%- endif %}
+
+CARRIER_KEY = telemetry_context.CARRIER_KEY
+{%- if not use_arq %}
+# The jobs this process is running, by task id: their context ends in a second hook.
+_running: dict[str, ExitStack] = {}
+{%- endif %}
+
+
+def setup_worker() -> None:
+    """Logging and tracing of a worker process, as the API configures its own."""
+    setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
+{%- if enable_logfire %}
+    setup_logfire()
+{%- else %}
+    setup_tracing()
+{%- endif %}
+
+
+def shutdown_worker() -> None:
+    """Send the spans still in memory before the worker stops."""
+{%- if enable_logfire %}
+    return None
+{%- else %}
+    shutdown_tracing()
+{%- endif %}
+{%- if use_taskiq %}
+
+
+class TelemetryMiddleware(TaskiqMiddleware):
+    """Carries the context of the request in a label of the message and restores it around the
+    task in the worker."""
+
+    def pre_send(self, message: TaskiqMessage) -> TaskiqMessage:
+        message.labels[CARRIER_KEY] = telemetry_context.carrier()
+        return message
+
+    def pre_execute(self, message: TaskiqMessage) -> TaskiqMessage:
+        # pre_execute and post_execute run in the task of the message: the context set here is
+        # the task's, as Taskiq's own OpenTelemetry middleware relies on.
+        _running[message.task_id] = telemetry_context.enter_job(
+            message.task_name, message.labels.get(CARRIER_KEY)
+        )
+        return message
+
+    def post_execute(self, message: TaskiqMessage, result: TaskiqResult[Any]) -> None:
+        stack = _running.pop(message.task_id, None)
+        if stack is not None:
+            telemetry_context.exit_job(stack, result.error if result.is_err else None)
+{%- endif %}
+{%- if use_celery %}
+
+
+def before_publish(headers: dict[str, Any] | None = None, **_: Any) -> None:
+    """Celery ``before_task_publish``: the context of the request in a header of the message."""
+    if headers is not None:
+        headers[CARRIER_KEY] = telemetry_context.carrier()
+
+
+def before_run(task_id: str, task: Any, **_: Any) -> None:
+    """Celery ``task_prerun``: the context restored around the task (the same thread runs it)."""
+    _running[task_id] = telemetry_context.enter_job(
+        task.name, getattr(task.request, CARRIER_KEY, None)
+    )
+
+
+def after_run(task_id: str, state: str | None = None, retval: Any = None, **_: Any) -> None:
+    """Celery ``task_postrun``: the job's span ends, failed when the task raised."""
+    stack = _running.pop(task_id, None)
+    if stack is not None:
+        error = retval if state == "FAILURE" and isinstance(retval, BaseException) else None
+        telemetry_context.exit_job(stack, error)
+{%- endif %}
+{%- if use_arq %}
+
+
+async def enqueue(function: str, *args: Any) -> Job | None:
+    """Queue ``function`` on ARQ with the context of the request (ARQ has no message headers:
+    the context travels as a keyword argument, removed by ``traced`` before the job runs)."""
+    pool = await get_arq_pool()
+    context: dict[str, Any] = {CARRIER_KEY: telemetry_context.carrier()}
+    return await pool.enqueue_job(function, *args, **context)
+
+
+def traced(function: WorkerCoroutine) -> WorkerCoroutine:
+    """An ARQ job run in the context its request sent; registered under the same name."""
+
+    @functools.wraps(function)
+    async def run(ctx: dict[Any, Any], *args: Any, **kwargs: Any) -> Any:
+        with telemetry_context.job(function.__qualname__, kwargs.pop(CARRIER_KEY, None)):
+            return await function(ctx, *args, **kwargs)
+
+    return run
+{%- endif %}

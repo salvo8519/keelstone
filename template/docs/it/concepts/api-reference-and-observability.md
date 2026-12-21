@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/api-reference-and-observability.md source_hash: c6704251871e -->
+<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 50c478bbb85f -->
 # Riferimento API e osservabilità
 
 ## Riferimento API
@@ -27,6 +27,15 @@ I log sono righe JSON sullo standard output, pronte per Loki, Elasticsearch o Cl
 con il tracing attivo, `trace_id` e `span_id`. Indirizzi email, token e password vengono
 oscurati per ogni logger.
 
+Ogni record indica anche il lavoro a cui appartiene, con i campi noti in quel momento:
+`organization_id`, `user_id`, `principal_type` (`user`, `api_key` o `workload`),
+`api_key_id`, `sid` (la sessione di accesso, il claim `sid` dei suoi token), `conversation_id`
+e `turn_id` (un turno dell'agente). L'autenticazione li imposta dove risolve il chiamante,
+l'agente dove avvia un turno e risolve la sua conversazione, quindi le righe di un tenant o di
+una conversazione si selezionano con un filtro sul campo. Un campo passato con `extra=`
+mantiene il proprio valore. Sono solo identificatori: nomi, indirizzi, prompt e documenti non
+arrivano mai nei log né negli span.
+
 Il `request_id` è l'header di risposta `X-Request-ID` e il campo `request_id` degli errori
 Problem Details: un errore segnalato da un client porta alle sue righe di log. Un request id
 inviato dal client viene mantenuto solo se è un identificatore semplice (lettere, cifre,
@@ -36,12 +45,30 @@ inviato dal client viene mantenuto solo se è un identificatore semplice (letter
 
 Con `OTEL_EXPORTER_OTLP_ENDPOINT` impostato (per esempio `http://otel-collector:4318`) le
 tracce vengono esportate via OTLP/HTTP verso qualsiasi backend OpenTelemetry: richieste in
-arrivo (esclusi health check e metriche), query SQL, chiamate httpx in uscita e comandi Redis.
+arrivo (esclusi health check e metriche), query SQL, chiamate httpx in uscita, comandi Redis,
+turni dell'agente e chiamate al modello. Ogni span porta come attributi gli identificatori dei
+log: `app.organization.id`, `user.id`, `app.principal.type`, `app.api_key.id`, `session.id`,
+`gen_ai.conversation.id` e `app.turn.id`. Con Pydantic AI ogni chiamata al modello è uno span
+con le convenzioni semantiche OpenTelemetry per l'AI generativa (`gen_ai.*`: operazione,
+modello, uso dei token), senza il prompt né la risposta; gli altri framework non hanno ancora
+span del modello.
 `OTEL_TRACES_SAMPLE_RATIO` campiona una quota delle tracce, seguendo la decisione del
 chiamante quando la richiesta ne porta una. Senza endpoint non viene strumentato nulla.
 
+I job in background proseguono la traccia della richiesta che li ha accodati, allo stesso
+modo con Taskiq, Celery e ARQ: il messaggio porta il contesto di traccia W3C e gli
+identificatori, e il worker esegue il job sotto uno span `job <nome del task>` della stessa
+traccia, con gli stessi campi nelle sue righe di log. Un job di ingestione si trova nella
+traccia del suo upload. I job pianificati avviano una traccia propria. I worker scrivono le
+stesse righe JSON dell'API.
+
+Gli eventi WebSocket dell'agente portano il `turn_id` del loro turno, lo stesso valore dei log
+e degli span del turno; diventa il `runId` degli eventi AG-UI quando lo stream dell'agente
+adotterà quel protocollo.
+
 I progetti generati con `logfire` usano invece Logfire per il tracing, anch'esso basato su
-OpenTelemetry.
+OpenTelemetry; ai suoi span vengono aggiunti gli stessi identificatori, e gli span delle
+chiamate al modello escludono il prompt e la risposta.
 
 ## Metriche
 
