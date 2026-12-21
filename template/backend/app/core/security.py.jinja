@@ -151,7 +151,7 @@ def create_access_token(
         claims["sid"] = session_id
     if actor is not None:
         claims["act"] = {"sub": str(actor.id), "ver": actor.token_epoch}
-    lifetime = expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    lifetime = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES) if expires_delta is None else expires_delta
     return _encode(claims, lifetime)
 
 
@@ -162,23 +162,36 @@ def create_refresh_token(
     session_id: str | None = None,
     expires_delta: timedelta | None = None,
     signed_in_at: int | None = None,
+    token_id: str | None = None,
 ) -> str:
     """Create a JWT refresh token for the session ``version`` of the user ``subject``.
 
     ``session_id`` continues a session (a rotation); without it a new session starts.
-    ``signed_in_at`` is the time the session started.
+    ``signed_in_at`` is the time the session started. ``token_id`` is the token's own id
+    (``new_token_id``), when the registry records it before the token exists.
     """
     claims: dict[str, Any] = {
         "sub": str(subject),
         "type": REFRESH,
         "ver": version,
-        "jti": secrets.token_urlsafe(16),
+        "jti": token_id or new_token_id(),
         "sid": session_id or str(uuid4()),
     }
     if signed_in_at is not None:
         claims["auth_time"] = signed_in_at
-    lifetime = expires_delta or timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)
+    lifetime = timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES) if expires_delta is None else expires_delta
     return _encode(claims, lifetime)
+
+
+def new_token_id() -> str:
+    """The id of a new refresh token (``jti``)."""
+    return secrets.token_urlsafe(16)
+
+
+def token_id_digest(token_id: str) -> str:
+    """The digest the session registry keeps of a refresh token id (``user_sessions``): the
+    database never holds an id that a copy of a token could be matched against in clear."""
+    return hashlib.sha256(token_id.encode()).hexdigest()
 
 
 def issue_session_tokens(
@@ -187,30 +200,41 @@ def issue_session_tokens(
     signed_in_at: int | None = None,
     *,
     session_expires_at: datetime | None = None,
+    token_id: str | None = None,
 ) -> tuple[str, str]:
     """A new access and refresh token for ``user``, in its current session version.
 
     Without ``session_id`` a session starts now (a sign-in; the registry passes the id and the
     time of the session it started). When a refresh token is rotated, ``session_id`` and
     ``signed_in_at`` are those of the presented token: the new one stays in its session, and a
-    rotation never makes the sign-in look more recent. The refresh
-    token expires after the idle lifetime, or at ``session_expires_at`` (the absolute end of the
-    session) when that comes first.
+    rotation never makes the sign-in look more recent. Neither token outlives
+    ``session_expires_at`` (the absolute end of the session): the access token expires after its
+    own lifetime and the refresh token after the idle lifetime, or at that end when it comes
+    first. ``token_id`` is the id of the refresh token (the registry records its digest).
     """
     if session_id is None:
         session_id, signed_in_at = str(uuid4()), int(datetime.now(UTC).timestamp())
-    idle = timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)
-    lifetime = idle if session_expires_at is None else min(idle, session_expires_at - datetime.now(UTC))
+
+    def until_session_end(lifetime: timedelta) -> timedelta:
+        if session_expires_at is None:
+            return lifetime
+        return min(lifetime, session_expires_at - datetime.now(UTC))
+
     return (
         create_access_token(
-            user.id, version=user.token_epoch, signed_in_at=signed_in_at, session_id=session_id
+            user.id,
+            version=user.token_epoch,
+            signed_in_at=signed_in_at,
+            session_id=session_id,
+            expires_delta=until_session_end(timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)),
         ),
         create_refresh_token(
             user.id,
             version=user.token_epoch,
             session_id=session_id,
             signed_in_at=signed_in_at,
-            expires_delta=lifetime,
+            expires_delta=until_session_end(timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)),
+            token_id=token_id,
         ),
     )
 

@@ -31,9 +31,9 @@ differ from the clock of Redis. A token whose ``exp`` is past by the clock of Re
 and every key outlives the token it guards by ``MAX_CLOCK_SKEW``, so a replica whose clock is
 behind cannot accept a token after its keys have expired.
 
-When Redis cannot answer, a refresh and a sign-out fail with ``StoreUnavailableError`` (503,
-``SESSION_STORE_UNAVAILABLE``): a session that may have been ended is never renewed, and a
-sign-out is not reported as recorded when it was not.
+When Redis cannot answer, a refresh fails with ``StoreUnavailableError`` (503,
+``SESSION_STORE_UNAVAILABLE``): a session that may have been ended is never renewed. A sign-out
+is recorded in PostgreSQL and does not need Redis (app/services/session.py).
 """
 
 import logging
@@ -123,11 +123,13 @@ async def is_revoked(store: TokenStore, claims: SessionClaims) -> bool:
 
 
 async def rotate(store: TokenStore, claims: SessionClaims) -> bool:
-    """Record the exchange of a refresh token; False when it is a reuse (the session ended).
+    """Record the exchange of a refresh token; False when it is a reuse, which the caller ends in
+    the registry (``SessionRegistry.end``: the database first, then this cache), so a Redis that
+    fails after the reuse was read cannot lose the end.
 
     The first exchange of a token records the time of Redis, only if no exchange was recorded
     (``SET NX``); any other exchange compares the recorded time with the time of Redis: within
-    ``REUSE_GRACE`` it is a concurrent renewal and is accepted, later it ends the session.
+    ``REUSE_GRACE`` it is a concurrent renewal and is accepted, later it is a reuse.
     """
     if not claims.token_id or not claims.session_id:
         return False
@@ -136,7 +138,4 @@ async def rotate(store: TokenStore, claims: SessionClaims) -> bool:
     if await ask_store(store.set(key, repr(now), ttl=_key_lifetime(claims, now), only_if_absent=True)):
         return True
     rotated_at = await ask_store(store.get(key))
-    if rotated_at is not None and now - float(rotated_at) <= REUSE_GRACE.total_seconds():
-        return True
-    await revoke(store, claims)
-    return False
+    return rotated_at is not None and now - float(rotated_at) <= REUSE_GRACE.total_seconds()

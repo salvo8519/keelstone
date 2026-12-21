@@ -11,6 +11,7 @@ from uuid import UUID
 from fastapi import APIRouter, Request, status
 
 from app.api.deps import CurrentUser, SessionSvc
+from app.core.exceptions import AuthorizationError
 from app.schemas.session import SessionListResponse
 
 router = APIRouter()
@@ -29,9 +30,21 @@ async def list_sessions(request: Request, current_user: CurrentUser, session_ser
 
 
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
-async def end_session(session_id: UUID, current_user: CurrentUser, session_service: SessionSvc) -> None:
+async def end_session(
+    request: Request, session_id: UUID, current_user: CurrentUser, session_service: SessionSvc
+) -> None:
     """Sign out one device: its session can no longer be renewed. Its access token, if any,
-    expires within ``ACCESS_TOKEN_EXPIRE_MINUTES``."""
+    expires within ``ACCESS_TOKEN_EXPIRE_MINUTES``. Refused to an administrator acting as the
+    user (impersonation).
+
+    \f
+    Keelstone: the end is recorded as done by the user (``revoked_by``, the audit actor), which
+    an impersonation would misattribute; an administrator ends a user's sessions with the
+    platform administration (a deactivation or a new password ends them all).
+    """
+    claims = getattr(request.state, "session_claims", None)
+    if claims is not None and claims.actor_id:
+        raise AuthorizationError(message="An administrator acting as a user cannot sign the user's devices out")
     await session_service.end_session(session_id, current_user.id)
 {%- else %}
 """Session routes - not configured."""

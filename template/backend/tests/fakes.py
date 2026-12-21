@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.core.config import settings
-from app.core.security import SessionClaims, issue_session_tokens
+from app.core.security import SessionClaims, issue_session_tokens, new_token_id
 
 
 class MemoryRedis:
@@ -88,12 +88,12 @@ class MemorySessionRegistry:
     async def start(self, user: Any, request: Any) -> tuple[str, str]:
         return issue_session_tokens(user)
 
-    async def renew(self, claims: SessionClaims) -> datetime | None:
+    async def renew(self, claims: SessionClaims) -> tuple[datetime, str] | None:
         if claims.session_id in self.ended:
             return None
-        return datetime.now(UTC) + timedelta(minutes=settings.SESSION_ABSOLUTE_LIFETIME_MINUTES)
+        return datetime.now(UTC) + timedelta(minutes=settings.SESSION_ABSOLUTE_LIFETIME_MINUTES), new_token_id()
 
-    async def end(self, claims: SessionClaims) -> None:
+    async def end(self, claims: SessionClaims, *, reason: str = "sign_out") -> None:
         self.ended.add(claims.session_id)
 
 

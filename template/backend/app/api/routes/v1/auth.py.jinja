@@ -31,7 +31,8 @@ from app.api.deps import AuthUserSvc, CurrentUser, Redis, Sessions, UserSvc
 from app.api.deps import CurrentUser
 {%- endif %}
 {%- if not use_delegated_auth %}
-from app.core.exceptions import AuthenticationError, NotFoundError
+from app.api.exception_handlers import app_exception_handler, unhandled_exception_handler
+from app.core.exceptions import AppException, AuthenticationError, NotFoundError
 from app.core.revoked_tokens import is_revoked, rotate
 from app.core.security import REFRESH, ensure_can_sign_in, issue_session_tokens, read_session_token
 {%- endif %}
@@ -57,7 +58,7 @@ from app.core.session_cookies import (
 )
 from app.schemas.token import RefreshTokenRequest, Token
 from app.schemas.user import RegistrationAccepted, UserRead, UserRegister
-from app.services.session import SessionRegistry
+from app.services.session import ENDED_BY_REUSE, SessionRegistry
 from app.services.user import UserService
 {%- else %}
 from app.schemas.user import UserRead
@@ -177,12 +178,16 @@ async def _renewed_session(
         raise AuthenticationError(message=INVALID_REFRESH)
     if not await rotate(redis, claims):
         logger.warning("refresh_token_reused", extra={"user_id": str(user.id)})
-        await sessions.end(claims)
+        await sessions.end(claims, reason=ENDED_BY_REUSE)
         raise AuthenticationError(message=INVALID_REFRESH)
-    expires_at = await sessions.renew(claims)
-    if expires_at is None:
+    # The registry checks the token too (a reuse Redis has forgotten) and names the next one.
+    renewed = await sessions.renew(claims)
+    if renewed is None:
         raise AuthenticationError(message=INVALID_REFRESH)
-    return issue_session_tokens(user, claims.session_id, claims.signed_in_at, session_expires_at=expires_at)
+    expires_at, token_id = renewed
+    return issue_session_tokens(
+        user, claims.session_id, claims.signed_in_at, session_expires_at=expires_at, token_id=token_id
+    )
 
 
 @router.post("/refresh", response_model=Token)
@@ -259,11 +264,24 @@ async def refresh_session(
 
 
 @router.post("/session/logout", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
-async def end_session(request: Request, response: Response, sessions: Sessions) -> None:
-    """Browsers: sign out. The refresh cookie's session ends and the cookies are removed."""
+async def end_session(request: Request, response: Response, sessions: Sessions) -> Response | None:
+    """Browsers: sign out. The refresh cookie's session ends and the cookies are removed, also
+    when the end cannot be recorded (the answer is then an error)."""
     refuse_foreign_origin(request)
-    await _end_refresh(request.cookies.get(REFRESH_COOKIE), sessions)
+    try:
+        await _end_refresh(request.cookies.get(REFRESH_COOKIE), sessions)
+    except Exception as error:
+        # Keelstone: raising would lose the removal of the cookies set on ``response``.
+        if isinstance(error, AppException):
+            failed = await app_exception_handler(request, error)
+        else:
+            failed = await unhandled_exception_handler(request, error)
+        if failed is None:  # never for an HTTP request
+            raise
+        clear_session_cookies(failed)
+        return failed
     clear_session_cookies(response)
+    return None
 {%- endif %}
 
 

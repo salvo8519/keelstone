@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 05fa094f1467 -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 7d153ecf1624 -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -237,6 +237,12 @@ chiavi di un token gli sopravvivono di 5 minuti (`MAX_CLOCK_SKEW`). I token di r
 prima che le sessioni avessero un id vengono rifiutati: i loro utenti accedono di nuovo una
 volta.
 
+Anche la riga della sessione controlla la rotazione, così il rilevamento del riuso non dipende
+dai registri di Redis: la riga conserva il digest dell'id dell'ultimo token di refresh della
+sessione, e il rinnovo lo cambia nella stessa istruzione che lo verifica. Un token che non è né
+l'ultimo né quello precedente entro `REUSE_GRACE` è un riuso, e la sessione si chiude, anche
+dopo un riavvio di Redis.
+
 L'uscita (`POST /api/v1/auth/session/logout` nel browser, `POST /api/v1/auth/logout` con il
 token di refresh per i programmi) chiude solo quella sessione, con tutti i token di refresh per
 cui è passata con le rotazioni: la chiusura viene scritta nella riga della sessione, e un
@@ -252,11 +258,18 @@ recentemente usata, con quella della richiesta marcata `is_current`. `DELETE
 /api/v1/sessions/{id}` fa uscire un dispositivo (`404` per una sessione che non è dell'utente o
 è già chiusa). La sicurezza a livello di riga permette a un utente di leggere e chiudere solo le
 proprie sessioni; i proprietari e gli amministratori di un'organizzazione non vedono le sessioni
-dei suoi membri.
+dei suoi membri. Un amministratore che agisce come l'utente (impersonificazione) può elencare le
+sessioni ma non far uscire un dispositivo (`403`): la chiusura risulterebbe fatta dall'utente.
+
+L'apertura e la chiusura di una sessione sono registrate nell'audit (`session.started`,
+`session.ended` con il motivo: `sign_out`, `device_sign_out` o `refresh_token_reused`). Una
+sessione che scade per la durata assoluta o per inattività non è un'azione e non viene
+registrata.
 
 Una WebSocket verifica di nuovo la sua sessione prima di ogni turno di una chat: una connessione
-la cui versione di sessione è cambiata dall'apertura, o il cui utente è stato disattivato, viene
-chiusa (codice 4001).
+la cui versione di sessione è cambiata dall'apertura, il cui utente è stato disattivato, la cui
+sessione è stata chiusa o è scaduta, o il cui token di accesso è scaduto viene chiusa (codice
+4001); il client ne apre una nuova con un token di accesso rinnovato.
 
 La versione di sessione cresce soltanto: il database rifiuta un aggiornamento che abbassa
 `token_epoch` (un trigger, `app/db/tenancy.py`), così nessuna scrittura può riportare in vita le

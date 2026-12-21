@@ -779,17 +779,29 @@ async def session_still_current(
     A connection outlives its handshake: a password change, a deactivation or "sign out
     everywhere" must also stop the turns of chats already open. ``claims`` are those of the
     handshake: when they name an administrator (an impersonation), the administrator must
-    still be current too (``actor_still_current``).
+    still be current too (``actor_still_current``). Their token must not have expired, and the
+    session they name (``sid``) must still be in force in the registry: signing that device out,
+    or the session's absolute or idle end, stops the chat too.
     """
-    from app.repositories import user_repo
+    from datetime import UTC, datetime
 
-    # The user's own row, by the id the handshake verified: a declared system read, which does
+    from app.repositories import session_repo, user_repo
+    from app.services.session import uuid_or_none
+
+    now = datetime.now(UTC)
+    if claims is not None and claims.expires_at <= now.timestamp():
+        return False
+    session_id = uuid_or_none(claims.session_id) if claims is not None else None
+    # The user's own rows, by the ids the handshake verified: a declared system read, which does
     # not depend on the connection's principal reaching this task.
     async with system_session("websocket: session still current") as db:
         current = await user_repo.get_by_id(db, user.id)
-    if current is None or not current.is_active or current.token_epoch != version:
-        return False
+        if current is None or not current.is_active or current.token_epoch != version:
+            return False
+        if session_id is not None and not await session_repo.in_force(db, session_id, user_id=user.id, now=now):
+            return False
     return claims is None or not claims.actor_id or await actor_still_current(claims)
+
 
 
 async def actor_still_current(claims: SessionClaims) -> bool:

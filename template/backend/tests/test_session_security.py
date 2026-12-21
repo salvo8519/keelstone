@@ -339,23 +339,20 @@ async def test_a_sign_in_time_is_set_at_sign_in_and_kept_by_rotations() -> None:
         assert claims is not None and claims.signed_in_at == started.signed_in_at - 600
 
 
-async def test_a_token_exchanged_again_after_the_grace_window_ends_its_session() -> None:
+async def test_a_token_exchanged_again_after_the_grace_window_is_a_reuse() -> None:
+    """``rotate`` reports the reuse and writes nothing more: the registry ends the session, in
+    the database first (tests/test_session_registry_postgres.py)."""
     from app.core import revoked_tokens
     from tests.fakes import MemoryRedis
 
     store = MemoryRedis()
     first = _refresh_claims()
-    sibling = _refresh_claims(first.session_id)
-    other_session = _refresh_claims()
 
     assert await revoked_tokens.rotate(store, first)
     store.now += revoked_tokens.REUSE_GRACE.total_seconds()
     assert await revoked_tokens.rotate(store, first), "a concurrent renewal within the window"
     store.now += 1
     assert not await revoked_tokens.rotate(store, first), "a reuse after the window"
-
-    assert await revoked_tokens.is_revoked(store, sibling)
-    assert not await revoked_tokens.is_revoked(store, other_session)
 
 
 class InterleavingRedis:
@@ -395,17 +392,15 @@ async def test_concurrent_exchanges_record_the_first_one_only() -> None:
     start = 1_000_000.0
     store = InterleavingRedis([start, start + grace - 1, start + grace + 1, start + grace + 1])
     first = _refresh_claims()
-    sibling = _refresh_claims(first.session_id)
 
     together = await asyncio.gather(revoked_tokens.rotate(store, first), revoked_tokens.rotate(store, first))
 
     assert together == [True, True]
     assert await store.inner.get(revoked_tokens.ROTATED_PREFIX + str(first.token_id)) == repr(start)
     assert not await revoked_tokens.rotate(store, first), "a reuse after the window of the first exchange"
-    assert await revoked_tokens.is_revoked(store.inner, sibling)
 
 
-async def test_concurrent_reuses_after_the_window_both_end_the_session() -> None:
+async def test_concurrent_reuses_after_the_window_are_both_reuses() -> None:
     from app.core import revoked_tokens
 
     grace = revoked_tokens.REUSE_GRACE.total_seconds()
@@ -416,7 +411,6 @@ async def test_concurrent_reuses_after_the_window_both_end_the_session() -> None
     replayed = await asyncio.gather(revoked_tokens.rotate(store, first), revoked_tokens.rotate(store, first))
 
     assert replayed == [False, False]
-    assert await revoked_tokens.is_revoked(store.inner, first)
 
 
 async def test_the_grace_window_follows_the_clock_of_redis_not_of_the_replica(
@@ -552,6 +546,47 @@ async def test_a_failed_lookup_of_a_revocation_is_not_a_valid_token(users, user)
     assert response.status_code == 503, response.text
     assert response.json()["code"] == "SESSION_STORE_UNAVAILABLE"
     assert "access_token" not in response.text
+
+
+async def test_a_browser_sign_out_removes_the_cookies_when_the_end_cannot_be_recorded(users, user) -> None:
+    """The database does not answer: the answer is an error, and the browser is signed out all
+    the same (its cookies are removed)."""
+    from httpx import ASGITransport
+
+    from app.core.security import issue_session_tokens
+
+    class FailingRegistry:
+        async def end(self, claims: object, **_: object) -> None:
+            raise ConnectionError("database unavailable")
+
+    _, refresh = issue_session_tokens(user)
+    app.dependency_overrides[deps.get_session_registry] = FailingRegistry
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+        ) as ac:
+            browser = await ac.post(
+                f"{API}/auth/session/logout",
+                headers={"Cookie": f"{REFRESH_COOKIE}={refresh}", "Origin": TRUSTED},
+            )
+    finally:
+        app.dependency_overrides.pop(deps.get_session_registry, None)
+
+    assert browser.status_code == 500, browser.text
+    cleared = " ".join(browser.headers.get_list("set-cookie"))
+    for cookie in (ACCESS_COOKIE, REFRESH_COOKIE):
+        assert f'{cookie}=""' in cleared or f"{cookie}=;" in cleared, cleared
+
+
+async def test_an_access_token_does_not_outlive_its_session(user) -> None:
+    from datetime import timedelta
+
+    from app.core.security import ACCESS, issue_session_tokens, read_session_token
+
+    end = datetime.now(UTC) + timedelta(minutes=2)
+    access, _ = issue_session_tokens(user, session_expires_at=end)
+    claims = read_session_token(access, ACCESS)
+    assert claims is not None and claims.expires_at <= int(end.timestamp())
 
 
 async def test_a_token_without_ids_counts_as_revoked() -> None:

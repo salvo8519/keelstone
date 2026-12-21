@@ -637,3 +637,6 @@ msgstr "Modello di e-mail non trovato"
 
 msgid "Session not found"
 msgstr "Sessione non trovata"
+
+msgid "An administrator acting as a user cannot sign the user's devices out"
+msgstr "Un amministratore che agisce come utente non può far uscire i dispositivi dell'utente"

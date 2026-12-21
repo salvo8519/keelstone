@@ -206,7 +206,8 @@ export class AuthService {
     /**
      * End Session
      *
-     * Browsers: sign out. The refresh cookie's session ends and the cookies are removed.
+     * Browsers: sign out. The refresh cookie's session ends and the cookies are removed, also
+     * when the end cannot be recorded (the answer is then an error).
      */
     public static endSession<ThrowOnError extends boolean = true>(options?: Options<authEndSessionData, ThrowOnError>): RequestResult<authEndSessionResponses, unknown, ThrowOnError> {
         return (options?.client ?? client).post<authEndSessionResponses, unknown, ThrowOnError>({ url: '/api/v1/auth/session/logout', ...options });
@@ -687,7 +688,8 @@ export class SessionsService {
      * End Session
      *
      * Sign out one device: its session can no longer be renewed. Its access token, if any,
-     * expires within ``ACCESS_TOKEN_EXPIRE_MINUTES``.
+     * expires within ``ACCESS_TOKEN_EXPIRE_MINUTES``. Refused to an administrator acting as the
+     * user (impersonation).
      */
     public static endSession<ThrowOnError extends boolean = true>(options: Options<sessionsEndSessionData, ThrowOnError>): RequestResult<sessionsEndSessionResponses, sessionsEndSessionErrors, ThrowOnError> {
         return (options.client ?? client).delete<sessionsEndSessionResponses, sessionsEndSessionErrors, ThrowOnError>({

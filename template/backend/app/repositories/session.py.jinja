@@ -9,11 +9,10 @@ from datetime import datetime, timedelta
 from ipaddress import IPv4Network, IPv6Network
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, func, select, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.session import Session
-from app.db.results import affected_rows
 
 
 def _in_force(now: datetime) -> tuple[ColumnElement[bool], ...]:
@@ -28,10 +27,12 @@ async def create(
     now: datetime,
     absolute: timedelta,
     idle: timedelta,
+    token_digest: str,
     user_agent: str | None,
     ip_prefix: IPv4Network | IPv6Network | None,
 ) -> Session:
-    """Start a session at ``now`` that ends after ``absolute``, or after ``idle`` without use."""
+    """Start a session at ``now`` that ends after ``absolute``, or after ``idle`` without use;
+    ``token_digest`` names its first refresh token."""
     expires_at = now + absolute
     session = Session(
         user_id=user_id,
@@ -40,6 +41,7 @@ async def create(
         last_seen_at=now,
         expires_at=expires_at,
         idle_expires_at=min(now + idle, expires_at),
+        token_digest=token_digest,
         user_agent=user_agent,
         ip_prefix=ip_prefix,
     )
@@ -50,27 +52,59 @@ async def create(
 
 
 async def renew(
-    db: AsyncSession, session_id: UUID, *, user_id: UUID, now: datetime, idle: timedelta
+    db: AsyncSession,
+    session_id: UUID,
+    *,
+    user_id: UUID,
+    presented: str,
+    issued: str,
+    now: datetime,
+    idle: timedelta,
+    grace: timedelta,
 ) -> datetime | None:
-    """Record a use of a session in force: its idle expiry moves to ``now + idle``, never past
-    its absolute expiry, which it returns. None when the session is ended, expired or unknown."""
+    """Rotate the refresh token of a session in force, from the token digest ``presented`` to
+    ``issued``: its idle expiry moves to ``now + idle``, never past its absolute expiry, which it
+    returns. The presented token must be the latest one, or the one before it rotated less than
+    ``grace`` ago (tabs renewing at once). None when the session is ended, expired, unknown or
+    the token is not one of those two."""
+    current = or_(
+        Session.token_digest == presented,
+        and_(Session.previous_token_digest == presented, Session.rotated_at > now - grace),
+    )
     result = await db.execute(
         update(Session)
-        .where(Session.id == session_id, Session.user_id == user_id, *_in_force(now))
-        .values(last_seen_at=now, idle_expires_at=func.least(now + idle, Session.expires_at))
+        .where(Session.id == session_id, Session.user_id == user_id, *_in_force(now), current)
+        .values(
+            last_seen_at=now,
+            idle_expires_at=func.least(now + idle, Session.expires_at),
+            previous_token_digest=Session.token_digest,
+            token_digest=issued,
+            rotated_at=now,
+        )
         .returning(Session.expires_at)
     )
     return result.scalar_one_or_none()
 
 
-async def revoke(db: AsyncSession, session_id: UUID, *, user_id: UUID, by: UUID | None, now: datetime) -> bool:
-    """End a session of ``user_id`` still open; whether one was ended."""
-    result = await db.execute(
+async def in_force(db: AsyncSession, session_id: UUID, *, user_id: UUID, now: datetime) -> bool:
+    """Whether the session of ``user_id`` is neither ended nor expired."""
+    found = await db.scalar(
+        select(Session.id).where(Session.id == session_id, Session.user_id == user_id, *_in_force(now))
+    )
+    return found is not None
+
+
+async def revoke(
+    db: AsyncSession, session_id: UUID, *, user_id: UUID, by: UUID | None, now: datetime
+) -> Session | None:
+    """End a session of ``user_id`` still open; the session ended, or None."""
+    result = await db.scalars(
         update(Session)
         .where(Session.id == session_id, Session.user_id == user_id, Session.revoked_at.is_(None))
         .values(revoked_at=now, revoked_by=by)
+        .returning(Session)
     )
-    return affected_rows(result) > 0
+    return result.first()
 
 
 async def list_in_force(db: AsyncSession, user_id: UUID, *, now: datetime) -> list[Session]:

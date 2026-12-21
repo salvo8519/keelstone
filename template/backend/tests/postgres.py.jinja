@@ -130,7 +130,9 @@ async def started_session(
         return access, refresh
     claims = jwt.decode(refresh, options={"verify_signature": False})
     expires_at = datetime.fromtimestamp(claims["exp"], UTC)
-    return issue_session_tokens(user, claims["sid"], signed_in_at, session_expires_at=expires_at)
+    return issue_session_tokens(
+        user, claims["sid"], signed_in_at, session_expires_at=expires_at, token_id=claims["jti"]
+    )
 
 
 @contextmanager

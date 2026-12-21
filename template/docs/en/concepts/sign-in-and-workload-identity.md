@@ -221,6 +221,12 @@ whose expiry is past by the clock of Redis is refused, and the keys of a token o
 minutes (`MAX_CLOCK_SKEW`). Refresh tokens issued before sessions had an id are refused: their
 users sign in again once.
 
+The session's row checks the rotation too, so reuse detection does not depend on Redis keeping
+its records: the row holds the digest of the id of the session's latest refresh token, and the
+renewal changes it in the same statement that checks it. A token that is neither the latest nor
+the one before it within `REUSE_GRACE` is a reuse, and the session ends, also after a restart of
+Redis.
+
 Signing out (`POST /api/v1/auth/session/logout` in the browser, `POST /api/v1/auth/logout`
 with the refresh token for programs) ends that session only, with every refresh token it
 rotated through: the end is written to the session's row, and a refresh in that session is
@@ -234,10 +240,18 @@ the session are not checked against the list: they expire on their own, which is
 recently used first, with the one of the request marked `is_current`. `DELETE
 /api/v1/sessions/{id}` signs one device out (`404` for a session that is not the user's or is
 already ended). Row level security lets a user read and end only their own sessions; an
-organization's owners and administrators do not see the sessions of its members.
+organization's owners and administrators do not see the sessions of its members. An
+administrator acting as the user (impersonation) may list the sessions but not sign a device
+out (`403`): the end would be recorded as the user's.
+
+Starting a session and ending one are audited (`session.started`, `session.ended` with the
+reason: `sign_out`, `device_sign_out` or `refresh_token_reused`). A session that lapses at its
+absolute or idle end is not an action and is not audited.
 
 A WebSocket checks its session again before every turn of a chat: a connection whose session
-version changed since the handshake, or whose user was deactivated, is closed (code 4001).
+version changed since the handshake, whose user was deactivated, whose session was ended or
+lapsed, or whose access token has expired is closed (code 4001); the client opens a new one with
+a renewed access token.
 
 The session version only grows: the database refuses an update that lowers `token_epoch` (a
 trigger, `app/db/tenancy.py`), so no write can bring back the sessions it ended. The same holds
