@@ -10,6 +10,9 @@ lookup, so DNS rebinding cannot move it. The ``Host`` header and the TLS server 
 the URL, so certificates are verified against the host name. Redirect hops are requests of their
 own and pass through the same check.
 
+Keelstone: requests through this transport go to addresses chosen by tenants or by content, so
+they carry no trace context of this service.
+
 Proxies from the environment are not used by a client built with an explicit transport; a proxy
 would resolve the name again. Deployments that need an egress proxy configure it as an allowlist
 of its own.
@@ -22,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import httpx
+from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 
 from app.core.sanitize import SSRFBlockedError, resolve_public_addresses
 
@@ -108,7 +112,10 @@ class PinnedAddressMixin:
                 extensions=extensions,
             )
             try:
-                return await transport.handle_async_request(pinned_request)
+                # Keelstone: a tenant's endpoint does not receive this service's trace context
+                # (trace id, sampling): its client span and ``traceparent`` header are skipped.
+                with suppress_http_instrumentation():
+                    return await transport.handle_async_request(pinned_request)
             except self.connect_errors:
                 if index == len(addresses) - 1:
                     raise

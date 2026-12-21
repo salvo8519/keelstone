@@ -331,7 +331,7 @@ class PydanticDeepAssistant:
             Tuple of (output_text, tool_events, context).
         """
         agent_context: PydanticDeepContext = context if context is not None else {}
-        logger.info("Running PydanticDeep agent: %s…", user_input[:100])
+        logger.info("Running PydanticDeep agent: user input of %d characters", len(user_input))
 
 {%- if enable_teams and enable_rag %}
         token = _active_kb_collections.set(agent_context.get("kb_collection_names") or [])
@@ -374,7 +374,7 @@ class PydanticDeepAssistant:
         Yields:
             Tuples of ("messages", (chunk, metadata)) for LLM tokens.
         """
-        logger.info("Streaming PydanticDeep agent: %s…", user_input[:100])
+        logger.info("Streaming PydanticDeep agent: user input of %d characters", len(user_input))
 
 {%- if enable_teams and enable_rag %}
         agent_context: PydanticDeepContext = context if context is not None else {}

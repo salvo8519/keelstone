@@ -14,7 +14,7 @@ from taskiq.schedule_sources import LabelScheduleSource
 from taskiq_redis import ListQueueBroker, RedisAsyncResultBackend
 
 from app.core.config import settings
-from app.worker.telemetry import TelemetryMiddleware
+from app.worker.telemetry import TelemetryMiddleware, setup_worker, shutdown_worker
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +85,20 @@ broker = (
     .with_middlewares(TelemetryMiddleware())
 )
 
-scheduler = TaskiqScheduler(
+class WorkerScheduler(TaskiqScheduler):
+    """Keelstone: the scheduler process logs and traces as the API and the workers do
+    (app/worker/telemetry.py). Only the scheduler command starts and stops it."""
+
+    async def startup(self) -> None:
+        setup_worker()
+        await super().startup()
+
+    async def shutdown(self) -> None:
+        await super().shutdown()
+        shutdown_worker()
+
+
+scheduler = WorkerScheduler(
     broker=broker,
     sources=[LabelScheduleSource(broker)],
 )

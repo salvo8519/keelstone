@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 50c478bbb85f -->
+<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 79b6e4050df5 -->
 # Riferimento API e osservabilità
 
 ## Riferimento API
@@ -29,12 +29,14 @@ oscurati per ogni logger.
 
 Ogni record indica anche il lavoro a cui appartiene, con i campi noti in quel momento:
 `organization_id`, `user_id`, `principal_type` (`user`, `api_key` o `workload`),
-`api_key_id`, `sid` (la sessione di accesso, il claim `sid` dei suoi token), `conversation_id`
+`api_key_id`, `sid` (la sessione di accesso, il claim `sid` dei suoi token), `workload` (il
+trust di un job di CI autenticato con workload identity), `conversation_id`
 e `turn_id` (un turno dell'agente). L'autenticazione li imposta dove risolve il chiamante,
 l'agente dove avvia un turno e risolve la sua conversazione, quindi le righe di un tenant o di
 una conversazione si selezionano con un filtro sul campo. Un campo passato con `extra=`
 mantiene il proprio valore. Sono solo identificatori: nomi, indirizzi, prompt e documenti non
-arrivano mai nei log né negli span.
+arrivano mai nei log né negli span, e gli agenti registrano la lunghezza di un prompt, non il
+suo testo. I campi servono solo all'osservazione; nessuna decisione di accesso li legge.
 
 Il `request_id` è l'header di risposta `X-Request-ID` e il campo `request_id` degli errori
 Problem Details: un errore segnalato da un client porta alle sue righe di log. Un request id
@@ -48,19 +50,25 @@ tracce vengono esportate via OTLP/HTTP verso qualsiasi backend OpenTelemetry: ri
 arrivo (esclusi health check e metriche), query SQL, chiamate httpx in uscita, comandi Redis,
 turni dell'agente e chiamate al modello. Ogni span porta come attributi gli identificatori dei
 log: `app.organization.id`, `user.id`, `app.principal.type`, `app.api_key.id`, `session.id`,
-`gen_ai.conversation.id` e `app.turn.id`. Con Pydantic AI ogni chiamata al modello è uno span
+`app.workload.trust`, `gen_ai.conversation.id` e `app.turn.id`. L'indirizzo di un client viene
+conservato come la sua rete (`/24` per IPv4, `/48` per IPv6). Con Pydantic AI ogni chiamata al modello è uno span
 con le convenzioni semantiche OpenTelemetry per l'AI generativa (`gen_ai.*`: operazione,
 modello, uso dei token), senza il prompt né la risposta; gli altri framework non hanno ancora
 span del modello.
-`OTEL_TRACES_SAMPLE_RATIO` campiona una quota delle tracce, seguendo la decisione del
-chiamante quando la richiesta ne porta una. Senza endpoint non viene strumentato nulla.
+`OTEL_TRACES_SAMPLE_RATIO` campiona una quota delle tracce, decisa dal trace id: un chiamante
+non può chiedere che le sue richieste vengano registrate, e i job di una richiesta campionata
+sono campionati con essa. Si legge e si invia solo il contesto di traccia W3C, mai il baggage,
+e le richieste verso indirizzi scelti dai tenant o dai contenuti (webhook, pagine scaricate,
+server MCP) non portano contesto di traccia. Senza endpoint non viene strumentato nulla.
 
 I job in background proseguono la traccia della richiesta che li ha accodati, allo stesso
 modo con Taskiq, Celery e ARQ: il messaggio porta il contesto di traccia W3C e gli
 identificatori, e il worker esegue il job sotto uno span `job <nome del task>` della stessa
 traccia, con gli stessi campi nelle sue righe di log. Un job di ingestione si trova nella
 traccia del suo upload. I job pianificati avviano una traccia propria. I worker scrivono le
-stesse righe JSON dell'API.
+stesse righe JSON dell'API, una sola volta: la configurazione dei log delle righe di comando di
+Taskiq, Celery e ARQ è sostituita da quella dell'applicazione. Il contesto che un job porta
+viene scritto come `[CONTEXT]` dove una coda di task stampa gli argomenti del job.
 
 Gli eventi WebSocket dell'agente portano il `turn_id` del loro turno, lo stesso valore dei log
 e degli span del turno; diventa il `runId` degli eventi AG-UI quando lo stream dell'agente

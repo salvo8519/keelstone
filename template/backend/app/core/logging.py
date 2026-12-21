@@ -27,7 +27,17 @@ request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 acting_admin_var: ContextVar[str | None] = ContextVar("acting_admin_id", default=None)
 
 # Loggers that install their own handlers; their records go through the root handler instead.
-_SERVER_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+# Keelstone: the server's, and the task queues' (ARQ's command line gives "arq" a handler of its
+# own that does not propagate).
+_SERVER_LOGGERS = (
+    "uvicorn",
+    "uvicorn.error",
+    "uvicorn.access",
+    "celery",
+    "celery.task",
+    "arq",
+    "taskiq",
+)
 # Attributes every LogRecord has; anything else was passed with ``extra=`` and is kept.
 _RECORD_FIELDS = frozenset(vars(logging.makeLogRecord({}))) | {"message", "asctime"}
 # Extra fields that only make sense in a terminal (uvicorn's ANSI-coloured copy of the message).
@@ -103,6 +113,15 @@ class PiiRedactionFilter(logging.Filter):
     """
 
     PATTERNS: ClassVar[list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]]] = [
+        # Keelstone: the context a job message carries (app/core/telemetry_context.py), as task
+        # queues print it among the job's arguments: its identifiers are fields of every line of
+        # the job already. ARQ cuts long arguments, so the closing brace may be missing.
+        (
+            re.compile(
+                rf"(['\"]?{telemetry_context.CARRIER_KEY}['\"]?\s*[=:]\s*)\{{[^}}]*+\}}?"
+            ),
+            r"\1[CONTEXT]",
+        ),
         # Keelstone: the password of a URL ("postgresql://user:password@host/db"), before the
         # e-mail pattern, which would otherwise take "password@host.example" for an address.
         (URL_CREDENTIALS, r"\1[REDACTED]@"),
@@ -530,10 +549,11 @@ class _AppHandler(logging.StreamHandler):  # type: ignore[type-arg]
 TEXT_FORMAT = "%(asctime)s %(levelname)s %(name)s [%(request_id)s] %(message)s"
 
 
-def setup_logging(level: str = "INFO", fmt: str = "json") -> None:
+def setup_logging(level: str = "INFO", fmt: str = "json", *, exclusive: bool = False) -> None:
     """Configure the root logger: one handler, PII redaction, request and trace context.
 
-    Idempotent, so tests and the lifespan can call it again.
+    Idempotent, so tests and the lifespan can call it again. ``exclusive`` removes every other
+    handler of the root logger too (a worker, whose command line installed its own).
     """
     handler = _AppHandler(sys.stdout)
     handler.setFormatter(JsonFormatter() if fmt == "json" else logging.Formatter(TEXT_FORMAT))
@@ -544,7 +564,11 @@ def setup_logging(level: str = "INFO", fmt: str = "json") -> None:
 
     root_logger = logging.getLogger()
     # Replace only a previous handler of ours: test runners and tools keep theirs.
-    root_logger.handlers = [h for h in root_logger.handlers if not isinstance(h, _AppHandler)]
+    root_logger.handlers = (
+        []
+        if exclusive
+        else [h for h in root_logger.handlers if not isinstance(h, _AppHandler)]
+    )
     root_logger.addHandler(handler)
     root_logger.setLevel(level)
     for name in _SERVER_LOGGERS:

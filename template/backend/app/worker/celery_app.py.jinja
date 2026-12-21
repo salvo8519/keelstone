@@ -31,11 +31,13 @@ celery_app.conf.update(
 celery_app.autodiscover_tasks(["app.worker.tasks"])
 
 # Keelstone: a task runs in the trace and context of the request that queued it, and the worker
-# logs and traces as the API does (app/worker/telemetry.py). weak=False: the receivers are
-# module functions, kept alive anyway.
+# logs and traces as the API does (app/worker/telemetry.py). A receiver of setup_logging stops
+# Celery from configuring logging itself, in the worker's parent and children and in beat.
+# weak=False: the receivers are module functions, kept alive anyway.
 signals.before_task_publish.connect(telemetry.before_publish, weak=False)
 signals.task_prerun.connect(telemetry.before_run, weak=False)
 signals.task_postrun.connect(telemetry.after_run, weak=False)
+signals.setup_logging.connect(lambda **_: telemetry.setup_worker_logging(), weak=False)
 signals.worker_process_init.connect(lambda **_: telemetry.setup_worker(), weak=False)
 signals.worker_process_shutdown.connect(lambda **_: telemetry.shutdown_worker(), weak=False)
 

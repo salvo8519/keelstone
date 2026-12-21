@@ -26,12 +26,14 @@ Logs are JSON lines on standard output, ready for Loki, Elasticsearch or CloudWa
 
 Each record also names the work it belongs to, with the fields known at that point:
 `organization_id`, `user_id`, `principal_type` (`user`, `api_key` or `workload`),
-`api_key_id`, `sid` (the sign-in session, the `sid` claim of its tokens), `conversation_id`
+`api_key_id`, `sid` (the sign-in session, the `sid` claim of its tokens), `workload` (the
+trust of a CI job signed in by workload identity), `conversation_id`
 and `turn_id` (one turn of the agent). Authentication sets them where it resolves the caller,
 the agent where it starts a turn and resolves its conversation, so the lines of one tenant or
 one conversation can be selected with a filter on the field. A field passed with `extra=`
 keeps its own value. They are identifiers only: names, addresses, prompts and documents
-never reach logs or spans.
+never reach logs or spans, and the agents log the length of a prompt, not its text. The
+fields serve observation only; no access decision reads them.
 
 The `request_id` is the `X-Request-ID` response header and the `request_id` field of Problem
 Details errors, so an error reported by a client leads to its log lines. A request id sent by
@@ -44,18 +46,24 @@ With `OTEL_EXPORTER_OTLP_ENDPOINT` set (for example `http://otel-collector:4318`
 exported over OTLP/HTTP to any OpenTelemetry backend: incoming requests (health checks and
 metrics excluded), SQL queries, outgoing httpx calls, Redis commands, agent turns and model
 calls. Every span carries the identifiers of the logs as attributes: `app.organization.id`,
-`user.id`, `app.principal.type`, `app.api_key.id`, `session.id`, `gen_ai.conversation.id` and
-`app.turn.id`. With Pydantic AI, each model call is a span with the OpenTelemetry semantic
+`user.id`, `app.principal.type`, `app.api_key.id`, `session.id`, `app.workload.trust`,
+`gen_ai.conversation.id` and `app.turn.id`. The address of a client is kept as its network
+(`/24` for IPv4, `/48` for IPv6). With Pydantic AI, each model call is a span with the OpenTelemetry semantic
 conventions for generative AI (`gen_ai.*`: operation, model, token usage), without the prompt
 or the answer; the other frameworks have no model spans yet.
-`OTEL_TRACES_SAMPLE_RATIO` samples a share of the traces, following the caller's decision
-when the request carries one. Without an endpoint nothing is instrumented.
+`OTEL_TRACES_SAMPLE_RATIO` samples a share of the traces, decided from the trace id: a caller
+cannot ask for its requests to be recorded, and the jobs of a sampled request are sampled
+with it. Only the W3C trace context is read and sent, never baggage, and requests to addresses
+chosen by tenants or by content (webhooks, fetched pages, MCP servers) carry no trace context.
+Without an endpoint nothing is instrumented.
 
 Background jobs continue the trace of the request that queued them, on Taskiq, Celery and
 ARQ alike: the message carries the W3C trace context and the identifiers, and the worker runs
 the job under a `job <task name>` span of the same trace, with the same fields in its log
 lines. An ingestion job is found in the trace of its upload. Scheduled jobs start their own
-trace. Workers write the same JSON lines as the API.
+trace. Workers write the same JSON lines as the API, once: the logging set-up of the Taskiq,
+Celery and ARQ command lines is replaced by the application's. The context a job carries is
+written as `[CONTEXT]` where a task queue prints the job's arguments.
 
 The WebSocket events of the agent carry the `turn_id` of their turn, the value found in the
 turn's logs and spans; it becomes the `runId` of the AG-UI events when the agent stream adopts

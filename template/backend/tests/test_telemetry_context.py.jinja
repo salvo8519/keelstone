@@ -7,7 +7,8 @@ conversation; a job queued by a request (an upload) runs in the request's trace.
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable
+import sys
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, TypeVar
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -343,4 +344,189 @@ async def test_model_calls_are_genai_spans_without_the_prompt(
     assert all(a.get(SPAN_ATTRIBUTES["organization_id"]) == "org-1" for a in attributes)
     dumped = json.dumps(attributes, default=str) + capsys.readouterr().out
     assert prompt not in dumped and "the answer" not in dumped
+{%- endif %}
+
+
+# Values from a job message ----------------------------------------------------------------------
+
+
+def test_a_job_message_restores_only_well_formed_identifiers() -> None:
+    organization_id = uuid4()
+    restored = telemetry_context.restore(
+        {
+            "organization_id": str(organization_id).upper(),
+            "user_id": "not-a-uuid",
+            "principal_type": "administrator",
+            "sid": "s" * 65,
+            "turn_id": "line\nbreak",
+            "workload": "deploy-prod",
+            "unknown": "kept out",
+        }
+    )
+    assert restored == telemetry_context.TelemetryContext(
+        organization_id=str(organization_id), workload="deploy-prod"
+    )
+
+
+@pytest.mark.anyio
+async def test_two_deliveries_of_one_job_keep_their_own_context() -> None:
+    """A redelivered task runs beside the first delivery: each keeps its context and span."""
+    spans = global_spans()
+    first, second = str(uuid4()), str(uuid4())
+    seen: dict[str, str | None] = {}
+    both_started = asyncio.Event()
+    started = 0
+
+    async def delivery(organization_id: str) -> None:
+        nonlocal started
+        telemetry_context.enter_job("same-task", {"organization_id": organization_id})
+        started += 1
+        if started == 2:
+            both_started.set()
+        await both_started.wait()
+        seen[organization_id] = telemetry_context.current().organization_id
+        telemetry_context.exit_job()
+        assert telemetry_context.current().organization_id is None
+
+    await asyncio.gather(delivery(first), delivery(second))
+    assert seen == {first: first, second: second}
+    assert len(spans.get_finished_spans()) == 2
+
+
+def test_a_job_whose_end_hook_never_ran_is_ended_by_the_next() -> None:
+    spans = global_spans()
+
+    async def worker() -> None:
+        telemetry_context.enter_job("crashed", {"organization_id": str(uuid4())})
+        telemetry_context.enter_job("next", None)
+        assert telemetry_context.current().organization_id is None, "nothing of the first job"
+        telemetry_context.exit_job(RuntimeError("failed"))
+
+    asyncio.run(worker())
+    names = [span.name for span in spans.get_finished_spans()]
+    assert names == [telemetry_context.JOB_SPAN.format(name=name) for name in ("crashed", "next")]
+
+
+# Client addresses ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("address", "kept"),
+    [
+        ("203.0.113.77", "203.0.113.0/24"),
+        ("2001:db8:1:2::7", "2001:db8:1::/48"),
+        ("::ffff:198.51.100.9", "198.51.100.0/24"),
+        ("worker.internal", ""),
+    ],
+)
+def test_spans_keep_only_the_network_of_a_client_address(address: str, kept: str) -> None:
+    spans = global_spans()
+    trace.get_tracer(__name__).start_span("GET /", attributes={"client.address": address}).end()
+    (span,) = spans.get_finished_spans()
+    assert _attributes(span)["client.address"] == kept
+
+
+# Worker logging --------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def root_handlers() -> Iterator[None]:
+    """The handlers of the root and task queue loggers, restored after the test."""
+    loggers = [logging.getLogger(name) for name in ("", "arq", "celery", "taskiq")]
+    saved = [(lg, list(lg.handlers), lg.propagate) for lg in loggers]
+    yield
+    for lg, handlers, propagate in saved:
+        lg.handlers = handlers
+        lg.propagate = propagate
+
+
+def test_a_worker_writes_each_line_once_and_redacted(
+    root_handlers: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from app.worker.telemetry import setup_worker_logging
+
+    # What the command lines install: basicConfig on the root (Taskiq, Celery), a handler of its
+    # own on "arq" that does not propagate (ARQ's dictConfig).
+    logging.getLogger().addHandler(logging.StreamHandler(sys.stdout))
+    arq_logger = logging.getLogger("arq")
+    arq_logger.addHandler(logging.StreamHandler(sys.stdout))
+    arq_logger.propagate = False
+
+    setup_worker_logging()
+    assert len(logging.getLogger().handlers) == 1
+    logging.getLogger("arq.worker").warning(
+        "job for jane.doe@example.com: f(1, %s={'user_id': 'u-1', 'traceparent': '00-ab'})",
+        CARRIER_KEY,
+    )
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) == 1, "one handler, one line"
+    message = json.loads(lines[0])["message"]
+    assert "jane.doe@example.com" not in message and "[EMAIL_REDACTED]" in message
+    assert message.endswith(f"f(1, {CARRIER_KEY}=[CONTEXT])")
+{%- if use_pydantic_ai or use_langgraph %}
+
+
+# Turn logs (threat model: no prompt text in logs) ----------------------------------------------
+
+PROMPT = "confidential prompt text 9c1e"
+ANSWER = "confidential answer text 41d0"
+
+
+@pytest.mark.anyio
+async def test_the_log_lines_of_a_turn_hold_no_prompt_or_answer_text(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+{%- if use_pydantic_ai %}
+    from pydantic_ai.models.test import TestModel
+
+    from app.agents import assistant as module
+
+    monkeypatch.setattr(module, "_build_model", lambda *_: TestModel(custom_output_text=ANSWER))
+    agent = module.AssistantAgent()
+    await agent.run(PROMPT)
+    async for _ in agent.iter(PROMPT):
+        pass
+{%- elif use_langgraph %}
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    from app.agents.langgraph_assistant import LangGraphAssistant
+
+    monkeypatch.setattr(
+        LangGraphAssistant,
+        "_create_model",
+        lambda self: GenericFakeChatModel(messages=iter([AIMessage(content=ANSWER)] * 2)),
+    )
+    agent = LangGraphAssistant()
+    await agent.run(PROMPT)
+    async for _ in agent.stream(PROMPT, thread_id="second"):
+        pass
+{%- endif %}
+    assert caplog.records, "the turn was logged"
+    logged = json.dumps([vars(record) for record in caplog.records], default=str)
+    assert PROMPT not in logged and ANSWER not in logged
+{%- endif %}
+
+{%- if not enable_logfire %}
+
+
+# Sampling --------------------------------------------------------------------------------------
+
+
+def test_a_remote_sampling_decision_is_not_trusted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A client asking for its request to be recorded does not bypass the configured ratio."""
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+    from app.core.config import settings
+    from app.core.telemetry import build_provider
+
+    monkeypatch.setattr(settings, "OTEL_TRACES_SAMPLE_RATIO", 0.0)
+    tracer = build_provider(SimpleSpanProcessor(InMemorySpanExporter())).get_tracer(__name__)
+    sampled_by_client = TraceContextTextMapPropagator().extract(
+        {"traceparent": f"00-{'ab' * 16}-{'cd' * 8}-01"}
+    )
+    assert not tracer.start_span("GET /", context=sampled_by_client).is_recording()
 {%- endif %}

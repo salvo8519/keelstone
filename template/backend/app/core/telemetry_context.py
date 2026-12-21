@@ -8,9 +8,12 @@ it starts a job (``app/worker/telemetry.py``). Every log record carries them
 (``app/core/logging.py``) and every span gets them as attributes when it starts
 (``ContextSpanProcessor``), so logs and traces can be filtered by organization or conversation.
 
-Identifiers only: never a name, an address or content (threat model, decision record 0003).
+Identifiers only: never a name, an address or content (threat model, decision record 0003). The
+context describes the work for observation; it is never used for authorization, which reads the
+verified principal (``app/api/deps.py``, ``app/db/tenancy.py``).
 """
 
+import re
 from collections.abc import Generator, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -24,6 +27,8 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
+from app.core.sanitize import ip_prefix
+
 
 class PrincipalType(StrEnum):
     """Who acts: a person, an organization API key, or a CI job by workload identity."""
@@ -31,6 +36,14 @@ class PrincipalType(StrEnum):
     USER = "user"
     API_KEY = "api_key"
     WORKLOAD = "workload"
+
+
+PRINCIPAL_TYPES = frozenset(principal.value for principal in PrincipalType)
+
+# The fields that hold UUIDs, and the others' shape (session ids, turn ids, trust names): what a
+# job message may set when the worker restores a context (``job``).
+UUID_FIELDS = frozenset({"organization_id", "user_id", "api_key_id", "conversation_id"})
+TOKEN_FIELD = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 @dataclass(frozen=True)
@@ -47,6 +60,7 @@ class TelemetryContext:
     principal_type: str | None = None
     api_key_id: str | None = None
     sid: str | None = None
+    workload: str | None = None
     conversation_id: str | None = None
     turn_id: str | None = None
 
@@ -66,9 +80,22 @@ SPAN_ATTRIBUTES: Mapping[str, str] = {
     "principal_type": "app.principal.type",
     "api_key_id": "app.api_key.id",
     "sid": "session.id",
+    "workload": "app.workload.trust",
     "conversation_id": "gen_ai.conversation.id",
     "turn_id": "app.turn.id",
 }
+
+IDENTIFIER_ATTRIBUTES = frozenset(SPAN_ATTRIBUTES.values())
+
+# Span attributes that hold the address of a client, kept as its network (``ip_prefix``): current
+# and earlier OpenTelemetry HTTP conventions.
+CLIENT_ADDRESS_ATTRIBUTES = (
+    "client.address",
+    "network.peer.address",
+    "http.client_ip",
+    "net.peer.ip",
+    "net.sock.peer.addr",
+)
 
 # The name under which a job carries the context to the worker: a Taskiq label, a Celery
 # message header, an ARQ keyword argument.
@@ -107,10 +134,15 @@ def bind(**values: UUID | str | None) -> None:
 
 
 class ContextSpanProcessor(SpanProcessor):
-    """Gives every span the identifiers known when it starts."""
+    """Gives every span the identifiers known when it starts, and keeps only the network of a
+    client address (the HTTP server spans set it when they start)."""
 
     def on_start(self, span: Span, parent_context: otel_context.Context | None = None) -> None:
         attributes = _span_attributes(current().items())
+        for name in CLIENT_ADDRESS_ATTRIBUTES:
+            address = (span.attributes or {}).get(name)
+            if isinstance(address, str):
+                attributes[name] = ip_prefix(address) or ""
         if attributes:
             span.set_attributes(attributes)
 
@@ -142,6 +174,27 @@ def carrier() -> dict[str, str]:
     return values
 
 
+def _valid(name: str, value: str) -> str | None:
+    if name in UUID_FIELDS:
+        try:
+            return str(UUID(value))
+        except ValueError:
+            return None
+    if name == "principal_type":
+        return value if value in PRINCIPAL_TYPES else None
+    return value if TOKEN_FIELD.fullmatch(value) else None
+
+
+def restore(values: Mapping[str, str]) -> TelemetryContext:
+    """The context a job message names: each identifier checked for its shape, the rest dropped.
+
+    A message comes through the queue, outside the request: what it carries is only written to
+    logs and spans, so a malformed value is left out rather than refused.
+    """
+    known = {name: _valid(name, values[name]) for name in SPAN_ATTRIBUTES if name in values}
+    return TelemetryContext(**{name: value for name, value in known.items() if value is not None})
+
+
 @contextmanager
 def job(name: str, values: Mapping[str, object] | None) -> Generator[trace.Span]:
     """Run a job in the context of the request that queued it.
@@ -150,8 +203,7 @@ def job(name: str, values: Mapping[str, object] | None) -> Generator[trace.Span]
     the trace of the request; without them (a scheduled job) the job starts a trace of its own.
     """
     received = {key: value for key, value in (values or {}).items() if isinstance(value, str)}
-    restored = TelemetryContext(**{key: received[key] for key in SPAN_ATTRIBUTES if key in received})
-    token = _context.set(restored)
+    token = _context.set(restore(received))
     try:
         with _tracer().start_as_current_span(
             JOB_SPAN.format(name=name), context=_propagator.extract(received), kind=SpanKind.CONSUMER
@@ -161,15 +213,30 @@ def job(name: str, values: Mapping[str, object] | None) -> Generator[trace.Span]
         _context.reset(token)
 
 
-def enter_job(name: str, values: Mapping[str, object] | None) -> ExitStack:
-    """``job`` for task queues that start and end a job in two hooks; end it with ``exit_job``."""
+# The job a task queue started in a hook and ends in another (``enter_job``, ``exit_job``). Both
+# hooks run in the job's own context (Taskiq: the asyncio task of the message; Celery: the
+# thread of the task), so two deliveries of one task id never share it.
+_running_job: ContextVar[ExitStack | None] = ContextVar("running_job", default=None)
+
+
+def enter_job(name: str, values: Mapping[str, object] | None) -> None:
+    """``job`` for task queues that start and end a job in two hooks; end it with ``exit_job``.
+
+    A job whose end hook never ran (the worker skipped it after an error) is ended first.
+    """
+    exit_job()
     stack = ExitStack()
     stack.enter_context(job(name, values))
-    return stack
+    # Set after the job's context, so that closing the stack restores the context before it.
+    _running_job.set(stack)
 
 
-def exit_job(stack: ExitStack, error: BaseException | None = None) -> None:
-    """End a job started by ``enter_job``; ``error`` marks its span as failed."""
+def exit_job(error: BaseException | None = None) -> None:
+    """End the job ``enter_job`` started in this context; ``error`` marks its span as failed."""
+    stack = _running_job.get()
+    if stack is None:
+        return
+    _running_job.set(None)
     if error is not None:
         span = trace.get_current_span()
         span.record_exception(error)

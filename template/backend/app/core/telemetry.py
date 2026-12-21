@@ -13,7 +13,7 @@ identifiers of the work in progress (``app/core/telemetry_context.py``). The tas
 """
 
 from fastapi import FastAPI
-from opentelemetry import trace
+from opentelemetry import propagate, trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
@@ -23,6 +23,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from app.core.config import settings
 from app.core.telemetry_context import ContextSpanProcessor
@@ -46,7 +47,11 @@ def build_provider(processor: SpanProcessor) -> TracerProvider:
             "deployment.environment": settings.ENVIRONMENT,
         }
     )
-    sampler = ParentBased(TraceIdRatioBased(settings.OTEL_TRACES_SAMPLE_RATIO))
+    # Keelstone: the sampling decision of a remote caller is not trusted (a client could ask for
+    # every request to be recorded); the ratio decides from the trace id, so the jobs of a sampled
+    # request, whose parent is remote too, are sampled with it.
+    ratio = TraceIdRatioBased(settings.OTEL_TRACES_SAMPLE_RATIO)
+    sampler = ParentBased(ratio, remote_parent_sampled=ratio, remote_parent_not_sampled=ratio)
     provider = TracerProvider(resource=resource, sampler=sampler)
     provider.add_span_processor(ContextSpanProcessor())
     provider.add_span_processor(processor)
@@ -69,6 +74,9 @@ def setup_tracing(app: FastAPI | None = None) -> None:
     endpoint = f"{settings.OTEL_EXPORTER_OTLP_ENDPOINT.rstrip('/')}/v1/traces"
     _provider = build_provider(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
     trace.set_tracer_provider(_provider)
+    # Keelstone: W3C trace context only. The default also reads and forwards baggage: a client's
+    # baggage would reach every service and provider this one calls.
+    propagate.set_global_textmap(TraceContextTextMapPropagator())
     if app is not None:
         instrument_app(app, _provider)
     SQLAlchemyInstrumentor().instrument(

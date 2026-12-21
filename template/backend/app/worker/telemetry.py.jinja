@@ -18,7 +18,6 @@ from arq.jobs import Job
 from arq.typing import WorkerCoroutine
 {%- else %}
 
-from contextlib import ExitStack
 from typing import Any
 {%- endif %}
 {%- if use_taskiq %}
@@ -40,15 +39,18 @@ from app.worker.arq_pool import get_arq_pool
 {%- endif %}
 
 CARRIER_KEY = telemetry_context.CARRIER_KEY
-{%- if not use_arq %}
-# The jobs this process is running, by task id: their context ends in a second hook.
-_running: dict[str, ExitStack] = {}
-{%- endif %}
+
+
+def setup_worker_logging() -> None:
+    """The application's logging, alone: the handlers the worker's command line installed
+    (Taskiq's and Celery's ``basicConfig``, ARQ's ``dictConfig``) would write every line a second
+    time, as plain unredacted text."""
+    setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT, exclusive=True)
 
 
 def setup_worker() -> None:
     """Logging and tracing of a worker process, as the API configures its own."""
-    setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
+    setup_worker_logging()
 {%- if enable_logfire %}
     setup_logfire()
 {%- else %}
@@ -77,15 +79,11 @@ class TelemetryMiddleware(TaskiqMiddleware):
     def pre_execute(self, message: TaskiqMessage) -> TaskiqMessage:
         # pre_execute and post_execute run in the task of the message: the context set here is
         # the task's, as Taskiq's own OpenTelemetry middleware relies on.
-        _running[message.task_id] = telemetry_context.enter_job(
-            message.task_name, message.labels.get(CARRIER_KEY)
-        )
+        telemetry_context.enter_job(message.task_name, message.labels.get(CARRIER_KEY))
         return message
 
     def post_execute(self, message: TaskiqMessage, result: TaskiqResult[Any]) -> None:
-        stack = _running.pop(message.task_id, None)
-        if stack is not None:
-            telemetry_context.exit_job(stack, result.error if result.is_err else None)
+        telemetry_context.exit_job(result.error if result.is_err else None)
 {%- endif %}
 {%- if use_celery %}
 
@@ -98,17 +96,13 @@ def before_publish(headers: dict[str, Any] | None = None, **_: Any) -> None:
 
 def before_run(task_id: str, task: Any, **_: Any) -> None:
     """Celery ``task_prerun``: the context restored around the task (the same thread runs it)."""
-    _running[task_id] = telemetry_context.enter_job(
-        task.name, getattr(task.request, CARRIER_KEY, None)
-    )
+    telemetry_context.enter_job(task.name, getattr(task.request, CARRIER_KEY, None))
 
 
 def after_run(task_id: str, state: str | None = None, retval: Any = None, **_: Any) -> None:
     """Celery ``task_postrun``: the job's span ends, failed when the task raised."""
-    stack = _running.pop(task_id, None)
-    if stack is not None:
-        error = retval if state == "FAILURE" and isinstance(retval, BaseException) else None
-        telemetry_context.exit_job(stack, error)
+    error = retval if state == "FAILURE" and isinstance(retval, BaseException) else None
+    telemetry_context.exit_job(error)
 {%- endif %}
 {%- if use_arq %}
 

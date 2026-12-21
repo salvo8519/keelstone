@@ -176,6 +176,8 @@ def taskiq_worker(workers: int, reload: bool):
     cmd = [
         "taskiq", "worker", "app.worker.taskiq_worker:broker",
         f"--workers={workers}",
+        # Keelstone: the worker configures its own logging (app/worker/telemetry.py).
+        "--no-configure-logging",
     ]
     if reload:
         cmd.append("--reload")
@@ -186,7 +188,7 @@ def taskiq_worker(workers: int, reload: bool):
 def taskiq_scheduler():
     """Start Taskiq scheduler for periodic tasks."""
     subprocess.run([
-        "taskiq", "scheduler", "app.worker.taskiq_worker:scheduler",
+        "taskiq", "scheduler", "app.worker.taskiq_worker:scheduler", "--no-configure-logging",
     ])
 {%- endif %}
 

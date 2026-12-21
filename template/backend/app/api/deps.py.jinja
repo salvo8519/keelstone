@@ -876,10 +876,12 @@ async def get_api_key_principal(
     """Authenticate the request by its API key and bind it to the key's organization."""
     if api_key is None:
         raise AuthenticationError(message="API key header missing")
+    workload_trust: str | None = None
     if api_key.startswith(workload_identity.CREDENTIAL_PREFIX):
         workload = workload_identity.read(api_key, settings.SECRET_KEY, settings.WORKLOAD_IDENTITIES)
         if workload is None:
             raise AuthenticationError(message="Invalid or expired workload credential")
+        workload_trust = workload.trust
         principal = ApiKeyPrincipal(
             key=None,
             label=f"workload:{workload.trust}",
@@ -913,6 +915,7 @@ async def get_api_key_principal(
         organization_id=principal.organization_id,
         principal_type=PrincipalType.API_KEY if principal.key is not None else PrincipalType.WORKLOAD,
         api_key_id=principal.key.id if principal.key is not None else None,
+        workload=workload_trust,
     )
 {%- if enable_rate_limiting %}
     await check_rate_limit(
