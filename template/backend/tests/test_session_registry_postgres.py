@@ -5,6 +5,7 @@ absolute lifetime or idle past its idle lifetime, whatever Redis remembers. Time
 a session's timestamps back, as the database would see them after that time.
 """
 
+import asyncio
 import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -230,8 +231,9 @@ async def _audit(database: SegregatedDatabase, action: str) -> list[Any]:
 
 
 async def test_a_reuse_redis_has_forgotten_ends_the_session(client, database, redis) -> None:
-    """The row names the session's latest refresh token: a rotated token presented after a
-    restart of Redis is still a reuse, the session ends, and the legitimate token with it."""
+    """The row names the generation of the session's tokens: a token of an older generation,
+    presented after the grace window and a restart of Redis, is still a reuse; the session ends,
+    the legitimate token with it, and the system is recorded as the actor."""
     user = await _user(database, "ada@example.com")
     first = await _sign_in(client, "ada@example.com")
     second = (await _refresh(client, first)).json()
@@ -242,18 +244,101 @@ async def test_a_reuse_redis_has_forgotten_ends_the_session(client, database, re
     assert (await _row(database, second)).revoked_at is not None
     assert (await _refresh(client, second)).status_code == 401
     [(actor, target, details)] = await _audit(database, SESSION_ENDED)
-    assert (actor, target, details["reason"]) == (user.id, _sid(second), "refresh_token_reused")
+    assert (actor, target) == (None, _sid(second))
+    assert details["reason"] == "refresh_token_reused" and details["user_id"] == str(user.id)
 
 
-async def test_tabs_renewing_at_once_keep_the_session_without_redis(client, database, redis) -> None:
+async def _concurrent_renewals(client: AsyncClient, tokens: dict[str, str], count: int) -> list[int]:
+    """``count`` renewals of the same token at once, as tabs whose access tokens expired
+    together; bounded, so that a wait between them fails the test instead of hanging it."""
+    renewals = [_refresh(client, tokens) for _ in range(count)]
+    responses = await asyncio.wait_for(asyncio.gather(*renewals), timeout=30)
+    return [response.status_code for response in responses]
+
+
+@pytest.mark.parametrize("tabs", [3, 10])
+async def test_tabs_renewing_the_same_token_at_once_all_keep_the_session(client, database, tabs: int) -> None:
     await _user(database, "ada@example.com")
     first = await _sign_in(client, "ada@example.com")
-    tab_a = await _refresh(client, first)
-    redis.values.clear()
-    tab_b = await _refresh(client, first)
 
-    assert (tab_a.status_code, tab_b.status_code) == (200, 200)
+    assert await _concurrent_renewals(client, first, tabs) == [200] * tabs
     assert (await _row(database, first)).revoked_at is None
+    assert (await _row(database, first)).token_generation == 1
+
+
+async def test_a_reuse_during_concurrent_renewals_ends_the_session_without_waiting(client, database, redis) -> None:
+    """Renewals of the current token and replays of a stolen older one, all at once: a replay
+    refused while another renewal holds the row ends the session in its own transaction, never
+    in a second one that would wait for it; every request completes, none with a server error."""
+    await _user(database, "ada@example.com")
+    stolen = await _sign_in(client, "ada@example.com")
+    current = (await _refresh(client, stolen)).json()
+    await _age(database, current, REUSE_GRACE + timedelta(seconds=1))
+    redis.values.clear()
+
+    requests = [_refresh(client, token) for token in (current, stolen) * 5]
+    statuses = [r.status_code for r in await asyncio.wait_for(asyncio.gather(*requests), timeout=30)]
+
+    assert set(statuses) <= {200, 401} and 401 in statuses, statuses
+    assert (await _row(database, current)).revoked_at is not None
+
+
+async def test_a_renewal_refused_after_waiting_for_another_one_ends_the_session_at_once(client, database) -> None:
+    """A renewal waits for the row another transaction is renewing; when that one commits a
+    generation the waiting token does not belong to, the refusal ends the session in its own
+    transaction (a second one would wait for the row it still holds) and answers 401 at once."""
+    await _user(database, "ada@example.com")
+    tokens = await _sign_in(client, "ada@example.com")
+    async with database.system() as other:
+        # Another renewal, not committed yet, whose window has already passed.
+        await other.execute(
+            text(
+                "UPDATE user_sessions SET token_generation = token_generation + 1,"
+                " rotated_at = now() - CAST(:old AS interval) WHERE id = :sid"
+            ),
+            {"old": REUSE_GRACE * 2, "sid": _sid(tokens)},
+        )
+        waiting = asyncio.create_task(_refresh(client, tokens))
+        await asyncio.sleep(1)
+        assert not waiting.done(), "the renewal waits for the row"
+        await other.commit()
+
+    refused = await asyncio.wait_for(waiting, timeout=settings.DB_LOCK_TIMEOUT_MS / 2000)
+
+    assert refused.status_code == 401, refused.text
+    assert (await _row(database, tokens)).revoked_at is not None
+
+
+async def test_any_sibling_token_of_the_window_renews_whatever_order_the_tabs_stored(
+    client, database, redis
+) -> None:
+    """Three tabs renewed one after the other within the window, Redis forgotten in between:
+    each sibling token renews, the first stored as well as the last."""
+    await _user(database, "ada@example.com")
+    first = await _sign_in(client, "ada@example.com")
+    siblings = []
+    for _ in range(3):
+        renewed = await _refresh(client, first)
+        assert renewed.status_code == 200, renewed.text
+        siblings.append(renewed.json())
+        redis.values.clear()
+
+    for sibling in reversed(siblings):
+        assert (await _refresh(client, sibling)).status_code == 200
+    assert (await _row(database, first)).revoked_at is None
+
+
+async def test_a_stolen_older_token_ends_the_session_outside_the_window(client, database, redis) -> None:
+    await _user(database, "ada@example.com")
+    stolen = await _sign_in(client, "ada@example.com")
+    current = (await _refresh(client, stolen)).json()
+    await _age(database, current, REUSE_GRACE + timedelta(seconds=1))
+    current = (await _refresh(client, current)).json()
+    redis.values.clear()
+
+    assert (await _refresh(client, stolen)).status_code == 401
+    assert (await _row(database, current)).revoked_at is not None
+    assert (await _refresh(client, current)).status_code == 401
 
 
 async def test_an_open_chat_stops_when_its_device_is_signed_out_or_its_token_expires(client, database) -> None:

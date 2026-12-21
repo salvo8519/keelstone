@@ -58,7 +58,7 @@ from app.core.session_cookies import (
 )
 from app.schemas.token import RefreshTokenRequest, Token
 from app.schemas.user import RegistrationAccepted, UserRead, UserRegister
-from app.services.session import ENDED_BY_REUSE, SessionRegistry
+from app.services.session import SessionRegistry
 from app.services.user import UserService
 {%- else %}
 from app.schemas.user import UserRead
@@ -177,16 +177,15 @@ async def _renewed_session(
     if not claims.is_current_for(user) or await is_revoked(redis, claims):
         raise AuthenticationError(message=INVALID_REFRESH)
     if not await rotate(redis, claims):
-        logger.warning("refresh_token_reused", extra={"user_id": str(user.id)})
-        await sessions.end(claims, reason=ENDED_BY_REUSE)
+        await sessions.end_reused(claims)
         raise AuthenticationError(message=INVALID_REFRESH)
     # The registry checks the token too (a reuse Redis has forgotten) and names the next one.
     renewed = await sessions.renew(claims)
     if renewed is None:
         raise AuthenticationError(message=INVALID_REFRESH)
-    expires_at, token_id = renewed
+    expires_at, generation = renewed
     return issue_session_tokens(
-        user, claims.session_id, claims.signed_in_at, session_expires_at=expires_at, token_id=token_id
+        user, claims.session_id, claims.signed_in_at, session_expires_at=expires_at, generation=generation
     )
 
 

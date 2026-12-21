@@ -35,10 +35,13 @@ def test_turn_options_are_those_the_deployment_offers(frame: dict[str, Any], pro
 
 
 def _session(*, current: bool):
-    async def still_current(user: Any, version: int, claims: Any = None) -> bool:
-        return current
+    """The route's check before a turn (``turn_refusal``): None, or the close of an ended session."""
+    from app.api.deps import SESSION_ENDED_CLOSE
 
-    return still_current
+    async def refusal(user: Any, version: int, claims: Any = None) -> tuple[int, str] | None:
+        return None if current else SESSION_ENDED_CLOSE
+
+    return refusal
 
 
 @pytest.fixture
@@ -56,7 +59,7 @@ def frames(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
     monkeypatch.setattr(agent_route.AgentSession, "handle_frame", handle_frame)
     monkeypatch.setattr(agent_route.AgentSession, "shutdown", shutdown)
-    monkeypatch.setattr(agent_route, "session_still_current", _session(current=True), raising=False)
+    monkeypatch.setattr(agent_route, "turn_refusal", _session(current=True), raising=False)
     user = User(
         id=uuid.uuid4(), email="u@example.com", role="user", is_app_admin=False, is_active=True, token_epoch=0
     )
@@ -84,7 +87,7 @@ def test_a_session_ended_since_the_handshake_closes_the_connection(
     """A password change or a sign-out everywhere also stops chats already open."""
     from starlette.websockets import WebSocketDisconnect
 
-    monkeypatch.setattr(agent_route, "session_still_current", _session(current=False))
+    monkeypatch.setattr(agent_route, "turn_refusal", _session(current=False))
     with TestClient(app).websocket_connect(f"{settings.API_V1_STR}/ws/agent") as websocket:
         websocket.send_json({"message": "hi"})
         with pytest.raises(WebSocketDisconnect) as closed:

@@ -14,6 +14,7 @@ import { ThemeProvider } from "./components/theme-provider"
 import { Toaster } from "./components/ui/sonner"
 import { currentLanguage } from "./i18n"
 import { API_URL, presentsCredential } from "./lib/api"
+import { renewOnce } from "./lib/renewal"
 import { clearOnAccountChange, session, withOrganization } from "./lib/session"
 import "./index.css"
 import "./brand.css"
@@ -49,12 +50,14 @@ client.instance.interceptors.response.use(undefined, async (error) => {
     !presentsCredential(request.url) &&
     session.isSignedIn()
   if (!renewable) return Promise.reject(error)
-  // Marked, not recognised by its address: a refused renewal must never wait for itself.
-  renewal ??= AuthService.refreshSession({ sessionRenewal: true }).finally(
-    () => {
-      renewal = null
-    },
-  )
+  // Marked, not recognised by its address: a refused renewal must never wait for itself. The
+  // tabs of the browser take turns (src/lib/renewal.ts).
+  renewal ??= renewOnce(
+    () => AuthService.refreshSession({ sessionRenewal: true }),
+    { since: Date.now(), locks: navigator.locks, storage: localStorage },
+  ).finally(() => {
+    renewal = null
+  })
   try {
     await renewal
   } catch {

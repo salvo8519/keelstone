@@ -9,7 +9,8 @@ Creates user_sessions (decision record 0001), upstream's sessions table adapted:
 sign-in, keyed by the session id of its refresh tokens, with its absolute and idle expiry and
 its revocation (app/db/models/session.py). Row level security lets a user read and end their
 own sessions only (app/db/tenancy.py); a trigger on users ends every session of a user whose
-session version rises.
+session version rises. Audit entries may name no actor: the system ending a reused session acts
+on its own.
 
 Sessions signed in before this migration have no row, so their next refresh is refused and
 their users sign in again, once.
@@ -23,7 +24,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-from app.db.models.session import TOKEN_DIGEST_LENGTH, USER_AGENT_LENGTH
+from app.db.models.audit_log import AppAdminAuditLog
+from app.db.models.session import USER_AGENT_LENGTH
 from app.db.tenancy import SESSION_VERSION, SESSION_VERSION_TRIGGER, segregation_statements
 
 revision = "k0020_user_sessions"
@@ -32,6 +34,7 @@ branch_labels = None
 depends_on = None
 
 TABLE = SESSION_VERSION[2]
+AUDIT_TABLE = AppAdminAuditLog.__tablename__
 
 
 def upgrade() -> None:
@@ -46,8 +49,7 @@ def upgrade() -> None:
         sa.Column("idle_expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("revoked_by", postgresql.UUID(as_uuid=True), nullable=True),
-        sa.Column("token_digest", sa.String(length=TOKEN_DIGEST_LENGTH), nullable=False),
-        sa.Column("previous_token_digest", sa.String(length=TOKEN_DIGEST_LENGTH), nullable=True),
+        sa.Column("token_generation", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("rotated_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("user_agent", sa.String(length=USER_AGENT_LENGTH), nullable=True),
         sa.Column("ip_prefix", postgresql.CIDR(), nullable=True),
@@ -63,12 +65,24 @@ def upgrade() -> None:
     op.create_index(
         "user_sessions_active_idx", TABLE, ["user_id"], postgresql_where=sa.text("revoked_at IS NULL")
     )
+    # An audit entry of the system acting on its own (a reused session ended) names no actor.
+    op.alter_column(AUDIT_TABLE, "actor_user_id", existing_type=postgresql.UUID(as_uuid=True), nullable=True)
     op.execute("SET LOCAL check_function_bodies = off")
     for statement in segregation_statements({TABLE, SESSION_VERSION[0]}):
         op.execute(statement)
 
 
 def downgrade() -> None:
+    # Entries without an actor are about a user, named in their details: they become its own.
+    audit = sa.table(
+        AUDIT_TABLE, sa.column("actor_user_id", postgresql.UUID(as_uuid=True)), sa.column("details", postgresql.JSONB())
+    )
+    op.execute(
+        audit.update()
+        .where(audit.c.actor_user_id.is_(None))
+        .values(actor_user_id=sa.cast(audit.c.details["user_id"].astext, postgresql.UUID(as_uuid=True)))
+    )
+    op.alter_column(AUDIT_TABLE, "actor_user_id", existing_type=postgresql.UUID(as_uuid=True), nullable=False)
     op.execute(f'DROP TRIGGER IF EXISTS {SESSION_VERSION_TRIGGER} ON "{SESSION_VERSION[0]}"')
     op.drop_table(TABLE)
 {%- endif %}

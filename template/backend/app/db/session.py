@@ -41,7 +41,17 @@ def _engine(url: str) -> AsyncEngine:
         # Keelstone: errors and echo carry the values of a statement (hashes, e-mail addresses,
         # message text); they reach the logs only when debugging.
         hide_parameters=not settings.DEBUG,
+        # Keelstone: a statement waits for a lock, and runs, for a bounded time (the settings).
+        connect_args={"server_settings": timeout_settings()},
     )
+
+
+def timeout_settings() -> dict[str, str]:
+    """The lock and statement timeouts of the API's connections, as PostgreSQL settings."""
+    return {
+        "lock_timeout": str(settings.DB_LOCK_TIMEOUT_MS),
+        "statement_timeout": str(settings.DB_STATEMENT_TIMEOUT_MS),
+    }
 
 
 # Requests: the application login.

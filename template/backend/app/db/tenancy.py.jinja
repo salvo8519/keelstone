@@ -409,7 +409,7 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     "sync_sources": ("organization_id",),
     "user_sessions": (
         "id", "user_id", "organization_id", "created_at", "last_seen_at", "expires_at", "idle_expires_at",
-        "token_digest", "previous_token_digest", "rotated_at", "user_agent", "ip_prefix",
+        "token_generation", "rotated_at", "user_agent", "ip_prefix",
     ),
 }
 

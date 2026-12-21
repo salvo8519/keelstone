@@ -804,6 +804,28 @@ async def session_still_current(
 
 
 
+# Keelstone: how an open WebSocket closes before a turn its session no longer allows, or when the
+# session cannot be checked (the database does not answer): static reasons, no error text.
+SESSION_ENDED_CLOSE = (4001, "Session ended")
+SESSION_CHECK_UNAVAILABLE_CLOSE = (1011, "Session check unavailable")
+
+
+async def turn_refusal(user: User, version: int, claims: SessionClaims | None = None) -> tuple[int, str] | None:
+    """The close code and reason of an open WebSocket before a turn, or None when the session
+    still allows it (``session_still_current``). A check that fails is a refusal, logged
+    without its error."""
+    import logging
+
+    try:
+        current = await session_still_current(user, version, claims)
+    except Exception as error:
+        logging.getLogger(__name__).warning(
+            "websocket_session_check_unavailable", extra={"error_type": type(error).__name__}
+        )
+        return SESSION_CHECK_UNAVAILABLE_CLOSE
+    return None if current else SESSION_ENDED_CLOSE
+
+
 async def actor_still_current(claims: SessionClaims) -> bool:
     """Keelstone: whether the administrator named by an impersonation token may still act.
 

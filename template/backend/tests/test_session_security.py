@@ -589,6 +589,26 @@ async def test_an_access_token_does_not_outlive_its_session(user) -> None:
     assert claims is not None and claims.expires_at <= int(end.timestamp())
 
 
+async def test_a_chat_turn_closes_without_details_when_the_session_cannot_be_checked(
+    user, monkeypatch, caplog
+) -> None:
+    """The database does not answer: the open WebSocket closes with 1011 and a static reason,
+    and the log names the kind of error, not its text or a traceback."""
+
+    @asynccontextmanager
+    async def unavailable(reason: str) -> AsyncIterator[None]:
+        raise ConnectionError("database unavailable at 10.0.0.5")
+        yield
+
+    monkeypatch.setattr(deps, "system_session", unavailable)
+    with caplog.at_level(logging.WARNING):
+        refusal = await deps.turn_refusal(user, user.token_epoch)  # type: ignore[arg-type]
+
+    assert refusal == deps.SESSION_CHECK_UNAVAILABLE_CLOSE == (1011, "Session check unavailable")
+    [record] = [r for r in caplog.records if r.getMessage() == "websocket_session_check_unavailable"]
+    assert record.exc_info is None and "10.0.0.5" not in caplog.text
+
+
 async def test_a_token_without_ids_counts_as_revoked() -> None:
     from dataclasses import replace
 

@@ -611,8 +611,7 @@ async def test_sessions_are_read_and_ended_by_their_user_only(world: World) -> N
     """Keelstone (block B): not by another organization, nor by an owner of the user's own."""
     later = datetime.now(UTC) + timedelta(days=1)
     rows = {
-        user: await _seed(world, "user_sessions", user_id=user, organization_id=org, expires_at=later, idle_expires_at=later,
-                          token_digest="0" * 64)
+        user: await _seed(world, "user_sessions", user_id=user, organization_id=org, expires_at=later, idle_expires_at=later)
         for user, org in ((world.a1, world.org_a), (world.a2, world.org_a), (world.b1, world.org_b))
     }
     owner = _user(world, world.a1, world.org_a)
@@ -623,9 +622,8 @@ async def test_sessions_are_read_and_ended_by_their_user_only(world: World) -> N
         await _refused(world, owner, end, by=world.a1, s=rows[other])
     await _refused(world, owner, end, by=world.a2, s=rows[world.a1])
     await _refused(world, owner, "UPDATE user_sessions SET expires_at = :t WHERE id = :s", t=later, s=rows[world.a1])
-    await _refused_insert(world, owner, "user_sessions", user_id=world.a1, expires_at=later, idle_expires_at=later,
-                          token_digest="0" * 64)
-    await _refused(world, owner, "UPDATE user_sessions SET token_digest = :d WHERE id = :s", d="1" * 64, s=rows[world.a1])
+    await _refused_insert(world, owner, "user_sessions", user_id=world.a1, expires_at=later, idle_expires_at=later)
+    await _refused(world, owner, "UPDATE user_sessions SET token_generation = 0 WHERE id = :s", s=rows[world.a1])
     await _allowed(world, owner, end, by=world.a1, s=rows[world.a1])
     await _refused(world, owner, "UPDATE user_sessions SET revoked_at = NULL, revoked_by = NULL WHERE id = :s", s=rows[world.a1])
     await _refused(world, owner, "DELETE FROM user_sessions WHERE id = :s", s=rows[world.a1])

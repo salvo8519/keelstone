@@ -222,10 +222,15 @@ minutes (`MAX_CLOCK_SKEW`). Refresh tokens issued before sessions had an id are 
 users sign in again once.
 
 The session's row checks the rotation too, so reuse detection does not depend on Redis keeping
-its records: the row holds the digest of the id of the session's latest refresh token, and the
-renewal changes it in the same statement that checks it. A token that is neither the latest nor
-the one before it within `REUSE_GRACE` is a reuse, and the session ends, also after a restart of
-Redis.
+its records. Every refresh token carries the generation of its session's tokens (`gen`, signed
+with the token), and the row holds the current generation and when it began, by the clock of the
+database. A renewal with the current generation starts the next one. A renewal with the previous
+generation within `REUSE_GRACE` of that start receives a token of the current generation and
+does not move the start, so every tab that renews at once keeps the session, whatever order the
+browser stores their answers in. Any older token is a reuse: the session ends, also after a
+restart of Redis. The frontend also lets its tabs renew one at a time (`src/lib/renewal.ts`). The
+renewal, and the end of a reused session, happen in one transaction; the statements of the API
+wait for a lock at most `DB_LOCK_TIMEOUT_MS` and run at most `DB_STATEMENT_TIMEOUT_MS`.
 
 Signing out (`POST /api/v1/auth/session/logout` in the browser, `POST /api/v1/auth/logout`
 with the refresh token for programs) ends that session only, with every refresh token it
@@ -245,12 +250,14 @@ administrator acting as the user (impersonation) may list the sessions but not s
 out (`403`): the end would be recorded as the user's.
 
 Starting a session and ending one are audited (`session.started`, `session.ended` with the
-reason: `sign_out`, `device_sign_out` or `refresh_token_reused`). A session that lapses at its
-absolute or idle end is not an action and is not audited.
+reason: `sign_out`, `device_sign_out` or `refresh_token_reused`). The end of a reused session is
+recorded with no actor, as an action of the system, and names the user in its details. A session
+that lapses at its absolute or idle end is not an action and is not audited.
 
 A WebSocket checks its session again before every turn of a chat: a connection whose session
 version changed since the handshake, whose user was deactivated, whose session was ended or
-lapsed, or whose access token has expired is closed (code 4001); the client opens a new one with
+lapsed, or whose access token has expired is closed (code 4001), and one whose session cannot be
+checked (the database does not answer) is closed with code 1011; the client opens a new one with
 a renewed access token.
 
 The session version only grows: the database refuses an update that lowers `token_epoch` (a

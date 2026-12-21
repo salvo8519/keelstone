@@ -284,6 +284,10 @@ class Settings(BaseSettings):
     DB_POOL_SIZE: int = {{ db_pool_size }}
     DB_MAX_OVERFLOW: int = {{ db_max_overflow }}
     DB_POOL_TIMEOUT: int = {{ db_pool_timeout }}
+    # Keelstone: how long a statement of the API may wait for a lock, and run, in milliseconds
+    # (0: no limit). A request stuck on a lock fails instead of holding its connection forever.
+    DB_LOCK_TIMEOUT_MS: int = Field(default=10_000, ge=0)
+    DB_STATEMENT_TIMEOUT_MS: int = Field(default=60_000, ge=0)
 
 
 

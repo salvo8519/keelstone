@@ -162,19 +162,20 @@ def create_refresh_token(
     session_id: str | None = None,
     expires_delta: timedelta | None = None,
     signed_in_at: int | None = None,
-    token_id: str | None = None,
+    generation: int = 0,
 ) -> str:
     """Create a JWT refresh token for the session ``version`` of the user ``subject``.
 
     ``session_id`` continues a session (a rotation); without it a new session starts.
-    ``signed_in_at`` is the time the session started. ``token_id`` is the token's own id
-    (``new_token_id``), when the registry records it before the token exists.
+    ``signed_in_at`` is the time the session started. ``generation`` is the session's token
+    generation (``gen``) the token belongs to, which the registry checks.
     """
     claims: dict[str, Any] = {
         "sub": str(subject),
         "type": REFRESH,
         "ver": version,
-        "jti": token_id or new_token_id(),
+        "gen": generation,
+        "jti": secrets.token_urlsafe(16),
         "sid": session_id or str(uuid4()),
     }
     if signed_in_at is not None:
@@ -183,24 +184,13 @@ def create_refresh_token(
     return _encode(claims, lifetime)
 
 
-def new_token_id() -> str:
-    """The id of a new refresh token (``jti``)."""
-    return secrets.token_urlsafe(16)
-
-
-def token_id_digest(token_id: str) -> str:
-    """The digest the session registry keeps of a refresh token id (``user_sessions``): the
-    database never holds an id that a copy of a token could be matched against in clear."""
-    return hashlib.sha256(token_id.encode()).hexdigest()
-
-
 def issue_session_tokens(
     user: Any,
     session_id: str | None = None,
     signed_in_at: int | None = None,
     *,
     session_expires_at: datetime | None = None,
-    token_id: str | None = None,
+    generation: int = 0,
 ) -> tuple[str, str]:
     """A new access and refresh token for ``user``, in its current session version.
 
@@ -210,7 +200,7 @@ def issue_session_tokens(
     rotation never makes the sign-in look more recent. Neither token outlives
     ``session_expires_at`` (the absolute end of the session): the access token expires after its
     own lifetime and the refresh token after the idle lifetime, or at that end when it comes
-    first. ``token_id`` is the id of the refresh token (the registry records its digest).
+    first. ``generation`` is the token generation of the session (the registry names it).
     """
     if session_id is None:
         session_id, signed_in_at = str(uuid4()), int(datetime.now(UTC).timestamp())
@@ -234,7 +224,7 @@ def issue_session_tokens(
             session_id=session_id,
             signed_in_at=signed_in_at,
             expires_delta=until_session_end(timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)),
-            token_id=token_id,
+            generation=generation,
         ),
     )
 
@@ -251,6 +241,8 @@ class SessionClaims:
     actor_version: int | None = None
     session_id: str | None = None
     signed_in_at: int | None = None
+    # The token generation of a refresh token (``gen``), which the session registry checks.
+    generation: int | None = None
 
     def is_current_for(self, user: Any) -> bool:
         """The token belongs to an active user's current session."""
@@ -314,6 +306,7 @@ def read_session_token(token: str | None, token_type: str) -> SessionClaims | No
     actor: dict[str, Any] = act if isinstance(act, dict) else {}
     actor_version = actor.get("ver")
     auth_time = payload.get("auth_time")
+    generation = payload.get("gen")
     return SessionClaims(
         user_id=user_id,
         version=version if isinstance(version, int) else None,
@@ -323,6 +316,7 @@ def read_session_token(token: str | None, token_type: str) -> SessionClaims | No
         actor_version=actor_version if isinstance(actor_version, int) else None,
         session_id=str(payload["sid"]) if payload.get("sid") else None,
         signed_in_at=auth_time if isinstance(auth_time, int) and not isinstance(auth_time, bool) else None,
+        generation=generation if isinstance(generation, int) and not isinstance(generation, bool) else None,
     )
 
 

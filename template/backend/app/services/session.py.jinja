@@ -34,7 +34,7 @@ from app.core.audit import record_audit
 from app.core.config import settings
 from app.core.exceptions import NotFoundError, StoreUnavailableError
 from app.core.revoked_tokens import REUSE_GRACE, TokenStore, remember_ended
-from app.core.security import SessionClaims, issue_session_tokens, new_token_id, token_id_digest
+from app.core.security import SessionClaims, issue_session_tokens
 from app.db.models.session import USER_AGENT_LENGTH, Session
 from app.db.session import system_session
 from app.repositories import member_repo, organization_repo, session_repo
@@ -106,7 +106,8 @@ async def _starting_organization(db: AsyncSession, user_id: UUID, header: str | 
     return personal.id if personal else None
 
 
-async def _audit_end(db: AsyncSession, session: Session, *, actor_id: UUID, reason: str) -> None:
+async def _audit_end(db: AsyncSession, session: Session, *, actor_id: UUID | None, reason: str) -> None:
+    """``actor_id`` None: the system ended the session (a reuse), the user is in the details."""
     await record_audit(
         db,
         actor_user_id=actor_id,
@@ -129,7 +130,6 @@ class SessionRegistry:
         """Start a session for ``user`` (a sign-in) and issue its access and refresh token."""
         user_agent = request.headers.get("User-Agent")
         network = ip_prefix(request.client.host if request.client else None)
-        token_id = new_token_id()
         session = await session_repo.create(
             self.db,
             user_id=user.id,
@@ -137,7 +137,6 @@ class SessionRegistry:
             now=_now(),
             absolute=timedelta(minutes=settings.SESSION_ABSOLUTE_LIFETIME_MINUTES),
             idle=_idle(),
-            token_digest=token_id_digest(token_id),
             user_agent=user_agent[:USER_AGENT_LENGTH] if user_agent else None,
             ip_prefix=network,
         )
@@ -155,46 +154,46 @@ class SessionRegistry:
             str(session.id),
             int(session.created_at.timestamp()),
             session_expires_at=session.expires_at,
-            token_id=token_id,
+            generation=session.token_generation,
         )
 
-    async def renew(self, claims: SessionClaims) -> tuple[datetime, str] | None:
-        """Renew the session of a refresh token: its absolute expiry and the id of the next
-        refresh token, or None when it is refused. A token that is not the session's latest is
-        a reuse: the session ends."""
+    async def renew(self, claims: SessionClaims) -> tuple[datetime, int] | None:
+        """Renew the session of a refresh token: its absolute expiry and the token generation to
+        issue, or None when it is refused. A token of an older generation is a reuse: the session
+        ends (``end_reused``)."""
         session_id = uuid_or_none(claims.session_id)
-        if session_id is None or claims.session_id is None or claims.token_id is None:
+        if session_id is None or claims.session_id is None or claims.generation is None:
             return None
-        token_id, now = new_token_id(), _now()
-        expires_at = await session_repo.renew(
-            self.db,
-            session_id,
-            user_id=claims.user_id,
-            presented=token_id_digest(claims.token_id),
-            issued=token_id_digest(token_id),
-            now=now,
-            idle=_idle(),
-            grace=REUSE_GRACE,
+        renewed = await session_repo.renew(
+            self.db, session_id, user_id=claims.user_id, generation=claims.generation, idle=_idle(), grace=REUSE_GRACE
         )
-        if expires_at is not None:
-            return expires_at, token_id
-        if await session_repo.in_force(self.db, session_id, user_id=claims.user_id, now=now):
-            logger.warning("refresh_token_reused", extra={"user_id": str(claims.user_id)})
-            await self.end(claims, reason=ENDED_BY_REUSE)
-        else:
-            await _cache_ended(self.store, claims.session_id)
-        return None
+        if renewed is None:
+            await self.end_reused(claims)
+        return renewed
 
-    async def end(self, claims: SessionClaims, *, reason: str = ENDED_BY_SIGN_OUT) -> None:
-        """End the session of a refresh token (a sign-out, or a reuse detected), committed at once
-        with its audit entry, whatever happens to the request."""
+    async def end_reused(self, claims: SessionClaims) -> None:
+        """End the session of a refresh token presented again (a reuse), in the transaction of the
+        request, committed before the refusal: a second transaction would wait for the row this
+        one may hold, and the request would wait for it in turn."""
+        session_id = uuid_or_none(claims.session_id)
+        if session_id is None or claims.session_id is None:
+            return
+        ended = await session_repo.end_reused(self.db, session_id, user_id=claims.user_id)
+        if ended is not None:
+            logger.warning("refresh_token_reused", extra={"user_id": str(claims.user_id)})
+            await _audit_end(self.db, ended, actor_id=None, reason=ENDED_BY_REUSE)
+        await self.db.commit()
+        await _cache_ended(self.store, claims.session_id)
+
+    async def end(self, claims: SessionClaims) -> None:
+        """Sign out the session of a refresh token, committed at once with its audit entry."""
         session_id = uuid_or_none(claims.session_id)
         if session_id is None or claims.session_id is None:
             return
         async with system_session("sessions: end") as db:
             ended = await session_repo.revoke(db, session_id, user_id=claims.user_id, by=None, now=_now())
             if ended is not None:
-                await _audit_end(db, ended, actor_id=claims.user_id, reason=reason)
+                await _audit_end(db, ended, actor_id=claims.user_id, reason=ENDED_BY_SIGN_OUT)
         await _cache_ended(self.store, claims.session_id)
 
 

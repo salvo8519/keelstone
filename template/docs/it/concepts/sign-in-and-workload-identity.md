@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 7d153ecf1624 -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: e7d9b7ce605f -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -238,10 +238,16 @@ prima che le sessioni avessero un id vengono rifiutati: i loro utenti accedono d
 volta.
 
 Anche la riga della sessione controlla la rotazione, così il rilevamento del riuso non dipende
-dai registri di Redis: la riga conserva il digest dell'id dell'ultimo token di refresh della
-sessione, e il rinnovo lo cambia nella stessa istruzione che lo verifica. Un token che non è né
-l'ultimo né quello precedente entro `REUSE_GRACE` è un riuso, e la sessione si chiude, anche
-dopo un riavvio di Redis.
+dai registri di Redis. Ogni token di refresh porta la generazione dei token della sua sessione
+(`gen`, firmata con il token), e la riga conserva la generazione corrente e quando è iniziata,
+secondo l'orologio del database. Un rinnovo con la generazione corrente avvia la successiva. Un
+rinnovo con la generazione precedente entro `REUSE_GRACE` da quell'inizio riceve un token della
+generazione corrente e non sposta l'inizio, così ogni scheda che rinnova nello stesso momento
+mantiene la sessione, in qualunque ordine il browser salvi le risposte. Qualunque token più
+vecchio è un riuso: la sessione si chiude, anche dopo un riavvio di Redis. Il frontend fa
+inoltre rinnovare le sue schede una alla volta (`src/lib/renewal.ts`). Il rinnovo, e la chiusura
+di una sessione riusata, avvengono in un'unica transazione; le istruzioni delle API attendono un
+lock al massimo `DB_LOCK_TIMEOUT_MS` e durano al massimo `DB_STATEMENT_TIMEOUT_MS`.
 
 L'uscita (`POST /api/v1/auth/session/logout` nel browser, `POST /api/v1/auth/logout` con il
 token di refresh per i programmi) chiude solo quella sessione, con tutti i token di refresh per
@@ -262,14 +268,16 @@ dei suoi membri. Un amministratore che agisce come l'utente (impersonificazione)
 sessioni ma non far uscire un dispositivo (`403`): la chiusura risulterebbe fatta dall'utente.
 
 L'apertura e la chiusura di una sessione sono registrate nell'audit (`session.started`,
-`session.ended` con il motivo: `sign_out`, `device_sign_out` o `refresh_token_reused`). Una
-sessione che scade per la durata assoluta o per inattività non è un'azione e non viene
-registrata.
+`session.ended` con il motivo: `sign_out`, `device_sign_out` o `refresh_token_reused`). La
+chiusura di una sessione riusata è registrata senza attore, come azione del sistema, e nomina
+l'utente nei dettagli. Una sessione che scade per la durata assoluta o per inattività non è
+un'azione e non viene registrata.
 
 Una WebSocket verifica di nuovo la sua sessione prima di ogni turno di una chat: una connessione
 la cui versione di sessione è cambiata dall'apertura, il cui utente è stato disattivato, la cui
 sessione è stata chiusa o è scaduta, o il cui token di accesso è scaduto viene chiusa (codice
-4001); il client ne apre una nuova con un token di accesso rinnovato.
+4001), e una la cui sessione non si può verificare (il database non risponde) viene chiusa con
+il codice 1011; il client ne apre una nuova con un token di accesso rinnovato.
 
 La versione di sessione cresce soltanto: il database rifiuta un aggiornamento che abbassa
 `token_epoch` (un trigger, `app/db/tenancy.py`), così nessuna scrittura può riportare in vita le

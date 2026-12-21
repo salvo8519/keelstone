@@ -179,6 +179,8 @@ must also satisfy the rule of [Secrets in staging and production](#secrets-in-st
 | `DB_POOL_SIZE` | `{{ db_pool_size }}` | Connection pool size |
 | `DB_MAX_OVERFLOW` | `{{ db_max_overflow }}` | Max overflow connections |
 | `DB_POOL_TIMEOUT` | `{{ db_pool_timeout }}` | Pool timeout in seconds |
+| `DB_LOCK_TIMEOUT_MS` | `10000` | Longest wait of an API statement for a lock, in milliseconds (0: no limit) |
+| `DB_STATEMENT_TIMEOUT_MS` | `60000` | Longest run of an API statement, in milliseconds (0: no limit) |
 
 Computed properties:
 - `DATABASE_URL` -- async connection string (`postgresql+asyncpg://...`)
