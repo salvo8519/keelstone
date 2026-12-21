@@ -182,6 +182,20 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 | `SENTRY_TRACES_SAMPLE_RATE` | optional | `0.1` | 0.0–1.0 — perf tracing sample |
 {%- endif %}
 
+
+## Logs and traces
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `LOG_LEVEL` | optional | `INFO` | Level of the API and worker logs |
+| `LOG_FORMAT` | optional | `json` | `json` (one object per line) or `text` |
+{%- if not enable_logfire %}
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | optional | — | OTLP/HTTP collector; traces are exported only when it is set |
+| `OTEL_SERVICE_NAME` | optional | `{{ project_name }}` | Service name of the spans |
+| `OTEL_TRACES_SAMPLE_RATIO` | optional | `1.0` | Share of traces recorded, decided from the trace id |
+{%- endif %}
+| `TRUST_INBOUND_TRACE_CONTEXT` | optional | `false` | Read the `traceparent` header of incoming requests. Turn it on only behind a gateway that starts the traces and drops the header from outside callers: otherwise a client chooses its trace id and the sampling decision. Jobs continue the request's trace either way |
+
 {%- if enable_prometheus %}
 
 ## Prometheus

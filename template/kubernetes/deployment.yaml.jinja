@@ -285,7 +285,7 @@ spec:
         - name: taskiq-worker
           image: {{ project_slug }}:latest
           imagePullPolicy: Always
-          command: ["taskiq", "worker", "app.worker.taskiq_worker:broker", "--workers", "2"]
+          command: ["taskiq", "worker", "app.worker.taskiq_worker:broker", "--workers", "2", "--no-configure-logging"]
           envFrom:
             - configMapRef:
                 name: {{ dns_name }}-config
@@ -330,7 +330,7 @@ spec:
         - name: taskiq-scheduler
           image: {{ project_slug }}:latest
           imagePullPolicy: Always
-          command: ["taskiq", "scheduler", "app.worker.taskiq_worker:scheduler"]
+          command: ["taskiq", "scheduler", "app.worker.taskiq_worker:scheduler", "--no-configure-logging"]
           envFrom:
             - configMapRef:
                 name: {{ dns_name }}-config

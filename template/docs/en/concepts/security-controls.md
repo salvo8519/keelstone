@@ -41,7 +41,7 @@ on every change, not written once.
 
 | Control | ISO 27001 | SOC 2 | What the project does | Evidence |
 | --- | --- | --- | --- | --- |
-| Event logging | A.8.15 | CC7.2 | JSON logs with request id, trace and span ids | `app/core/logging.py`, `tests/test_observability.py` |
+| Event logging | A.8.15 | CC7.2 | JSON logs with request id, trace and span ids, and the organization, user, principal, API key, session, conversation and turn of the work, in the API and in the workers; jobs continue the trace of the request that queued them; identifiers only, no prompt or answer text in logs or model spans | `app/core/logging.py`, `app/core/telemetry_context.py`, `tests/test_observability.py`, `tests/test_telemetry_context.py` |
 | Audit trail | A.8.15, A.5.33 | CC7.2 | Creation, rotation, revocation and refused uses of API keys recorded; the application can add entries but not read, change or delete them; an action that cannot be audited is rolled back | `app/core/audit.py`, `tests/test_segregation_postgres.py` |
 | Monitoring | A.8.16 | CC7.2 | Prometheus metrics, behind a bearer token when deployed; OpenTelemetry traces; liveness and readiness probes that report a status per dependency, the reason of a failure going to the log | `app/core/telemetry.py`, `app/api/routes/v1/health.py`, `tests/api/test_health.py` |
 

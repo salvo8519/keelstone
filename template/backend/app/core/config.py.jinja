@@ -225,6 +225,11 @@ class Settings(BaseSettings):
     OTEL_EXPORTER_OTLP_ENDPOINT: str = ""
     OTEL_SERVICE_NAME: str = "{{ project_name }}"
     OTEL_TRACES_SAMPLE_RATIO: float = 1.0
+    # Read the W3C trace context (traceparent) of incoming requests. Off by default: a client
+    # could choose its trace id, and with it the sampling decision. Turn it on behind a gateway
+    # that starts the traces and drops the header from outside callers. Applies to both tracing
+    # paths (OpenTelemetry and Logfire); jobs continue the request's trace either way.
+    TRUST_INBOUND_TRACE_CONTEXT: bool = False
 
     # Keelstone: the API reference (Scalar) loads this bundle. The default is pinned to an exact
     # version; point it at a copy served by your infrastructure for air-gapped installations.

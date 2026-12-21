@@ -46,6 +46,7 @@ from app.services.agent import (
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
 {%- endif %}
+    in_turn,
     send_event,
 )
 {%- if websocket_auth_jwt %}
@@ -155,7 +156,7 @@ class AgentSession:
         if self._turn_task is not None and not self._turn_task.done():
             logger.warning("Ignoring message received while a turn is already in progress")
             return
-        task = asyncio.create_task(self._run_turn(data))
+        task = asyncio.create_task(in_turn(self._run_turn(data)))
         self._turn_task = task
         task.add_done_callback(self._on_turn_done)
 
@@ -930,6 +931,7 @@ from app.services.agent import (
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
 {%- endif %}
+    in_turn,
     send_event,
 )
 {%- if websocket_auth_jwt %}
@@ -1005,7 +1007,7 @@ class AgentSession:
         if self._turn_task is not None and not self._turn_task.done():
             logger.warning("Ignoring message received while a turn is already in progress")
             return
-        task = asyncio.create_task(self._run_turn(data))
+        task = asyncio.create_task(in_turn(self._run_turn(data)))
         self._turn_task = task
         task.add_done_callback(self._on_turn_done)
 
@@ -1425,6 +1427,7 @@ from app.services.agent import (
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
 {%- endif %}
+    in_turn,
     send_event,
 )
 {%- if websocket_auth_jwt %}
@@ -1500,7 +1503,7 @@ class AgentSession:
         if self._turn_task is not None and not self._turn_task.done():
             logger.warning("Ignoring message received while a turn is already in progress")
             return
-        task = asyncio.create_task(self._run_turn(data))
+        task = asyncio.create_task(in_turn(self._run_turn(data)))
         self._turn_task = task
         task.add_done_callback(self._on_turn_done)
 
@@ -1921,6 +1924,7 @@ from app.services.agent import (
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
 {%- endif %}
+    in_turn,
     send_event,
 )
 {%- if websocket_auth_jwt %}
@@ -2008,7 +2012,7 @@ class AgentSession:
         if self._turn_task is not None and not self._turn_task.done():
             logger.warning("Ignoring message received while a turn is already in progress")
             return
-        task = asyncio.create_task(self._run_turn(data))
+        task = asyncio.create_task(in_turn(self._run_turn(data)))
         self._turn_task = task
         task.add_done_callback(self._on_turn_done)
 
@@ -2566,6 +2570,7 @@ from app.services.agent import (
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
 {%- endif %}
+    in_turn,
     send_event,
 )
 {%- if websocket_auth_jwt %}
@@ -2636,7 +2641,7 @@ class AgentSession:
         if self._turn_task is not None and not self._turn_task.done():
             logger.warning("Ignoring message received while a turn is already in progress")
             return
-        task = asyncio.create_task(self._run_turn(data))
+        task = asyncio.create_task(in_turn(self._run_turn(data)))
         self._turn_task = task
         task.add_done_callback(self._on_turn_done)
 

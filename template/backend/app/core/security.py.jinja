@@ -118,10 +118,16 @@ def verify_idp_token(token: str) -> dict[str, Any] | None:
 # OpenID Connect), unchanged by rotations: a sensitive change can ask for a recent sign-in.
 # Impersonation tokens carry none, so they never count as a recent sign-in of the user.
 # The session id is the id of the session's row in the registry (``user_sessions``,
-# app/services/session.py), which starts sessions; access tokens carry it too, so that a request
-# knows its session (``is_current`` in the list of sessions).
+# app/services/session.py), which starts sessions. Access tokens carry it too, so that a request
+# knows its session (``is_current`` in the list of sessions) and its logs and spans name it
+# (``app/core/telemetry_context.py``); a ``sid`` is an identifier, not a credential.
 ACCESS = "access"
 REFRESH = "refresh"
+
+
+def new_session_id() -> str:
+    """The id of a new sign-in session (``sid``): the id of its row in ``user_sessions``."""
+    return str(uuid4())
 
 
 def _encode(claims: dict[str, Any], lifetime: timedelta) -> str:
@@ -142,13 +148,13 @@ def create_access_token(
 
     ``actor`` is the administrator of an impersonation (a user): the token names them and the
     session version they are in. ``signed_in_at`` is the time the session started and
-    ``session_id`` its id.
+    ``session_id`` its id (``sid``).
     """
     claims: dict[str, Any] = {"sub": str(subject), "type": ACCESS, "ver": version}
-    if signed_in_at is not None:
-        claims["auth_time"] = signed_in_at
     if session_id is not None:
         claims["sid"] = session_id
+    if signed_in_at is not None:
+        claims["auth_time"] = signed_in_at
     if actor is not None:
         claims["act"] = {"sub": str(actor.id), "ver": actor.token_epoch}
     lifetime = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES) if expires_delta is None else expires_delta
@@ -176,7 +182,7 @@ def create_refresh_token(
         "ver": version,
         "gen": generation,
         "jti": secrets.token_urlsafe(16),
-        "sid": session_id or str(uuid4()),
+        "sid": session_id or new_session_id(),
     }
     if signed_in_at is not None:
         claims["auth_time"] = signed_in_at
@@ -203,7 +209,7 @@ def issue_session_tokens(
     first. ``generation`` is the token generation of the session (the registry names it).
     """
     if session_id is None:
-        session_id, signed_in_at = str(uuid4()), int(datetime.now(UTC).timestamp())
+        session_id, signed_in_at = new_session_id(), int(datetime.now(UTC).timestamp())
 
     def until_session_end(lifetime: timedelta) -> timedelta:
         if session_expires_at is None:

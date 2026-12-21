@@ -88,9 +88,8 @@ async def enqueue_migration(object_id: UUID, *, source: str, target: str) -> Non
 {%- elif use_taskiq %}
     await migrate_object_task.kiq(str(object_id), source, target)
 {%- elif use_arq %}
-    from app.worker.arq_pool import get_arq_pool
+    from app.worker.telemetry import enqueue
 
-    pool = await get_arq_pool()
-    await pool.enqueue_job("migrate_object_task", str(object_id), source, target)
+    await enqueue("migrate_object_task", str(object_id), source, target)
 {%- endif %}
 {%- endif %}

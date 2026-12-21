@@ -1,0 +1,39 @@
+"""GenAI spans for the model calls of the agent, on the OpenTelemetry path (Keelstone).
+
+Called by ``app/core/telemetry.py`` once a tracer provider exists. Projects generated with
+Logfire instrument the agent through Logfire instead (``app/core/logfire_setup.py``).
+{%- if use_pydantic_ai %}
+
+Pydantic AI emits spans with the OpenTelemetry semantic conventions for generative AI
+(``gen_ai.*``: operation, system, model, token usage). Prompts, answers, tool arguments and
+binary content stay out of the spans (threat model, decision record 0003).
+{%- else %}
+
+The framework of this project has no OpenTelemetry instrumentation in Keelstone yet: its model
+calls appear only as the outgoing HTTP requests of the provider's client.
+{%- endif %}
+"""
+
+from opentelemetry.trace import TracerProvider
+{%- if use_pydantic_ai %}
+from pydantic_ai import Agent
+from pydantic_ai.models.instrumented import InstrumentationSettings
+
+
+def instrumentation_settings(provider: TracerProvider) -> InstrumentationSettings:
+    """The settings of every agent: identifiers and usage in the spans, no content."""
+    return InstrumentationSettings(
+        tracer_provider=provider, include_content=False, include_binary_content=False
+    )
+
+
+def instrument_agents(provider: TracerProvider) -> None:
+    """Every agent of the process reports its model calls as GenAI spans."""
+    Agent.instrument_all(instrumentation_settings(provider))
+{%- else %}
+
+
+def instrument_agents(provider: TracerProvider) -> None:
+    """No GenAI spans for this framework yet."""
+    return None
+{%- endif %}

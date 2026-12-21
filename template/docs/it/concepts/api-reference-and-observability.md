@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/api-reference-and-observability.md source_hash: c6704251871e -->
+<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 3accacd4ed0a -->
 # Riferimento API e osservabilità
 
 ## Riferimento API
@@ -27,6 +27,17 @@ I log sono righe JSON sullo standard output, pronte per Loki, Elasticsearch o Cl
 con il tracing attivo, `trace_id` e `span_id`. Indirizzi email, token e password vengono
 oscurati per ogni logger.
 
+Ogni record indica anche il lavoro a cui appartiene, con i campi noti in quel momento:
+`organization_id`, `user_id`, `principal_type` (`user`, `api_key` o `workload`),
+`api_key_id`, `sid` (la sessione di accesso, il claim `sid` dei suoi token), `workload` (il
+trust di un job di CI autenticato con workload identity), `conversation_id`
+e `turn_id` (un turno dell'agente). L'autenticazione li imposta dove risolve il chiamante,
+l'agente dove avvia un turno e risolve la sua conversazione, quindi le righe di un tenant o di
+una conversazione si selezionano con un filtro sul campo. Un campo passato con `extra=`
+mantiene il proprio valore. Sono solo identificatori: nomi, indirizzi, prompt e documenti non
+arrivano mai nei log né negli span, e gli agenti registrano la lunghezza di un prompt, non il
+suo testo. I campi servono solo all'osservazione; nessuna decisione di accesso li legge.
+
 Il `request_id` è l'header di risposta `X-Request-ID` e il campo `request_id` degli errori
 Problem Details: un errore segnalato da un client porta alle sue righe di log. Un request id
 inviato dal client viene mantenuto solo se è un identificatore semplice (lettere, cifre,
@@ -36,12 +47,48 @@ inviato dal client viene mantenuto solo se è un identificatore semplice (letter
 
 Con `OTEL_EXPORTER_OTLP_ENDPOINT` impostato (per esempio `http://otel-collector:4318`) le
 tracce vengono esportate via OTLP/HTTP verso qualsiasi backend OpenTelemetry: richieste in
-arrivo (esclusi health check e metriche), query SQL, chiamate httpx in uscita e comandi Redis.
-`OTEL_TRACES_SAMPLE_RATIO` campiona una quota delle tracce, seguendo la decisione del
-chiamante quando la richiesta ne porta una. Senza endpoint non viene strumentato nulla.
+arrivo (esclusi health check e metriche), query SQL, chiamate httpx in uscita, comandi Redis,
+turni dell'agente e chiamate al modello. Ogni span porta come attributi gli identificatori dei
+log: `app.organization.id`, `user.id`, `app.principal.type`, `app.api_key.id`, `session.id`,
+`app.workload.trust`, `gen_ai.conversation.id` e `app.turn.id`. L'indirizzo di un client viene
+conservato come la sua rete (`/24` per IPv4, `/48` per IPv6). Con Pydantic AI ogni chiamata al modello è uno span
+con le convenzioni semantiche OpenTelemetry per l'AI generativa (`gen_ai.*`: operazione,
+modello, uso dei token), senza il prompt né la risposta; gli altri framework non hanno ancora
+span del modello.
+`OTEL_TRACES_SAMPLE_RATIO` campiona una quota delle tracce, decisa dal trace id; i job di una
+richiesta campionata sono campionati con essa. Senza endpoint non viene strumentato nulla.
+
+Il contesto di traccia in arrivo non viene letto per impostazione predefinita: ogni richiesta
+avvia una traccia propria, quindi un client non può scegliere il suo trace id (e con esso la
+decisione di campionamento) né agganciare le sue richieste a un'altra traccia. Dietro un
+gateway che avvia le tracce e rimuove l'header `traceparent` dei chiamanti esterni, impostare
+`TRUST_INBOUND_TRACE_CONTEXT=true` per proseguire le tracce del gateway. Il baggage non viene
+mai letto: un client non può impostare attributi degli span come l'organizzazione o l'utente.
+Le chiamate in uscita portano solo il contesto di traccia W3C, e le richieste verso indirizzi
+scelti dai tenant o dai contenuti (webhook, pagine scaricate, server MCP) non ne portano.
+
+I job in background proseguono la traccia della richiesta che li ha accodati, allo stesso
+modo con Taskiq, Celery e ARQ: il messaggio porta il contesto di traccia W3C e gli
+identificatori, e il worker esegue il job sotto uno span `job <nome del task>` della stessa
+traccia, con gli stessi campi nelle sue righe di log. Un job di ingestione si trova nella
+traccia del suo upload. I job pianificati avviano una traccia propria. I worker scrivono le
+stesse righe JSON dell'API, una sola volta: la configurazione dei log delle righe di comando di
+Taskiq, Celery e ARQ è sostituita da quella dell'applicazione. Il contesto che un job porta
+viene scritto come `[CONTEXT]` dove una coda di task stampa gli argomenti del job.
+
+Gli eventi WebSocket dell'agente portano il `turn_id` del loro turno, lo stesso valore dei log
+e degli span del turno; diventa il `runId` degli eventi AG-UI quando lo stream dell'agente
+adotterà quel protocollo.
 
 I progetti generati con `logfire` usano invece Logfire per il tracing, anch'esso basato su
-OpenTelemetry.
+OpenTelemetry. Valgono le stesse regole: identificatori su ogni span (mantenuti dallo scrubbing
+di Logfire solo se hanno la forma di un identificatore), indirizzi dei client come reti,
+contesto di traccia in arrivo solo con `TRUST_INBOUND_TRACE_CONTEXT`, nessun baggage, e span
+delle chiamate al modello senza il prompt né la risposta.
+
+Limiti noti: con ARQ, le due righe che il worker scrive prima del suo hook di avvio (l'elenco
+delle funzioni e la versione di Redis) sono testo semplice, e le righe che ARQ scrive attorno a
+ogni job (inizio, fine, errore) non portano identificatori, perché ARQ le scrive fuori dal job.
 
 ## Metriche
 

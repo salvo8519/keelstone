@@ -558,8 +558,9 @@ which does not change with the language.
 {%- if enable_logfire %}
     # setup_logfire() is also called from the lifespan for the runtime app, but
     # we call it here too so that import-time test clients (which never run
-    # lifespan) silence the "configure first" warning. setup_logfire() is
-    # idempotent via a module-level guard in logfire_setup.py.
+    # lifespan) silence the "configure first" warning. Keelstone: there is no
+    # guard; calling it again configures Logfire again with the same options
+    # (the previous span processors are shut down), which is harmless here.
     setup_logfire()
     instrument_app(app)
 {%- endif %}

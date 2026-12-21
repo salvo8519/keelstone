@@ -6,11 +6,12 @@ the broker was down) would never be sent. Checked without a broker.
 """
 
 import logging
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
 
+from app.core.telemetry_context import CARRIER_KEY
 from app.services import outbox
 from app.worker.tasks import outbox_tasks
 from app.worker.tasks.outbox_tasks import drain_outbox_task, prune_outbox_task
@@ -24,8 +25,10 @@ IDS = [str(uuid4()), str(uuid4())]
 def test_the_arq_worker_runs_and_schedules_the_outbox_tasks() -> None:
     from app.worker.arq_app import WorkerSettings
 
-    assert {drain_outbox_task, prune_outbox_task} <= set(WorkerSettings.functions)
-    jobs = {job.coroutine: job for job in WorkerSettings.cron_jobs}
+    # Registered wrapped in their telemetry (app/worker/telemetry.py).
+    registered = {getattr(function, "__wrapped__", function) for function in WorkerSettings.functions}
+    assert {drain_outbox_task, prune_outbox_task} <= registered
+    jobs = {getattr(job.coroutine, "__wrapped__", job.coroutine): job for job in WorkerSettings.cron_jobs}
     drain = jobs[drain_outbox_task]
     assert (drain.month, drain.day, drain.weekday, drain.hour, drain.minute, drain.second) == (
         None,
@@ -47,10 +50,12 @@ def test_a_drain_ends_before_the_arq_job_timeout() -> None:
 
 async def test_a_request_queues_a_drain_of_its_events_on_arq() -> None:
     pool = MagicMock(enqueue_job=AsyncMock())
-    with patch("app.worker.arq_pool.get_arq_pool", new=AsyncMock(return_value=pool)):
+    with patch("app.worker.telemetry.get_arq_pool", new=AsyncMock(return_value=pool)):
         await outbox_tasks.enqueue_drain(IDS)
 
-    pool.enqueue_job.assert_awaited_once_with("drain_outbox_task", IDS)
+    pool.enqueue_job.assert_awaited_once_with(
+        "drain_outbox_task", IDS, **{CARRIER_KEY: ANY}
+    )
 {%- elif use_celery %}
 
 

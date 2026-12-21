@@ -99,9 +99,8 @@ async def prune_outbox_task(ctx: dict[str, Any]) -> dict[str, int]:
 
 async def enqueue_drain(ids: list[str]) -> None:
     """Queue the delivery of ``ids``."""
-    from app.worker.arq_pool import get_arq_pool
+    from app.worker.telemetry import enqueue
 
-    pool = await asyncio.wait_for(get_arq_pool(), ENQUEUE_TIMEOUT)
-    await asyncio.wait_for(pool.enqueue_job("drain_outbox_task", ids), ENQUEUE_TIMEOUT)
+    await asyncio.wait_for(enqueue("drain_outbox_task", ids), ENQUEUE_TIMEOUT)
 {%- endif %}
 {%- endif %}

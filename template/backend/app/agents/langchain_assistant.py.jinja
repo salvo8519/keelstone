@@ -207,7 +207,7 @@ class LangChainAssistant:
 
         agent_context: AgentContext = context if context is not None else {}
 
-        logger.info("Running agent with user input: %s...", user_input[:100])
+        logger.info("Running agent: user input of %d characters", len(user_input))
 
 {%- if enable_teams and enable_rag %}
         token = _active_kb_collections.set(agent_context.get("kb_collection_names") or [])

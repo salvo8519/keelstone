@@ -8,9 +8,23 @@ process never imports this module; it imports only the task functions it enqueue
     taskiq scheduler app.worker.taskiq_worker:scheduler
 """
 
+from taskiq import TaskiqEvents, TaskiqState
+
 import app.worker.tasks  # noqa: F401  (registers the tasks)
 import app.worker.tasks.schedules  # noqa: F401  (registers the schedule labels)
 from app.worker.taskiq_app import broker, scheduler
+from app.worker.telemetry import setup_worker, shutdown_worker
 
 __all__ = ["broker", "scheduler"]
+
+
+@broker.on_event(TaskiqEvents.WORKER_STARTUP)
+async def _start_telemetry(state: TaskiqState) -> None:
+    """Keelstone: the worker logs and traces as the API does (app/worker/telemetry.py)."""
+    setup_worker()
+
+
+@broker.on_event(TaskiqEvents.WORKER_SHUTDOWN)
+async def _stop_telemetry(state: TaskiqState) -> None:
+    shutdown_worker()
 {%- endif %}

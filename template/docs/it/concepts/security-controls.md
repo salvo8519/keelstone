@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/security-controls.md source_hash: 0d8d362b2337 -->
+<!-- i18n source: concepts/security-controls.md source_hash: e0d511dcda47 -->
 # Controlli di sicurezza e conformità
 
 Questa pagina collega i controlli della ISO/IEC 27001:2022 (Annex A) e i Trust Services
@@ -43,7 +43,7 @@ Ogni riga indica la sua evidenza. I test girano nella pipeline del progetto, qui
 
 | Controllo | ISO 27001 | SOC 2 | Cosa fa il progetto | Evidenza |
 | --- | --- | --- | --- | --- |
-| Registrazione degli eventi | A.8.15 | CC7.2 | Log JSON con request id, trace id e span id | `app/core/logging.py`, `tests/test_observability.py` |
+| Registrazione degli eventi | A.8.15 | CC7.2 | Log JSON con request id, trace id e span id, e l'organizzazione, l'utente, il principal, la API key, la sessione, la conversazione e il turno del lavoro, nell'API e nei worker; i job proseguono la traccia della richiesta che li ha accodati; solo identificatori, nessun testo di prompt o risposta nei log o negli span del modello | `app/core/logging.py`, `app/core/telemetry_context.py`, `tests/test_observability.py`, `tests/test_telemetry_context.py` |
 | Traccia di audit | A.8.15, A.5.33 | CC7.2 | Creazione, rotazione, revoca e usi rifiutati delle API key registrati; l'applicazione può aggiungere voci ma non leggerle, modificarle o cancellarle; un'azione che non si può registrare viene annullata | `app/core/audit.py`, `tests/test_segregation_postgres.py` |
 | Monitoraggio | A.8.16 | CC7.2 | Metriche Prometheus, dietro un bearer token negli ambienti di rilascio; trace OpenTelemetry; sonde di liveness e readiness che riportano uno stato per dipendenza, mentre il motivo di un errore va nel log | `app/core/telemetry.py`, `app/api/routes/v1/health.py`, `tests/api/test_health.py` |
 

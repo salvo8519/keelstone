@@ -642,7 +642,7 @@ services:
 {%- if use_chromadb %}
       - chroma_data:/app/chroma_data
 {%- endif %}
-    command: taskiq worker app.worker.taskiq_worker:broker --workers 4
+    command: taskiq worker app.worker.taskiq_worker:broker --no-configure-logging --workers 4
     env_file:
       - ./backend/.env
 {%- if enable_file_storage %}
@@ -701,7 +701,7 @@ services:
     image: {{ project_slug }}_backend:prod
     pull_policy: never
     container_name: {{ project_slug }}_taskiq_scheduler
-    command: taskiq scheduler app.worker.taskiq_worker:scheduler
+    command: taskiq scheduler app.worker.taskiq_worker:scheduler --no-configure-logging
     env_file:
       - ./backend/.env
     environment:
