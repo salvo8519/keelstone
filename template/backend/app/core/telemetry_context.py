@@ -173,9 +173,17 @@ def bind(**values: UUID | str | None) -> None:
 
 
 class ContextSpanProcessor(SpanProcessor):
-    """Gives every span the identifiers known when it starts."""
+    """Gives every span the identifiers known when it starts, and keeps only the network of a
+    client address the span starts with.
+
+    The address is truncated here for whatever reads the span at its start (Logfire's pending
+    spans, exported while a request or a WebSocket connection is still open); the ASGI
+    instrumentation writes it again afterwards, which ``truncate_client_address`` handles as a
+    request hook too. Logfire runs this processor before its pending span processor.
+    """
 
     def on_start(self, span: Span, parent_context: otel_context.Context | None = None) -> None:
+        truncate_client_address(span)
         attributes = _span_attributes(current().items())
         if attributes:
             span.set_attributes(attributes)

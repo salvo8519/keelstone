@@ -247,10 +247,13 @@ def _assert_job_continues_the_upload(
 
 @pytest.mark.anyio
 async def test_an_ingestion_job_runs_in_the_trace_of_its_upload(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], restore_propagator: None
 ) -> None:
     from app.services.rag_document import RAGDocumentService
 
+    # The process reads no inbound trace context (the default): the job continues the upload's
+    # trace through its own carrier, not through the global propagator.
+    telemetry_context.configure_propagation(trust_inbound=False)
     global_spans()
     organization_id = str(uuid4())
 {%- if use_taskiq %}
@@ -565,6 +568,48 @@ async def test_a_trusted_gateway_continues_its_trace_without_baggage(
     assert format(span.context.trace_id, "032x") == CHOSEN_TRACE_ID
     assert "forged" not in json.dumps(_attributes(span), default=str)
 {%- if enable_logfire %}
+
+
+
+@pytest.mark.parametrize("kind", ["http", "websocket"])
+def test_logfire_exports_no_full_client_address_even_in_pending_spans(
+    kind: str, monkeypatch: pytest.MonkeyPatch, restore_propagator: None
+) -> None:
+    """Logfire exports a pending copy of a span when it starts (a slow request, an open
+    WebSocket), before the request hook runs: the address must be cut by then too."""
+    from functools import partial
+
+    from logfire.testing import TestExporter
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from starlette.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from app import main
+    from app.api.routes.v1.agent import AGENT_WEBSOCKET_PATH
+    from app.core import logfire_setup
+    from app.core.config import settings
+
+    exporter = TestExporter()
+    monkeypatch.setattr(
+        main,
+        "setup_logfire",
+        partial(logfire_setup.setup_logfire, extra_span_processors=[SimpleSpanProcessor(exporter)]),
+    )
+    client = TestClient(main.create_app(), client=CLIENT)
+    if kind == "http":
+        client.get(f"{settings.API_V1_STR}/users/me")
+    else:
+        # Refused without a token; the handshake is traced all the same.
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+            f"{settings.API_V1_STR}{AGENT_WEBSOCKET_PATH}"
+        ):
+            pass
+    spans = [dict(span.attributes or {}) for span in exporter.exported_spans]
+    pending = [a for a in spans if a.get("logfire.span_type") == "pending_span"]
+    with_address = [a for a in spans if set(a) & set(telemetry_context.CLIENT_ADDRESS_ATTRIBUTES)]
+    assert pending and with_address, "pending and final server spans were exported"
+    assert any(a in pending for a in with_address), "a pending span carries the address"
+    assert CLIENT[0] not in json.dumps(spans, default=str)
 
 
 def test_logfire_keeps_identifiers_and_scrubs_anything_else(restore_propagator: None) -> None:
