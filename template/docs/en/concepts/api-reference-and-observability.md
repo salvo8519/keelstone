@@ -51,11 +51,16 @@ calls. Every span carries the identifiers of the logs as attributes: `app.organi
 (`/24` for IPv4, `/48` for IPv6). With Pydantic AI, each model call is a span with the OpenTelemetry semantic
 conventions for generative AI (`gen_ai.*`: operation, model, token usage), without the prompt
 or the answer; the other frameworks have no model spans yet.
-`OTEL_TRACES_SAMPLE_RATIO` samples a share of the traces, decided from the trace id: a caller
-cannot ask for its requests to be recorded, and the jobs of a sampled request are sampled
-with it. Only the W3C trace context is read and sent, never baggage, and requests to addresses
-chosen by tenants or by content (webhooks, fetched pages, MCP servers) carry no trace context.
-Without an endpoint nothing is instrumented.
+`OTEL_TRACES_SAMPLE_RATIO` samples a share of the traces, decided from the trace id; the jobs
+of a sampled request are sampled with it. Without an endpoint nothing is instrumented.
+
+Incoming trace context is not read by default: each request starts its own trace, so a client
+can neither choose its trace id (and with it the sampling decision) nor attach its requests to
+another trace. Behind a gateway that starts the traces and removes the `traceparent` header
+from outside callers, set `TRUST_INBOUND_TRACE_CONTEXT=true` to continue the gateway's traces.
+Baggage is never read: a client cannot set span attributes such as the organization or the
+user. Outgoing calls carry the W3C trace context only, and requests to addresses chosen by
+tenants or by content (webhooks, fetched pages, MCP servers) carry none.
 
 Background jobs continue the trace of the request that queued them, on Taskiq, Celery and
 ARQ alike: the message carries the W3C trace context and the identifiers, and the worker runs
@@ -70,8 +75,14 @@ turn's logs and spans; it becomes the `runId` of the AG-UI events when the agent
 that protocol.
 
 Projects generated with `logfire` use Logfire for tracing instead, which is itself built on
-OpenTelemetry; the same identifiers are attached to its spans, and model call spans leave out
-the prompt and the answer.
+OpenTelemetry. The same rules apply: identifiers on every span (kept by Logfire's scrubbing
+only when they have the form of an identifier), client addresses as networks, incoming trace
+context only with `TRUST_INBOUND_TRACE_CONTEXT`, no baggage, and model call spans without the
+prompt or the answer.
+
+Known limits: with ARQ, the two lines the worker writes before its start-up hook (the list of
+functions and the Redis version) are plain text, and the lines ARQ writes around each job
+(start, end, failure) carry no identifiers, because ARQ writes them outside the job.
 
 ## Metrics
 

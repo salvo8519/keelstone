@@ -24,7 +24,7 @@ from app.core.logging import setup_logging
 from app.core.security import ACCESS, REFRESH, issue_session_tokens, read_session_token
 from app.core.telemetry_context import CARRIER_KEY, SPAN_ATTRIBUTES, PrincipalType
 from app.services.agent import in_turn, send_event
-from tests.tracing import EXPORTER, global_spans
+from tests.tracing import current_spans, global_spans
 
 T = TypeVar("T")
 
@@ -131,6 +131,42 @@ async def test_the_active_organization_is_bound(monkeypatch: pytest.MonkeyPatch)
 {%- endif %}
 
 
+{%- if use_api_key and enable_teams and use_postgresql %}
+
+
+@pytest.mark.anyio
+async def test_a_ci_job_is_bound_with_its_workload_trust(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    from app.core import workload_identity
+
+    organization_id = uuid4()
+    credential = workload_identity.WorkloadCredential(
+        trust="deploy-prod",
+        organization_id=organization_id,
+        scopes=frozenset({"knowledge:read"}),
+        expires_at=datetime.now(UTC),
+    )
+    monkeypatch.setattr(workload_identity, "read", lambda *_: credential)
+    monkeypatch.setattr(deps, "check_rate_limit", AsyncMock(), raising=False)
+    request = Request(
+        {"type": "http", "headers": [], "method": "GET", "path": "/", "client": ("203.0.113.1", 1)}
+    )
+
+    async def work() -> telemetry_context.TelemetryContext:
+        await deps.get_api_key_principal(
+            request, MagicMock(), workload_identity.CREDENTIAL_PREFIX + "credential"
+        )
+        return telemetry_context.current()
+
+    bound = await _isolated(work)
+    assert bound.principal_type == PrincipalType.WORKLOAD
+    assert bound.workload == "deploy-prod"
+    assert bound.organization_id == str(organization_id)
+    assert bound.api_key_id is None
+{%- endif %}
+
+
 # Agent turns ----------------------------------------------------------------------------------
 
 
@@ -194,7 +230,7 @@ async def test_a_job_without_a_carrier_starts_its_own_trace() -> None:
 def _assert_job_continues_the_upload(
     upload: trace.Span, organization_id: str, job_line: dict[str, Any], job_name: str
 ) -> None:
-    spans = EXPORTER.get_finished_spans()
+    spans = current_spans().get_finished_spans()
     (job_span,) = [
         span for span in spans if span.name == telemetry_context.JOB_SPAN.format(name=job_name)
     ]
@@ -407,23 +443,151 @@ def test_a_job_whose_end_hook_never_ran_is_ended_by_the_next() -> None:
     assert names == [telemetry_context.JOB_SPAN.format(name=name) for name in ("crashed", "next")]
 
 
-# Client addresses ------------------------------------------------------------------------------
+# The HTTP edge: client addresses, forged trace context and baggage ---------------------------
+
+CLIENT = ("203.0.113.77", 4711)
+CHOSEN_TRACE_ID = "ab" * 16
+FORGED = {
+    # Flag 00: a client asking for its request not to be recorded.
+    "traceparent": f"00-{CHOSEN_TRACE_ID}-{'cd' * 8}-00",
+    "baggage": "app.organization.id=forged,user.id=forged,session.id=forged",
+}
 
 
-@pytest.mark.parametrize(
-    ("address", "kept"),
-    [
-        ("203.0.113.77", "203.0.113.0/24"),
-        ("2001:db8:1:2::7", "2001:db8:1::/48"),
-        ("::ffff:198.51.100.9", "198.51.100.0/24"),
-        ("worker.internal", ""),
-    ],
-)
-def test_spans_keep_only_the_network_of_a_client_address(address: str, kept: str) -> None:
-    spans = global_spans()
-    trace.get_tracer(__name__).start_span("GET /", attributes={"client.address": address}).end()
-    (span,) = spans.get_finished_spans()
-    assert _attributes(span)["client.address"] == kept
+@pytest.fixture
+def restore_propagator() -> Iterator[None]:
+    from opentelemetry import propagate
+
+    saved = propagate.get_global_textmap()
+    yield
+    propagate.set_global_textmap(saved)
+
+
+async def _server_spans(
+    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str]
+) -> list[ReadableSpan]:
+    """The server spans of one real request through the instrumented application."""
+    from httpx import ASGITransport, AsyncClient
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import SpanKind
+
+    from app import main
+    from app.core.config import settings
+
+    exporter = InMemorySpanExporter()
+{%- if enable_logfire %}
+    from functools import partial
+
+    from app.core import logfire_setup
+
+    # The application configures Logfire itself; the exporter is added to its processors.
+    monkeypatch.setattr(
+        main,
+        "setup_logfire",
+        partial(logfire_setup.setup_logfire, extra_span_processors=[SimpleSpanProcessor(exporter)]),
+    )
+    app = main.create_app()
+{%- else %}
+    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+
+    from app.core.telemetry import build_provider, instrument_app
+
+    app = main.create_app()
+    # What setup_tracing does, with the spans kept in memory.
+    telemetry_context.configure_propagation(settings.TRUST_INBOUND_TRACE_CONTEXT)
+    instrument_app(app, build_provider(SimpleSpanProcessor(exporter)))
+{%- endif %}
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=CLIENT), base_url="http://test"
+        ) as client:
+            await client.get(f"{settings.API_V1_STR}/users/me", headers=headers)
+    finally:
+{%- if enable_logfire %}
+        pass
+{%- else %}
+        FastAPIInstrumentor.uninstrument_app(app)
+{%- endif %}
+    return [span for span in exporter.get_finished_spans() if span.kind == SpanKind.SERVER]
+
+
+@pytest.fixture(params=["default", "http/dup"])
+def http_conventions(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The HTTP semantic conventions of the instrumentation: the default (``net.peer.ip``) and
+    both old and new (``client.address``, ``network.peer.address``)."""
+    from opentelemetry.instrumentation._semconv import _OpenTelemetrySemanticConventionStability
+
+    if request.param != "default":
+        monkeypatch.setenv("OTEL_SEMCONV_STABILITY_OPT_IN", request.param)
+    else:
+        monkeypatch.delenv("OTEL_SEMCONV_STABILITY_OPT_IN", raising=False)
+    # The mode is read once per process; read again for this test and after it.
+    monkeypatch.setattr(_OpenTelemetrySemanticConventionStability, "_initialized", False)
+    yield
+    _OpenTelemetrySemanticConventionStability._initialized = False
+
+
+@pytest.mark.anyio
+async def test_a_server_span_keeps_only_the_network_of_the_client(
+    monkeypatch: pytest.MonkeyPatch, restore_propagator: None, http_conventions: None
+) -> None:
+    (span,) = await _server_spans(monkeypatch, {})
+    attributes = _attributes(span)
+    names = [name for name in telemetry_context.CLIENT_ADDRESS_ATTRIBUTES if name in attributes]
+    assert names, "the instrumentation records the client address"
+    assert all(attributes[name] == "203.0.113.0/24" for name in names)
+    assert CLIENT[0] not in json.dumps(attributes, default=str)
+
+
+@pytest.mark.anyio
+async def test_forged_trace_context_and_baggage_are_ignored_by_default(
+    monkeypatch: pytest.MonkeyPatch, restore_propagator: None
+) -> None:
+    (span,) = await _server_spans(monkeypatch, FORGED)
+    assert span.context is not None
+    assert format(span.context.trace_id, "032x") != CHOSEN_TRACE_ID, "a trace of its own"
+    attributes = _attributes(span)
+    assert "forged" not in json.dumps(attributes, default=str)
+    assert not set(attributes) & telemetry_context.IDENTIFIER_ATTRIBUTES
+
+
+@pytest.mark.anyio
+async def test_a_trusted_gateway_continues_its_trace_without_baggage(
+    monkeypatch: pytest.MonkeyPatch, restore_propagator: None
+) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "TRUST_INBOUND_TRACE_CONTEXT", True)
+    sampled = {**FORGED, "traceparent": FORGED["traceparent"][:-2] + "01"}
+    (span,) = await _server_spans(monkeypatch, sampled)
+    assert span.context is not None
+    assert format(span.context.trace_id, "032x") == CHOSEN_TRACE_ID
+    assert "forged" not in json.dumps(_attributes(span), default=str)
+{%- if enable_logfire %}
+
+
+def test_logfire_keeps_identifiers_and_scrubs_anything_else(restore_propagator: None) -> None:
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from app.core.logfire_setup import setup_logfire
+
+    exporter = InMemorySpanExporter()
+    setup_logfire(extra_span_processors=[SimpleSpanProcessor(exporter)])
+    session = "s3ss10n-id_22-characte"
+    trace.get_tracer(__name__).start_span(
+        "work",
+        attributes={
+            SPAN_ATTRIBUTES["sid"]: session,
+            SPAN_ATTRIBUTES["user_id"]: "Bearer eyJhbGciOiJIUzI1NiJ9.e30.secret-value",
+        },
+    ).end()
+    (span,) = [s for s in exporter.get_finished_spans() if s.name == "work"]
+    attributes = _attributes(span)
+    assert attributes[SPAN_ATTRIBUTES["sid"]] == session
+    assert "secret-value" not in str(attributes[SPAN_ATTRIBUTES["user_id"]])
+{%- endif %}
 
 
 # Worker logging --------------------------------------------------------------------------------

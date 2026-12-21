@@ -12,7 +12,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from app.core.telemetry_context import ContextSpanProcessor
 
-EXPORTER = InMemorySpanExporter()
+_exporter = InMemorySpanExporter()
 
 
 def provider_with(exporter: InMemorySpanExporter) -> TracerProvider:
@@ -24,8 +24,26 @@ def provider_with(exporter: InMemorySpanExporter) -> TracerProvider:
 
 
 def global_spans() -> InMemorySpanExporter:
-    """The exporter of the global provider, installed on first use and emptied."""
+    """The exporter of the global provider, installed and emptied.
+{%- if enable_logfire %}
+
+    Logfire owns the global provider, and configuring it again shuts the previous processors
+    and their exporter down: each call configures it with a new exporter.
+    """
+    global _exporter
+    from app.core.logfire_setup import setup_logfire
+
+    _exporter = InMemorySpanExporter()
+    setup_logfire(extra_span_processors=[SimpleSpanProcessor(_exporter)])
+{%- else %}
+    """
     if not isinstance(trace.get_tracer_provider(), TracerProvider):
-        trace.set_tracer_provider(provider_with(EXPORTER))
-    EXPORTER.clear()
-    return EXPORTER
+        trace.set_tracer_provider(provider_with(_exporter))
+{%- endif %}
+    _exporter.clear()
+    return _exporter
+
+
+def current_spans() -> InMemorySpanExporter:
+    """The exporter ``global_spans`` returned last."""
+    return _exporter

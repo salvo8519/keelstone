@@ -13,7 +13,7 @@ identifiers of the work in progress (``app/core/telemetry_context.py``). The tas
 """
 
 from fastapi import FastAPI
-from opentelemetry import propagate, trace
+from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
@@ -23,10 +23,13 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from app.core.config import settings
-from app.core.telemetry_context import ContextSpanProcessor
+from app.core.telemetry_context import (
+    ContextSpanProcessor,
+    configure_propagation,
+    truncate_client_address,
+)
 from app.db.session import engine, system_engine
 
 # Comma-separated regular expressions of paths that produce no spans.
@@ -60,7 +63,13 @@ def build_provider(processor: SpanProcessor) -> TracerProvider:
 
 def instrument_app(app: FastAPI, provider: TracerProvider) -> None:
     """Instrument the requests of ``app`` only (tests use it with an in-memory exporter)."""
-    FastAPIInstrumentor.instrument_app(app, tracer_provider=provider, excluded_urls=EXCLUDED_URLS)
+    FastAPIInstrumentor.instrument_app(
+        app,
+        tracer_provider=provider,
+        excluded_urls=EXCLUDED_URLS,
+        # Keelstone: the client address is kept as its network (personal data).
+        server_request_hook=truncate_client_address,
+    )
 
 
 def setup_tracing(app: FastAPI | None = None) -> None:
@@ -74,9 +83,8 @@ def setup_tracing(app: FastAPI | None = None) -> None:
     endpoint = f"{settings.OTEL_EXPORTER_OTLP_ENDPOINT.rstrip('/')}/v1/traces"
     _provider = build_provider(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
     trace.set_tracer_provider(_provider)
-    # Keelstone: W3C trace context only. The default also reads and forwards baggage: a client's
-    # baggage would reach every service and provider this one calls.
-    propagate.set_global_textmap(TraceContextTextMapPropagator())
+    # Keelstone: W3C trace context only, read from callers only behind a trusted gateway.
+    configure_propagation(settings.TRUST_INBOUND_TRACE_CONTEXT)
     if app is not None:
         instrument_app(app, _provider)
     SQLAlchemyInstrumentor().instrument(

@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 79b6e4050df5 -->
+<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 3accacd4ed0a -->
 # Riferimento API e osservabilità
 
 ## Riferimento API
@@ -55,11 +55,17 @@ conservato come la sua rete (`/24` per IPv4, `/48` per IPv6). Con Pydantic AI og
 con le convenzioni semantiche OpenTelemetry per l'AI generativa (`gen_ai.*`: operazione,
 modello, uso dei token), senza il prompt né la risposta; gli altri framework non hanno ancora
 span del modello.
-`OTEL_TRACES_SAMPLE_RATIO` campiona una quota delle tracce, decisa dal trace id: un chiamante
-non può chiedere che le sue richieste vengano registrate, e i job di una richiesta campionata
-sono campionati con essa. Si legge e si invia solo il contesto di traccia W3C, mai il baggage,
-e le richieste verso indirizzi scelti dai tenant o dai contenuti (webhook, pagine scaricate,
-server MCP) non portano contesto di traccia. Senza endpoint non viene strumentato nulla.
+`OTEL_TRACES_SAMPLE_RATIO` campiona una quota delle tracce, decisa dal trace id; i job di una
+richiesta campionata sono campionati con essa. Senza endpoint non viene strumentato nulla.
+
+Il contesto di traccia in arrivo non viene letto per impostazione predefinita: ogni richiesta
+avvia una traccia propria, quindi un client non può scegliere il suo trace id (e con esso la
+decisione di campionamento) né agganciare le sue richieste a un'altra traccia. Dietro un
+gateway che avvia le tracce e rimuove l'header `traceparent` dei chiamanti esterni, impostare
+`TRUST_INBOUND_TRACE_CONTEXT=true` per proseguire le tracce del gateway. Il baggage non viene
+mai letto: un client non può impostare attributi degli span come l'organizzazione o l'utente.
+Le chiamate in uscita portano solo il contesto di traccia W3C, e le richieste verso indirizzi
+scelti dai tenant o dai contenuti (webhook, pagine scaricate, server MCP) non ne portano.
 
 I job in background proseguono la traccia della richiesta che li ha accodati, allo stesso
 modo con Taskiq, Celery e ARQ: il messaggio porta il contesto di traccia W3C e gli
@@ -75,8 +81,14 @@ e degli span del turno; diventa il `runId` degli eventi AG-UI quando lo stream d
 adotterà quel protocollo.
 
 I progetti generati con `logfire` usano invece Logfire per il tracing, anch'esso basato su
-OpenTelemetry; ai suoi span vengono aggiunti gli stessi identificatori, e gli span delle
-chiamate al modello escludono il prompt e la risposta.
+OpenTelemetry. Valgono le stesse regole: identificatori su ogni span (mantenuti dallo scrubbing
+di Logfire solo se hanno la forma di un identificatore), indirizzi dei client come reti,
+contesto di traccia in arrivo solo con `TRUST_INBOUND_TRACE_CONTEXT`, nessun baggage, e span
+delle chiamate al modello senza il prompt né la risposta.
+
+Limiti noti: con ARQ, le due righe che il worker scrive prima del suo hook di avvio (l'elenco
+delle funzioni e la versione di Redis) sono testo semplice, e le righe che ARQ scrive attorno a
+ogni job (inizio, fine, errore) non portano identificatori, perché ARQ le scrive fuori dal job.
 
 ## Metriche
 

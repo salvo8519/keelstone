@@ -19,10 +19,11 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, replace
 from enum import StrEnum
+from typing import Any
 from uuid import UUID, uuid4
 
 from opentelemetry import context as otel_context
-from opentelemetry import trace
+from opentelemetry import propagate, trace
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
@@ -86,6 +87,7 @@ SPAN_ATTRIBUTES: Mapping[str, str] = {
 }
 
 IDENTIFIER_ATTRIBUTES = frozenset(SPAN_ATTRIBUTES.values())
+FIELD_OF_ATTRIBUTE: Mapping[str, str] = {attribute: field for field, attribute in SPAN_ATTRIBUTES.items()}
 
 # Span attributes that hold the address of a client, kept as its network (``ip_prefix``): current
 # and earlier OpenTelemetry HTTP conventions.
@@ -96,6 +98,19 @@ CLIENT_ADDRESS_ATTRIBUTES = (
     "net.peer.ip",
     "net.sock.peer.addr",
 )
+
+
+def truncate_client_address(span: trace.Span, scope: Mapping[str, object] | None = None) -> None:
+    """Keep only the network of the client address on an HTTP server span (``ip_prefix``).
+
+    A ``server_request_hook`` of the FastAPI instrumentation: the instrumentation writes the
+    address after the span starts, so a span processor cannot change it.
+    """
+    attributes = getattr(span, "attributes", None) or {}
+    for name in CLIENT_ADDRESS_ATTRIBUTES:
+        address = attributes.get(name)
+        if isinstance(address, str):
+            span.set_attribute(name, ip_prefix(address) or "")
 
 # The name under which a job carries the context to the worker: a Taskiq label, a Celery
 # message header, an ARQ keyword argument.
@@ -111,6 +126,30 @@ _context: ContextVar[TelemetryContext] = ContextVar("telemetry_context", default
 # W3C trace context only: the global propagator also sends baggage, which outgoing HTTP calls
 # would forward to third parties.
 _propagator = TraceContextTextMapPropagator()
+
+
+class OutboundTraceContext(TraceContextTextMapPropagator):
+    """W3C trace context sent with outgoing calls, never read from incoming requests.
+
+    A client could otherwise choose the trace id of its requests (and so the sampling decision,
+    which follows the trace id) or attach its requests to another trace.
+    """
+
+    def extract(self, carrier: Any, context: otel_context.Context | None = None, getter: Any = None) -> otel_context.Context:
+        return context if context is not None else otel_context.Context()
+
+
+def configure_propagation(trust_inbound: bool) -> None:
+    """The process-wide propagator, for both tracing paths (OpenTelemetry and Logfire).
+
+    W3C trace context only, never baggage: a client's baggage would become span attributes or
+    reach the services this one calls. Incoming trace context is read only when the deployment
+    trusts the caller (``TRUST_INBOUND_TRACE_CONTEXT``: a gateway that starts the traces). Jobs
+    continue the request's trace through ``carrier`` and ``job``, whatever this setting.
+    """
+    propagate.set_global_textmap(
+        TraceContextTextMapPropagator() if trust_inbound else OutboundTraceContext()
+    )
 
 
 def current() -> TelemetryContext:
@@ -134,15 +173,10 @@ def bind(**values: UUID | str | None) -> None:
 
 
 class ContextSpanProcessor(SpanProcessor):
-    """Gives every span the identifiers known when it starts, and keeps only the network of a
-    client address (the HTTP server spans set it when they start)."""
+    """Gives every span the identifiers known when it starts."""
 
     def on_start(self, span: Span, parent_context: otel_context.Context | None = None) -> None:
         attributes = _span_attributes(current().items())
-        for name in CLIENT_ADDRESS_ATTRIBUTES:
-            address = (span.attributes or {}).get(name)
-            if isinstance(address, str):
-                attributes[name] = ip_prefix(address) or ""
         if attributes:
             span.set_attributes(attributes)
 
@@ -174,7 +208,10 @@ def carrier() -> dict[str, str]:
     return values
 
 
-def _valid(name: str, value: str) -> str | None:
+def valid_identifier(name: str, value: object) -> str | None:
+    """``value`` if it has the form of the identifier ``name`` holds, otherwise None."""
+    if not isinstance(value, str):
+        return None
     if name in UUID_FIELDS:
         try:
             return str(UUID(value))
@@ -191,7 +228,7 @@ def restore(values: Mapping[str, str]) -> TelemetryContext:
     A message comes through the queue, outside the request: what it carries is only written to
     logs and spans, so a malformed value is left out rather than refused.
     """
-    known = {name: _valid(name, values[name]) for name in SPAN_ATTRIBUTES if name in values}
+    known = {name: valid_identifier(name, values[name]) for name in SPAN_ATTRIBUTES if name in values}
     return TelemetryContext(**{name: value for name, value in known.items() if value is not None})
 
 
