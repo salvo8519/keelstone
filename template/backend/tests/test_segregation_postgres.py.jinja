@@ -607,6 +607,42 @@ async def _seed(world: World, table: str, **values: object) -> uuid.UUID:
     return created
 
 
+async def test_only_the_system_writes_audit_entries_without_an_actor(world: World) -> None:
+    """Keelstone (block B): an entry without an actor is the system's own and names its user; an
+    API key of the organization cannot write one."""
+    key = Principal(organization_id=world.org_a, service=True)
+    await _refused_insert(world, key, "app_admin_audit_logs", actor_user_id=None, action="session.ended",
+                          organization_id=world.org_a, details={"user_id": str(world.a1)})
+    await _allowed_insert(world, key, "app_admin_audit_logs", actor_user_id=world.a1, action="api_key.used",
+                          organization_id=world.org_a)
+    with pytest.raises(DBAPIError, match="actor_or_subject"):
+        await _seed(world, "app_admin_audit_logs", actor_user_id=None, action="session.ended", details={})
+    await _seed(world, "app_admin_audit_logs", actor_user_id=None, action="session.ended",
+                details={"user_id": str(world.a1)})
+
+
+async def test_sessions_are_read_and_ended_by_their_user_only(world: World) -> None:
+    """Keelstone (block B): not by another organization, nor by an owner of the user's own."""
+    later = datetime.now(UTC) + timedelta(days=1)
+    rows = {
+        user: await _seed(world, "user_sessions", user_id=user, organization_id=org, expires_at=later, idle_expires_at=later)
+        for user, org in ((world.a1, world.org_a), (world.a2, world.org_a), (world.b1, world.org_b))
+    }
+    owner = _user(world, world.a1, world.org_a)
+    end = "UPDATE user_sessions SET revoked_at = now(), revoked_by = :by WHERE id = :s"
+    assert await _ids(world, owner, "user_sessions") == {rows[world.a1]}
+    assert await _ids(world, _user(world, world.b1, world.org_b), "user_sessions") == {rows[world.b1]}
+    for other in (world.a2, world.b1):
+        await _refused(world, owner, end, by=world.a1, s=rows[other])
+    await _refused(world, owner, end, by=world.a2, s=rows[world.a1])
+    await _refused(world, owner, "UPDATE user_sessions SET expires_at = :t WHERE id = :s", t=later, s=rows[world.a1])
+    await _refused_insert(world, owner, "user_sessions", user_id=world.a1, expires_at=later, idle_expires_at=later)
+    await _refused(world, owner, "UPDATE user_sessions SET token_generation = 0 WHERE id = :s", s=rows[world.a1])
+    await _allowed(world, owner, end, by=world.a1, s=rows[world.a1])
+    await _refused(world, owner, "UPDATE user_sessions SET revoked_at = NULL, revoked_by = NULL WHERE id = :s", s=rows[world.a1])
+    await _refused(world, owner, "DELETE FROM user_sessions WHERE id = :s", s=rows[world.a1])
+
+
 async def test_a_document_cannot_be_planted_in_another_tenants_knowledge_base(world: World) -> None:
     """The own organization on the row does not open a knowledge base the user cannot write."""
     member = _user(world, world.a2, world.org_a)

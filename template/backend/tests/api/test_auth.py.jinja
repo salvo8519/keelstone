@@ -197,7 +197,6 @@ async def test_register_duplicate_email(
     assert response.status_code == 202
 
 
-{%- if not enable_session_management %}
 
 
 @pytest.mark.anyio
@@ -226,10 +225,8 @@ async def test_refresh_token_invalid(client_with_mock_service: AsyncClient):
         json={"refresh_token": "invalid.token.here"},
     )
     assert response.status_code == 401
-{%- endif %}
 
 
-{%- if not enable_session_management %}
 
 
 @pytest.mark.anyio
@@ -262,7 +259,6 @@ async def test_refresh_token_inactive_user(
         json={"refresh_token": refresh_token},
     )
     assert response.status_code == 401
-{%- endif %}
 {%- endif %}
 {%- if use_delegated_auth %}
 

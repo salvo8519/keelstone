@@ -15,7 +15,9 @@ from starlette.requests import HTTPConnection
 
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.core.exceptions import AppException
+from sqlalchemy.exc import DBAPIError
+
+from app.core.exceptions import AppException, DatabaseBusyError
 from app.core.i18n import N_
 from app.core.problems import problem_response
 
@@ -125,6 +127,34 @@ async def http_exception_handler(
     )
 
 
+# Keelstone: SQLSTATE of a statement stopped by lock_timeout (lock_not_available) or by
+# statement_timeout (query_canceled), the limits of the application login (app/db/session.py).
+DATABASE_BUSY_STATES = frozenset({"55P03", "57014"})
+
+
+def database_busy(exc: BaseException) -> bool:
+    """Whether a database error is a statement stopped by the API's lock or statement timeout."""
+    orig = getattr(exc, "orig", None)  # the driver's error, as SQLAlchemy's asyncpg adapter wraps it
+    return (getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)) in DATABASE_BUSY_STATES
+
+
+async def database_exception_handler(request: HTTPConnection, exc: DBAPIError) -> JSONResponse | None:
+    """Keelstone: a statement stopped by a timeout is a 503 the client may retry (``DATABASE_BUSY``);
+    any other database error is unexpected (500)."""
+    if database_busy(exc):
+        return await app_exception_handler(request, DatabaseBusyError())
+    return await unhandled_exception_handler(request, exc)
+
+
+async def error_response(request: HTTPConnection, exc: Exception) -> JSONResponse | None:
+    """The answer the registered handlers give to ``exc``, for a route that must add to it."""
+    if isinstance(exc, AppException):
+        return await app_exception_handler(request, exc)
+    if isinstance(exc, DBAPIError):
+        return await database_exception_handler(request, exc)
+    return await unhandled_exception_handler(request, exc)
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Register all exception handlers on the FastAPI app.
 
@@ -134,4 +164,5 @@ def register_exception_handlers(app: FastAPI) -> None:
     # which Starlette's HTTP-handler type doesn't model.
     app.add_exception_handler(AppException, app_exception_handler)  # ty: ignore[invalid-argument-type]
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)  # ty: ignore[invalid-argument-type]
+    app.add_exception_handler(DBAPIError, database_exception_handler)  # ty: ignore[invalid-argument-type]
     app.add_exception_handler(Exception, unhandled_exception_handler)  # ty: ignore[invalid-argument-type]

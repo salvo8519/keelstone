@@ -1,4 +1,4 @@
-{%- if use_jwt and not use_delegated_auth and not enable_session_management %}
+{%- if use_jwt and not use_delegated_auth %}
 """The browser session in HttpOnly cookies, with CSRF protection (Keelstone)."""
 
 from datetime import UTC, datetime

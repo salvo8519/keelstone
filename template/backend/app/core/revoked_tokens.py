@@ -16,6 +16,11 @@ Ending every session of a user is done by raising the user's session version ins
 short-lived (``MAX_DEPLOYED_ACCESS_TOKEN_MINUTES``) and browsers lose their cookie when
 signing out.
 
+Keelstone (block B): PostgreSQL holds the sessions (``user_sessions``, app/services/session.py)
+and is the source of truth: a session ended there stays ended when Redis loses its keys. The
+ended sessions here are a cache of that table (``remember_ended``), written when a session ends
+and again whenever the table refuses a session the cache had forgotten.
+
 Every decision is taken from Redis alone, so that replicas of the API cannot disagree: the first
 exchange of a token is recorded with an atomic ``SET NX`` (two exchanges at the same moment
 cannot both be the first), and the grace window is measured with the clock of Redis
@@ -26,9 +31,9 @@ differ from the clock of Redis. A token whose ``exp`` is past by the clock of Re
 and every key outlives the token it guards by ``MAX_CLOCK_SKEW``, so a replica whose clock is
 behind cannot accept a token after its keys have expired.
 
-When Redis cannot answer, a refresh and a sign-out fail with ``StoreUnavailableError`` (503,
-``SESSION_STORE_UNAVAILABLE``): a session that may have been ended is never renewed, and a
-sign-out is not reported as recorded when it was not.
+When Redis cannot answer, a refresh fails with ``StoreUnavailableError`` (503,
+``SESSION_STORE_UNAVAILABLE``): a session that may have been ended is never renewed. A sign-out
+is recorded in PostgreSQL and does not need Redis (app/services/session.py).
 """
 
 import logging
@@ -90,10 +95,16 @@ def _key_lifetime(claims: SessionClaims, now: float) -> int:
     return max(claims.expires_at - int(now), 0) + _skew()
 
 
+async def remember_ended(store: TokenStore, session_id: str) -> None:
+    """Cache that the session ``session_id`` ended: its refresh tokens are refused without a
+    database read until every one of them has expired."""
+    await ask_store(store.set(SESSION_PREFIX + session_id, "1", ttl=_session_lifetime()))
+
+
 async def revoke(store: TokenStore, claims: SessionClaims) -> None:
     """End the session of a refresh token: the token and every other one of its session."""
     if claims.session_id:
-        await ask_store(store.set(SESSION_PREFIX + claims.session_id, "1", ttl=_session_lifetime()))
+        await remember_ended(store, claims.session_id)
     if claims.token_id:
         now = await ask_store(store.time())
         await ask_store(store.set(KEY_PREFIX + claims.token_id, "1", ttl=_key_lifetime(claims, now)))
@@ -112,11 +123,13 @@ async def is_revoked(store: TokenStore, claims: SessionClaims) -> bool:
 
 
 async def rotate(store: TokenStore, claims: SessionClaims) -> bool:
-    """Record the exchange of a refresh token; False when it is a reuse (the session ended).
+    """Record the exchange of a refresh token; False when it is a reuse, which the caller ends in
+    the registry (``SessionRegistry.end_reused``: the database first, then this cache), so a Redis
+    that fails after the reuse was read cannot lose the end.
 
     The first exchange of a token records the time of Redis, only if no exchange was recorded
     (``SET NX``); any other exchange compares the recorded time with the time of Redis: within
-    ``REUSE_GRACE`` it is a concurrent renewal and is accepted, later it ends the session.
+    ``REUSE_GRACE`` it is a concurrent renewal and is accepted, later it is a reuse.
     """
     if not claims.token_id or not claims.session_id:
         return False
@@ -125,7 +138,4 @@ async def rotate(store: TokenStore, claims: SessionClaims) -> bool:
     if await ask_store(store.set(key, repr(now), ttl=_key_lifetime(claims, now), only_if_absent=True)):
         return True
     rotated_at = await ask_store(store.get(key))
-    if rotated_at is not None and now - float(rotated_at) <= REUSE_GRACE.total_seconds():
-        return True
-    await revoke(store, claims)
-    return False
+    return rotated_at is not None and now - float(rotated_at) <= REUSE_GRACE.total_seconds()

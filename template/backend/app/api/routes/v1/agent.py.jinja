@@ -33,7 +33,7 @@ from app.services.rate_limit.service import check_rate_limit
 {%- endif %}
 from app.services.agent_session import AgentSession
 {%- if websocket_auth_jwt %}
-from app.api.deps import CurrentUserWS{% if not use_delegated_auth %}, session_still_current{% endif %}
+from app.api.deps import CurrentUserWS{% if not use_delegated_auth %}, turn_refusal{% endif %}
 {%- endif %}
 {%- if use_pydantic_deep and use_jwt %}
 from app.agents.pydantic_deep_assistant import PydanticDeepContext, get_agent
@@ -132,8 +132,8 @@ async def agent_websocket(
                 # Keelstone: a session ended since the handshake (password change, deactivation,
                 # sign out everywhere, an impersonating administrator demoted) ends the
                 # connection before the next turn.
-                if not await session_still_current(user, session_version, session_claims):
-                    await websocket.close(code=4001, reason="Session ended")
+                if refusal := await turn_refusal(user, session_version, session_claims):
+                    await websocket.close(code=refusal[0], reason=refusal[1])
                     break
 {%- endif %}
 {%- if enable_rate_limiting and websocket_auth_jwt %}

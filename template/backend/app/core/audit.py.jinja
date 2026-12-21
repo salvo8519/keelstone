@@ -25,7 +25,7 @@ from app.db.models.audit_log import AppAdminAuditLog
 async def record_audit(
     db,
     *,
-    actor_user_id: UUID,
+    actor_user_id: UUID | None,
     action: str,
     organization_id: UUID | None = None,
     target_type: str | None = None,
@@ -36,7 +36,9 @@ async def record_audit(
     """Add an audit log entry in the caller's transaction; raises if it cannot be written.
 
     Keelstone: under an impersonation token the actor is the impersonated user; the
-    administrator who acts through it is added to the details (``acting_admin_id``).
+    administrator who acts through it is added to the details (``acting_admin_id``). No actor
+    (None) means the system acted on its own (the end of a reused session): the details name
+    whom it concerned.
     """
     if acting_admin := acting_admin_var.get():
         details = {**(details or {}), "acting_admin_id": acting_admin}

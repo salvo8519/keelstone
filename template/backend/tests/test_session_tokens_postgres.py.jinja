@@ -1,4 +1,4 @@
-{%- if use_jwt and not use_delegated_auth and not enable_session_management %}
+{%- if use_jwt and not use_delegated_auth %}
 """A browser receives its session only as HttpOnly cookies, never in a response body (Keelstone).
 
 A request from an allowed browser origin (cookie mode, app/core/session_cookies.py) gets the

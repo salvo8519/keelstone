@@ -139,6 +139,21 @@ class StoreUnavailableError(ExternalServiceError):
         )
 
 
+class DatabaseBusyError(ExternalServiceError):
+    """Keelstone: a statement of the request waited for a lock, or ran, longer than the API
+    allows (``DB_LOCK_TIMEOUT_MS``, ``DB_STATEMENT_TIMEOUT_MS``): 503 with ``Retry-After``, so a
+    client tries again instead of taking it for a failure of its session."""
+
+    RETRY_AFTER_SECONDS = 5
+
+    def __init__(self) -> None:
+        super().__init__(
+            message="The service is busy right now. Try again in a few seconds.",
+            code="DATABASE_BUSY",
+            headers={"Retry-After": str(self.RETRY_AFTER_SECONDS)},
+        )
+
+
 class DatabaseError(AppException):
     """Database error (500)."""
 

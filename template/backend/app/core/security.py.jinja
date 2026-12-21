@@ -5,7 +5,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import jwt
 from pwdlib import PasswordHash
@@ -117,16 +117,17 @@ def verify_idp_token(token: str) -> dict[str, Any] | None:
 # Every token of a session also carries the time its user signed in (``auth_time``, as in
 # OpenID Connect), unchanged by rotations: a sensitive change can ask for a recent sign-in.
 # Impersonation tokens carry none, so they never count as a recent sign-in of the user.
-# The access tokens of a session carry its ``sid`` too, so that the logs and spans of a request
-# name the session (``app/core/telemetry_context.py``); a ``sid`` is an identifier, not a
-# credential, and revocation still reads it from the refresh token only.
+# The session id is the id of the session's row in the registry (``user_sessions``,
+# app/services/session.py), which starts sessions. Access tokens carry it too, so that a request
+# knows its session (``is_current`` in the list of sessions) and its logs and spans name it
+# (``app/core/telemetry_context.py``); a ``sid`` is an identifier, not a credential.
 ACCESS = "access"
 REFRESH = "refresh"
 
 
 def new_session_id() -> str:
-    """The id of a new sign-in session (``sid``)."""
-    return secrets.token_urlsafe(16)
+    """The id of a new sign-in session (``sid``): the id of its row in ``user_sessions``."""
+    return str(uuid4())
 
 
 def _encode(claims: dict[str, Any], lifetime: timedelta) -> str:
@@ -156,7 +157,7 @@ def create_access_token(
         claims["auth_time"] = signed_in_at
     if actor is not None:
         claims["act"] = {"sub": str(actor.id), "ver": actor.token_epoch}
-    lifetime = expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    lifetime = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES) if expires_delta is None else expires_delta
     return _encode(claims, lifetime)
 
 
@@ -167,43 +168,69 @@ def create_refresh_token(
     session_id: str | None = None,
     expires_delta: timedelta | None = None,
     signed_in_at: int | None = None,
+    generation: int = 0,
 ) -> str:
     """Create a JWT refresh token for the session ``version`` of the user ``subject``.
 
     ``session_id`` continues a session (a rotation); without it a new session starts.
-    ``signed_in_at`` is the time the session started.
+    ``signed_in_at`` is the time the session started. ``generation`` is the session's token
+    generation (``gen``) the token belongs to, which the registry checks.
     """
     claims: dict[str, Any] = {
         "sub": str(subject),
         "type": REFRESH,
         "ver": version,
+        "gen": generation,
         "jti": secrets.token_urlsafe(16),
         "sid": session_id or new_session_id(),
     }
     if signed_in_at is not None:
         claims["auth_time"] = signed_in_at
-    lifetime = expires_delta or timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)
+    lifetime = timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES) if expires_delta is None else expires_delta
     return _encode(claims, lifetime)
 
 
 def issue_session_tokens(
-    user: Any, session_id: str | None = None, signed_in_at: int | None = None
+    user: Any,
+    session_id: str | None = None,
+    signed_in_at: int | None = None,
+    *,
+    session_expires_at: datetime | None = None,
+    generation: int = 0,
 ) -> tuple[str, str]:
     """A new access and refresh token for ``user``, in its current session version.
 
-    Without ``session_id`` a session starts now (a sign-in). When a refresh token is rotated,
-    ``session_id`` and ``signed_in_at`` are those of the presented token: the new one stays in
-    its session, and a rotation never makes the sign-in look more recent.
+    Without ``session_id`` a session starts now (a sign-in; the registry passes the id and the
+    time of the session it started). When a refresh token is rotated, ``session_id`` and
+    ``signed_in_at`` are those of the presented token: the new one stays in its session, and a
+    rotation never makes the sign-in look more recent. Neither token outlives
+    ``session_expires_at`` (the absolute end of the session): the access token expires after its
+    own lifetime and the refresh token after the idle lifetime, or at that end when it comes
+    first. ``generation`` is the token generation of the session (the registry names it).
     """
     if session_id is None:
-        session_id = new_session_id()
-        signed_in_at = int(datetime.now(UTC).timestamp())
+        session_id, signed_in_at = new_session_id(), int(datetime.now(UTC).timestamp())
+
+    def until_session_end(lifetime: timedelta) -> timedelta:
+        if session_expires_at is None:
+            return lifetime
+        return min(lifetime, session_expires_at - datetime.now(UTC))
+
     return (
         create_access_token(
-            user.id, version=user.token_epoch, signed_in_at=signed_in_at, session_id=session_id
+            user.id,
+            version=user.token_epoch,
+            signed_in_at=signed_in_at,
+            session_id=session_id,
+            expires_delta=until_session_end(timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)),
         ),
         create_refresh_token(
-            user.id, version=user.token_epoch, session_id=session_id, signed_in_at=signed_in_at
+            user.id,
+            version=user.token_epoch,
+            session_id=session_id,
+            signed_in_at=signed_in_at,
+            expires_delta=until_session_end(timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES)),
+            generation=generation,
         ),
     )
 
@@ -220,6 +247,8 @@ class SessionClaims:
     actor_version: int | None = None
     session_id: str | None = None
     signed_in_at: int | None = None
+    # The token generation of a refresh token (``gen``), which the session registry checks.
+    generation: int | None = None
 
     def is_current_for(self, user: Any) -> bool:
         """The token belongs to an active user's current session."""
@@ -283,6 +312,7 @@ def read_session_token(token: str | None, token_type: str) -> SessionClaims | No
     actor: dict[str, Any] = act if isinstance(act, dict) else {}
     actor_version = actor.get("ver")
     auth_time = payload.get("auth_time")
+    generation = payload.get("gen")
     return SessionClaims(
         user_id=user_id,
         version=version if isinstance(version, int) else None,
@@ -292,6 +322,7 @@ def read_session_token(token: str | None, token_type: str) -> SessionClaims | No
         actor_version=actor_version if isinstance(actor_version, int) else None,
         session_id=str(payload["sid"]) if payload.get("sid") else None,
         signed_in_at=auth_time if isinstance(auth_time, int) and not isinstance(auth_time, bool) else None,
+        generation=generation if isinstance(generation, int) and not isinstance(generation, bool) else None,
     )
 
 

@@ -1,6 +1,11 @@
 """In-memory stand-ins for the services some tests do not run (Keelstone)."""
 
 import time
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from app.core.config import settings
+from app.core.security import SessionClaims, issue_session_tokens
 
 
 class MemoryRedis:
@@ -70,6 +75,30 @@ class DownRedis(FailingRedis):
 
     def __init__(self) -> None:
         super().__init__(*OPERATIONS)
+
+
+class MemorySessionRegistry:
+    """The session registry (app/services/session.py) without a database, for tests that mock
+    the users: every session is in force until it is ended here. The registry itself is tested
+    against PostgreSQL (tests/test_session_registry_postgres.py)."""
+
+    def __init__(self) -> None:
+        self.ended: set[str | None] = set()
+
+    async def start(self, user: Any, request: Any) -> tuple[str, str]:
+        return issue_session_tokens(user)
+
+    async def renew(self, claims: SessionClaims) -> tuple[datetime, int] | None:
+        if claims.session_id in self.ended:
+            return None
+        end = datetime.now(UTC) + timedelta(minutes=settings.SESSION_ABSOLUTE_LIFETIME_MINUTES)
+        return end, (claims.generation or 0) + 1
+
+    async def end(self, claims: SessionClaims) -> None:
+        self.ended.add(claims.session_id)
+
+    async def end_reused(self, claims: SessionClaims) -> None:
+        self.ended.add(claims.session_id)
 
 
 class FakeVectorStore:

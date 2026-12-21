@@ -194,8 +194,21 @@ session issued before, by:
 - a deactivation (a reactivated account does not get its old sessions back);
 - `POST /api/v1/auth/logout-all`, signing out of every device.
 
-A sign-in starts a session, with an id (`sid`) that every refresh token of the session
-carries. A refresh rotates the token: the client receives a new refresh token, and the one it
+Raising the version also ends the user's rows in the session registry (a trigger on `users`),
+so the list of sessions shows none of them.
+
+A sign-in starts a session: a row of `user_sessions` in PostgreSQL, whose id (`sid`) every
+access and refresh token of the session carries. The row keeps the start of the session, its
+last use, its absolute expiry, its idle expiry, its end and who ended it, the user agent and the
+network of the address it started from (a /24 for IPv4, a /48 for IPv6, never the full address).
+Each refresh is refused when the session was ended, is older than its absolute lifetime
+(`SESSION_ABSOLUTE_LIFETIME_MINUTES`, 30 days by default) however often it was renewed, or was
+not used for its idle lifetime (`REFRESH_TOKEN_EXPIRE_MINUTES`, 7 days by default); otherwise it
+moves the idle expiry forward, never past the absolute one, and the new refresh token expires
+no later than the session. Sessions started before the registry existed have no row: their
+users sign in again once.
+
+A refresh also rotates the token: the client receives a new refresh token, and the one it
 presented is recorded in Redis as exchanged. A token exchanged once and presented again means
 that someone else holds a copy, so the whole session ends (reuse detection, RFC 9700, section
 4.14.2) and every token of it is refused, the latest one included. Tabs of one browser share the
@@ -208,17 +221,44 @@ whose expiry is past by the clock of Redis is refused, and the keys of a token o
 minutes (`MAX_CLOCK_SKEW`). Refresh tokens issued before sessions had an id are refused: their
 users sign in again once.
 
+The session's row checks the rotation too, so reuse detection does not depend on Redis keeping
+its records. Every refresh token carries the generation of its session's tokens (`gen`, signed
+with the token), and the row holds the current generation and when it began, by the clock of the
+database. A renewal with the current generation starts the next one. A renewal with the previous
+generation within `REUSE_GRACE` of that start receives a token of the current generation and
+does not move the start, so every tab that renews at once keeps the session, whatever order the
+browser stores their answers in. Any older token is a reuse: the session ends, also after a
+restart of Redis. The frontend also lets its tabs renew one at a time (`src/lib/renewal.ts`). The
+renewal, and the end of a reused session, happen in one transaction, so concurrent renewals
+never wait for each other in a cycle.
+
 Signing out (`POST /api/v1/auth/session/logout` in the browser, `POST /api/v1/auth/logout`
 with the refresh token for programs) ends that session only, with every refresh token it
-rotated through: the session id is kept in Redis for the lifetime of a refresh token, and a
-refresh in that session is refused. A token copied before a rotation therefore ends with the
-session. The access tokens of the session are not checked against the list: they expire on
-their own, which is why `ACCESS_TOKEN_EXPIRE_MINUTES` may not exceed 60 in staging and
-production. When Redis does not answer, a refresh fails rather than renew a session that may
-have ended (see the outage below).
+rotated through: the end is written to the session's row, and a refresh in that session is
+refused. A token copied before a rotation therefore ends with the session. Redis keeps the
+ended sessions as a cache, refilled from the table whenever the table refuses a session the
+cache had forgotten: a session ended before a restart of Redis stays ended. The access tokens of
+the session are not checked against the list: they expire on their own, which is why
+`ACCESS_TOKEN_EXPIRE_MINUTES` may not exceed 60 in staging and production.
+
+`GET /api/v1/sessions` lists the sessions of the signed-in user still in force, the most
+recently used first, with the one of the request marked `is_current`. `DELETE
+/api/v1/sessions/{id}` signs one device out (`404` for a session that is not the user's or is
+already ended). Row level security lets a user read and end only their own sessions; an
+organization's owners and administrators do not see the sessions of its members. An
+administrator acting as the user (impersonation) may list the sessions but not sign a device
+out (`403`): the end would be recorded as the user's.
+
+Starting a session and ending one are audited (`session.started`, `session.ended` with the
+reason: `sign_out`, `device_sign_out` or `refresh_token_reused`). The end of a reused session is
+recorded with no actor, as an action of the system, and names the user in its details. A session
+that lapses at its absolute or idle end is not an action and is not audited.
 
 A WebSocket checks its session again before every turn of a chat: a connection whose session
-version changed since the handshake, or whose user was deactivated, is closed (code 4001).
+version changed since the handshake, whose user was deactivated, whose session was ended or
+lapsed, or whose access token has expired is closed (code 4001), and one whose session cannot be
+checked (the database does not answer) is closed with code 1011; the client opens a new one with
+a renewed access token.
 
 The session version only grows: the database refuses an update that lowers `token_epoch` (a
 trigger, `app/db/tenancy.py`), so no write can bring back the sessions it ended. The same holds
@@ -239,13 +279,11 @@ requests are served without a limit. Both cases are logged as `rate_limit_storag
 Refusals of an API key are still audited at most once a minute per key, counted in each
 replica of the API while Redis is down.
 
-The records of refresh tokens and the one-time codes of single sign-on are in Redis too, so
-during the outage sessions are not renewed, sign-outs are not recorded and single sign-on does
-not complete: a refresh and the exchange of a sign-on code answer `503` with the code
-`SESSION_STORE_UNAVAILABLE` and a `Retry-After` header. Both sign-out routes answer `503` with
-`revocation_recorded` false: the refresh token stays valid until it expires.
-`POST /api/v1/auth/session/logout` still removes the cookies of the browser, which is signed
-out. Access tokens keep working until they expire (60 minutes at most in staging and
+The records of exchanged refresh tokens and the one-time codes of single sign-on are in Redis
+too, so during the outage sessions are not renewed and single sign-on does not complete: a
+refresh and the exchange of a sign-on code answer `503` with the code
+`SESSION_STORE_UNAVAILABLE` and a `Retry-After` header. Sign-outs are still recorded, in
+PostgreSQL. Access tokens keep working until they expire (60 minutes at most in staging and
 production), after which their users sign in again once Redis answers.
 
 An access token issued by a platform administrator to act as a user (impersonation) names the

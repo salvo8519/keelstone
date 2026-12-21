@@ -1,67 +1,49 @@
 {%- if enable_session_management and use_jwt %}
-"""Session repository (PostgreSQL async)."""
+"""Session registry repository (PostgreSQL async; Keelstone, adapted from upstream).
 
-from datetime import UTC, datetime
+Every check of a session happens in the statement that changes it, so two replicas renewing or
+ending the same session at once cannot both see it in force. A renewal and the end of a reused
+token run in one transaction: the row a failed renewal may still lock is never waited for by
+another transaction of the same request.
+"""
+
+from datetime import datetime, timedelta
+from ipaddress import IPv4Network, IPv6Network
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import ColumnElement, and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.session import Session
-from app.db.results import affected_rows
 
 
-async def get_by_id(db: AsyncSession, session_id: UUID) -> Session | None:
-    """Get session by ID."""
-    return await db.get(Session, session_id)
-
-
-async def get_by_refresh_token_hash(db: AsyncSession, token_hash: str) -> Session | None:
-    """Get session by refresh token hash."""
-    result = await db.execute(
-        select(Session).where(
-            Session.refresh_token_hash == token_hash,
-            Session.is_active.is_(True),
-        )
-    )
-    return result.scalar_one_or_none()
-
-
-async def get_user_sessions(
-    db: AsyncSession,
-    user_id: UUID,
-    *,
-    active_only: bool = True,
-) -> list[Session]:
-    """Get all sessions for a user."""
-    query = select(Session).where(Session.user_id == user_id)
-    if active_only:
-        query = query.where(Session.is_active.is_(True))
-    query = query.order_by(Session.last_used_at.desc())
-    result = await db.execute(query)
-    return list(result.scalars().all())
+def _in_force(now: datetime | ColumnElement[datetime]) -> tuple[ColumnElement[bool], ...]:
+    return (Session.revoked_at.is_(None), Session.expires_at > now, Session.idle_expires_at > now)
 
 
 async def create(
     db: AsyncSession,
     *,
     user_id: UUID,
-    refresh_token_hash: str,
-    expires_at: datetime,
-    device_name: str | None = None,
-    device_type: str | None = None,
-    ip_address: str | None = None,
-    user_agent: str | None = None,
+    organization_id: UUID | None,
+    now: datetime,
+    absolute: timedelta,
+    idle: timedelta,
+    user_agent: str | None,
+    ip_prefix: IPv4Network | IPv6Network | None,
 ) -> Session:
-    """Create a new session."""
+    """Start a session at ``now`` that ends after ``absolute``, or after ``idle`` without use,
+    with its first token generation (0)."""
+    expires_at = now + absolute
     session = Session(
         user_id=user_id,
-        refresh_token_hash=refresh_token_hash,
+        organization_id=organization_id,
+        created_at=now,
+        last_seen_at=now,
         expires_at=expires_at,
-        device_name=device_name,
-        device_type=device_type,
-        ip_address=ip_address,
+        idle_expires_at=min(now + idle, expires_at),
         user_agent=user_agent,
+        ip_prefix=ip_prefix,
     )
     db.add(session)
     await db.flush()
@@ -69,47 +51,77 @@ async def create(
     return session
 
 
-async def update_last_used(db: AsyncSession, session_id: UUID) -> None:
-    """Update session last used timestamp."""
-    await db.execute(
-        update(Session)
-        .where(Session.id == session_id)
-        .values(last_used_at=datetime.now(UTC))
-    )
-    await db.flush()
+async def renew(
+    db: AsyncSession, session_id: UUID, *, user_id: UUID, generation: int, idle: timedelta, grace: timedelta
+) -> tuple[datetime, int] | None:
+    """Renew a session in force with a refresh token of ``generation``, by the clock of the
+    database: the absolute expiry and the generation of the next token, or None.
 
-
-async def deactivate(db: AsyncSession, session_id: UUID) -> Session | None:
-    """Deactivate a session (logout)."""
-    session = await get_by_id(db, session_id)
-    if session:
-        session.is_active = False
-        db.add(session)
-        await db.flush()
-    return session
-
-
-async def deactivate_all_user_sessions(db: AsyncSession, user_id: UUID) -> int:
-    """Deactivate all sessions for a user. Returns count of deactivated sessions."""
+    A token of the current generation starts the next one. A token of the previous generation,
+    within ``grace`` of the start of the current one, receives a token of the current generation
+    and leaves its start unchanged, so that every tab renewing at once keeps the session. Any
+    other token is refused (``end_reused`` tells a reuse from an ended or expired session).
+    """
+    now = func.now()
+    current = Session.token_generation == generation
+    sibling = and_(Session.token_generation == generation + 1, Session.rotated_at > now - grace)
     result = await db.execute(
         update(Session)
-        .where(Session.user_id == user_id, Session.is_active.is_(True))
-        .values(is_active=False)
+        .where(Session.id == session_id, Session.user_id == user_id, *_in_force(now), or_(current, sibling))
+        .values(
+            last_seen_at=now,
+            idle_expires_at=func.least(now + idle, Session.expires_at),
+            token_generation=case((current, Session.token_generation + 1), else_=Session.token_generation),
+            rotated_at=case((current, now), else_=Session.rotated_at),
+        )
+        .returning(Session.expires_at, Session.token_generation)
     )
-    await db.flush()
-    return affected_rows(result)
+    row = result.first()
+    return None if row is None else (row[0], row[1])
 
 
-async def deactivate_by_refresh_token_hash(db: AsyncSession, token_hash: str) -> Session | None:
-    """Deactivate session by refresh token hash."""
-    session = await get_by_refresh_token_hash(db, token_hash)
-    if session:
-        session.is_active = False
-        db.add(session)
-        await db.flush()
-    return session
+async def end_reused(db: AsyncSession, session_id: UUID, *, user_id: UUID) -> Session | None:
+    """End a session in force whose refresh token ``renew`` refused (a reuse); None when the
+    session was already ended or expired. In the transaction of the refused renewal."""
+    now = func.now()
+    result = await db.scalars(
+        update(Session)
+        .where(Session.id == session_id, Session.user_id == user_id, *_in_force(now))
+        .values(revoked_at=now)
+        .returning(Session)
+    )
+    return result.first()
 
 
+async def in_force(db: AsyncSession, session_id: UUID, *, user_id: UUID, now: datetime) -> bool:
+    """Whether the session of ``user_id`` is neither ended nor expired."""
+    found = await db.scalar(
+        select(Session.id).where(Session.id == session_id, Session.user_id == user_id, *_in_force(now))
+    )
+    return found is not None
+
+
+async def revoke(
+    db: AsyncSession, session_id: UUID, *, user_id: UUID, by: UUID | None, now: datetime
+) -> Session | None:
+    """End a session of ``user_id`` still open; the session ended, or None."""
+    result = await db.scalars(
+        update(Session)
+        .where(Session.id == session_id, Session.user_id == user_id, Session.revoked_at.is_(None))
+        .values(revoked_at=now, revoked_by=by)
+        .returning(Session)
+    )
+    return result.first()
+
+
+async def list_in_force(db: AsyncSession, user_id: UUID, *, now: datetime) -> list[Session]:
+    """The sessions of a user still in force, the most recently used first."""
+    result = await db.execute(
+        select(Session)
+        .where(Session.user_id == user_id, *_in_force(now))
+        .order_by(Session.last_seen_at.desc(), Session.id)
+    )
+    return list(result.scalars().all())
 {%- else %}
 """Session repository - not configured."""
 {%- endif %}

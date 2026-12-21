@@ -31,7 +31,7 @@ REQUEST_SESSION = "keelstone_request"
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 
-def _engine(url: str) -> AsyncEngine:
+def _engine(url: str, server_settings: dict[str, str]) -> AsyncEngine:
     return create_async_engine(
         url,
         echo=settings.DB_ECHO,
@@ -41,17 +41,32 @@ def _engine(url: str) -> AsyncEngine:
         # Keelstone: errors and echo carry the values of a statement (hashes, e-mail addresses,
         # message text); they reach the logs only when debugging.
         hide_parameters=not settings.DEBUG,
+        connect_args={"server_settings": server_settings},
     )
 
 
+def timeout_settings() -> dict[str, str]:
+    """Keelstone: the lock and statement timeouts of the application login's connections, as
+    PostgreSQL settings. A request waits for a lock, and runs, for a bounded time; its error is a
+    503 (app/api/exception_handlers.py). System work (sign-in, the command line, the deletion of an
+    organization) is not bounded: one long statement is its normal case."""
+    return {
+        "lock_timeout": str(settings.DB_LOCK_TIMEOUT_MS),
+        "statement_timeout": str(settings.DB_STATEMENT_TIMEOUT_MS),
+    }
+
+
+# The PostgreSQL settings each login's connections start with (tests/test_db_timeouts.py).
+ENGINE_SETTINGS: dict[str, dict[str, str]] = {"application": timeout_settings(), "system": {}}
+
 # Requests: the application login.
-engine = _engine(settings.APP_DATABASE_URL)
+engine = _engine(settings.APP_DATABASE_URL, ENGINE_SETTINGS["application"])
 async_session_maker = async_sessionmaker(
     engine, class_=AsyncSession, expire_on_commit=False, info={REQUEST_SESSION: True}
 )
 
 # System work: the owner login.
-system_engine = _engine(settings.DATABASE_URL)
+system_engine = _engine(settings.DATABASE_URL, ENGINE_SETTINGS["system"])
 system_session_maker = async_sessionmaker(system_engine, class_=AsyncSession, expire_on_commit=False)
 
 
