@@ -59,6 +59,10 @@ celery_app.conf.beat_schedule = {
         "task": "app.worker.tasks.storage_tasks.cleanup_storage_task",
         "schedule": crontab(hour=4, minute=30),
     },
+    "retention": {
+        "task": "app.worker.tasks.retention_tasks.retention_task",
+        "schedule": crontab(hour=4, minute=15),
+    },
 {%- endif %}
 {%- if enable_rag %}
     "rag-sync-check": {

@@ -1,0 +1,193 @@
+{%- if enable_teams and use_postgresql %}
+"""Token usage of agent turns, per model call and per tenant (Keelstone, decision record 0001).
+
+Each agent turn is metered (``metered_turn``, entered by ``in_turn`` in app/services/agent.py):
+the framework reports every model call as it ends (``record_model_call``, from the hooks of
+app/agents/usage.py), the turn learns who it belongs to once its conversation is resolved
+(``attribute``, from ``persist_user_turn``), and the calls are written when the turn ends,
+whether it completed, failed or was stopped. Independent of billing: no credits are computed.
+
+The identifiers are the turn's own, set by the code that verified them (the authenticated user,
+the conversation the user may write); the telemetry context is not read. Writes run in a system
+session: the application login cannot write usage (app/db/tenancy.py). A failure to write is
+logged and does not fail the turn.
+"""
+
+import asyncio
+import logging
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
+from uuid import UUID
+
+from app.core.config import settings
+from app.db.models.usage_event import MODEL_LENGTH, PROVIDER_LENGTH, UsageEvent, add_months, month_of
+from app.db.session import SessionFactory, system_session
+from app.repositories import usage_event_repo
+{%- if enable_session_management and use_jwt %}
+from app.repositories import session_repo
+{%- endif %}
+
+logger = logging.getLogger(__name__)
+
+# The name of a provider or model a framework does not report.
+UNKNOWN = "unknown"
+# Months of partitions created ahead of the current one: a missed run of the daily task leaves a
+# month of margin before an insert finds no partition.
+PARTITIONS_AHEAD = 1
+
+
+@dataclass(frozen=True)
+class ModelCall:
+    """The tokens one model call used, as the provider reported them."""
+
+    provider: str
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int
+    occurred_at: datetime
+
+
+@dataclass
+class TurnUsage:
+    """The model calls of one turn and who the turn belongs to."""
+
+    turn_id: UUID
+    organization_id: UUID | None = None
+    user_id: UUID | None = None
+    api_key_id: UUID | None = None
+    conversation_id: UUID | None = None
+    calls: list[ModelCall] = field(default_factory=list)
+
+    def events(self) -> list[UsageEvent]:
+        if self.organization_id is None:
+            return []
+        return [
+            UsageEvent(
+                organization_id=self.organization_id,
+                user_id=self.user_id,
+                api_key_id=self.api_key_id,
+                conversation_id=self.conversation_id,
+                turn_id=self.turn_id,
+                provider=call.provider,
+                model=call.model,
+                input_tokens=call.input_tokens,
+                output_tokens=call.output_tokens,
+                cached_tokens=call.cached_tokens,
+                occurred_at=call.occurred_at,
+            )
+            for call in self.calls
+        ]
+
+
+_turn: ContextVar[TurnUsage | None] = ContextVar("usage_turn", default=None)
+
+
+def _tokens(value: object) -> int:
+    return value if isinstance(value, int) and value > 0 else 0
+
+
+def record_model_call(
+    *, provider: str | None, model: str | None, input_tokens: object, output_tokens: object, cached_tokens: object
+) -> None:
+    """Add a finished model call to the turn in progress; outside a turn it is not metered."""
+    turn = _turn.get()
+    if turn is None:
+        return
+    turn.calls.append(
+        ModelCall(
+            provider=(provider or UNKNOWN)[:PROVIDER_LENGTH],
+            model=(model or UNKNOWN)[:MODEL_LENGTH],
+            input_tokens=_tokens(input_tokens),
+            output_tokens=_tokens(output_tokens),
+            cached_tokens=_tokens(cached_tokens),
+            occurred_at=datetime.now(UTC),
+        )
+    )
+
+
+def attribute(
+    *,
+    organization_id: UUID | str | None,
+    user_id: UUID | str | None = None,
+    api_key_id: UUID | str | None = None,
+    conversation_id: UUID | str | None = None,
+) -> None:
+    """Name who the turn in progress belongs to (identifiers already verified by the caller)."""
+    turn = _turn.get()
+    if turn is None:
+        return
+    turn.organization_id = UUID(str(organization_id)) if organization_id else None
+    turn.user_id = UUID(str(user_id)) if user_id else None
+    turn.api_key_id = UUID(str(api_key_id)) if api_key_id else None
+    turn.conversation_id = UUID(str(conversation_id)) if conversation_id else None
+
+
+async def save(turn: TurnUsage) -> None:
+    """Write the calls of a finished turn; a failure is logged, never raised."""
+    if not turn.calls:
+        return
+    if turn.organization_id is None:
+        logger.warning("usage_not_recorded", extra={"reason": "no organization", "calls": len(turn.calls)})
+        return
+    try:
+        async with system_session("usage metering") as db:
+            await usage_event_repo.record(db, turn.events())
+    except Exception:
+        logger.exception("usage_record_failed", extra={"calls": len(turn.calls)})
+
+
+@asynccontextmanager
+async def metered_turn(turn_id: str | UUID) -> AsyncGenerator[TurnUsage]:
+    """Meter the model calls of the block as one turn, written when the block ends."""
+    turn = TurnUsage(turn_id=UUID(str(turn_id)))
+    token = _turn.set(turn)
+    try:
+        yield turn
+    finally:
+        _turn.reset(token)
+        # A stopped turn is cancelled: the write still completes.
+        await asyncio.shield(save(turn))
+
+
+# --- Retention -----------------------------------------------------------------------------
+
+
+def usage_kept_from(today: date) -> date:
+    """The first day whose usage is kept: ``USAGE_RETENTION_MONTHS`` before ``today`` (the last
+    day of that month when it is shorter)."""
+    first = add_months(month_of(today), -settings.USAGE_RETENTION_MONTHS)
+    last_day = (add_months(first, 1) - timedelta(days=1)).day
+    return first.replace(day=min(today.day, last_day))
+
+
+async def maintain(sessions: SessionFactory, *, today: date | None = None) -> dict[str, object]:
+    """The daily retention task: usage partitions created ahead and dropped past the retention,
+    daily totals past the retention deleted{% if enable_session_management and use_jwt %}, sessions ended longer ago than
+    ``SESSION_RETENTION_DAYS`` deleted{% endif %}."""
+    today = today or datetime.now(UTC).date()
+    kept_from = usage_kept_from(today)
+    async with sessions() as db:
+        created = await usage_event_repo.create_partitions(db, today=today, ahead=PARTITIONS_AHEAD)
+        dropped = await usage_event_repo.drop_partitions(db, before=kept_from)
+        daily = await usage_event_repo.delete_daily(db, before=kept_from)
+{%- if enable_session_management and use_jwt %}
+        ended = await session_repo.delete_ended(
+            db, before=datetime.now(UTC) - timedelta(days=settings.SESSION_RETENTION_DAYS)
+        )
+{%- endif %}
+        await db.commit()
+    result: dict[str, object] = {
+        "partitions_created": created,
+        "partitions_dropped": dropped,
+        "daily_rows_deleted": daily,
+{%- if enable_session_management and use_jwt %}
+        "sessions_deleted": ended,
+{%- endif %}
+    }
+    logger.info("retention_done", extra=result)
+    return result
+{%- endif %}

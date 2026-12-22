@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: '526957132450'
+source_hash: 9c5f00694a30
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -212,3 +212,29 @@ definitiva mantiene l'avviso dell'eliminazione ancora in attesa.
 
 La cancellazione definitiva richiede un worker attivo con il suo scheduler (`make dev` li
 avvia). Il log indica un account cancellato solo con il suo pseudonimo (`account_purged`).
+
+## Conservazione dell'uso dei token e delle sessioni {#conservazione}
+
+Ogni tabella che cresce con l'uso ha un'impostazione di conservazione e un task giornaliero che la
+applica (`retention_task`, alle 04:15 sullo scheduler del backend dei task).
+
+L'uso dei token registra una riga per ogni chiamata al modello di un turno dell'agente in
+`usage_events`: l'organizzazione, l'utente (o la chiave API), la conversazione, il turno, il
+provider, il modello e i token di input, di output e in cache dichiarati dal provider. Nessun
+prompt, risposta o documento viene memorizzato. La tabella è partizionata per mese (UTC); il task
+crea in anticipo la partizione del mese successivo ed elimina una partizione quando tutto il suo
+mese è più vecchio di `USAGE_RETENTION_MONTHS`, quindi un evento è conservato almeno per quel
+periodo e meno di un mese in più. `usage_daily` contiene i totali per organizzazione, giorno,
+provider e modello; il task elimina i giorni più vecchi del periodo di conservazione. L'uso è
+scritto solo dalla piattaforma e letto dagli owner e dagli admin della sua organizzazione. Quando
+un utente, una chiave API o una conversazione vengono eliminati, il loro uso resta senza
+quell'identificativo; quando viene eliminata un'organizzazione, il suo uso viene eliminato con
+essa.
+
+Il registro delle sessioni conserva una sessione terminata (uscita, revocata, scaduta o inattiva
+oltre la sua durata) per `SESSION_RETENTION_DAYS` dalla fine, poi il task la elimina.
+
+| Impostazione | Predefinito | Significato |
+| --- | --- | --- |
+| `USAGE_RETENTION_MONTHS` | `13` | Mesi di conservazione dell'uso dei token (da 1 a 120) |
+| `SESSION_RETENTION_DAYS` | `30` | Giorni di conservazione di una sessione terminata (da 1 a 3650) |

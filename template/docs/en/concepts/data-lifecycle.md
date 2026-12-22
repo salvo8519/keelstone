@@ -194,3 +194,27 @@ account. The notice is still sent: the purge keeps the pending notice of the del
 
 The purge needs a running worker and its scheduler (`make dev` starts them). The log names a
 purged account by its pseudonym only (`account_purged`).
+
+## Retention of token usage and sessions {#retention}
+
+Every table that grows with use has a retention setting and a daily task that enforces it
+(`retention_task`, 04:15 on the scheduler of the task backend).
+
+Token usage records one row per model call of an agent turn in `usage_events`: the organization,
+the user (or API key), the conversation, the turn, the provider, the model and the input,
+output and cached tokens the provider reported. No prompt, answer or document is stored. The
+table is partitioned by month (UTC); the task creates the partition of the next month ahead of
+time and drops a partition once its whole month is older than `USAGE_RETENTION_MONTHS`, so an
+event is kept at least that long and less than a month longer. `usage_daily` holds the totals
+per organization, day, provider and model; the task deletes the days older than the retention.
+Usage is written by the platform only and read by the owners and admins of its organization.
+When a user, an API key or a conversation is deleted, its usage stays without that identifier;
+when an organization is deleted, its usage goes with it.
+
+The session registry keeps an ended session (signed out, revoked, expired or idle past its
+lifetime) for `SESSION_RETENTION_DAYS` after its end, then the task deletes it.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `USAGE_RETENTION_MONTHS` | `13` | Months token usage is kept (1 to 120) |
+| `SESSION_RETENTION_DAYS` | `30` | Days an ended session is kept (1 to 3650) |

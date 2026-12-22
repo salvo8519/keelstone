@@ -357,6 +357,11 @@ POLICIES: dict[str, list[Policy]] = {
             check=f"user_id = {ME} AND revoked_at IS NOT NULL AND revoked_by = {ME}",
         ),
     ],
+    # Keelstone (block B): token usage is read by the owners and admins of its organization. It is
+    # written by metering in system sessions only (app/services/usage_metering.py): no policy
+    # lets the application login write, change or delete a row, so usage cannot be forged.
+    "usage_events": [Policy("SELECT", using=_ORG_ADMIN)],
+    "usage_daily": [Policy("SELECT", using=_ORG_ADMIN)],
     # Append-only for the application: it records, only system code reads.
     # Written, never read, by the application login: an entry names its own actor, or the
     # organization of the API key that acts. Read by the platform administration only.

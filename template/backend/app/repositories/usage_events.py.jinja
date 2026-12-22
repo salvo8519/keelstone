@@ -1,0 +1,99 @@
+{%- if enable_teams and use_postgresql %}
+"""Token usage repository (Keelstone, decision record 0001).
+
+Adapted from upstream's ``app/repositories/usage_event.py`` (credits system): ``create`` became
+``record``, which writes the events of a turn and adds them to the daily totals in the caller's
+transaction; ``delete_older_than`` became the monthly partitions' maintenance. Writes and
+maintenance run in system sessions (the application login can only read, app/db/tenancy.py).
+"""
+
+from collections.abc import Sequence
+from datetime import date
+from uuid import UUID
+
+from sqlalchemy import delete, text
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models.usage_event import (
+    UsageDaily,
+    UsageEvent,
+    add_months,
+    month_of,
+    partition_month,
+    partition_name,
+    partition_statement,
+)
+from app.db.results import affected_rows
+
+_DAILY_TOTALS = ("calls", "input_tokens", "output_tokens", "cached_tokens")
+
+
+async def record(db: AsyncSession, events: Sequence[UsageEvent]) -> None:
+    """Insert ``events`` (each with its ``occurred_at``) and add them to ``usage_daily``."""
+    if not events:
+        return
+    db.add_all(events)
+    await db.flush()
+    totals: dict[tuple[UUID, date, str, str], dict[str, int]] = {}
+    for event in events:
+        key = (event.organization_id, event.occurred_at.date(), event.provider, event.model)
+        row = totals.setdefault(key, dict.fromkeys(_DAILY_TOTALS, 0))
+        row["calls"] += 1
+        row["input_tokens"] += event.input_tokens
+        row["output_tokens"] += event.output_tokens
+        row["cached_tokens"] += event.cached_tokens
+    statement = insert(UsageDaily).values(
+        [
+            {"organization_id": org, "day": day, "provider": provider, "model": model, **values}
+            for (org, day, provider, model), values in totals.items()
+        ]
+    )
+    await db.execute(
+        statement.on_conflict_do_update(
+            index_elements=[UsageDaily.organization_id, UsageDaily.day, UsageDaily.provider, UsageDaily.model],
+            set_={column: getattr(UsageDaily, column) + statement.excluded[column] for column in _DAILY_TOTALS},
+        )
+    )
+
+
+async def partitions(db: AsyncSession) -> dict[str, date]:
+    """The monthly partitions of ``usage_events``, by name, with the month each holds."""
+    result = await db.execute(
+        text(
+            "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid"
+            " WHERE i.inhparent = CAST(:parent AS regclass)"
+        ),
+        {"parent": UsageEvent.__tablename__},
+    )
+    found = {name: partition_month(name) for name in result.scalars()}
+    return {name: month for name, month in found.items() if month is not None}
+
+
+async def create_partitions(db: AsyncSession, *, today: date, ahead: int) -> list[str]:
+    """Create the partitions of the month of ``today`` and of the ``ahead`` months after it;
+    the names of those that did not exist."""
+    existing = await partitions(db)
+    created = []
+    for offset in range(ahead + 1):
+        month = add_months(month_of(today), offset)
+        if partition_name(month) not in existing:
+            await db.execute(text(partition_statement(month)))
+            created.append(partition_name(month))
+    return created
+
+
+async def drop_partitions(db: AsyncSession, *, before: date) -> list[str]:
+    """Drop the partitions whose whole month is before ``before``; their names."""
+    dropped = []
+    for name, month in sorted((await partitions(db)).items()):
+        if add_months(month, 1) <= before:
+            await db.execute(text(f'DROP TABLE "{name}"'))
+            dropped.append(name)
+    return dropped
+
+
+async def delete_daily(db: AsyncSession, *, before: date) -> int:
+    """Delete the daily totals of the days before ``before``."""
+    return affected_rows(await db.execute(delete(UsageDaily).where(UsageDaily.day < before)))
+{%- endif %}

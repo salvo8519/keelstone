@@ -933,6 +933,15 @@ class Settings(BaseSettings):
     # Keelstone: days a finished event of the transactional outbox is kept (app/services/outbox.py).
     # A privacy parameter: events name e-mail addresses. Pending events are kept until finished.
     OUTBOX_RETENTION_DAYS: int = Field(default=7, ge=1, le=365)
+    # Keelstone: months the token usage of model calls is kept, raw events and daily totals
+    # (app/db/models/usage_event.py). Whole monthly partitions are dropped: an event is kept at
+    # least this long and less than a month longer.
+    USAGE_RETENTION_MONTHS: int = Field(default=13, ge=1, le=120)
+{%- if enable_session_management and use_jwt %}
+    # Keelstone: days an ended or expired session stays in the registry (user_sessions), counted
+    # from its end, before the daily task deletes it.
+    SESSION_RETENTION_DAYS: int = Field(default=30, ge=1, le=3650)
+{%- endif %}
 
     # Keelstone: days between the request to delete an account and its purge
     # (app/services/account_deletion.py). The account is inactive meanwhile and an administrator

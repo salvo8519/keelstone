@@ -56,6 +56,13 @@ from app.services.rag.tenancy import set_reader
 {%- if enable_teams %}
 from app.repositories import organization_repo
 {%- endif %}
+{%- if enable_teams and use_postgresql %}
+from app.services import usage_metering
+{%- if not (use_pydantic_ai or use_pydantic_deep) %}
+# Registers the callback that meters every LangChain model call (app/agents/usage.py).
+import app.agents.usage  # noqa: F401
+{%- endif %}
+{%- endif %}
 
 logger = logging.getLogger(__name__)
 
@@ -147,8 +154,14 @@ async def send_error(websocket: WebSocket, code: AgentError) -> bool:
 
 async def in_turn(turn: Awaitable[T]) -> T:
     """Keelstone: run one agent turn with its own turn id and span (app/core/telemetry_context.py)."""
-    with agent_turn():
+    with agent_turn() as turn_id:
+{%- if enable_teams and use_postgresql %}
+        # The tokens of the turn's model calls, written when it ends (app/services/usage_metering.py).
+        async with usage_metering.metered_turn(turn_id):
+            return await turn
+{%- else %}
         return await turn
+{%- endif %}
 
 
 class AgentConnectionManager:
@@ -234,8 +247,9 @@ async def persist_user_turn(
     Returns ``(conversation_id, was_newly_created, organization_id)``. When
     ``was_newly_created`` is True the caller should emit a ``conversation_created``
     WebSocket event. ``organization_id`` is the conversation's owning org (the user's
-    Personal org for new conversations) so usage events can be billed correctly;
-    None when teams are disabled or no org context is available.
+    Personal org for new conversations), also when the turn continues the connection's
+    conversation without naming it: the turn's logs, spans and usage name it. None when
+    teams are disabled or no org context is available.
 
     Other failures to persist are logged and the turn goes on; an access refusal
     is not one of them.
@@ -251,12 +265,14 @@ async def persist_user_turn(
         async with get_db_context() as db:
             conv_service = get_conversation_service(db)
 
-            if requested_conversation_id:
-                current_conversation_id = requested_conversation_id
-                conv = await conv_service.get_conversation(UUID(requested_conversation_id){% if websocket_auth_jwt %}, user_id=user.id{% endif %})
+            # Keelstone: a turn that continues the connection's conversation without naming it
+            # is resolved like one that names it: access checked again, organization known.
+            if requested_conversation_id or current_conversation_id:
+                current_conversation_id = requested_conversation_id or current_conversation_id
+                conv = await conv_service.get_conversation(UUID(current_conversation_id){% if websocket_auth_jwt %}, user_id=user.id{% endif %})
                 if not conv.title and user_message:
                     await conv_service.update_conversation(
-                        UUID(requested_conversation_id),
+                        UUID(current_conversation_id),
                         ConversationUpdate(title=truncate_title(user_message)),
 {%- if websocket_auth_jwt %}
                         user_id=user.id,
@@ -266,7 +282,7 @@ async def persist_user_turn(
                 if getattr(conv, "organization_id", None) is not None:
                     organization_id = str(conv.organization_id)
 {%- endif %}
-            elif not current_conversation_id:
+            else:
 {%- if enable_teams and websocket_auth_jwt %}
                 personal_org = await organization_repo.get_personal_for_user(db, user.id)
                 if personal_org is not None:
@@ -309,6 +325,15 @@ async def persist_user_turn(
 
     # Keelstone: the rest of the turn is logged and traced under its conversation and organization.
     bind_telemetry(conversation_id=current_conversation_id, organization_id=organization_id)
+{%- if enable_teams and use_postgresql %}
+    usage_metering.attribute(
+        organization_id=organization_id,
+{%- if websocket_auth_jwt %}
+        user_id=user.id,
+{%- endif %}
+        conversation_id=current_conversation_id,
+    )
+{%- endif %}
     return current_conversation_id, newly_created, organization_id
 
 

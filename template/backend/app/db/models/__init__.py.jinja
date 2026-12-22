@@ -57,6 +57,8 @@ from app.db.models.api_key import ApiKey
 from app.db.models.stored_object import StoredObject
 {%- set _ = models.append("OutboxEvent") %}
 from app.db.models.outbox_event import OutboxEvent
+{%- set _ = models.extend(["UsageDaily", "UsageEvent"]) %}
+from app.db.models.usage_event import UsageDaily, UsageEvent
 {%- endif %}
 {%- if enable_teams and enable_rag and use_jwt %}
 {%- set _ = models.append("KnowledgeBase") %}
