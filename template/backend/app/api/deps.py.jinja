@@ -496,39 +496,48 @@ async def get_active_organization(
 {%- endif %}
     """
 
-    if x_organization_id is None:
-        org = await organization_repo.get_personal_for_user(db, user.id)
-        if not org:
-            raise NotFoundError(message="Personal organization not found — please re-register")
-        # Keelstone (block B): the same refusal as with the header, should an owner of the
-        # personal organization have suspended its creator.
-        ensure_in_force(
-            await member_repo.get(db, organization_id=org.id, user_id=user.id, include_suspended=True), org.id
-        )
-{%- if use_postgresql %}
-        await bind_organization(db, org.id)
-{%- endif %}
-        set_language(getattr(org, "default_locale", None), LanguageSource.ORGANIZATION)
-        bind_telemetry(organization_id=org.id)
-        return org
-
-    membership = await member_repo.get(db, organization_id=x_organization_id, user_id=user.id, include_suspended=True)
-    # Keelstone (block B): a member whose access an owner or administrator suspended is refused
-    # in this organization at once (403, MEMBERSHIP_SUSPENDED), and only in it.
-    ensure_in_force(membership, x_organization_id)
-    if not membership:
-        raise NotFoundError(
-            message="Organization not found or access denied",
-            details={"org_id": str(x_organization_id)},
-        )
-    org = await organization_repo.get_by_id(db, x_organization_id)
-    if not org:
-        raise NotFoundError(message="Organization not found", details={"org_id": str(x_organization_id)})
+    org = await resolve_active_organization(db, user.id, x_organization_id)
 {%- if use_postgresql %}
     await bind_organization(db, org.id)
 {%- endif %}
     set_language(getattr(org, "default_locale", None), LanguageSource.ORGANIZATION)
     bind_telemetry(organization_id=org.id)
+    return org
+
+
+async def resolve_active_organization(db: AsyncSession, user_id: UUID, requested: UUID | None) -> Organization:
+    """Keelstone: the organization a request or a WebSocket connection acts in: ``requested`` if
+    the user is a member in force of it, otherwise (None) the user's personal organization. The
+    one resolution of the active organization, for ``get_active_organization`` and
+    ``get_active_organization_ws``.
+
+    Raises:
+        NotFoundError: The user is not a member of the organization, or it does not exist.
+        AuthorizationError: The user's access to it is suspended (``MEMBERSHIP_SUSPENDED``).
+    """
+    if requested is None:
+        org = await organization_repo.get_personal_for_user(db, user_id)
+        if not org:
+            raise NotFoundError(message="Personal organization not found — please re-register")
+        # Keelstone (block B): the same refusal as with the header, should an owner of the
+        # personal organization have suspended its creator.
+        ensure_in_force(
+            await member_repo.get(db, organization_id=org.id, user_id=user_id, include_suspended=True), org.id
+        )
+        return org
+
+    membership = await member_repo.get(db, organization_id=requested, user_id=user_id, include_suspended=True)
+    # Keelstone (block B): a member whose access an owner or administrator suspended is refused
+    # in this organization at once (403, MEMBERSHIP_SUSPENDED), and only in it.
+    ensure_in_force(membership, requested)
+    if not membership:
+        raise NotFoundError(
+            message="Organization not found or access denied",
+            details={"org_id": str(requested)},
+        )
+    org = await organization_repo.get_by_id(db, requested)
+    if not org:
+        raise NotFoundError(message="Organization not found", details={"org_id": str(requested)})
     return org
 
 
@@ -798,6 +807,49 @@ async def get_current_user_ws(
 
 
 CurrentUserWS = Annotated[User, Depends(get_current_user_ws)]
+{%- if enable_teams and use_postgresql %}
+
+# Keelstone: the query parameter that names the active organization of a WebSocket connection (a
+# browser cannot send the X-Organization-Id header on a handshake). An identifier, not a secret.
+ORGANIZATION_QUERY = "organization_id"
+# Keelstone: how a WebSocket handshake closes when its organization is not one of the user's, or
+# when the user's access to it is suspended (block B): static reasons, one code each.
+ORGANIZATION_NOT_AVAILABLE_CLOSE = (4004, "Organization not available")
+MEMBERSHIP_SUSPENDED_CLOSE = (4005, "Membership suspended")
+
+
+async def get_active_organization_ws(websocket: WebSocket, user: CurrentUserWS) -> UUID:
+    """Keelstone: the active organization of a WebSocket connection, resolved as for a request
+    (``resolve_active_organization``): the organization named by ``?organization_id=`` if the user
+    is a member in force of it, otherwise the user's personal organization. It is bound for the
+    connection, so row level security applies to its turns, which act in it: their usage is
+    counted for it (decision record 0001, usage attribution).
+
+    Raises:
+        WebSocketException: The named organization is not one of the user's
+            (``ORGANIZATION_NOT_AVAILABLE_CLOSE``), or the user's access to it is suspended
+            (``MEMBERSHIP_SUSPENDED_CLOSE``).
+    """
+    requested = websocket.query_params.get(ORGANIZATION_QUERY)
+    not_available = WebSocketException(*ORGANIZATION_NOT_AVAILABLE_CLOSE)
+    try:
+        organization_id = UUID(requested) if requested is not None else None
+    except ValueError:
+        raise not_available from None
+    try:
+        async with get_db_context() as db:
+            organization = await resolve_active_organization(db, user.id, organization_id)
+    except NotFoundError:
+        raise not_available from None
+    except AuthorizationError:
+        raise WebSocketException(*MEMBERSHIP_SUSPENDED_CLOSE) from None
+    await bind_organization(None, organization.id)
+    bind_telemetry(organization_id=organization.id)
+    return organization.id
+
+
+ActiveOrganizationWS = Annotated[UUID, Depends(get_active_organization_ws)]
+{%- endif %}
 {%- if not use_delegated_auth %}
 
 

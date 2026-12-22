@@ -19,6 +19,7 @@ from app.worker.tasks.rag_tasks import (
 {%- if enable_teams and use_postgresql %}
 from app.worker.tasks.account_deletion_tasks import purge_deleted_accounts_task
 from app.worker.tasks.outbox_tasks import drain_outbox_task, prune_outbox_task
+from app.worker.tasks.retention_tasks import retention_task
 from app.worker.tasks.storage_tasks import cleanup_storage_task, migrate_object_task
 {%- endif %}
 {%- if enable_email and enable_billing %}
@@ -67,6 +68,7 @@ class WorkerSettings:
         traced(drain_outbox_task),
         traced(prune_outbox_task),
         traced(purge_deleted_accounts_task),
+        traced(retention_task),
 {%- endif %}
 {%- if enable_email and enable_billing %}
         traced(send_trial_reminders_task),
@@ -89,6 +91,7 @@ class WorkerSettings:
         cron(traced(drain_outbox_task)),
         cron(traced(prune_outbox_task), hour=4, minute=45),
         cron(traced(purge_deleted_accounts_task), minute=20),
+        cron(traced(retention_task), hour=4, minute=15),
 {%- endif %}
 {%- if enable_email and enable_billing %}
         cron(traced(send_trial_reminders_task), hour=9, minute=0),

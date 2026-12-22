@@ -55,7 +55,18 @@ from app.services.rag.tenancy import set_reader
 {%- endif %}
 {%- if enable_teams %}
 from app.repositories import member_repo, organization_repo
-from app.services.member import MEMBERSHIP_SUSPENDED, ensure_in_force
+from app.services.member import MEMBERSHIP_SUSPENDED
+{%- endif %}
+{%- if enable_teams and use_postgresql %}
+from app.core.logging import acting_admin_var
+from app.db.session import system_session
+from app.db.tenancy import bound_organization
+from app.repositories import conversation_repo
+from app.services import usage_metering
+{%- if not (use_pydantic_ai or use_pydantic_deep) %}
+# Registers the callback that meters every LangChain model call (app/agents/usage.py).
+import app.agents.usage  # noqa: F401
+{%- endif %}
 {%- endif %}
 
 logger = logging.getLogger(__name__)
@@ -66,11 +77,20 @@ T = TypeVar("T")
 THINKING_EFFORTS = frozenset({"low", "medium", "high"})
 # Frames that are not turns: they control the one running (app/services/agent_session.py).
 CONTROL_FRAME_TYPES = frozenset({"stop", "ask_user_response", "resume"})
+# Keelstone: the control frames that let a paused turn go on, to more model calls: an answer to
+# the agent's questions, the decisions that resume an interrupted run.
+CONTINUATION_FRAME_TYPES = frozenset({"ask_user_response", "resume"})
 
 
 def starts_turn(data: dict[str, Any]) -> bool:
     """Keelstone: whether a frame starts an agent turn, as the sessions decide it: a text or files."""
     return data.get("type") not in CONTROL_FRAME_TYPES and bool(data.get("message") or data.get("file_ids"))
+
+
+def continues_turn(data: dict[str, Any]) -> bool:
+    """Keelstone: whether a frame lets a paused turn go on (``CONTINUATION_FRAME_TYPES``): it is
+    checked like a frame that starts one."""
+    return data.get("type") in CONTINUATION_FRAME_TYPES
 
 
 class AgentError(StrEnum):
@@ -87,6 +107,15 @@ class AgentError(StrEnum):
     RATE_LIMITED = "rate_limited"
     CONVERSATION_NOT_AVAILABLE = "conversation_not_available"
     TURN_FAILED = "turn_failed"
+    # Keelstone: the turn's conversation could not be saved, so its usage could not be attributed:
+    # the model is not run (usage_metering).
+    TURN_NOT_RECORDED = "turn_not_recorded"
+    # Keelstone: the conversation belongs to another organization than the connection's active
+    # one, where the user may continue it: its cost would move between companies. The event
+    # names that organization (``organization_id``) so that the client can switch to it.
+    CONVERSATION_IN_OTHER_ORGANIZATION = "conversation_in_other_organization"
+    # Keelstone: the user is no longer a member of the connection's organization.
+    ORGANIZATION_NOT_AVAILABLE = "organization_not_available"
     NOTHING_TO_RESUME = "nothing_to_resume"
     DECISIONS_MISMATCH = "decisions_mismatch"
     MEMBERSHIP_SUSPENDED = "membership_suspended"
@@ -102,20 +131,36 @@ AGENT_ERROR_MESSAGES: dict[AgentError, str] = {
     AgentError.RATE_LIMITED: N_("Rate limit exceeded"),
     AgentError.CONVERSATION_NOT_AVAILABLE: N_("This conversation is not available to you."),
     AgentError.TURN_FAILED: N_("The agent could not complete this turn. Try again."),
+    AgentError.CONVERSATION_IN_OTHER_ORGANIZATION: N_(
+        "This conversation belongs to another organization. Switch to it to continue."
+    ),
+    AgentError.ORGANIZATION_NOT_AVAILABLE: N_("You are no longer a member of this organization."),
+    AgentError.TURN_NOT_RECORDED: N_("The conversation could not be saved, so the agent did not answer. Try again."),
     AgentError.NOTHING_TO_RESUME: N_("There is no pending action to resume."),
     AgentError.DECISIONS_MISMATCH: N_("The decisions do not match the pending actions."),
     AgentError.MEMBERSHIP_SUSPENDED: N_("Your access to the organization of this conversation is suspended."),
 }
 
 
-def refused_turn_error(refusal: Exception) -> AgentError:
-    """Keelstone: the error event of a turn ``persist_user_turn`` refused: a suspended access to
-    the conversation's organization, or a conversation the user may not write to."""
+class TurnRefused(Exception):
+    """Keelstone: the turn is refused before the model runs; ``code`` is the error the client gets,
+    ``details`` the fields its event adds (identifiers the user may know, never error text)."""
+
+    def __init__(self, code: AgentError, **details: str) -> None:
+        super().__init__(code.value)
+        self.code = code
+        self.details = details
+
+    @classmethod
+    def of(cls, error: Exception) -> "TurnRefused":
+        """The refusal of a turn whose conversation the conversation service refused: a suspended
+        access to its organization, or a conversation the user may not write to (one code for
+        both, no detail of the error)."""
 {%- if enable_teams %}
-    if getattr(refusal, "code", None) == MEMBERSHIP_SUSPENDED:
-        return AgentError.MEMBERSHIP_SUSPENDED
+        if getattr(error, "code", None) == MEMBERSHIP_SUSPENDED:
+            return cls(AgentError.MEMBERSHIP_SUSPENDED)
 {%- endif %}
-    return AgentError.CONVERSATION_NOT_AVAILABLE
+        return cls(AgentError.CONVERSATION_NOT_AVAILABLE)
 
 
 def turn_options_problem(data: dict[str, Any]) -> AgentError | None:
@@ -151,17 +196,29 @@ async def send_event(websocket: WebSocket, event_type: str, data: Any) -> bool:
         return False
 
 
-async def send_error(websocket: WebSocket, code: AgentError) -> bool:
-    """Keelstone: send an ``error`` event with its stable code and a translated message."""
+async def send_error(websocket: WebSocket, code: AgentError, **details: str) -> bool:
+    """Keelstone: send an ``error`` event with its stable code, a translated message and the
+    ``details`` of the code (``TurnRefused.details``)."""
     return await send_event(
-        websocket, "error", {"code": code.value, "message": gettext(AGENT_ERROR_MESSAGES[code])}
+        websocket, "error", {"code": code.value, "message": gettext(AGENT_ERROR_MESSAGES[code]), **details}
     )
+
+
+async def send_refusal(websocket: WebSocket, refused: "TurnRefused") -> bool:
+    """Keelstone: the ``error`` event of a refused turn."""
+    return await send_error(websocket, refused.code, **refused.details)
 
 
 async def in_turn(turn: Awaitable[T]) -> T:
     """Keelstone: run one agent turn with its own turn id and span (app/core/telemetry_context.py)."""
-    with agent_turn():
+    with agent_turn() as turn_id:
+{%- if enable_teams and use_postgresql %}
+        # The tokens of the turn's model calls, written when it ends (app/services/usage_metering.py).
+        async with usage_metering.metered_turn(turn_id):
+            return await turn
+{%- else %}
         return await turn
+{%- endif %}
 
 
 class AgentConnectionManager:
@@ -228,6 +285,14 @@ def build_message_history(
 {%- if use_database %}
 
 
+def _is_uuid(value: object) -> bool:
+    try:
+        UUID(str(value))
+    except ValueError:
+        return False
+    return True
+
+
 def truncate_title(text: str, limit: int = 50) -> str:
     """Return text truncated to ``limit`` characters."""
     return text[:limit] if len(text) > limit else text
@@ -246,31 +311,112 @@ async def persist_user_turn(
 
     Returns ``(conversation_id, was_newly_created, organization_id)``. When
     ``was_newly_created`` is True the caller should emit a ``conversation_created``
-    WebSocket event. ``organization_id`` is the conversation's owning org (the user's
-    Personal org for new conversations) so usage events can be billed correctly;
-    None when teams are disabled or no org context is available.
+    WebSocket event. ``organization_id`` is the organization the turn acts in, also when it
+    continues the connection's conversation without naming it: the turn's logs, spans and
+    usage name it. With teams and PostgreSQL it is the connection's active organization
+    (decision record 0001, usage attribution: usage is counted for the company, with the user on
+    each row); a new conversation is created in it, a conversation of another organization is
+    refused rather than charged to the active one, and a conversation from before organizations
+    is pinned to it before its first prompt is stored. Without an active organization, the
+    conversation's own (the user's personal one for new conversations). None when teams are
+    disabled or no org context is available.
 
     Other failures to persist are logged and the turn goes on; an access refusal
     is not one of them.
 
     Raises:
-        NotFoundError: The requested conversation does not exist, or is neither
-            the user's nor shared with them.
-        AuthorizationError: It is shared with the user read-only, or the user's access to its
-            organization is suspended (code ``MEMBERSHIP_SUSPENDED``).
+        TurnRefused: The one refusal of a turn (Keelstone), with the code its client gets: the
+            conversation is not available to the user (it does not exist, is neither theirs nor
+            shared with them, or is shared read-only), belongs to another organization where
+            they may continue it (named in ``details``), the user is no longer a member of the
+            turn's organization or is suspended there, or the turn's usage cannot be attributed.
     """
+    try:
+        return await _persist_user_turn(
+{%- if websocket_auth_jwt %}
+            user,
+{%- endif %}
+            user_message,
+            file_ids,
+            requested_conversation_id,
+            current_conversation_id,
+        )
+    except (NotFoundError, AuthorizationError) as refusal:
+        # Access decisions are not persistence hiccups: the caller refuses the turn.
+        raise TurnRefused.of(refusal) from None
+
+
+async def _persist_user_turn(
+{%- if websocket_auth_jwt %}
+    user: Any,
+{%- endif %}
+    user_message: str,
+    file_ids: list[Any],
+    requested_conversation_id: str | None,
+    current_conversation_id: str | None,
+) -> tuple[str | None, bool, str | None]:
+    """``persist_user_turn``, with the refusals of the conversation service as they are raised."""
     newly_created = False
     organization_id: str | None = None
+{%- if enable_teams %}
+    active_organization: UUID | None = {% if use_postgresql %}bound_organization(){% else %}None{% endif %}
+    # Keelstone: a refusal is decided inside the session and raised after it, so that it ends the
+    # session like any expected outcome (rolled back, no error logged).
+    refusal: TurnRefused | None = None
+{%- endif %}
+    # Keelstone: an id that is not one names no conversation (it used to fail later in the turn,
+    # which then ended without an event for the client).
+    if requested_conversation_id is not None and not _is_uuid(requested_conversation_id):
+        raise NotFoundError(message="Conversation not found")
     try:
         async with get_db_context() as db:
             conv_service = get_conversation_service(db)
+{%- if enable_teams and websocket_auth_jwt %}
+            # Keelstone: the connection's organization is checked at every turn (membership_refusal,
+            # the rule of every request): a member removed or suspended since the handshake stops
+            # running turns charged to it.
+            if active_organization is not None:
+                refusal = await membership_refusal(db, user.id, active_organization)
+{%- endif %}
 
-            # Keelstone: the conversation of the connection is read again at every turn, as a
-            # requested one is, so its organization is known (usage, logs, the suspension check).
-            if requested_conversation_id or current_conversation_id:
+            # Keelstone: a turn that continues the connection's conversation without naming it
+            # is resolved like one that names it: access checked again, organization known.
+            if {% if enable_teams %}refusal is not None:
+                pass
+            elif {% endif %}requested_conversation_id or current_conversation_id:
                 current_conversation_id = requested_conversation_id or current_conversation_id
                 conv = await conv_service.get_conversation(UUID(current_conversation_id){% if websocket_auth_jwt %}, user_id=user.id{% endif %})
-                if not conv.title and user_message:
+{%- if enable_teams %}
+                conversation_org = getattr(conv, "organization_id", None)
+                if conversation_org is not None:
+                    organization_id = str(conversation_org)
+{%- if websocket_auth_jwt %}
+                    # Keelstone (block B): without an active organization the turn acts in the
+                    # conversation's, checked by the same rule.
+                    if active_organization is None:
+                        refusal = await membership_refusal(db, user.id, conversation_org)
+{%- endif %}
+{%- endif %}
+{%- if enable_teams and use_postgresql %}
+                # Keelstone: a conversation belongs to one organization and is continued only from
+                # it: the cost of a turn stays with the company it runs in (decision record 0001,
+                # usage attribution). Refused as not found; the handler below names the
+                # organization only to a user who may continue it there.
+                if active_organization is not None and organization_id not in (None, str(active_organization)):
+                    raise NotFoundError(message="Conversation not found")
+{%- if websocket_auth_jwt %}
+                if active_organization is not None and organization_id is None:
+                    # Keelstone: a conversation from before organizations is pinned before its
+                    # prompt is stored. When another connection pinned it first, to another
+                    # organization, the turn is refused like any conversation of another one.
+                    pinned = await _pin_organization(current_conversation_id, active_organization, user.id)
+                    if pinned != active_organization:
+                        raise NotFoundError(message="Conversation not found")
+{%- endif %}
+                if active_organization is not None:
+                    organization_id = str(active_organization)
+{%- endif %}
+                if {% if enable_teams %}refusal is None and {% endif %}not conv.title and user_message:
                     await conv_service.update_conversation(
                         UUID(current_conversation_id),
                         ConversationUpdate(title=truncate_title(user_message)),
@@ -278,24 +424,14 @@ async def persist_user_turn(
                         user_id=user.id,
 {%- endif %}
                     )
-{%- if enable_teams %}
-                conversation_org = getattr(conv, "organization_id", None)
-                if conversation_org is not None:
-                    organization_id = str(conversation_org)
-{%- if websocket_auth_jwt %}
-                    # Keelstone (block B): no turn in an organization where the user's access is
-                    # suspended; checked at every turn, so an open chat stops at once.
-                    ensure_in_force(
-                        await member_repo.get(
-                            db, organization_id=conversation_org, user_id=user.id, include_suspended=True
-                        ),
-                        conversation_org,
-                    )
-{%- endif %}
-{%- endif %}
             else:
 {%- if enable_teams and websocket_auth_jwt %}
-                personal_org = await organization_repo.get_personal_for_user(db, user.id)
+                # Keelstone: a new conversation belongs to the active organization.
+                personal_org = (
+                    await organization_repo.get_by_id(db, active_organization)
+                    if active_organization is not None
+                    else await organization_repo.get_personal_for_user(db, user.id)
+                )
                 if personal_org is not None:
                     organization_id = str(personal_org.id)
 {%- endif %}
@@ -316,27 +452,156 @@ async def persist_user_turn(
                 current_conversation_id = str(conversation.id)
                 newly_created = True
 
-            user_msg = await conv_service.add_message(
-                UUID(current_conversation_id),
-                MessageCreate(role="user", content=user_message),
-{%- if websocket_auth_jwt %}
-                user_id=user.id,
+{%- if enable_teams %}
+            if refusal is None:
+                await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
+{%- else %}
+            await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
 {%- endif %}
-            )
-            if file_ids:
-                try:
-                    await conv_service.link_files_to_message(user_msg.id, file_ids)
-                except Exception as e:
-                    logger.warning("Failed to link files: %s", e)
-    except (NotFoundError, AuthorizationError):
-        # Access decisions are not persistence hiccups: the caller refuses the turn.
+    except NotFoundError:
+{%- if enable_teams and use_postgresql and websocket_auth_jwt %}
+        # Keelstone: a conversation of another organization the user may continue there is
+        # named, so that the client can switch; to anyone else the answer is the same as for a
+        # conversation that does not exist (no oracle of what other organizations hold).
+        elsewhere = (
+            await organization_to_continue(current_conversation_id, user.id) if active_organization is not None else None
+        )
+        if elsewhere is not None and elsewhere != active_organization:
+            raise TurnRefused(AgentError.CONVERSATION_IN_OTHER_ORGANIZATION, organization_id=str(elsewhere)) from None
+{%- endif %}
+        raise
+    except AuthorizationError:
         raise
     except Exception as e:
         logger.warning("Failed to persist conversation: %s", e)
+{%- if enable_teams %}
+    if refusal is not None:
+        raise refusal
+{%- endif %}
 
     # Keelstone: the rest of the turn is logged and traced under its conversation and organization.
     bind_telemetry(conversation_id=current_conversation_id, organization_id=organization_id)
+{%- if enable_teams and use_postgresql %}
+    if organization_id is None:
+        # Keelstone: a turn whose usage cannot be attributed (the conversation was not saved, or
+        # has no organization) does not run the model: metering fails closed.
+        raise TurnRefused(AgentError.TURN_NOT_RECORDED)
+    _attribute_turn({% if websocket_auth_jwt %}user, {% endif %}organization_id, current_conversation_id)
+{%- endif %}
     return current_conversation_id, newly_created, organization_id
+{%- if enable_teams and use_postgresql %}
+
+
+def _attribute_turn({% if websocket_auth_jwt %}user: Any, {% endif %}organization_id: str, conversation_id: str | None) -> None:
+    """Name who the usage of the running turn belongs to (usage_metering)."""
+    usage_metering.attribute(
+        organization_id=organization_id,
+{%- if websocket_auth_jwt %}
+        user_id=user.id,
+        # An administrator acting for the user (an impersonation) is named on the usage rows.
+        actor_user_id=acting_admin_var.get(),
+{%- endif %}
+        conversation_id=conversation_id,
+    )
+{%- endif %}
+{%- if enable_teams and websocket_auth_jwt %}
+
+
+async def membership_refusal(db: Any, user_id: Any, organization_id: UUID | str) -> TurnRefused | None:
+    """Keelstone (block B): the refusal of a turn in ``organization_id``, by the rule of every
+    request (``member_repo.get``, ``member_repo.is_in_force``): ``organization_not_available``
+    when the user is no longer a member, ``membership_suspended`` when their access is
+    suspended; None while the membership is in force. Checked when a turn starts
+    (``persist_user_turn``) and when a paused one goes on (``continuation_refusal``)."""
+    membership = await member_repo.get(
+        db, organization_id=UUID(str(organization_id)), user_id=user_id, include_suspended=True
+    )
+    if membership is None:
+        return TurnRefused(AgentError.ORGANIZATION_NOT_AVAILABLE)
+    if not member_repo.is_in_force(membership):
+        return TurnRefused(AgentError.MEMBERSHIP_SUSPENDED)
+    return None
+
+
+async def continuation_refusal(
+    user: Any, organization_id: str | None, conversation_id: str | None = None
+) -> TurnRefused | None:
+    """Keelstone: the check of a paused turn the client lets go on (an answer to the agent's
+    questions, the decisions that resume an interrupted run), which makes more model calls
+    charged to the turn's ``organization_id``: the membership, as when the turn started
+    (``membership_refusal``). The route checks the session (``turn_refusal``). A check that
+    cannot run refuses the turn. When it passes inside a metered turn (a resumed run is one),
+    the turn's usage is attributed as ``persist_user_turn`` attributes it."""
+    if organization_id is None:
+        return TurnRefused(AgentError.ORGANIZATION_NOT_AVAILABLE)
+    try:
+        async with get_db_context() as db:
+            refused = await membership_refusal(db, user.id, organization_id)
+    except Exception:
+        logger.warning("turn_continuation_check_unavailable", exc_info=True)
+        return TurnRefused(AgentError.TURN_FAILED)
+{%- if use_postgresql %}
+    if refused is None:
+        _attribute_turn(user, organization_id, conversation_id)
+{%- endif %}
+    return refused
+{%- endif %}
+
+
+async def _persist_prompt(
+    conv_service: Any,
+    conversation_id: str | None,
+    user_message: str,
+    file_ids: list[Any],
+{%- if websocket_auth_jwt %}
+    user: Any,
+{%- endif %}
+) -> None:
+    """Store the user's message of a turn in its conversation, with the files it links."""
+    user_msg = await conv_service.add_message(
+        UUID(conversation_id),
+        MessageCreate(role="user", content=user_message),
+{%- if websocket_auth_jwt %}
+        user_id=user.id,
+{%- endif %}
+    )
+    if file_ids:
+        try:
+            await conv_service.link_files_to_message(user_msg.id, file_ids)
+        except Exception as e:
+            logger.warning("Failed to link files: %s", e)
+{%- if enable_teams and use_postgresql and websocket_auth_jwt %}
+
+
+async def organization_to_continue(conversation_id: str | None, user_id: Any) -> UUID | None:
+    """Keelstone: the organization from which ``user_id`` may continue a conversation refused (or
+    hidden) in the active one, if any (``conversation_repo.organization_open_to``)."""
+    if conversation_id is None or not _is_uuid(conversation_id):
+        return None
+    try:
+        async with system_session("agent turn: organization of a conversation refused") as db:
+            return await conversation_repo.organization_open_to(db, UUID(conversation_id), user_id)
+    except Exception:
+        # The refusal stands; it only does not name the organization.
+        logger.warning("conversation_organization_unknown", exc_info=True)
+        return None
+
+
+async def _pin_organization(conversation_id: str | None, organization_id: UUID, user_id: Any) -> UUID | None:
+    """Pin a conversation from before organizations to ``organization_id``, the organization of its
+    first metered turn (the user's access was checked by the turn), and return the organization
+    it has afterwards for ``user_id``: ``organization_id``, the one another connection pinned it to
+    first (``organization_to_continue``), or None when it cannot be known."""
+    if conversation_id is None:
+        return None
+    try:
+        async with system_session("agent turn: organization of a conversation from before organizations") as db:
+            if await conversation_repo.pin_organization(db, UUID(conversation_id), organization_id):
+                return organization_id
+    except Exception:
+        logger.warning("conversation_organization_not_pinned", exc_info=True)
+    return await organization_to_continue(conversation_id, user_id)
+{%- endif %}
 
 
 def normalize_tool_args(args: Any) -> dict[str, Any]:

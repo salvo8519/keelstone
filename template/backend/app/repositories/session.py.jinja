@@ -11,11 +11,12 @@ from datetime import datetime, timedelta
 from ipaddress import IPv4Network, IPv6Network
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Exists, and_, case, exists, func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import ColumnElement, Exists, and_, case, delete, exists, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import QueryableAttribute
 
 from app.db.models.session import Session
+from app.db.results import affected_rows
 
 
 def _in_force(now: datetime | ColumnElement[datetime]) -> tuple[ColumnElement[bool], ...]:
@@ -122,6 +123,13 @@ async def list_in_force(db: AsyncSession, user_id: UUID, *, now: datetime) -> li
         .order_by(Session.last_seen_at.desc(), Session.id)
     )
     return list(result.scalars().all())
+
+
+async def delete_ended(db: AsyncSession | AsyncConnection, *, before: datetime) -> int:
+    """Keelstone: delete the sessions that ended (revoked, expired or idle past their idle
+    lifetime) before ``before``; the number deleted."""
+    ended_at = func.least(Session.revoked_at, Session.expires_at, Session.idle_expires_at)
+    return affected_rows(await db.execute(delete(Session).where(ended_at < before)))
 {%- else %}
 """Session repository - not configured."""
 {%- endif %}

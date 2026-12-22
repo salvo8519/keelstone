@@ -22,7 +22,6 @@ from sqlalchemy.exc import DBAPIError
 
 from app.api.deps import access_still_current, get_redis
 from app.core.config import settings
-from app.core.exceptions import NotFoundError
 from app.core.security import ACCESS, get_password_hash, read_session_token
 from app.db.models.organization import OrganizationMember, OrgRole
 from app.db.models.user import User
@@ -32,7 +31,7 @@ from app.main import app
 from app.repositories import user_repo
 from app.schemas.conversation_share import ORGANIZATION_LINKS_PAGE
 from app.schemas.organization import OrganizationCreate
-from app.services.agent import persist_user_turn
+from app.services.agent import AgentError, TurnRefused, persist_user_turn
 from app.services.conversation_share import SHARE_LINK_CREATED, SHARE_LINK_REVOKED, ConversationShareService
 from app.services.member import LAST_MEMBER, MEMBER_RESUMED, MEMBER_SUSPENDED, MEMBERSHIP_SUSPENDED, MemberService
 from app.services.organization import OrganizationService
@@ -348,8 +347,9 @@ async def test_an_open_chat_refuses_the_next_turn_in_that_organization(
 
     # Keelstone (organization segregation): the database no longer shows a suspended member the
     # conversations of that organization, their own included, so the turn finds none.
-    with pytest.raises(NotFoundError):
+    with pytest.raises(TurnRefused) as refused:
         await turn(team.id)
+    assert refused.value.code == AgentError.CONVERSATION_NOT_AVAILABLE
     assert (await turn(team.other))[2] == str(team.other)
 
 

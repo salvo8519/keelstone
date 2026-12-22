@@ -30,19 +30,20 @@ from pydantic_ai.messages import (
 
 from app.agents.assistant import Deps, get_agent
 from app.core.config import settings
-{%- if use_database %}
-from app.core.exceptions import AuthorizationError, NotFoundError
-{%- endif %}
 from app.services.agent import (
     ASK_USER_TIMEOUT,
     AgentError,
-    refused_turn_error,
     send_error,
     build_message_history,
 {%- if use_database %}
     load_conversation_history,
     persist_assistant_turn,
     persist_user_turn,
+    TurnRefused,
+    send_refusal,
+{%- endif %}
+{%- if use_database and enable_teams and websocket_auth_jwt %}
+    continuation_refusal,
 {%- endif %}
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
@@ -114,6 +115,8 @@ class AgentSession:
         self.current_conversation_id: str | None = None
         # The conversation ``conversation_history`` belongs to.
         self._history_conversation_id: str | None = None
+        # Keelstone: the organization the running turn acts in (persist_user_turn).
+        self._turn_organization: str | None = None
 {%- endif %}
         self._turn_task: asyncio.Task[None] | None = None
         self._ask_user_future: asyncio.Future[list[dict[str, Any]]] | None = None
@@ -142,6 +145,14 @@ class AgentSession:
         if msg_type == "ask_user_response":
             fut = self._ask_user_future
             if fut is not None and not fut.done():
+{%- if use_database and enable_teams and websocket_auth_jwt %}
+                # Keelstone: the answer lets the turn make more model calls: the membership is
+                # checked again, as when the turn started; a refusal ends the turn with its code.
+                if refused := await continuation_refusal(self.user, self._turn_organization):
+                    await send_refusal(self.websocket, refused)
+                    await self._cancel_turn()
+                    return
+{%- endif %}
                 answers = data.get("answers")
                 fut.set_result(answers if isinstance(answers, list) else [])
             return
@@ -205,6 +216,9 @@ class AgentSession:
     async def process_message(self, data: dict[str, Any]) -> None:
         """Process one user turn: persist input, run the agent, stream events, persist output."""
         self._turn_end_reason = None
+{%- if use_database %}
+        self._turn_organization = None
+{%- endif %}
         user_message = data.get("message", "")
         file_ids = data.get("file_ids", [])
 
@@ -223,12 +237,13 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError) as refusal:
-            # A conversation this user may not write to, or in an organization where the user's
-            # access is suspended: refuse the turn, so nothing - the prompt or the agent's reply -
-            # lands in it.
-            await send_error(self.websocket, refused_turn_error(refusal))
+        except TurnRefused as refused:
+            # A conversation this user may not write to, an organization where the user's access
+            # ended or is suspended, usage that cannot be attributed: refuse the turn, so nothing -
+            # the prompt or the agent's reply - lands in it.
+            await send_refusal(self.websocket, refused)
             return
+        self._turn_organization = organization_id
         if newly_created and self.current_conversation_id:
             await send_event(
                 self.websocket,
@@ -919,17 +934,15 @@ from langchain.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMess
 from langchain_core.messages.ai import add_usage
 
 from app.agents.langchain_assistant import AgentContext, get_agent
-{%- if use_database %}
-from app.core.exceptions import AuthorizationError, NotFoundError
-{%- endif %}
 from app.services.agent import (
     AgentError,
-    refused_turn_error,
     send_error,
     build_message_history,
 {%- if use_database %}
     persist_assistant_turn,
     persist_user_turn,
+    TurnRefused,
+    send_refusal,
 {%- endif %}
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
@@ -1075,11 +1088,11 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError) as refusal:
-            # A conversation this user may not write to, or in an organization where the user's
-            # access is suspended: refuse the turn, so nothing - the prompt or the agent's reply -
-            # lands in it.
-            await send_error(self.websocket, refused_turn_error(refusal))
+        except TurnRefused as refused:
+            # A conversation this user may not write to, an organization where the user's access
+            # ended or is suspended, usage that cannot be attributed: refuse the turn, so nothing -
+            # the prompt or the agent's reply - lands in it.
+            await send_refusal(self.websocket, refused)
             return
         if newly_created and self.current_conversation_id:
             await send_event(
@@ -1418,16 +1431,14 @@ from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.messages.ai import add_usage
 
 from app.agents.langgraph_assistant import AgentContext, get_agent
-{%- if use_database %}
-from app.core.exceptions import AuthorizationError, NotFoundError
-{%- endif %}
 from app.services.agent import (
     AgentError,
-    refused_turn_error,
     send_error,
 {%- if use_database %}
     persist_assistant_turn,
     persist_user_turn,
+    TurnRefused,
+    send_refusal,
 {%- endif %}
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
@@ -1573,11 +1584,11 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError) as refusal:
-            # A conversation this user may not write to, or in an organization where the user's
-            # access is suspended: refuse the turn, so nothing - the prompt or the agent's reply -
-            # lands in it.
-            await send_error(self.websocket, refused_turn_error(refusal))
+        except TurnRefused as refused:
+            # A conversation this user may not write to, an organization where the user's access
+            # ended or is suspended, usage that cannot be attributed: refuse the turn, so nothing -
+            # the prompt or the agent's reply - lands in it.
+            await send_refusal(self.websocket, refused)
             return
         if newly_created and self.current_conversation_id:
             await send_event(
@@ -1917,16 +1928,17 @@ from app.agents.deepagents_assistant import (
     InterruptData,
     get_agent,
 )
-{%- if use_database %}
-from app.core.exceptions import AuthorizationError, NotFoundError
-{%- endif %}
 from app.services.agent import (
     AgentError,
-    refused_turn_error,
     send_error,
 {%- if use_database %}
     persist_assistant_turn,
     persist_user_turn,
+    TurnRefused,
+    send_refusal,
+{%- endif %}
+{%- if use_database and enable_teams and websocket_auth_jwt %}
+    continuation_refusal,
 {%- endif %}
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
@@ -1991,6 +2003,8 @@ class AgentSession:
         self._thinking_streamed: bool = False
 {%- if use_database %}
         self.current_conversation_id: str | None = None
+        # Keelstone: the organization of the turn an interrupt belongs to (persist_user_turn).
+        self._turn_organization: str | None = None
 {%- endif %}
         self._turn_task: asyncio.Task[None] | None = None
 
@@ -2081,6 +2095,16 @@ class AgentSession:
         if len(decisions) != len(self.pending_interrupt["action_requests"]):
             await send_error(self.websocket, AgentError.DECISIONS_MISMATCH)
             return
+{%- if use_database and enable_teams and websocket_auth_jwt %}
+        # Keelstone: the resumed run makes more model calls: the membership of the interrupted
+        # turn's organization is checked again, as when it started, and its usage is attributed
+        # to it. A refusal ends the resume with its code; the interrupt stays pending.
+        if refused := await continuation_refusal(
+            self.user, self._turn_organization, self.current_conversation_id
+        ):
+            await send_refusal(self.websocket, refused)
+            return
+{%- endif %}
 
         try:
             await send_event(self.websocket, "resume_start", {})
@@ -2159,12 +2183,13 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError) as refusal:
-            # A conversation this user may not write to, or in an organization where the user's
-            # access is suspended: refuse the turn, so nothing - the prompt or the agent's reply -
-            # lands in it.
-            await send_error(self.websocket, refused_turn_error(refusal))
+        except TurnRefused as refused:
+            # A conversation this user may not write to, an organization where the user's access
+            # ended or is suspended, usage that cannot be attributed: refuse the turn, so nothing -
+            # the prompt or the agent's reply - lands in it.
+            await send_refusal(self.websocket, refused)
             return
+        self._turn_organization = organization_id
         if newly_created and self.current_conversation_id:
             await send_event(
                 self.websocket,
@@ -2564,17 +2589,15 @@ from pydantic_ai.messages import (
 from pydantic_ai_backends import StateBackend
 
 from app.agents.pydantic_deep_assistant import PydanticDeepContext, get_agent, to_model_messages
-{%- if use_database %}
-from app.core.exceptions import AuthorizationError, NotFoundError
-{%- endif %}
 from app.services.agent import (
     AgentError,
-    refused_turn_error,
     send_error,
 {%- if use_database %}
     load_conversation_history,
     persist_assistant_turn,
     persist_user_turn,
+    TurnRefused,
+    send_refusal,
 {%- endif %}
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
@@ -2715,11 +2738,11 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError) as refusal:
-            # A conversation this user may not write to, or in an organization where the user's
-            # access is suspended: refuse the turn, so nothing - the prompt or the agent's reply -
-            # lands in it.
-            await send_error(self.websocket, refused_turn_error(refusal))
+        except TurnRefused as refused:
+            # A conversation this user may not write to, an organization where the user's access
+            # ended or is suspended, usage that cannot be attributed: refuse the turn, so nothing -
+            # the prompt or the agent's reply - lands in it.
+            await send_refusal(self.websocket, refused)
             return
         if newly_created and self.current_conversation_id:
             await send_event(

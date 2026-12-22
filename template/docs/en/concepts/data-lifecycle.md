@@ -194,3 +194,55 @@ account. The notice is still sent: the purge keeps the pending notice of the del
 
 The purge needs a running worker and its scheduler (`make dev` starts them). The log names a
 purged account by its pseudonym only (`account_purged`).
+
+## Retention of token usage and sessions {#retention}
+
+Every table that grows with use has a retention setting and a daily task that enforces it
+(`retention_task`, 04:15 on the scheduler of the task backend).
+
+Token usage records one row per model call of an agent turn in `usage_events`: the organization,
+the user (or API key), the conversation, the turn, the provider, the model and the input,
+output and cached tokens the provider reported. No prompt, answer or document is stored. The
+table is partitioned by month (UTC); the task creates the partition of the next month ahead of
+time and drops a partition once its whole month is older than `USAGE_RETENTION_MONTHS`, so an
+event is kept at least that long and less than a month longer. `usage_daily` holds the totals
+per organization, day, provider and model; the task deletes the days older than the retention.
+Usage is counted for the company: the organization the chat connection acts in (named with
+`?organization_id=` on the agent WebSocket, the user's personal organization otherwise), with
+the user on every row, and the administrator in `actor_user_id` when an administrator
+impersonates the user. Organizations are kept apart like the companies of an ERP: a
+conversation belongs to one organization and is continued only from it. A new conversation is
+created in the active organization, and a conversation from before organizations is pinned to it
+by its first turn. A conversation of another organization is refused before the model runs: when
+the user may continue it there, the error (`conversation_in_other_organization`) names that
+organization so that the client can switch; otherwise it is the error of a conversation that does
+not exist (`conversation_not_available`). A conversation shared for editing with a member of
+another organization cannot be continued from that other organization.
+A call is written as soon as it ends. A call the provider reported no counts for, or that the
+user stopped while it streamed, is recorded with tokens estimated from what was sent and
+received (four characters per token, a constant per attachment by kind, the instructions and the
+definitions of the tools) and marked `estimated`; `usage_daily` counts these calls in
+`estimated_calls`. A turn whose conversation could not be saved does not run the model, so no
+usage goes unrecorded. Measured are the model calls of the agent's chat turns, with their
+subagents and the summaries of their history; model calls
+outside a turn (embeddings, image descriptions during ingestion, background jobs) are not
+measured yet. A default partition keeps the rows of a month whose partition is missing (the
+scheduler was down); the task moves them to their month and logs `usage_default_partition_rows`,
+and the readiness probe reports the months of partitions ready ahead (`usage_partitions`). Each
+statement of the task waits at most two seconds for a lock and is retried at the next run, so it
+never holds up the recording of usage. One run at a time holds a lease row (`retention_runs`),
+which works behind a connection pooler in transaction mode; the lease of a run that died ends
+after an hour. The readiness probe reports the retention (`retention`, not critical): the months
+of usage past the retention still present and the steps of the last run that failed, each also
+logged as `retention_step_failed`.
+Usage is written by the platform only and read by the owners and admins of its organization.
+When a user, an API key or a conversation is deleted, its usage stays without that identifier;
+when an organization is deleted, its usage goes with it.
+
+The session registry keeps an ended session (signed out, revoked, expired or idle past its
+lifetime) for `SESSION_RETENTION_DAYS` after its end, then the task deletes it.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `USAGE_RETENTION_MONTHS` | `13` | Months token usage is kept (1 to 120) |
+| `SESSION_RETENTION_DAYS` | `30` | Days an ended session is kept (1 to 3650) |

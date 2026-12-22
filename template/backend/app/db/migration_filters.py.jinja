@@ -1,11 +1,20 @@
-{%- if enable_memory or enable_todo %}
+{%- if enable_memory or enable_todo or (enable_teams and use_postgresql) %}
 """What Alembic autogenerate must leave alone.
 
 Some tables are created and migrated at runtime by the library that owns them,
 and no model here declares them. Autogenerate compares the database with the
 models, so it would write a ``drop_table`` for each into the next migration -
 and the memory tables hold users' notes.
+{%- if enable_teams and use_postgresql %}
+
+Keelstone: the same holds for the monthly partitions of ``usage_events``, which a
+scheduled task creates and drops (app/db/models/usage_event.py).
+{%- endif %}
 """
+{%- if enable_teams and use_postgresql %}
+
+from app.db.models.usage_event import is_partition
+{%- endif %}
 
 EXTERNALLY_MANAGED_TABLES = frozenset(
     {
@@ -25,5 +34,11 @@ EXTERNALLY_MANAGED_TABLES = frozenset(
 
 def include_name(name: str | None, type_: str, parent_names: object) -> bool:
     """Alembic ``include_name`` hook: skip the externally managed tables."""
-    return not (type_ == "table" and name in EXTERNALLY_MANAGED_TABLES)
+    if type_ != "table" or name is None:
+        return True
+{%- if enable_teams and use_postgresql %}
+    if is_partition(name):
+        return False
+{%- endif %}
+    return name not in EXTERNALLY_MANAGED_TABLES
 {%- endif %}

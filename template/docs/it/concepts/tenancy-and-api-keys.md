@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 75bcd5b0c3a3 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 2c4828550a51 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -35,7 +35,13 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
 - `GET /api/v1/conversations/shared-with-me` elenca solo le conversazioni condivise con
   l'utente nell'organizzazione attiva. Il WebSocket della chat agisce nell'organizzazione
   indicata quando viene aperto (`organization_id` nell'handshake), e vi crea le sue
-  conversazioni.
+  conversazioni. Un handshake che indica un'organizzazione di cui l'utente non è membro viene
+  chiuso con il codice 4004 (`Organization not available`), uno in cui l'accesso dell'utente è
+  sospeso con il codice 4005 (`Membership suspended`). Un membro rimosso o sospeso dopo
+  l'handshake non esegue altri turni in essa (`organization_not_available`,
+  `membership_suspended`), e nemmeno un turno in pausa su una domanda dell'agente o su
+  un'azione in attesa, quando il client risponde o lo riprende; anche una sessione terminata
+  chiude la connessione in quel momento.
 - Un file allegato a un messaggio appartiene dove sta il messaggio: si legge solo attraverso il
   messaggio, quindi un membro sospeso o rimosso dall'organizzazione, compreso chi lo ha
   caricato, non lo legge più.

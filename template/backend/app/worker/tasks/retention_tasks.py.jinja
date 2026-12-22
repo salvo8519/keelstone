@@ -1,0 +1,51 @@
+{%- if enable_teams and use_postgresql and (use_celery or use_taskiq or use_arq) %}
+"""Retention task (Keelstone, decision record 0001): every table that grows with use has a
+retention setting and a scheduled task that enforces it.
+
+Runs every day on the scheduler of the task backend: creates the monthly partitions of the usage
+events ahead of time and drops those past ``USAGE_RETENTION_MONTHS``, deletes the daily usage
+totals past it, and deletes the sessions ended longer ago than ``SESSION_RETENTION_DAYS``. The
+work itself is in ``app/services/usage_metering.py``.
+"""
+
+import asyncio
+from typing import Any
+
+{%- if use_celery %}
+from celery import shared_task
+{%- elif use_taskiq %}
+from app.worker.taskiq_app import broker
+{%- endif %}
+
+from app.db.session import worker_engine
+from app.services import usage_metering
+
+
+async def _maintain() -> dict[str, Any]:
+    async with worker_engine() as engine:
+        return await usage_metering.maintain(engine)
+
+{%- if use_celery %}
+
+
+@shared_task(ignore_result=True)
+def retention_task() -> dict[str, Any]:
+    """Usage partitions ahead and past the retention, old daily totals and sessions."""
+    return asyncio.run(_maintain())
+
+{%- elif use_taskiq %}
+
+
+@broker.task
+async def retention_task() -> dict[str, Any]:
+    """Usage partitions ahead and past the retention, old daily totals and sessions."""
+    return await _maintain()
+
+{%- elif use_arq %}
+
+
+async def retention_task(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Usage partitions ahead and past the retention, old daily totals and sessions."""
+    return await _maintain()
+{%- endif %}
+{%- endif %}

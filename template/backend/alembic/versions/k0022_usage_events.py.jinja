@@ -1,0 +1,130 @@
+{%- if enable_teams and use_postgresql %}
+"""token usage events (Keelstone, block B)
+
+Revision ID: k0022_usage_events
+Revises: k0021_member_suspension
+Create Date: 2026-12-22T00:00:00+00:00
+
+Creates usage_events (decision record 0001), upstream's usage_event detached from credits: one
+row per model call of an agent turn, range partitioned by month on occurred_at, with the
+partitions of the current and the next month and a default partition for rows of a month without
+one; usage_daily, the totals per organization, day, provider and model that reads use; and
+retention_runs, the lease and the outcome of the retention task (app/db/models/usage_event.py).
+usage_events names the administrator of an impersonation (actor_user_id). Row level security lets
+the owners and admins of an organization read its usage; only system sessions write it
+(app/db/tenancy.py), which grants it SELECT only. The daily retention task creates later partitions and drops old ones.
+
+The downgrade drops the three tables with all the usage they hold.
+"""
+
+from datetime import UTC, datetime
+
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects import postgresql
+
+from app.db.models.usage_event import (
+    MODEL_LENGTH,
+    PROVIDER_LENGTH,
+    RetentionRun,
+    UsageDaily,
+    UsageEvent,
+    PARTITIONS_AHEAD,
+    add_months,
+    default_partition_statement,
+    month_of,
+    partition_statement,
+)
+from app.db.tenancy import segregation_statements
+
+revision = "k0022_usage_events"
+down_revision = "k0021_member_suspension"
+branch_labels = None
+depends_on = None
+
+EVENTS = UsageEvent.__tablename__
+DAILY = UsageDaily.__tablename__
+RUNS = RetentionRun.__tablename__
+UUID = postgresql.UUID(as_uuid=True)
+
+
+def upgrade() -> None:
+    op.create_table(
+        EVENTS,
+        sa.Column("id", UUID, nullable=False),
+        sa.Column("occurred_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column("organization_id", UUID, nullable=False),
+        sa.Column("user_id", UUID, nullable=True),
+        sa.Column("api_key_id", UUID, nullable=True),
+        sa.Column("actor_user_id", UUID, nullable=True),
+        sa.Column("conversation_id", UUID, nullable=True),
+        sa.Column("turn_id", UUID, nullable=True),
+        sa.Column("provider", sa.String(length=PROVIDER_LENGTH), nullable=False),
+        sa.Column("model", sa.String(length=MODEL_LENGTH), nullable=False),
+        sa.Column("input_tokens", sa.Integer(), server_default="0", nullable=False),
+        sa.Column("output_tokens", sa.Integer(), server_default="0", nullable=False),
+        sa.Column("cached_tokens", sa.Integer(), server_default="0", nullable=False),
+        sa.Column("estimated", sa.Boolean(), server_default=sa.false(), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["organization_id"], ["organizations.id"], name=op.f("usage_events_organization_id_fkey"), ondelete="CASCADE"
+        ),
+        sa.ForeignKeyConstraint(["user_id"], ["users.id"], name=op.f("usage_events_user_id_fkey"), ondelete="SET NULL"),
+        sa.ForeignKeyConstraint(
+            ["api_key_id"], ["api_keys.id"], name=op.f("usage_events_api_key_id_fkey"), ondelete="SET NULL"
+        ),
+        sa.ForeignKeyConstraint(
+            ["actor_user_id"], ["users.id"], name=op.f("usage_events_actor_user_id_fkey"), ondelete="SET NULL"
+        ),
+        sa.ForeignKeyConstraint(
+            ["conversation_id"], ["conversations.id"], name=op.f("usage_events_conversation_id_fkey"), ondelete="SET NULL"
+        ),
+        sa.PrimaryKeyConstraint("id", "occurred_at", name=op.f("usage_events_pkey")),
+        postgresql_partition_by="RANGE (occurred_at)",
+    )
+    op.create_index("usage_events_organization_idx", EVENTS, ["organization_id", "occurred_at"])
+    op.create_index("usage_events_conversation_idx", EVENTS, ["conversation_id"])
+    op.create_index("usage_events_user_idx", EVENTS, ["user_id"], postgresql_where=sa.text("user_id IS NOT NULL"))
+    op.create_index(
+        "usage_events_api_key_idx", EVENTS, ["api_key_id"], postgresql_where=sa.text("api_key_id IS NOT NULL")
+    )
+    month = month_of(datetime.now(UTC).date())
+    for offset in range(PARTITIONS_AHEAD + 1):
+        op.execute(partition_statement(add_months(month, offset)))
+    op.execute(default_partition_statement())
+
+    op.create_table(
+        DAILY,
+        sa.Column("organization_id", UUID, nullable=False),
+        sa.Column("day", sa.Date(), nullable=False),
+        sa.Column("provider", sa.String(length=PROVIDER_LENGTH), nullable=False),
+        sa.Column("model", sa.String(length=MODEL_LENGTH), nullable=False),
+        sa.Column("calls", sa.BigInteger(), server_default="0", nullable=False),
+        sa.Column("input_tokens", sa.BigInteger(), server_default="0", nullable=False),
+        sa.Column("output_tokens", sa.BigInteger(), server_default="0", nullable=False),
+        sa.Column("cached_tokens", sa.BigInteger(), server_default="0", nullable=False),
+        sa.Column("estimated_calls", sa.BigInteger(), server_default="0", nullable=False),
+        sa.ForeignKeyConstraint(
+            ["organization_id"], ["organizations.id"], name=op.f("usage_daily_organization_id_fkey"), ondelete="CASCADE"
+        ),
+        sa.PrimaryKeyConstraint("organization_id", "day", "provider", "model", name=op.f("usage_daily_pkey")),
+    )
+    op.create_table(
+        RUNS,
+        sa.Column("task", sa.String(length=64), nullable=False),
+        sa.Column("lease_until", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("started_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("failed_steps", postgresql.JSONB(), server_default=sa.text("'[]'::jsonb"), nullable=False),
+        sa.PrimaryKeyConstraint("task", name=op.f("retention_runs_pkey")),
+    )
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({EVENTS, DAILY, RUNS}):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    op.drop_table(RUNS)
+    op.drop_table(DAILY)
+    # Drops the partitions with it.
+    op.drop_table(EVENTS)
+{%- endif %}

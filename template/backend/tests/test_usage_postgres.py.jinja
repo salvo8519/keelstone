@@ -1,0 +1,1314 @@
+{%- if enable_teams and use_postgresql %}
+"""Token usage per turn and per tenant, its partitions and its retention (Keelstone, block B).
+
+Decision record 0001: every model call of an agent turn is a row of ``usage_events`` with its
+organization, user, conversation and turn; the table is partitioned by month, a daily task
+creates partitions ahead and drops those past the retention, and deletes sessions ended long
+ago. Usage is read by the owners and admins of its organization only, and written by metering
+only. Against a real PostgreSQL.
+"""
+
+import asyncio
+import logging
+import uuid
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from app.core.config import settings
+from app.db.models.usage_event import (
+    DEFAULT_PARTITION,
+    PARTITION_PREFIX,
+    UsageEvent,
+    add_months,
+    default_partition_statement,
+    month_of,
+    partition_month,
+    partition_name,
+    partition_statement,
+)
+from app.db.tenancy import Principal
+from app.repositories import usage_event_repo
+from app.services import usage_metering
+from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
+
+pytestmark = pytest.mark.anyio
+
+TODAY = date(2026, 12, 22)
+# How long a stream runs before the test stops it.
+STOPPED_AFTER_SECONDS = 0.2
+
+
+@pytest.fixture
+async def database() -> AsyncIterator[SegregatedDatabase]:
+    """The partitions of the current and the next month and the default one, as the migration."""
+    await require_postgres("token usage")
+    async with segregated_database() as database:
+        month = month_of(datetime.now(UTC).date())
+        async with database.system() as db:
+            for statement in (partition_statement(month), partition_statement(add_months(month, 1))):
+                await db.execute(text(statement))
+            await db.execute(text(default_partition_statement()))
+            await db.commit()
+        yield database
+
+
+def _engine(database: SegregatedDatabase) -> AsyncEngine:
+    return database.system.kw["bind"]
+
+
+async def _partitions(database: SegregatedDatabase) -> set[str]:
+    async with database.system() as db:
+        return set(await usage_event_repo.partitions(db))
+
+
+async def _count(database: SegregatedDatabase, table: str = "usage_events", where: str = "TRUE") -> int:
+    async with database.system() as db:
+        return (await db.execute(text(f'SELECT count(*) FROM "{table}" WHERE {where}'))).scalar_one()
+
+
+async def _people(database: SegregatedDatabase) -> tuple[uuid.UUID, uuid.UUID]:
+    async with database.system() as db:
+        user = await insert_row(db, "users", email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
+        org = await insert_row(db, "organizations", name="O", slug=f"o-{uuid.uuid4().hex[:8]}", created_by_user_id=user)
+        await db.commit()
+    return user, org
+
+
+def test_a_partition_is_named_after_its_month_and_read_back() -> None:
+    assert partition_name(date(2026, 3, 9)) == f"{PARTITION_PREFIX}202603"
+    assert partition_month(f"{PARTITION_PREFIX}202603") == date(2026, 3, 1)
+    for other in ("usage_events", DEFAULT_PARTITION, f"{PARTITION_PREFIX}202613", f"{PARTITION_PREFIX}202600"):
+        assert partition_month(other) is None, other
+    assert add_months(date(2026, 12, 1), 1) == date(2027, 1, 1)
+    assert add_months(date(2026, 1, 1), -13) == date(2024, 12, 1)
+
+
+def test_the_retention_keeps_the_same_day_of_the_month_or_the_last_one() -> None:
+    assert settings.USAGE_RETENTION_MONTHS == 13
+    assert usage_metering.usage_kept_from(TODAY) == date(2025, 11, 22)
+    assert usage_metering.usage_kept_from(date(2027, 3, 31)) == date(2026, 2, 28)
+
+
+# --- Partitions and retention ----------------------------------------------------------------
+
+
+async def test_partitions_are_created_ahead_and_dropped_past_the_retention(database: SegregatedDatabase) -> None:
+    kept, expired = date(2025, 11, 1), date(2025, 10, 1)
+    async with database.system() as db:
+        for month in (kept, expired):
+            await db.execute(text(partition_statement(month)))
+        await db.commit()
+
+    result = await usage_metering.maintain(_engine(database), today=TODAY)
+
+    names = await _partitions(database)
+    assert {partition_name(TODAY), partition_name(date(2027, 1, 1)), partition_name(kept)} <= names
+    assert partition_name(expired) not in names
+    assert result["partitions_dropped"] == [partition_name(expired)]
+    assert result["failed_steps"] == []
+    # Idempotent: a second run creates and drops nothing.
+    again = await usage_metering.maintain(_engine(database), today=TODAY)
+    assert again["partitions_created"] == [] and again["partitions_dropped"] == []
+    async with database.system() as db:
+        assert await usage_metering.partitions_ahead(db, today=TODAY) == 1
+
+
+async def test_rows_of_a_month_without_partition_are_kept_and_moved_to_their_month(
+    database: SegregatedDatabase,
+) -> None:
+    user, org = await _people(database)
+    later = datetime(2027, 5, 10, tzinfo=UTC)
+    async with database.system() as db:
+        await usage_event_repo.record(
+            db, [UsageEvent(organization_id=org, user_id=user, provider="p", model="m", input_tokens=5,
+                            output_tokens=1, cached_tokens=0, occurred_at=later)],
+        )
+        await db.commit()
+    assert await _count(database, DEFAULT_PARTITION) == 1, "the insert did not fail: the default partition kept it"
+
+    result = await usage_metering.maintain(_engine(database), today=TODAY)
+
+    assert result["rows_moved"] == 1 and result["failed_steps"] == []
+    assert await _count(database, DEFAULT_PARTITION) == 0
+    assert await _count(database, partition_name(later.date())) == 1
+
+
+async def test_two_retention_runs_at_once_do_not_fail(database: SegregatedDatabase) -> None:
+    async with database.system() as db:
+        for month in (date(2025, 8, 1), date(2025, 9, 1), date(2025, 10, 1)):
+            await db.execute(text(partition_statement(month)))
+        await db.commit()
+    first, second = await asyncio.gather(
+        usage_metering.maintain(_engine(database), today=TODAY),
+        usage_metering.maintain(_engine(database), today=TODAY),
+    )
+    assert first["failed_steps"] == [] and second["failed_steps"] == []
+    assert sorted(bool(run.get("skipped")) for run in (first, second)) in ([False, False], [False, True])
+    assert sorted(first["partitions_dropped"] + second["partitions_dropped"]) == [
+        partition_name(date(2025, month, 1)) for month in (8, 9, 10)
+    ]
+
+
+async def test_retention_gives_up_a_lock_it_cannot_get_instead_of_holding_up_metering(
+    database: SegregatedDatabase,
+) -> None:
+    """A transaction of metering in progress holds usage_events: the detach of an expired
+    partition waits at most RETENTION_LOCK_TIMEOUT, is reported, and is retried at the next run."""
+    async with database.system() as db:
+        await db.execute(text(partition_statement(date(2025, 10, 1))))
+        await db.commit()
+    async with database.system() as metering:
+        await metering.execute(text("LOCK TABLE usage_events IN ROW EXCLUSIVE MODE"))
+        started = asyncio.get_running_loop().time()
+        result = await usage_metering.maintain(_engine(database), today=TODAY)
+        waited = asyncio.get_running_loop().time() - started
+        await metering.rollback()
+    assert result["failed_steps"] == [f"detach {partition_name(date(2025, 10, 1))}"]
+    assert waited < 10
+    assert partition_name(date(2025, 10, 1)) in await _partitions(database)
+    again = await usage_metering.maintain(_engine(database), today=TODAY)
+    assert again["partitions_dropped"] == [partition_name(date(2025, 10, 1))]
+
+
+async def test_a_partition_created_by_the_task_is_not_readable_by_the_application_login(
+    database: SegregatedDatabase,
+) -> None:
+    await usage_metering.maintain(_engine(database), today=TODAY)
+    for table in (partition_name(date(2027, 1, 1)), DEFAULT_PARTITION):
+        with acting_as(Principal(user_id=uuid.uuid4())):
+            async with database.app() as db:
+                with pytest.raises(DBAPIError, match="permission denied"):
+                    await db.execute(text(f'SELECT 1 FROM "{table}"'))
+{%- if enable_session_management and use_jwt %}
+
+
+async def test_daily_totals_and_ended_sessions_past_their_retention_are_deleted(
+    database: SegregatedDatabase,
+) -> None:
+    now = datetime.now(UTC)
+    user, org = await _people(database)
+    async with database.system() as db:
+        for day in (date(2025, 11, 21), date(2025, 11, 22)):
+            await db.execute(
+                text("INSERT INTO usage_daily (organization_id, day, provider, model) VALUES (:o, :d, 'p', 'm')"),
+                {"o": org, "d": day},
+            )
+        old = now - timedelta(days=settings.SESSION_RETENTION_DAYS + 1)
+        recent = now - timedelta(days=settings.SESSION_RETENTION_DAYS - 1)
+        later = now + timedelta(days=9)
+        rows = {
+            "revoked long ago": {"expires_at": later, "idle_expires_at": later, "revoked_at": old},
+            "expired long ago": {"expires_at": old, "idle_expires_at": old},
+            "idle long ago": {"expires_at": later, "idle_expires_at": old},
+            "revoked recently": {"expires_at": later, "idle_expires_at": later, "revoked_at": recent},
+            "in force": {"expires_at": later, "idle_expires_at": now + timedelta(days=1)},
+        }
+        ids = {kind: await insert_row(db, "user_sessions", user_id=user, **values) for kind, values in rows.items()}
+        await db.commit()
+
+    result = await usage_metering.maintain(_engine(database), today=TODAY)
+
+    async with database.system() as db:
+        days = set((await db.execute(text("SELECT day FROM usage_daily"))).scalars())
+        left = set((await db.execute(text("SELECT id FROM user_sessions"))).scalars())
+    assert days == {date(2025, 11, 22)}
+    assert left == {ids["revoked recently"], ids["in force"]}
+    assert result["sessions_deleted"] == 3
+{%- endif %}
+
+
+# --- Who reads and who writes ----------------------------------------------------------------
+
+
+def _events(org: uuid.UUID, user: uuid.UUID, tokens: int, models: list[str]) -> list[UsageEvent]:
+    return [
+        UsageEvent(organization_id=org, user_id=user, provider="p", model=model, input_tokens=tokens,
+                   output_tokens=1, cached_tokens=0, occurred_at=datetime.now(UTC))
+        for model in models
+    ]
+
+
+async def _record(database: SegregatedDatabase, events: list[UsageEvent]) -> None:
+    async with database.system() as db:
+        await usage_event_repo.record(db, events)
+        await db.commit()
+
+
+async def _visible(database: SegregatedDatabase, principal: Principal, table: str) -> list[Any]:
+    with acting_as(principal):
+        async with database.app() as db:
+            return list((await db.execute(text(f"SELECT organization_id FROM {table}"))).scalars())
+
+
+async def test_usage_is_read_by_the_admins_of_its_organization_only(database: SegregatedDatabase) -> None:
+    async with database.system() as db:
+        owner_a, member_a, owner_b = [
+            await insert_row(db, "users", email=f"{name}@example.com", hashed_password="x")
+            for name in ("owner-a", "member-a", "owner-b")
+        ]
+        org_a = await insert_row(db, "organizations", name="A", slug="usage-a", created_by_user_id=owner_a)
+        org_b = await insert_row(db, "organizations", name="B", slug="usage-b", created_by_user_id=owner_b)
+        for org, user, role in ((org_a, owner_a, "owner"), (org_a, member_a, "member"), (org_b, owner_b, "owner")):
+            await insert_row(db, "organization_members", organization_id=org, user_id=user, role=role)
+        await db.commit()
+    await _record(database, _events(org_a, member_a, 10, ["m", "m"]))
+    await _record(database, _events(org_b, owner_b, 20, ["m", "m"]))
+
+    for table in ("usage_events", "usage_daily"):
+        assert set(await _visible(database, Principal(user_id=owner_a, organization_id=org_a), table)) == {org_a}
+        assert set(await _visible(database, Principal(user_id=owner_b, organization_id=org_b), table)) == {org_b}
+        assert await _visible(database, Principal(user_id=member_a, organization_id=org_a), table) == []
+        assert await _visible(database, Principal(organization_id=org_a, service=True), table) == []
+
+    async with database.system() as db:
+        totals = (await db.execute(
+            text("SELECT calls, input_tokens FROM usage_daily WHERE organization_id = :o"), {"o": org_a}
+        )).one()
+    assert tuple(totals) == (2, 20)
+
+    # The application login only reads: no privilege to forge, change or erase usage.
+    for statement in (
+        "INSERT INTO usage_events (id, organization_id, provider, model) VALUES (gen_random_uuid(), :o, 'p', 'm')",
+        "UPDATE usage_daily SET input_tokens = 0 WHERE organization_id = :o",
+        "DELETE FROM usage_events WHERE organization_id = :o",
+    ):
+        with acting_as(Principal(user_id=owner_a, organization_id=org_a)):
+            async with database.app() as db:
+                with pytest.raises(DBAPIError, match="permission denied"):
+                    await db.execute(text(statement), {"o": org_a})
+    assert await _count(database, where=f"organization_id = '{org_a}'") == 2
+
+
+async def test_concurrent_writes_to_the_same_daily_totals_do_not_deadlock(database: SegregatedDatabase) -> None:
+    user, org = await _people(database)
+    models = [f"m{index}" for index in range(8)]
+    await asyncio.gather(
+        *(_record(database, _events(org, user, 1, models if index % 2 else models[::-1])) for index in range(12))
+    )
+    assert await _count(database, "usage_daily", "calls = 12") == len(models)
+
+
+# --- Metering ----------------------------------------------------------------------------
+
+
+@contextmanager
+def _system_sessions(database: SegregatedDatabase) -> Iterator[None]:
+    """Metering's system sessions on the throwaway schema."""
+    from app.db.session import _managed_session
+
+    @asynccontextmanager
+    async def system(reason: str) -> AsyncIterator[AsyncSession]:
+        async with _managed_session(database.system) as session:
+            yield session
+
+    with patch.object(usage_metering, "system_session", system):
+        yield
+
+
+async def test_each_call_is_written_when_it_ends_and_calls_without_counts_are_estimated(
+    database: SegregatedDatabase, caplog: pytest.LogCaptureFixture
+) -> None:
+    user, org = await _people(database)
+    with _system_sessions(database):
+        async with usage_metering.metered_turn(uuid.uuid4()) as turn:
+            usage_metering.attribute(organization_id=org, user_id=user)
+            usage_metering.start_call("a", provider="p", model="m", input_characters=400)
+            usage_metering.end_call("a", provider=None, model=None, input_tokens=90, output_tokens=7)
+            await asyncio.wait(set(turn.writes))
+            assert await _count(database) == 1, "written before the turn ends"
+            usage_metering.start_call("b", provider="p", model="m", input_characters=400)
+            usage_metering.end_call(
+                "b", provider=None, model=None, input_tokens=None, output_tokens=None, output_characters=40
+            )
+    async with database.system() as db:
+        rows = (await db.execute(
+            text("SELECT input_tokens, output_tokens, estimated FROM usage_events ORDER BY occurred_at")
+        )).all()
+        daily = (await db.execute(text("SELECT calls, estimated_calls FROM usage_daily"))).one()
+    assert [tuple(row) for row in rows] == [(90, 7, False), (100, 10, True)]
+    assert tuple(daily) == (2, 1)
+    assert any(record.message == "usage_not_reported" for record in caplog.records)
+
+
+async def test_a_call_reported_from_another_thread_is_written_on_the_turns_loop(database: SegregatedDatabase) -> None:
+    """A framework may report a call from a worker thread (a model invoked synchronously): the
+    write is scheduled on the turn's event loop instead of failing for want of one."""
+    user, org = await _people(database)
+
+    def report() -> None:
+        usage_metering.start_call("t", provider="p", model="m", input_characters=8)
+        usage_metering.end_call("t", provider=None, model=None, input_tokens=3, output_tokens=2)
+
+    with _system_sessions(database):
+        async with usage_metering.metered_turn(uuid.uuid4()):
+            usage_metering.attribute(organization_id=org, user_id=user)
+            await asyncio.to_thread(report)
+    assert await _count(database, where="input_tokens = 3 AND NOT estimated") == 1
+
+
+async def test_the_administrator_of_an_impersonation_is_named_on_the_usage(database: SegregatedDatabase) -> None:
+    user, org = await _people(database)
+    admin, _ = await _people(database)
+    with _system_sessions(database):
+        async with usage_metering.metered_turn(uuid.uuid4()):
+            usage_metering.attribute(organization_id=org, user_id=user, actor_user_id=str(admin))
+            usage_metering.start_call("a", provider="p", model="m", input_characters=4)
+            usage_metering.end_call("a", provider=None, model=None, input_tokens=1, output_tokens=1)
+    assert await _count(database, where=f"user_id = '{user}' AND actor_user_id = '{admin}'") == 1
+
+
+# --- Retention runs ------------------------------------------------------------------------
+
+
+async def test_a_run_while_another_holds_the_lease_does_nothing_and_a_lease_left_behind_ends(
+    database: SegregatedDatabase,
+) -> None:
+    """The lease is a row, not a session lock: it holds behind a pooler in transaction mode, and
+    the lease of a run that died ends by itself."""
+    async with _engine(database).begin() as connection:
+        assert await usage_event_repo.take_lease(
+            connection, usage_metering.RETENTION_TASK, lease=usage_metering.RETENTION_LEASE
+        )
+    assert (await usage_metering.maintain(_engine(database), today=TODAY)).get("skipped") is True
+    async with database.system() as db:
+        await db.execute(text("UPDATE retention_runs SET lease_until = now() - interval '1 second'"))
+        await db.commit()
+    result = await usage_metering.maintain(_engine(database), today=TODAY)
+    assert not result.get("skipped") and result["failed_steps"] == []
+
+
+async def test_a_run_that_fails_raises_its_own_error_and_releases_the_lease(database: SegregatedDatabase) -> None:
+    with (
+        patch.object(usage_metering, "_retain", AsyncMock(side_effect=RuntimeError("database gone"))),
+        pytest.raises(RuntimeError, match="database gone"),
+    ):
+        await usage_metering.maintain(_engine(database), today=TODAY)
+    async with database.system() as db:
+        assert (await usage_metering.retention_status(db, today=TODAY))["failed_steps"] == ["run"]
+    assert not (await usage_metering.maintain(_engine(database), today=TODAY)).get("skipped")
+
+
+async def test_readiness_reports_usage_past_the_retention_and_the_failed_steps_of_the_last_run(
+    database: SegregatedDatabase, caplog: pytest.LogCaptureFixture
+) -> None:
+    expired = partition_name(date(2025, 10, 1))
+    async with database.system() as db:
+        await db.execute(text(partition_statement(date(2025, 10, 1))))
+        await db.commit()
+        assert await usage_metering.retention_status(db, today=TODAY) == {
+            "months_past_retention": 1, "failed_steps": []
+        }
+    async with database.system() as metering:
+        await metering.execute(text("LOCK TABLE usage_events IN ROW EXCLUSIVE MODE"))
+        await usage_metering.maintain(_engine(database), today=TODAY)
+        await metering.rollback()
+    async with database.system() as db:
+        assert await usage_metering.retention_status(db, today=TODAY) == {
+            "months_past_retention": 1, "failed_steps": [f"detach {expired}"]
+        }
+    assert [record.levelno for record in caplog.records if record.message == "retention_step_failed"] == [
+        logging.WARNING
+    ]
+    await usage_metering.maintain(_engine(database), today=TODAY)
+    async with database.system() as db:
+        assert await usage_metering.retention_status(db, today=TODAY) == {
+            "months_past_retention": 0, "failed_steps": []
+        }
+
+
+async def test_the_shutdown_waits_for_the_usage_being_written(database: SegregatedDatabase) -> None:
+    user, org = await _people(database)
+    with _system_sessions(database):
+        async with usage_metering.metered_turn(uuid.uuid4()):
+            usage_metering.attribute(organization_id=org, user_id=user)
+            usage_metering.start_call("a", provider="p", model="m", input_characters=4)
+            usage_metering.end_call("a", provider=None, model=None, input_tokens=1, output_tokens=1)
+            await usage_metering.finish_writes()
+            assert await _count(database) == 1
+
+
+async def _usage_rows(database: SegregatedDatabase) -> list[Any]:
+    async with database.system() as db:
+        return list((await db.execute(text("SELECT * FROM usage_events ORDER BY occurred_at"))).mappings())
+{%- if use_pydantic_ai or use_pydantic_deep %}
+
+
+# --- Pydantic AI: the metered model ------------------------------------------------------------
+
+
+async def test_a_stopped_stream_with_an_image_estimates_the_image_the_instructions_and_the_tools(
+    database: SegregatedDatabase,
+) -> None:
+    """Binary content has no characters: a stopped call counts a constant per attachment, with the
+    instructions and the definitions of the tools the request sends."""
+    import json
+
+    from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
+    from pydantic_ai.models import ModelRequestParameters
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+    from pydantic_ai.tools import ToolDefinition
+
+    from app.agents.usage import metered
+
+    async def stream(messages: list[Any], info: AgentInfo) -> Any:
+        for _ in range(200):
+            yield "it is a cat "
+            await asyncio.sleep(0.02)
+
+    model = metered(FunctionModel(stream_function=stream))
+    question, instructions = "what is in this picture?", "Answer in one sentence."
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+    tool = ToolDefinition(name="weather", description="The weather of a city.", parameters_json_schema=schema)
+    request = ModelRequest(
+        parts=[UserPromptPart([question, BinaryContent(b"\x89PNG", media_type="image/png")])], instructions=instructions
+    )
+    user, org = await _people(database)
+
+    async def turn() -> None:
+        async with usage_metering.metered_turn(uuid.uuid4()):
+            usage_metering.attribute(organization_id=org, user_id=user)
+            async with model.request_stream([request], None, ModelRequestParameters(function_tools=[tool])) as streamed:
+                async for _ in streamed:
+                    pass
+
+    with _system_sessions(database):
+        task = asyncio.create_task(turn())
+        await asyncio.sleep(STOPPED_AFTER_SECONDS)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await usage_metering.finish_writes()
+    rows = await _usage_rows(database)
+    sent = (
+        len(question) + usage_metering.attachment_characters("image") + len(instructions)
+        + len(tool.name) + len(tool.description or "") + len(json.dumps(schema))
+    )
+    assert len(rows) == 1 and rows[0]["estimated"] is True
+    assert rows[0]["input_tokens"] == usage_metering.estimate_tokens(sent)
+    assert rows[0]["output_tokens"] > 0
+
+
+async def test_a_metered_model_is_not_metered_twice() -> None:
+    from pydantic_ai.models.test import TestModel
+
+    from app.agents.usage import MeteredModel, metered
+
+    model = metered(TestModel())
+    assert isinstance(model, MeteredModel) and metered(model) is model
+{%- endif %}
+{%- if use_langgraph or use_deepagents or use_langchain %}
+
+
+# --- LangChain: the configure hook -----------------------------------------------------------
+
+
+def _chat_model(usage: dict[str, int] | None) -> Any:
+    """A chat model answering "ok" that reports ``usage`` (None: nothing)."""
+    from langchain_core.language_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    import app.agents.usage  # noqa: F401 - registers the callback
+
+    class Model(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "fake"
+
+        def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok", usage_metadata=usage))])
+
+        def _get_ls_params(self, stop: Any = None, **kwargs: Any) -> Any:
+            return {"ls_provider": "fake", "ls_model_name": "fake-model", "ls_model_type": "chat"}
+
+    return Model()
+
+
+async def test_a_model_invoked_in_a_thread_is_metered(database: SegregatedDatabase) -> None:
+    """``model.invoke`` in a worker thread ends the call there: the write is scheduled on the
+    turn's loop (it used to be lost: no running event loop in that thread)."""
+    model = _chat_model({"input_tokens": 12, "output_tokens": 3, "total_tokens": 15})
+    user, org = await _people(database)
+    with _system_sessions(database):
+        async with usage_metering.metered_turn(uuid.uuid4()):
+            usage_metering.attribute(organization_id=org, user_id=user)
+            await asyncio.to_thread(model.invoke, "hello")
+    rows = await _usage_rows(database)
+    assert [(row["input_tokens"], row["output_tokens"], row["estimated"]) for row in rows] == [(12, 3, False)]
+
+
+async def test_counts_of_zero_are_not_reported_counts_and_attachments_and_tools_are_estimated(
+    database: SegregatedDatabase,
+) -> None:
+    import json
+
+    from langchain_core.messages import HumanMessage
+
+    model = _chat_model({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+    tools = [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]
+    user, org = await _people(database)
+    with _system_sessions(database):
+        async with usage_metering.metered_turn(uuid.uuid4()):
+            usage_metering.attribute(organization_id=org, user_id=user)
+            await model.ainvoke([HumanMessage(content=[{"type": "text", "text": "what is it?"}, image])], tools=tools)
+    rows = await _usage_rows(database)
+    sent = len("what is it?") + usage_metering.attachment_characters("image") + len(json.dumps(tools))
+    assert [(row["input_tokens"], row["output_tokens"], row["estimated"]) for row in rows] == [
+        (usage_metering.estimate_tokens(sent), usage_metering.estimate_tokens(len("ok")), True)
+    ]
+{%- endif %}
+{%- if (use_pydantic_ai or use_langgraph or use_deepagents) and websocket_auth_jwt %}
+
+
+# --- Agent turns -----------------------------------------------------------------------------
+
+# The model calls of each turn: a tool call and an answer, then an answer.
+CALLS_PER_TURN = (2, 1)
+STOP_AFTER_SECONDS = 0.3
+
+
+class _Turns:
+    """The agent session of a user, served from the throwaway schema; the events it sends."""
+
+    def __init__(
+        self, database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, *, in_company: bool = False
+    ) -> None:
+        self.database = database
+        self.monkeypatch = monkeypatch
+        # With ``in_company`` the user is also a member of a company organization, active for the
+        # connection (what get_active_organization_ws binds); otherwise no organization is active.
+        self.in_company = in_company
+        self.events: list[tuple[str, Any, Any]] = []
+
+    async def __aenter__(self) -> "_Turns":
+        from contextlib import ExitStack
+
+        from app.core import telemetry_context
+        from app.db.session import _managed_session
+        from app.main import app
+        from app.repositories import organization_repo, user_repo
+        from app.services import agent as agent_service
+        from app.services.agent_session import AgentSession
+        from app.services.organization import OrganizationService
+        from tests.postgres import serving
+
+        async with self.database.system() as db:
+            self.user = await user_repo.create(db, email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
+            await OrganizationService(db).create_personal_org(self.user.id, self.user.email)
+            organization = await organization_repo.get_personal_for_user(db, self.user.id)
+            self.company: uuid.UUID | None = None
+            if self.in_company:
+                self.company = await insert_row(
+                    db, "organizations", name="Company", slug=f"c-{uuid.uuid4().hex[:8]}",
+                    created_by_user_id=self.user.id,
+                )
+                await insert_row(db, "organization_members", organization_id=self.company, user_id=self.user.id, role="member")
+            await db.commit()
+        assert organization is not None
+        self.organization = organization
+
+        @asynccontextmanager
+        async def application_session() -> AsyncIterator[AsyncSession]:
+            async with _managed_session(self.database.app) as session:
+                yield session
+
+        self.monkeypatch.setattr(agent_service, "get_db_context", application_session)
+
+        async def send_event(websocket: Any, event_type: str, data: Any) -> bool:
+            self.events.append((event_type, data, telemetry_context.current()))
+            return True
+
+        self.session = AgentSession(AsyncMock(), self.user)
+        self._stack = ExitStack()
+        self._stack.enter_context(serving(app, self.database))
+        self._stack.enter_context(acting_as(Principal(user_id=self.user.id, organization_id=self.company)))
+        self._stack.enter_context(patch("app.services.agent_session.send_event", send_event))
+        self._stack.enter_context(patch("app.services.agent.send_event", send_event))
+{%- if enable_rag %}
+        self._stack.enter_context(
+            patch("app.services.agent_session.resolve_kb_collections", AsyncMock(return_value=[]))
+        )
+{%- endif %}
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        self._stack.close()
+
+    async def turn(self, data: dict[str, Any], *, stop_after: float | None = None) -> None:
+        await self.session.handle_frame(data)
+        task = self.session._turn_task
+        assert task is not None
+        if stop_after is not None:
+            await asyncio.sleep(stop_after)
+            await self.session.handle_frame({"type": "stop"})
+        await asyncio.gather(task, return_exceptions=True)
+        await usage_metering.finish_writes()
+
+    def errors(self) -> list[str]:
+        return [data["code"] for event_type, data, _ in self.events if event_type == "error"]
+
+    def error_events(self) -> list[dict[str, Any]]:
+        return [data for event_type, data, _ in self.events if event_type == "error"]
+
+    async def rows(self) -> list[Any]:
+        async with self.database.system() as db:
+            return list((await db.execute(text("SELECT * FROM usage_events ORDER BY occurred_at"))).mappings())
+
+
+async def test_every_model_call_of_a_turn_is_a_row_with_its_identifiers_also_when_the_turn_continues(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch) as turns:
+        # The first turn starts a conversation; the second continues it without naming it.
+        for text_ in ("what time is it?", "and now?"):
+            await turns.turn({"message": text_})
+        rows = await turns.rows()
+
+    conversation = uuid.UUID(turns.session.current_conversation_id or "")
+    assert turns.errors() == []
+    assert len(rows) == sum(CALLS_PER_TURN)
+    assert {row["organization_id"] for row in rows} == {turns.organization.id}
+    assert {row["user_id"] for row in rows} == {turns.user.id}
+    assert {row["conversation_id"] for row in rows} == {conversation}
+    assert all(row["api_key_id"] is None and not row["estimated"] for row in rows)
+    turn_ids = [row["turn_id"] for row in rows]
+    assert turn_ids[0] == turn_ids[1] != turn_ids[2] and None not in turn_ids
+    assert all(row["input_tokens"] > 0 and row["output_tokens"] > 0 for row in rows)
+    assert all(row["provider"] != usage_metering.UNKNOWN and row["model"] != usage_metering.UNKNOWN for row in rows)
+    completed = [context for event_type, _, context in turns.events if event_type == "complete"]
+    assert [(context.organization_id, context.conversation_id) for context in completed] == [
+        (str(turns.organization.id), str(conversation))
+    ] * 2, "a continued turn names its organization and conversation in logs and spans"
+
+
+async def test_a_stream_stopped_by_the_user_is_recorded_as_estimated(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_model(monkeypatch, slow=True)
+    async with _Turns(database, monkeypatch) as turns:
+        await turns.turn({"message": "tell me a long story"}, stop_after=STOP_AFTER_SECONDS)
+        rows = await turns.rows()
+
+    assert [event_type for event_type, data, _ in turns.events if event_type == "complete" and data.get("stopped")]
+    assert len(rows) == 1
+    assert rows[0]["estimated"] is True
+    assert rows[0]["input_tokens"] > 0 and rows[0]["output_tokens"] > 0
+    assert rows[0]["organization_id"] == turns.organization.id
+
+
+async def test_a_turn_whose_conversation_cannot_be_saved_does_not_run_the_model(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch) as turns:
+
+        @asynccontextmanager
+        async def database_down() -> AsyncIterator[AsyncSession]:
+            raise ConnectionRefusedError("database down")
+            yield  # pragma: no cover
+
+        from app.services import agent as agent_service
+
+        monkeypatch.setattr(agent_service, "get_db_context", database_down)
+        await turns.turn({"message": "hello"})
+        rows = await turns.rows()
+
+    assert turns.errors() == ["turn_not_recorded"]
+    assert calls == [] and rows == []
+
+
+async def test_a_malformed_conversation_id_is_refused_with_a_stable_code(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch) as turns:
+        await turns.turn({"message": "hello", "conversation_id": "not-a-uuid"})
+
+    assert turns.errors() == ["conversation_not_available"]
+    assert calls == []
+
+
+async def test_usage_is_counted_for_the_active_organization_with_the_user_on_every_row(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Decision record 0001, usage attribution: the company the connection acts in pays, and a
+    new conversation is created in it, not in the user's personal organization."""
+    _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await turns.turn({"message": "what time is it?"})
+        await turns.turn({"message": "and now?"})
+        rows = await turns.rows()
+    async with database.system() as db:
+        owner = (await db.execute(
+            text("SELECT organization_id FROM conversations WHERE id = :c"), {"c": turns.session.current_conversation_id}
+        )).scalar_one()
+    assert turns.errors() == []
+    assert owner == turns.company
+    assert len(rows) == sum(CALLS_PER_TURN)
+    assert {(row["organization_id"], row["user_id"]) for row in rows} == {(turns.company, turns.user.id)}
+
+
+async def test_a_conversation_of_another_organization_is_refused_not_charged_to_the_active_one(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        async with database.system() as db:
+            personal = await insert_row(
+                db, "conversations", user_id=turns.user.id, organization_id=turns.organization.id, title="mine"
+            )
+            await db.commit()
+        await turns.turn({"message": "hello", "conversation_id": str(personal)})
+        rows = await turns.rows()
+    # The user may continue it from that organization: the event names it, so the client can switch.
+    assert [(data["code"], data.get("organization_id")) for data in turns.error_events()] == [
+        ("conversation_in_other_organization", str(turns.organization.id))
+    ]
+    assert calls == [] and rows == []
+
+
+async def test_a_conversation_of_an_organization_the_user_is_not_in_is_not_named(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shared with the user, but in an organization they are not a member of: the answer is the
+    one for a conversation that does not exist, without its organization (no oracle)."""
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        owner, elsewhere = await _people(database)
+        async with database.system() as db:
+            shared = await insert_row(db, "conversations", user_id=owner, organization_id=elsewhere, title="theirs")
+            await insert_row(
+                db, "conversation_shares", conversation_id=shared, shared_by=owner, shared_with=turns.user.id,
+                permission="edit",
+            )
+            await db.commit()
+        await turns.turn({"message": "hello", "conversation_id": str(shared)})
+        rows = await turns.rows()
+    assert [(data["code"], "organization_id" in data) for data in turns.error_events()] == [
+        ("conversation_not_available", False)
+    ]
+    assert calls == [] and rows == []
+
+
+async def test_a_conversation_from_before_organizations_is_pinned_to_the_organization_of_its_first_turn(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        async with database.system() as db:
+            legacy = await insert_row(db, "conversations", user_id=turns.user.id, title="old")
+            await db.commit()
+        await turns.turn({"message": "and now?", "conversation_id": str(legacy)})
+        rows = await turns.rows()
+    async with database.system() as db:
+        pinned = (await db.execute(
+            text("SELECT organization_id FROM conversations WHERE id = :c"), {"c": legacy}
+        )).scalar_one()
+    assert turns.errors() == []
+    assert pinned == turns.company
+    assert {row["organization_id"] for row in rows} == {turns.company}
+
+
+async def test_a_conversation_pinned_meanwhile_from_another_organization_is_refused_not_charged(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone: two connections, in A (the personal organization) and B (the company), continue
+    the same conversation from before organizations: both read it without organization, and A
+    pins it first. B's pin finds it taken: B's turn is refused, its prompt not stored and no
+    usage charged to B."""
+    from app.repositories import conversation_repo
+
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        async with database.system() as db:
+            legacy = await insert_row(db, "conversations", user_id=turns.user.id, title="old")
+            await db.commit()
+        pin = conversation_repo.pin_organization
+
+        async def pinned_first_by_a(db: AsyncSession, conversation_id: uuid.UUID, organization_id: uuid.UUID) -> bool:
+            # Connection A, between B's read and B's pin.
+            async with database.system() as other:
+                await pin(other, conversation_id, turns.organization.id)
+                await other.commit()
+            return await pin(db, conversation_id, organization_id)
+
+        monkeypatch.setattr(conversation_repo, "pin_organization", pinned_first_by_a)
+        await turns.turn({"message": "and now?", "conversation_id": str(legacy)})
+        rows = await turns.rows()
+    async with database.system() as db:
+        owner = (await db.execute(
+            text("SELECT organization_id FROM conversations WHERE id = :c"), {"c": legacy}
+        )).scalar_one()
+        prompts = (await db.execute(
+            text("SELECT count(*) FROM messages WHERE conversation_id = :c"), {"c": legacy}
+        )).scalar_one()
+    assert [(event["code"], event.get("organization_id")) for event in turns.error_events()] == [
+        ("conversation_in_other_organization", str(turns.organization.id))
+    ]
+    assert owner == turns.organization.id
+    assert prompts == 0
+    assert calls == [] and rows == []
+
+
+async def test_a_turn_of_an_impersonation_names_the_administrator_on_its_usage(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.core.logging import acting_admin_var
+
+    _fake_model(monkeypatch)
+    admin, _ = await _people(database)
+    async with _Turns(database, monkeypatch) as turns:
+        token = acting_admin_var.set(str(admin))
+        try:
+            await turns.turn({"message": "and now?"})
+        finally:
+            acting_admin_var.reset(token)
+        rows = await turns.rows()
+    assert rows and {(row["user_id"], row["actor_user_id"]) for row in rows} == {(turns.user.id, admin)}
+
+
+async def test_a_member_removed_from_the_active_organization_runs_no_more_turns(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await turns.turn({"message": "and now?"})
+        async with database.system() as db:
+            await db.execute(text("DELETE FROM organization_members WHERE organization_id = :o"), {"o": turns.company})
+            await db.commit()
+        caplog.clear()
+        await turns.turn({"message": "and now?"})
+    assert turns.errors() == ["organization_not_available"]
+    assert len(calls) == 1
+    # A refusal is an expected outcome: no error logged (it used to roll back the session as a failure).
+    assert [record.message for record in caplog.records if record.levelno >= logging.ERROR] == []
+
+
+async def test_a_member_suspended_in_the_active_organization_runs_no_more_turns_and_records_no_usage(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Keelstone (block B): the check before each turn uses the suspension rule of every request
+    (member_repo.get, ensure_in_force): an open chat stops at its next turn, the model does not
+    run and no usage is charged to the organization."""
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await turns.turn({"message": "first"})
+        recorded = len(await turns.rows())
+        assert recorded >= 1
+        async with database.system() as db:
+            await db.execute(
+                text(
+                    "UPDATE organization_members SET suspended_at = now()"
+                    " WHERE organization_id = :o AND user_id = :u"
+                ),
+                {"o": turns.company, "u": turns.user.id},
+            )
+            await db.commit()
+        caplog.clear()
+        await turns.turn({"message": "and now?"})
+        assert len(await turns.rows()) == recorded
+    assert turns.errors() == ["membership_suspended"]
+    assert len(calls) == 1
+    assert [record.message for record in caplog.records if record.levelno >= logging.ERROR] == []
+
+
+{%- if use_pydantic_ai %}
+
+
+async def test_an_answer_after_a_suspension_ends_the_paused_turn_without_more_model_calls(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (block B): the answer to the agent's questions lets the turn make more model
+    calls, so the membership is checked again (continuation_refusal): a member suspended while
+    the turn waited gets ``membership_suspended``, the turn ends and the model is not called."""
+    _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await turns.session.handle_frame({"message": "ask me"})
+        task = turns.session._turn_task
+        assert task is not None
+        for _ in range(200):
+            if any(event_type == "ask_user" for event_type, _, _ in turns.events):
+                break
+            await asyncio.sleep(0.02)
+        async with database.system() as db:
+            await db.execute(
+                text(
+                    "UPDATE organization_members SET suspended_at = now()"
+                    " WHERE organization_id = :o AND user_id = :u"
+                ),
+                {"o": turns.company, "u": turns.user.id},
+            )
+            await db.commit()
+        await turns.session.handle_frame({"type": "ask_user_response", "answers": ["the first"]})
+        await asyncio.gather(task, return_exceptions=True)
+        await usage_metering.finish_writes()
+        rows = await turns.rows()
+    assert turns.errors() == ["membership_suspended"]
+    # The call that asked the question, and no other.
+    assert len(rows) == 1
+    assert [data.get("stopped") for event_type, data, _ in turns.events if event_type == "complete"] == [True]
+    assert not [data for event_type, data, _ in turns.events if event_type == "final_result"]
+{%- endif %}
+
+
+async def test_the_connection_acts_in_the_organization_it_names_if_the_user_is_a_member(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import WebSocketException
+
+    from app.api import deps
+    from app.db.session import _managed_session
+    from app.db.tenancy import bound_organization
+
+    user, company = await _people(database)
+    _, other = await _people(database)
+    _, suspended = await _people(database)
+    async with database.system() as db:
+        from app.services.organization import OrganizationService
+
+        await OrganizationService(db).create_personal_org(user, "p@example.com")
+        await insert_row(db, "organization_members", organization_id=company, user_id=user, role="member")
+        await insert_row(
+            db, "organization_members", organization_id=suspended, user_id=user, role="member",
+            suspended_at=datetime.now(UTC),
+        )
+        await db.commit()
+
+    @asynccontextmanager
+    async def application_session() -> AsyncIterator[AsyncSession]:
+        async with _managed_session(database.app) as session:
+            yield session
+
+    monkeypatch.setattr(deps, "get_db_context", application_session)
+
+    async def resolve(query: dict[str, str]) -> uuid.UUID:
+        async def run() -> uuid.UUID:
+            with acting_as(Principal(user_id=user)):
+                websocket = SimpleNamespace(query_params=query)
+                resolved = await deps.get_active_organization_ws(websocket, SimpleNamespace(id=user))  # type: ignore[arg-type]
+                assert bound_organization() == resolved
+                return resolved
+
+        return await asyncio.create_task(run())
+
+    assert await resolve({deps.ORGANIZATION_QUERY: str(company)}) == company
+    personal = await resolve({})
+    assert personal not in (company, other)
+    for refused in (str(other), "not-a-uuid"):
+        with pytest.raises(WebSocketException) as error:
+            await resolve({deps.ORGANIZATION_QUERY: refused})
+        assert (error.value.code, error.value.reason) == deps.ORGANIZATION_NOT_AVAILABLE_CLOSE
+    # A suspended membership is refused on the handshake, as a request is (MEMBERSHIP_SUSPENDED).
+    with pytest.raises(WebSocketException) as error:
+        await resolve({deps.ORGANIZATION_QUERY: str(suspended)})
+    assert (error.value.code, error.value.reason) == deps.MEMBERSHIP_SUSPENDED_CLOSE
+
+
+def _fake_model(monkeypatch: pytest.MonkeyPatch, *, slow: bool = False) -> list[str]:
+    """The model of the agent: a tool call then an answer for "what time is it?", an answer
+    otherwise; with ``slow`` an answer streamed for several seconds. The prompts it received."""
+    received: list[str] = []
+{%- if use_pydantic_ai %}
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, UserPromptPart
+    from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+
+    from app.agents import pydantic_ai_models
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1].parts[-1]
+        if isinstance(last, UserPromptPart):
+            received.append(str(last.content))
+        if getattr(last, "content", None) == "what time is it?":
+            return ModelResponse(parts=[ToolCallPart("current_datetime", {})])
+        if getattr(last, "content", None) == "ask me":
+            return ModelResponse(parts=[ToolCallPart("ask_user", {"questions": [{"question": "Which one?"}]})])
+        return ModelResponse(parts=[TextPart("it is late")])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> Any:
+        part = respond(messages, info).parts[0]
+        if isinstance(part, ToolCallPart):
+            yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+            return
+        for _ in range(200 if slow else 1):
+            yield "it is late "
+            if slow:
+                await asyncio.sleep(0.05)
+
+    # The provider's model: build_model meters it, as it meters every model of the project.
+    monkeypatch.setattr(pydantic_ai_models, "provider_model", lambda *_: FunctionModel(respond, stream_function=stream))
+{%- else %}
+    from langchain_core.language_models import BaseChatModel
+    from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
+    from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+
+{%- if use_langgraph %}
+    from app.agents.langgraph_assistant import LangGraphAssistant as Assistant
+{%- else %}
+    from app.agents.deepagents_assistant import DeepAgentsAssistant as Assistant
+{%- endif %}
+
+    usage = {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}
+
+    def answer(messages: list[BaseMessage]) -> AIMessage:
+        last = messages[-1]
+        if last.type == "human":
+            received.append(str(last.content))
+        if last.content == "what time is it?":
+            return AIMessage(content="", tool_calls=[{"name": "current_datetime", "args": {}, "id": "c1"}], usage_metadata=usage)
+        return AIMessage(content="it is late", usage_metadata=usage)
+
+    class Model(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "fake"
+
+        def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
+            return ChatResult(generations=[ChatGeneration(message=answer(messages))])
+
+        async def _astream(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> Any:
+            message = answer(messages)
+            if not slow:
+                yield ChatGenerationChunk(message=AIMessageChunk(
+                    content=message.content, tool_call_chunks=[
+                        {"name": call["name"], "args": "{}", "id": call["id"], "index": 0} for call in message.tool_calls
+                    ], usage_metadata=message.usage_metadata,
+                ))
+                return
+            for _ in range(200):
+                chunk = ChatGenerationChunk(message=AIMessageChunk(content="it is late "))
+                if run_manager is not None:
+                    await run_manager.on_llm_new_token(chunk.text, chunk=chunk)
+                yield chunk
+                await asyncio.sleep(0.05)
+
+        def _get_ls_params(self, stop: Any = None, **kwargs: Any) -> Any:
+            return {"ls_provider": "fake", "ls_model_name": "fake-model", "ls_model_type": "chat"}
+
+        def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+            return self
+
+    model = Model()
+    monkeypatch.setattr(Assistant, "_create_model", lambda self: model)
+{%- endif %}
+    return received
+{%- endif %}
+{%- if use_pydantic_deep and websocket_auth_jwt %}
+
+
+# --- Pydantic Deep: subagents, summaries and project chats ------------------------------------
+
+
+def _deep_model(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The provider model of every agent (pydantic_ai_models.provider_model, metered by
+    build_model): "delegate" hands a task to a subagent, a tool result is answered "done",
+    anything else (the subagent, a summary) "hi". The prompts it received."""
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+    from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+
+    from app.agents import pydantic_ai_models
+
+    received: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        last = messages[-1].parts[-1]
+        received.append(str(getattr(last, "content", "")))
+        if isinstance(last, UserPromptPart) and last.content == "delegate":
+            return ModelResponse(
+                parts=[ToolCallPart("task", {"description": "say hi", "subagent_type": "general-purpose"})]
+            )
+        if isinstance(last, ToolReturnPart):
+            return ModelResponse(parts=[TextPart("done")])
+        return ModelResponse(parts=[TextPart("hi")])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> Any:
+        part = respond(messages, info).parts[0]
+        if isinstance(part, ToolCallPart):
+            yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+        else:
+            yield str(getattr(part, "content", ""))
+
+    monkeypatch.setattr(
+        pydantic_ai_models, "provider_model", lambda name: FunctionModel(respond, stream_function=stream)
+    )
+    monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
+    return received
+
+
+async def test_the_calls_of_subagents_and_summaries_are_metered_with_the_turn(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pydantic-deep builds subagents with their own capabilities and summarizes with an agent of
+    its own: both run on the metered model, so their calls are the turn's usage."""
+    from pydantic_ai_summarization import ContextManagerCapability
+
+    from app.agents.pydantic_deep_assistant import PydanticDeepAssistant
+
+    _deep_model(monkeypatch)
+    monkeypatch.setattr(settings, "PYDANTIC_DEEP_INCLUDE_SUBAGENTS", True)
+    user, org = await _people(database)
+    assistant = PydanticDeepAssistant(conversation_id=str(uuid.uuid4()))
+    root = assistant.agent._root_capability
+    summaries = next(cap for cap in root.capabilities if isinstance(cap, ContextManagerCapability))
+    with _system_sessions(database):
+        async with usage_metering.metered_turn(uuid.uuid4()):
+            usage_metering.attribute(organization_id=org, user_id=user)
+            result = await assistant.agent.run("delegate", deps=assistant.deps)
+            delegated = len(await _usage_rows_soon(database))
+            await summaries.compact(result.all_messages())
+    rows = await _usage_rows(database)
+    # The agent's call that delegates, the subagent's, the agent's answer; then the summary.
+    assert delegated == 3
+    assert len(rows) == 4
+    assert {(row["organization_id"], row["user_id"]) for row in rows} == {(org, user)}
+    assert not any(row["estimated"] for row in rows)
+
+
+async def _usage_rows_soon(database: SegregatedDatabase) -> list[Any]:
+    await usage_metering.finish_writes()
+    return await _usage_rows(database)
+
+
+class _ProjectSocket:
+    """The WebSocket of a project chat: the frames the client sends, the events it receives."""
+
+    def __init__(self, *messages: str) -> None:
+        from types import SimpleNamespace
+
+        self.frames = [{"message": message} for message in messages]
+        self.events: list[dict[str, Any]] = []
+        self.state = SimpleNamespace(session_claims=None)
+        self.headers: dict[str, str] = {}
+        self.closed: tuple[int, str | None] | None = None
+
+    async def accept(self, subprotocol: str | None = None) -> None:
+        return None
+
+    async def receive_json(self) -> dict[str, Any]:
+        from fastapi import WebSocketDisconnect
+
+        if not self.frames:
+            raise WebSocketDisconnect()
+        return self.frames.pop(0)
+
+    async def send_json(self, data: dict[str, Any]) -> None:
+        self.events.append(data)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        self.closed = (code, reason)
+
+    def of(self, event_type: str) -> list[dict[str, Any]]:
+        return [event["data"] for event in self.events if event["type"] == event_type]
+
+
+async def _project_chat(
+    database: SegregatedDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+    socket: _ProjectSocket,
+    conversation: uuid.UUID,
+    *,
+    in_personal: bool = False,
+) -> tuple[Any, uuid.UUID, uuid.UUID]:
+    """Run a project chat of a user acting in a company: (user, personal organization, company).
+    With ``in_personal`` the conversation of the path exists, in the user's personal organization.
+    The project lookup is stubbed: the projects table has no policy yet (read nowhere under row
+    level security), which is a gap of its own."""
+    from app.api.routes.v1 import agent as agent_route
+    from app.db.session import _managed_session
+    from app.main import app
+    from app.repositories import organization_repo, user_repo
+    from app.services import agent as agent_service
+    from app.services.organization import OrganizationService
+    from tests.postgres import serving
+
+    async with database.system() as db:
+        user = await user_repo.create(db, email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
+        await OrganizationService(db).create_personal_org(user.id, user.email)
+        personal = await organization_repo.get_personal_for_user(db, user.id)
+        company = await insert_row(
+            db, "organizations", name="Company", slug=f"c-{uuid.uuid4().hex[:8]}", created_by_user_id=user.id
+        )
+        await insert_row(db, "organization_members", organization_id=company, user_id=user.id, role="member")
+        assert personal is not None
+        project = await insert_row(
+            db, "projects", owner_id=user.id, name="P", container_name=f"pd-{uuid.uuid4()}",
+            volume_name=f"pd-vol-{uuid.uuid4()}",
+        )
+        if in_personal:
+            await insert_row(
+                db, "conversations", id=conversation, user_id=user.id, organization_id=personal.id, title="mine"
+            )
+        await db.commit()
+
+    @asynccontextmanager
+    async def application_session() -> AsyncIterator[AsyncSession]:
+        async with _managed_session(database.app) as session:
+            yield session
+
+    class Projects:
+        async def get(self, project_id: uuid.UUID, *, user_id: uuid.UUID | None = None) -> None:
+            return None
+
+    for module in (agent_route, agent_service):
+        monkeypatch.setattr(module, "get_db_context", application_session)
+    monkeypatch.setattr(agent_route, "get_project_service", lambda db: Projects())
+    with serving(app, database), acting_as(Principal(user_id=user.id, organization_id=company)):
+        await agent_route.project_chat_websocket(
+            project, conversation, socket, user=user, organization_id=company  # type: ignore[arg-type]
+        )
+    return user, personal.id, company
+
+
+async def test_a_project_chat_turn_is_metered_in_a_conversation_of_the_active_organization(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _deep_model(monkeypatch)
+    socket = _ProjectSocket("hello", "and now?")
+    user, _, company = await _project_chat(database, monkeypatch, socket, uuid.uuid4())
+
+    created = uuid.UUID(socket.of("conversation_created")[0]["conversation_id"])
+    async with database.system() as db:
+        owner = (await db.execute(
+            text("SELECT organization_id FROM conversations WHERE id = :c"), {"c": created}
+        )).scalar_one()
+        stored = list((await db.execute(
+            text("SELECT role FROM messages WHERE conversation_id = :c ORDER BY created_at"), {"c": created}
+        )).scalars())
+    rows = await _usage_rows(database)
+    assert socket.of("error") == []
+    assert owner == company
+    # Upstream created the conversation and wrote the messages to the id of the path instead.
+    assert stored == ["user", "assistant", "user", "assistant"]
+    assert [event["conversation_id"] for event in socket.of("complete")] == [str(created)] * 2
+    assert len(rows) == 2
+    assert {(row["organization_id"], row["user_id"], row["conversation_id"]) for row in rows} == {
+        (company, user.id, created)
+    }
+    assert len({row["turn_id"] for row in rows}) == 2
+
+
+async def test_a_project_chat_of_another_organization_is_refused_not_charged(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    received = _deep_model(monkeypatch)
+    conversation = uuid.uuid4()
+    socket = _ProjectSocket("hello")
+    _, personal, _ = await _project_chat(database, monkeypatch, socket, conversation, in_personal=True)
+
+    assert [(data["code"], data.get("organization_id")) for data in socket.of("error")] == [
+        ("conversation_in_other_organization", str(personal))
+    ]
+    assert socket.of("conversation_created") == []
+    assert received == [] and await _usage_rows(database) == []
+{%- endif %}
+{%- endif %}

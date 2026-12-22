@@ -41,7 +41,7 @@ def suspended_refusal(organization_id: UUID) -> AuthorizationError:
 
 def ensure_in_force(membership: OrganizationMember | None, organization_id: UUID) -> None:
     """Refuse a membership whose access is suspended; no membership is for the caller to judge."""
-    if membership is not None and membership.suspended_at is not None:
+    if membership is not None and not member_repo.is_in_force(membership):
         raise suspended_refusal(organization_id)
 
 
@@ -252,7 +252,7 @@ class MemberService:
             raise AuthorizationError(message="Only an Owner can suspend another Owner")
         if requester.role == OrgRole.ADMIN.value and target.role == OrgRole.ADMIN.value:
             raise AuthorizationError(message="Admin cannot suspend another Admin")
-        if (target.suspended_at is not None) == suspended:
+        if (not member_repo.is_in_force(target)) == suspended:
             return await self._with_user(target)
         if (
             suspended
@@ -304,9 +304,9 @@ class MemberService:
         and the second one, no longer in force, is refused."""
         owners = await member_repo.lock_owners(self.db, organization_id)
         me = next((owner for owner in owners if owner.user_id == requester_id), None)
-        if me is None or me.suspended_at is not None:
+        if me is None or not member_repo.is_in_force(me):
             raise suspended_refusal(organization_id)
-        return any(owner.suspended_at is None and owner.user_id != leaving_id for owner in owners)
+        return any(member_repo.is_in_force(owner) and owner.user_id != leaving_id for owner in owners)
 
     async def _with_user(self, member: OrganizationMember) -> MemberWithUser:
         user = await user_repo.get_by_id(self.db, member.user_id)

@@ -1,0 +1,473 @@
+{%- if enable_teams and use_postgresql %}
+"""Token usage of agent turns, per model call and per tenant (Keelstone, decision record 0001).
+
+Each agent turn is metered (``metered_turn``, entered by ``in_turn`` in app/services/agent.py).
+The framework reports each model call when it starts (``start_call``, with an estimate of its
+input), as it streams (``add_output``) and when it ends (``end_call``, with the counts of the
+provider), through the hooks of app/agents/usage.py. The turn learns who it belongs to once its
+conversation is resolved (``attribute``, from ``persist_user_turn``), before any model call.
+
+A call is written as soon as it ends, so a long turn is visible while it runs and a crash loses
+at most the calls in flight. A call that never ended (the user stopped the stream, the turn
+failed) is written when the turn ends, with tokens estimated from the characters sent and
+received (``estimated``), as is a call whose provider reported no counts. Independent of
+billing: no credits are computed. Measured: the model calls of the agent's WebSocket turns.
+Not measured yet: model calls outside a turn (embeddings, the description of images during
+ingestion, jobs).
+
+The framework may report a call from another thread (a LangChain model invoked synchronously
+in a worker thread): the write is scheduled on the turn's event loop.
+
+The identifiers are the turn's own, set by the code that verified them (the authenticated user,
+the conversation the user may write); the telemetry context is not read. Writes run in a system
+session: the application login cannot write usage (app/db/tenancy.py). A failure to write is
+logged and does not fail the turn.
+"""
+
+import asyncio
+import logging
+import math
+from collections.abc import AsyncGenerator, Awaitable, Callable, Hashable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
+from typing import Any, TypeVar
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
+
+from app.core.config import settings
+from app.db.models.usage_event import (
+    MODEL_LENGTH,
+    PARTITIONS_AHEAD,
+    PROVIDER_LENGTH,
+    UsageEvent,
+    add_months,
+    month_of,
+    partition_name,
+)
+from app.db.session import system_session
+from app.repositories import usage_event_repo
+{%- if enable_session_management and use_jwt %}
+from app.repositories import session_repo
+{%- endif %}
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+# The name of a provider or model a framework does not report.
+UNKNOWN = "unknown"
+# Characters per token of the estimates: the usual ratio of English text for current tokenizers.
+CHARACTERS_PER_TOKEN = 4
+# Tokens an estimate counts for one attachment sent to a model, by kind: binary content has no
+# characters to count. Orders of magnitude of what current providers bill: an image of about a
+# megapixel, a minute of audio, half a minute of video, a page or two of a document.
+ATTACHMENT_TOKENS: dict[str, int] = {"image": 1_600, "audio": 2_000, "video": 10_000, "document": 3_000}
+# Seconds the shutdown of the application waits for usage still being written.
+SHUTDOWN_WAIT_SECONDS = 10
+# The retention task: one run at a time (a lease row, ``retention_runs``, held at most this long by
+# a run that dies without ending), and each of its statements waits ``RETENTION_LOCK_TIMEOUT``
+# for a lock, so it never holds up the inserts of metering.
+RETENTION_TASK = "retention"
+RETENTION_LEASE = timedelta(hours=1)
+RETENTION_LOCK_TIMEOUT = "2s"
+
+
+def estimate_tokens(characters: int) -> int:
+    """Tokens of ``characters`` characters of text, estimated (``CHARACTERS_PER_TOKEN``)."""
+    return math.ceil(max(characters, 0) / CHARACTERS_PER_TOKEN)
+
+
+def attachment_kind(media_type: str | None) -> str:
+    """The kind of an attachment (a key of ``ATTACHMENT_TOKENS``) from its media type."""
+    major = (media_type or "").partition("/")[0]
+    return major if major in ATTACHMENT_TOKENS else "document"
+
+
+def attachment_characters(kind: str) -> int:
+    """The characters an estimate counts for one attachment of ``kind`` (``ATTACHMENT_TOKENS``)."""
+    return ATTACHMENT_TOKENS.get(kind, ATTACHMENT_TOKENS["document"]) * CHARACTERS_PER_TOKEN
+
+
+@dataclass(frozen=True)
+class ModelCall:
+    """The tokens one model call used."""
+
+    provider: str
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int
+    occurred_at: datetime
+    estimated: bool = False
+
+
+@dataclass
+class _Pending:
+    """A model call that started and has not ended yet."""
+
+    provider: str | None
+    model: str | None
+    input_characters: int
+    output_characters: int = 0
+
+    def estimate(self, provider: str | None = None, model: str | None = None) -> ModelCall:
+        return _call(
+            provider or self.provider, model or self.model, estimate_tokens(self.input_characters),
+            estimate_tokens(self.output_characters), 0, estimated=True,
+        )
+
+
+def _tokens(value: object) -> int:
+    return value if isinstance(value, int) and value > 0 else 0
+
+
+def _call(
+    provider: str | None, model: str | None, input_tokens: object, output_tokens: object, cached_tokens: object,
+    *, estimated: bool = False,
+) -> ModelCall:
+    return ModelCall(
+        provider=(provider or UNKNOWN)[:PROVIDER_LENGTH],
+        model=(model or UNKNOWN)[:MODEL_LENGTH],
+        input_tokens=_tokens(input_tokens),
+        output_tokens=_tokens(output_tokens),
+        cached_tokens=_tokens(cached_tokens),
+        occurred_at=datetime.now(UTC),
+        estimated=estimated,
+    )
+
+
+@dataclass
+class TurnUsage:
+    """The model calls of one turn and who the turn belongs to."""
+
+    turn_id: UUID
+    # The event loop of the turn: writes reported from another thread are scheduled on it.
+    loop: asyncio.AbstractEventLoop
+    organization_id: UUID | None = None
+    user_id: UUID | None = None
+    api_key_id: UUID | None = None
+    actor_user_id: UUID | None = None
+    conversation_id: UUID | None = None
+    pending: dict[Hashable, _Pending] = field(default_factory=dict)
+    # Calls ended before the turn was attributed (none in practice: persist_user_turn comes first).
+    unwritten: list[ModelCall] = field(default_factory=list)
+    writes: set[asyncio.Task[None]] = field(default_factory=set)
+
+    def event(self, call: ModelCall) -> UsageEvent:
+        if self.organization_id is None:
+            raise ValueError("a turn without organization is not recorded")
+        return UsageEvent(
+            organization_id=self.organization_id,
+            user_id=self.user_id,
+            api_key_id=self.api_key_id,
+            actor_user_id=self.actor_user_id,
+            conversation_id=self.conversation_id,
+            turn_id=self.turn_id,
+            provider=call.provider,
+            model=call.model,
+            input_tokens=call.input_tokens,
+            output_tokens=call.output_tokens,
+            cached_tokens=call.cached_tokens,
+            occurred_at=call.occurred_at,
+            estimated=call.estimated,
+        )
+
+
+_turn: ContextVar[TurnUsage | None] = ContextVar("usage_turn", default=None)
+# Every write still running, held so that none is collected before it ends (asyncio keeps only
+# weak references to tasks) and so that the shutdown can wait for them (``finish_writes``).
+_writes: set[asyncio.Task[None]] = set()
+
+
+def current_turn() -> TurnUsage | None:
+    """The turn in progress, metered; None outside a turn."""
+    return _turn.get()
+
+
+def start_call(key: Hashable, *, provider: str | None, model: str | None, input_characters: int) -> None:
+    """A model call of the turn in progress started; ``key`` names it until it ends."""
+    turn = _turn.get()
+    if turn is not None:
+        turn.pending[key] = _Pending(provider, model, input_characters)
+
+
+def add_output(key: Hashable, characters: int) -> None:
+    """The call ``key`` streamed ``characters`` more characters."""
+    turn = _turn.get()
+    pending = turn.pending.get(key) if turn is not None else None
+    if pending is not None:
+        pending.output_characters += characters
+
+
+def end_call(
+    key: Hashable,
+    *,
+    provider: str | None,
+    model: str | None,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    cached_tokens: int | None = None,
+    output_characters: int | None = None,
+) -> None:
+    """The call ``key`` ended with the counts of the provider, written at once. Without counts
+    (``input_tokens`` and ``output_tokens`` None) its tokens are estimated, from
+    ``output_characters`` when the call streamed nothing."""
+    turn = _turn.get()
+    if turn is None:
+        return
+    pending = turn.pending.pop(key, None) or _Pending(provider, model, 0)
+    if input_tokens is None and output_tokens is None:
+        pending.output_characters = max(pending.output_characters, output_characters or 0)
+        call = pending.estimate(provider, model)
+        logger.warning("usage_not_reported", extra={"provider": call.provider, "model": call.model})
+    else:
+        call = _call(provider or pending.provider, model or pending.model, input_tokens, output_tokens, cached_tokens)
+    _write_soon(turn, [call])
+
+
+def fail_call(key: Hashable) -> None:
+    """The call ``key`` failed: what it streamed before failing is recorded, estimated; a call
+    refused before any output (most provider errors) is not."""
+    turn = _turn.get()
+    pending = turn.pending.pop(key, None) if turn is not None else None
+    if turn is not None and pending is not None and pending.output_characters:
+        _write_soon(turn, [pending.estimate()])
+
+
+def attribute(
+    *,
+    organization_id: UUID | str | None,
+    user_id: UUID | str | None = None,
+    api_key_id: UUID | str | None = None,
+    actor_user_id: UUID | str | None = None,
+    conversation_id: UUID | str | None = None,
+) -> None:
+    """Name who the turn in progress belongs to (identifiers already verified by the caller);
+    ``actor_user_id`` is the administrator who acts for ``user_id`` (an impersonation)."""
+    turn = _turn.get()
+    if turn is None:
+        return
+    turn.organization_id = _uuid(organization_id)
+    turn.user_id = _uuid(user_id)
+    turn.api_key_id = _uuid(api_key_id)
+    turn.actor_user_id = _uuid(actor_user_id)
+    turn.conversation_id = _uuid(conversation_id)
+    if turn.unwritten:
+        calls, turn.unwritten = turn.unwritten, []
+        _write_soon(turn, calls)
+
+
+def _uuid(value: UUID | str | None) -> UUID | None:
+    return UUID(str(value)) if value else None
+
+
+def _track(task: asyncio.Task[None], *groups: set[asyncio.Task[None]]) -> asyncio.Task[None]:
+    for running in (_writes, *groups):
+        running.add(task)
+        task.add_done_callback(running.discard)
+    return task
+
+
+def _write_soon(turn: TurnUsage, calls: list[ModelCall]) -> None:
+    if turn.organization_id is None:
+        turn.unwritten.extend(calls)
+        return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is turn.loop:
+        _schedule(turn, calls)
+    else:
+        # Reported from another thread: the write runs on the turn's loop, before the result of
+        # that thread reaches the turn (both are queued on the loop, in this order).
+        turn.loop.call_soon_threadsafe(_schedule, turn, calls)
+
+
+def _schedule(turn: TurnUsage, calls: list[ModelCall]) -> None:
+    _track(turn.loop.create_task(_write(turn, calls)), turn.writes)
+
+
+async def _write(turn: TurnUsage, calls: list[ModelCall]) -> None:
+    """Write calls of a turn. The point where the turn's usage is known as it grows: the budgets
+    of an organization are checked here (block B, next slice)."""
+    try:
+        async with system_session("usage metering") as db:
+            await usage_event_repo.record(db, [turn.event(call) for call in calls])
+    except Exception:
+        logger.exception("usage_record_failed", extra={"calls": len(calls)})
+
+
+async def _finish(turn: TurnUsage) -> None:
+    calls = [pending.estimate() for pending in turn.pending.values()]
+    turn.pending.clear()
+    if calls:
+        _write_soon(turn, calls)
+    if turn.unwritten:
+        logger.warning("usage_not_recorded", extra={"reason": "no organization", "calls": len(turn.unwritten)})
+    if turn.writes:
+        await asyncio.wait(set(turn.writes))
+
+
+@asynccontextmanager
+async def metered_turn(turn_id: str | UUID) -> AsyncGenerator[TurnUsage]:
+    """Meter the model calls of the block as one turn; calls still running when it ends are
+    written as estimated."""
+    turn = TurnUsage(turn_id=UUID(str(turn_id)), loop=asyncio.get_running_loop())
+    token = _turn.set(turn)
+    try:
+        yield turn
+    finally:
+        _turn.reset(token)
+        # A stopped turn is cancelled: its writes still complete, held by ``_writes``.
+        await asyncio.shield(_track(asyncio.get_running_loop().create_task(_finish(turn))))
+
+
+async def finish_writes(timeout: float = SHUTDOWN_WAIT_SECONDS) -> None:
+    """Wait for the usage still being written (the shutdown of the application)."""
+    if _writes:
+        await asyncio.wait(set(_writes), timeout=timeout)
+
+
+async def partitions_ahead(db: AsyncSession, *, today: date | None = None) -> int:
+    """How many months after the current one have their partition, in a row (readiness)."""
+    names = set(await usage_event_repo.partitions(db))
+    month, ahead = month_of(today or datetime.now(UTC).date()), 0
+    while partition_name(add_months(month, ahead + 1)) in names:
+        ahead += 1
+    return ahead
+
+
+# --- Retention -----------------------------------------------------------------------------
+
+
+def usage_kept_from(today: date) -> date:
+    """The first day whose usage is kept: ``USAGE_RETENTION_MONTHS`` before ``today`` (the last
+    day of that month when it is shorter)."""
+    first = add_months(month_of(today), -settings.USAGE_RETENTION_MONTHS)
+    last_day = (add_months(first, 1) - timedelta(days=1)).day
+    return first.replace(day=min(today.day, last_day))
+
+
+async def _step(
+    engine: AsyncEngine, name: str, failures: list[str], work: Callable[[AsyncConnection], Awaitable[T]]
+) -> T | None:
+    """One statement of the retention in a short transaction of its own, which waits at most
+    ``RETENTION_LOCK_TIMEOUT`` for a lock: a step that cannot get its lock is reported and
+    retried at the next run, rather than hold up the inserts queued behind it."""
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text(f"SET LOCAL lock_timeout = '{RETENTION_LOCK_TIMEOUT}'"))
+            return await work(connection)
+    except Exception:
+        logger.warning("retention_step_failed", extra={"step": name}, exc_info=True)
+        failures.append(name)
+        return None
+
+
+async def maintain(engine: AsyncEngine, *, today: date | None = None) -> dict[str, Any]:
+    """The daily retention task (decision record 0001): usage partitions created ahead, rows of
+    the default partition moved to their month, partitions and daily totals past
+    ``USAGE_RETENTION_MONTHS`` removed{% if enable_session_management and use_jwt %}, sessions ended longer ago than ``SESSION_RETENTION_DAYS``
+    deleted{% endif %}. A run while another holds the lease does nothing.
+
+    The lease is a row of ``retention_runs``, taken and released in transactions of their own:
+    unlike a session-level advisory lock it holds behind a pooler in transaction mode. The run
+    records the steps that failed there, which readiness reports (``retention_status``); each
+    failed step is also logged as ``retention_step_failed``.
+
+    Partitions are detached without ``CONCURRENTLY``, which PostgreSQL refuses on a table with a
+    default partition: the detach takes a brief exclusive lock on usage_events, bounded by
+    ``RETENTION_LOCK_TIMEOUT``, and the table is dropped once detached.
+    """
+    today = today or datetime.now(UTC).date()
+    kept_from = usage_kept_from(today)
+    result: dict[str, Any] = {
+        "partitions_created": [], "rows_moved": 0, "partitions_dropped": [], "daily_rows_deleted": 0,
+{%- if enable_session_management and use_jwt %}
+        "sessions_deleted": 0,
+{%- endif %}
+        "failed_steps": [],
+    }
+    async with engine.begin() as connection:
+        leased = await usage_event_repo.take_lease(connection, RETENTION_TASK, lease=RETENTION_LEASE)
+    if not leased:
+        logger.info("retention_skipped", extra={"reason": "another run holds the lease"})
+        return {**result, "skipped": True}
+    try:
+        await _retain(engine, today, kept_from, result)
+    except Exception:
+        # Not a step: the run itself failed (the database went away). Recorded, then raised.
+        result["failed_steps"].append("run")
+        raise
+    finally:
+        try:
+            async with engine.begin() as connection:
+                await usage_event_repo.end_run(connection, RETENTION_TASK, failed_steps=result["failed_steps"])
+        except Exception:
+            # Logged, not raised: the error of the run, if any, is the one that propagates. The
+            # lease ends by itself after RETENTION_LEASE.
+            logger.error("retention_lease_not_released", exc_info=True)
+    if result["rows_moved"]:
+        logger.warning("usage_default_partition_rows", extra={"rows": result["rows_moved"]})
+    logger.info("retention_done", extra=result)
+    return result
+
+
+async def retention_status(db: AsyncSession | AsyncConnection, *, today: date | None = None) -> dict[str, Any]:
+    """What readiness reports of the retention (system session): the months of usage past the
+    retention still present (a run that failed or did not run) and the failed steps of the last
+    run."""
+    kept_from = usage_kept_from(today or datetime.now(UTC).date())
+    months = await usage_event_repo.partitions(db)
+    run = await usage_event_repo.last_run(db, RETENTION_TASK)
+    return {
+        "months_past_retention": sum(1 for month in months.values() if add_months(month, 1) <= kept_from),
+        "failed_steps": list(run.failed_steps) if run is not None else [],
+    }
+
+
+async def _retain(engine: AsyncEngine, today: date, kept_from: date, result: dict[str, Any]) -> None:
+    failures: list[str] = result["failed_steps"]
+    async with engine.connect() as connection:
+        existing = await usage_event_repo.partitions(connection)
+        stranded = await usage_event_repo.default_months(connection)
+    for month in stranded:
+        name = partition_name(month)
+        moved = await _step(engine, f"move {name}", failures, lambda c, m=month: usage_event_repo.move_from_default(c, m))
+        if moved is not None:
+            result["rows_moved"] += moved
+            existing[name] = month
+    for offset in range(PARTITIONS_AHEAD + 1):
+        month = add_months(month_of(today), offset)
+        name = partition_name(month)
+        if name not in existing and await _step(
+            engine, f"create {name}", failures, lambda c, m=month: _done(usage_event_repo.create_partition(c, m))
+        ):
+            result["partitions_created"].append(name)
+    for name, month in sorted(existing.items()):
+        if add_months(month, 1) > kept_from:
+            continue
+        if await _step(engine, f"detach {name}", failures, lambda c, n=name: _done(usage_event_repo.detach_partition(c, n))) and await _step(
+            engine, f"drop {name}", failures, lambda c, n=name: _done(usage_event_repo.drop_table(c, n))
+        ):
+            result["partitions_dropped"].append(name)
+    result["daily_rows_deleted"] = await _step(
+        engine, "daily totals", failures, lambda c: usage_event_repo.delete_daily(c, before=kept_from)
+    ) or 0
+{%- if enable_session_management and use_jwt %}
+    ended_before = datetime.now(UTC) - timedelta(days=settings.SESSION_RETENTION_DAYS)
+    result["sessions_deleted"] = await _step(
+        engine, "sessions", failures, lambda c: session_repo.delete_ended(c, before=ended_before)
+    ) or 0
+{%- endif %}
+
+
+async def _done(work: Awaitable[None]) -> bool:
+    await work
+    return True
+{%- endif %}

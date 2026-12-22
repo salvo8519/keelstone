@@ -150,6 +150,10 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 {%- if enable_teams and use_postgresql %}
 | `OUTBOX_RETENTION_DAYS` | optional | `7` | Days a finished (sent, discarded or abandoned) event of the transactional outbox is kept, counted from when it finished (1 to 365). A privacy parameter: events name e-mail addresses. See `docs/en/concepts/outbox.md` |
 | `ACCOUNT_DELETION_GRACE_DAYS` | optional | `30` | Days between the request to delete an account and its purge (0 to 365; 0 purges as soon as the worker runs). The account is inactive meanwhile and an administrator can cancel the deletion. See `docs/en/concepts/data-lifecycle.md` |
+| `USAGE_RETENTION_MONTHS` | optional | `13` | Months the token usage of model calls is kept, events and daily totals (1 to 120). Whole monthly partitions are dropped, so an event is kept less than a month longer. See `docs/en/concepts/data-lifecycle.md` |
+{%- if enable_session_management and use_jwt %}
+| `SESSION_RETENTION_DAYS` | optional | `30` | Days an ended or expired sign-in session stays in the session registry, counted from its end (1 to 3650) |
+{%- endif %}
 {%- endif %}
 {%- endif %}
 

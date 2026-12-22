@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.core.exceptions import AuthorizationError, NotFoundError
-from app.services.agent import persist_user_turn
+from app.services.agent import AgentError, TurnRefused, persist_user_turn
 from app.services.agent_session import AgentSession
 
 
@@ -53,9 +53,11 @@ class TestPersistUserTurn:
             add_message=AsyncMock(),
         )
 
-        with pytest.raises(NotFoundError):
+        with pytest.raises(TurnRefused) as refused:
             await _persist(service, MagicMock(id=uuid.uuid4()))
 
+        # Keelstone: every refusal of a turn is a TurnRefused with the code its client gets.
+        assert refused.value.code == AgentError.CONVERSATION_NOT_AVAILABLE
         service.add_message.assert_not_called()
 
     @pytest.mark.anyio
@@ -70,19 +72,37 @@ class TestPersistUserTurn:
             ),
         )
 
-        with pytest.raises(AuthorizationError):
+        with pytest.raises(TurnRefused) as refused:
             await _persist(service, user)
+
+        assert refused.value.code == AgentError.CONVERSATION_NOT_AVAILABLE
 
         assert service.add_message.call_args.kwargs["user_id"] == user.id
 
     @pytest.mark.anyio
     async def test_other_failures_are_still_logged_and_the_turn_goes_on(self):
+        organization_id = uuid.uuid4()
         service = _service(
-            get_conversation=AsyncMock(return_value=MagicMock(title="t", organization_id=None)),
+            get_conversation=AsyncMock(
+                return_value=MagicMock(title="t", organization_id=organization_id)
+            ),
             add_message=AsyncMock(side_effect=RuntimeError("database hiccup")),
         )
 
+{%- if enable_teams %}
+        # Keelstone: a turn acts in an organization where the user is a member in force (a turn
+        # without one is refused before the model runs, app/services/usage_metering.py).
+        with patch(
+            "app.services.agent.member_repo.get",
+            AsyncMock(return_value=MagicMock(suspended_at=None)),
+        ):
+            conversation_id, newly_created, turn_organization = await _persist(
+                service, MagicMock(id=uuid.uuid4())
+            )
+        assert turn_organization == str(organization_id)
+{%- else %}
         conversation_id, newly_created, _ = await _persist(service, MagicMock(id=uuid.uuid4()))
+{%- endif %}
 
         assert conversation_id is not None
         assert newly_created is False
@@ -106,7 +126,7 @@ class TestRefusedTurn:
             events.append((event_type, data))
 
         with (
-            patch("app.services.agent_session.persist_user_turn", AsyncMock(side_effect=refusal)),
+            patch("app.services.agent_session.persist_user_turn", AsyncMock(side_effect=TurnRefused.of(refusal))),
             patch("app.services.agent_session.send_event", _send_event),
             patch("app.services.agent.send_event", _send_event),
             patch("app.services.agent_session.persist_assistant_turn", AsyncMock()) as persisted,
@@ -120,6 +140,42 @@ class TestRefusedTurn:
             ("error", {"code": "conversation_not_available", "message": "This conversation is not available to you."})
         ]
         persisted.assert_not_called()
+{%- if enable_teams %}
+
+    def test_a_suspended_access_keeps_its_own_code(self):
+        from app.services.member import suspended_refusal
+
+        assert TurnRefused.of(suspended_refusal(uuid.uuid4())).code == AgentError.MEMBERSHIP_SUSPENDED
+{%- endif %}
+{%- if use_deepagents and enable_teams %}
+
+
+class TestResumedRun:
+    @pytest.mark.anyio
+    async def test_a_resume_after_the_membership_ended_runs_no_model(self):
+        """Keelstone: the decisions that resume an interrupted run are checked like a new turn."""
+        session = AgentSession(MagicMock(), MagicMock(id=uuid.uuid4()))
+        session.pending_interrupt = {"action_requests": [{"name": "tool"}]}
+        session.assistant = MagicMock()
+        events: list[tuple[str, dict]] = []
+
+        async def _send_event(_websocket, event_type, data):
+            events.append((event_type, data))
+
+        with (
+            patch(
+                "app.services.agent_session.continuation_refusal",
+                AsyncMock(return_value=TurnRefused(AgentError.MEMBERSHIP_SUSPENDED)),
+            ),
+            patch("app.services.agent_session.send_event", _send_event),
+            patch("app.services.agent.send_event", _send_event),
+        ):
+            await session.process_message({"type": "resume", "decisions": [{"type": "approve"}]})
+
+        assert [data["code"] for event_type, data in events if event_type == "error"] == ["membership_suspended"]
+        session.assistant.stream_resume.assert_not_called()
+        assert session.pending_interrupt is not None
+{%- endif %}
 {%- else %}
 """Conversation write access over the WebSocket - needs a database and JWT auth."""
 {%- endif %}

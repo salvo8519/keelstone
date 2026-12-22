@@ -64,8 +64,17 @@ def frames(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         id=uuid.uuid4(), email="u@example.com", role="user", is_app_admin=False, is_active=True, token_epoch=0
     )
     app.dependency_overrides[get_current_user_ws] = lambda: user
+{%- if enable_teams and use_postgresql %}
+    # The connection's organization, resolved from the database otherwise (usage attribution).
+    from app.api.deps import get_active_organization_ws
+
+    app.dependency_overrides[get_active_organization_ws] = lambda: uuid.uuid4()
+{%- endif %}
     yield received
     app.dependency_overrides.pop(get_current_user_ws, None)
+{%- if enable_teams and use_postgresql %}
+    app.dependency_overrides.pop(get_active_organization_ws, None)
+{%- endif %}
 
 
 def test_a_model_the_deployment_does_not_offer_never_reaches_the_agent(frames: list[dict[str, Any]]) -> None:
@@ -81,15 +90,25 @@ def test_a_model_the_deployment_does_not_offer_never_reaches_the_agent(frames: l
 
 
 
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {"message": "hi"},
+        {"type": "ask_user_response", "answers": ["yes"]},
+        {"type": "resume", "decisions": [{"type": "approve"}]},
+    ],
+    ids=["turn", "answer", "resume"],
+)
 def test_a_session_ended_since_the_handshake_closes_the_connection(
-    frames: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+    frames: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch, frame: dict[str, Any]
 ) -> None:
-    """A password change or a sign-out everywhere also stops chats already open."""
+    """A password change or a sign-out everywhere also stops chats already open, and a paused
+    turn the client would let go on (an answer to the agent's questions, a resume)."""
     from starlette.websockets import WebSocketDisconnect
 
     monkeypatch.setattr(agent_route, "turn_refusal", _session(current=False))
     with TestClient(app).websocket_connect(f"{settings.API_V1_STR}/ws/agent") as websocket:
-        websocket.send_json({"message": "hi"})
+        websocket.send_json(frame)
         with pytest.raises(WebSocketDisconnect) as closed:
             websocket.receive_json()
     assert closed.value.code == 4001
@@ -129,6 +148,21 @@ def test_turns_are_recognised_as_the_sessions_recognise_them(frame: dict[str, An
     from app.services.agent import starts_turn
 
     assert starts_turn(frame) is turn
+
+
+@pytest.mark.parametrize(
+    ("frame", "continues"),
+    [
+        ({"type": "ask_user_response", "answers": []}, True),
+        ({"type": "resume", "decisions": []}, True),
+        ({"type": "stop"}, False),
+        ({"message": "hi"}, False),
+    ],
+)
+def test_frames_that_let_a_paused_turn_go_on_are_recognised(frame: dict[str, Any], continues: bool) -> None:
+    from app.services.agent import continues_turn
+
+    assert continues_turn(frame) is continues
 {%- if enable_rate_limiting %}
 
 

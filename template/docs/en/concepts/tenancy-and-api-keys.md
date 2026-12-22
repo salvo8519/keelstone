@@ -32,7 +32,13 @@ names this principle "organization segregation". It has these consequences:
   organization is shared with nobody.
 - `GET /api/v1/conversations/shared-with-me` lists the conversations shared with the user in
   the active organization only. The chat WebSocket acts in the organization named when it is
-  opened (`organization_id` on the handshake), and creates its conversations there.
+  opened (`organization_id` on the handshake), and creates its conversations there. A handshake
+  naming an organization where the user is not a member is closed with code 4004
+  (`Organization not available`), one where the user's access is suspended with code 4005
+  (`Membership suspended`). A member removed or suspended after the handshake runs no further
+  turn in it (`organization_not_available`, `membership_suspended`), and neither does a turn
+  paused on a question of the agent or on a pending action, when the client answers or resumes
+  it; an ended session closes the connection at that point too.
 - A file attached to a message belongs where the message is: it is read through the message
   only, so a member suspended or removed from the organization, its uploader included, no longer
   reads it.
