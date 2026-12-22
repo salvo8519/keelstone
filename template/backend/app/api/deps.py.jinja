@@ -777,6 +777,48 @@ async def get_current_user_ws(
 
 
 CurrentUserWS = Annotated[User, Depends(get_current_user_ws)]
+{%- if enable_teams and use_postgresql %}
+
+# Keelstone: the query parameter that names the active organization of a WebSocket connection (a
+# browser cannot send the X-Organization-Id header on a handshake). An identifier, not a secret.
+ORGANIZATION_QUERY = "organization_id"
+
+
+async def get_active_organization_ws(websocket: WebSocket, user: CurrentUserWS) -> UUID:
+    """Keelstone: the active organization of a WebSocket connection, as ``get_active_organization``
+    resolves it for a request: the organization named by ``?organization_id=`` if the user is a
+    member, otherwise the user's personal organization. The connection and its turns act in it:
+    their usage is counted for it (decision record 0001, usage attribution).
+
+    Raises:
+        WebSocketException: The named organization is not one of the user's (code 4004).
+    """
+    requested = websocket.query_params.get(ORGANIZATION_QUERY)
+    async with get_db_context() as db:
+        if requested is None:
+            organization = await organization_repo.get_personal_for_user(db, user.id)
+        else:
+            try:
+                organization_id = UUID(requested)
+            except ValueError:
+                organization_id = None
+            member = (
+                await member_repo.get(db, organization_id=organization_id, user_id=user.id)
+                if organization_id is not None
+                else None
+            )
+            organization = (
+                await organization_repo.get_by_id(db, organization_id) if member and organization_id else None
+            )
+    if organization is None:
+        raise WebSocketException(code=4004, reason="Organization not available")
+    await bind_organization(None, organization.id)
+    bind_telemetry(organization_id=organization.id)
+    return organization.id
+
+
+ActiveOrganizationWS = Annotated[UUID, Depends(get_active_organization_ws)]
+{%- endif %}
 {%- if not use_delegated_auth %}
 
 

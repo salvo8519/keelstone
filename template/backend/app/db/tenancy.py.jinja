@@ -359,7 +359,8 @@ POLICIES: dict[str, list[Policy]] = {
     ],
     # Keelstone (block B): token usage is read by the owners and admins of its organization. It is
     # written by metering in system sessions only (app/services/usage_metering.py): no policy
-    # lets the application login write, change or delete a row, so usage cannot be forged.
+    # and no privilege (READ_ONLY_TABLES) lets the application login write, change or delete a
+    # row, so usage cannot be forged.
     "usage_events": [Policy("SELECT", using=_ORG_ADMIN)],
     "usage_daily": [Policy("SELECT", using=_ORG_ADMIN)],
     # Append-only for the application: it records, only system code reads.
@@ -375,6 +376,10 @@ POLICIES: dict[str, list[Policy]] = {
         )
     ],
 }
+
+# Keelstone (block B): tables the application login only reads. It is granted SELECT and nothing
+# else, on top of policies that allow nothing else: the rows are written by system sessions.
+READ_ONLY_TABLES = frozenset({"usage_events", "usage_daily"})
 
 # Tables closed to the application login (no policy), with the reason. A test fails when a
 # table of the project is in neither POLICIES nor here, so a new table cannot be forgotten.
@@ -681,11 +686,17 @@ def _drop_policies(table: str, schema: str) -> str:
         """
 
 
+def _privileges(table: str) -> str:
+    return "SELECT" if table in READ_ONLY_TABLES else "SELECT, INSERT, UPDATE, DELETE"
+
+
 def table_statements(table: str, schema: str = "public") -> list[str]:
     """Row level security on ``table`` with its current policies (closed when it has none)."""
     statements = [
         f'ALTER TABLE "{table}" ENABLE ROW LEVEL SECURITY',
-        f'GRANT SELECT, INSERT, UPDATE, DELETE ON "{table}" TO "{TENANT_ROLE}"',
+        # A read-only table loses any other privilege it was given before.
+        *([f'REVOKE ALL ON "{table}" FROM "{TENANT_ROLE}"'] if table in READ_ONLY_TABLES else []),
+        f'GRANT {_privileges(table)} ON "{table}" TO "{TENANT_ROLE}"',
         _drop_policies(table, schema),
     ]
     for index, policy in enumerate(POLICIES.get(table, [])):

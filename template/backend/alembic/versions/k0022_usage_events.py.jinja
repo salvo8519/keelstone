@@ -7,10 +7,11 @@ Create Date: 2026-12-22T00:00:00+00:00
 
 Creates usage_events (decision record 0001), upstream's usage_event detached from credits: one
 row per model call of an agent turn, range partitioned by month on occurred_at, with the
-partitions of the current and the next month; and usage_daily, the totals per organization,
+partitions of the current and the next month and a default partition for rows of a month without
+one; and usage_daily, the totals per organization,
 day, provider and model that reads use (app/db/models/usage_event.py). Row level security lets
 the owners and admins of an organization read its usage; only system sessions write it
-(app/db/tenancy.py). The daily retention task creates later partitions and drops old ones.
+(app/db/tenancy.py), which grants it SELECT only. The daily retention task creates later partitions and drops old ones.
 
 The downgrade drops both tables with all the usage they hold.
 """
@@ -26,7 +27,9 @@ from app.db.models.usage_event import (
     PROVIDER_LENGTH,
     UsageDaily,
     UsageEvent,
+    PARTITIONS_AHEAD,
     add_months,
+    default_partition_statement,
     month_of,
     partition_statement,
 )
@@ -57,6 +60,7 @@ def upgrade() -> None:
         sa.Column("input_tokens", sa.Integer(), server_default="0", nullable=False),
         sa.Column("output_tokens", sa.Integer(), server_default="0", nullable=False),
         sa.Column("cached_tokens", sa.Integer(), server_default="0", nullable=False),
+        sa.Column("estimated", sa.Boolean(), server_default=sa.false(), nullable=False),
         sa.ForeignKeyConstraint(
             ["organization_id"], ["organizations.id"], name=op.f("usage_events_organization_id_fkey"), ondelete="CASCADE"
         ),
@@ -77,8 +81,9 @@ def upgrade() -> None:
         "usage_events_api_key_idx", EVENTS, ["api_key_id"], postgresql_where=sa.text("api_key_id IS NOT NULL")
     )
     month = month_of(datetime.now(UTC).date())
-    for offset in (0, 1):
+    for offset in range(PARTITIONS_AHEAD + 1):
         op.execute(partition_statement(add_months(month, offset)))
+    op.execute(default_partition_statement())
 
     op.create_table(
         DAILY,
@@ -90,6 +95,7 @@ def upgrade() -> None:
         sa.Column("input_tokens", sa.BigInteger(), server_default="0", nullable=False),
         sa.Column("output_tokens", sa.BigInteger(), server_default="0", nullable=False),
         sa.Column("cached_tokens", sa.BigInteger(), server_default="0", nullable=False),
+        sa.Column("estimated_calls", sa.BigInteger(), server_default="0", nullable=False),
         sa.ForeignKeyConstraint(
             ["organization_id"], ["organizations.id"], name=op.f("usage_daily_organization_id_fkey"), ondelete="CASCADE"
         ),

@@ -13,7 +13,7 @@ scheduled task creates and drops (app/db/models/usage_event.py).
 """
 {%- if enable_teams and use_postgresql %}
 
-from app.db.models.usage_event import partition_month
+from app.db.models.usage_event import is_partition
 {%- endif %}
 
 EXTERNALLY_MANAGED_TABLES = frozenset(
@@ -37,7 +37,7 @@ def include_name(name: str | None, type_: str, parent_names: object) -> bool:
     if type_ != "table" or name is None:
         return True
 {%- if enable_teams and use_postgresql %}
-    if partition_month(name) is not None:
+    if is_partition(name):
         return False
 {%- endif %}
     return name not in EXTERNALLY_MANAGED_TABLES

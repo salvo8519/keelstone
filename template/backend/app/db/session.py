@@ -114,24 +114,30 @@ async def system_session(reason: str) -> AsyncGenerator[AsyncSession, None]:
 
 
 @asynccontextmanager
-async def worker_sessions(*, pooled: bool = True) -> AsyncGenerator[SessionFactory, None]:
-    """Keelstone: owner sessions for one unit of worker work (a task run), on one engine.
+async def worker_engine(*, pooled: bool = True) -> AsyncGenerator[AsyncEngine, None]:
+    """Keelstone: an owner engine for one unit of worker work (a task run).
 
-    The engine is created in the running event loop and disposed when the block ends, so no
-    connection crosses a fork or an event loop (Celery runs each task in its own loop). Within
-    the block the sessions share it: with ``pooled`` one connection is reused from session to
-    session, instead of an engine and a connection for each (the outbox opens three sessions
-    per event).
+    Created in the running event loop and disposed when the block ends, so no connection crosses
+    a fork or an event loop (Celery runs each task in its own loop). With ``pooled`` it keeps at
+    most two connections, reused within the block.
     """
     pool: dict[str, Any] = {"pool_size": 1, "max_overflow": 1} if pooled else {"poolclass": NullPool}
-    worker_engine = create_async_engine(
-        settings.DATABASE_URL, echo=False, hide_parameters=not settings.DEBUG, **pool
-    )
-    factory = async_sessionmaker(worker_engine, class_=AsyncSession, expire_on_commit=False)
+    engine = create_async_engine(settings.DATABASE_URL, echo=False, hide_parameters=not settings.DEBUG, **pool)
     try:
-        yield lambda: _managed_session(factory)
+        yield engine
     finally:
-        await worker_engine.dispose()
+        await engine.dispose()
+
+
+@asynccontextmanager
+async def worker_sessions(*, pooled: bool = True) -> AsyncGenerator[SessionFactory, None]:
+    """Keelstone: owner sessions for one unit of worker work (a task run), on one engine
+    (``worker_engine``): with ``pooled`` one connection is reused from session to session,
+    instead of an engine and a connection for each (the outbox opens three sessions per event).
+    """
+    async with worker_engine(pooled=pooled) as engine:
+        factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        yield lambda: _managed_session(factory)
 
 
 @asynccontextmanager

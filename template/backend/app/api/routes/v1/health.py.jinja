@@ -22,6 +22,10 @@ from app.api.deps import {% if use_database %}DBSession{% endif %}{% if use_data
 
 {%- endif %}
 from app.core.config import settings
+{%- if enable_teams and use_postgresql %}
+from app.db.models.usage_event import PARTITIONS_AHEAD
+from app.services import usage_metering
+{%- endif %}
 from app.schemas.base import HealthDetailResponse, HealthResponse
 from app.services.health import build_health_response
 
@@ -108,6 +112,19 @@ async def readiness_probe(
         checks["database"] = dict(HEALTHY)
     except Exception:
         checks["database"] = _failed("database")
+
+{%- if enable_teams and use_postgresql %}
+    # Keelstone: months with a usage partition after the current one. Not critical: without one
+    # the rows of the month fall into the default partition until the retention task runs.
+    try:
+        ahead = await usage_metering.partitions_ahead(db)
+        checks["usage_partitions"] = {
+            **(HEALTHY if ahead >= PARTITIONS_AHEAD else UNHEALTHY),
+            "months_ahead": ahead,
+        }
+    except Exception:
+        checks["usage_partitions"] = _failed("usage_partitions")
+{%- endif %}
 
 {%- if enable_redis %}
     try:

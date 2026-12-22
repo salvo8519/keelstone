@@ -593,6 +593,15 @@ msgstr "Questa conversazione non è disponibile per te."
 msgid "The agent could not complete this turn. Try again."
 msgstr "L'agente non ha potuto completare questo turno. Riprova."
 
+msgid "This conversation belongs to another organization. Switch to it to continue."
+msgstr "Questa conversazione appartiene a un'altra organizzazione. Passa a quella organizzazione per continuare."
+
+msgid "You are no longer a member of this organization."
+msgstr "Non sei più membro di questa organizzazione."
+
+msgid "The conversation could not be saved, so the agent did not answer. Try again."
+msgstr "Non è stato possibile salvare la conversazione, quindi l'agente non ha risposto. Riprova."
+
 msgid "There is no pending action to resume."
 msgstr "Non ci sono azioni in sospeso da riprendere."
 

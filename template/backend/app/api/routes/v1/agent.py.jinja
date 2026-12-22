@@ -35,6 +35,9 @@ from app.services.agent_session import AgentSession
 {%- if websocket_auth_jwt %}
 from app.api.deps import CurrentUserWS{% if not use_delegated_auth %}, turn_refusal{% endif %}
 {%- endif %}
+{%- if websocket_auth_jwt and enable_teams and use_postgresql %}
+from app.api.deps import ActiveOrganizationWS
+{%- endif %}
 {%- if use_pydantic_deep and use_jwt %}
 from app.agents.pydantic_deep_assistant import PydanticDeepContext, get_agent
 from app.api.deps import get_conversation_service, get_project_service
@@ -85,6 +88,10 @@ async def agent_websocket(
     websocket: WebSocket,
 {%- if websocket_auth_jwt %}
     user: CurrentUserWS,
+{%- if enable_teams and use_postgresql %}
+    # Keelstone: the organization the connection acts in, bound for its turns (usage attribution).
+    organization_id: ActiveOrganizationWS,
+{%- endif %}
 {%- elif websocket_auth_api_key %}
     api_key: str = Query(..., alias="api_key"),
 {%- endif %}
@@ -165,6 +172,10 @@ async def project_chat_websocket(
     websocket: WebSocket,
 {%- if websocket_auth_jwt %}
     user: CurrentUserWS,
+{%- if enable_teams and use_postgresql %}
+    # Keelstone: the organization the connection acts in, bound for its turns (usage attribution).
+    organization_id: ActiveOrganizationWS,
+{%- endif %}
 {%- elif websocket_auth_api_key %}
     api_key: str = Query(..., alias="api_key"),
 {%- endif %}

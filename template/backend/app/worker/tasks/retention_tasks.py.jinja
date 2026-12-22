@@ -17,13 +17,13 @@ from celery import shared_task
 from app.worker.taskiq_app import broker
 {%- endif %}
 
-from app.db.session import worker_sessions
+from app.db.session import worker_engine
 from app.services import usage_metering
 
 
 async def _maintain() -> dict[str, Any]:
-    async with worker_sessions() as sessions:
-        return await usage_metering.maintain(sessions)
+    async with worker_engine() as engine:
+        return await usage_metering.maintain(engine)
 
 {%- if use_celery %}
 

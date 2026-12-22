@@ -30,6 +30,9 @@ from app.api.routes.v1.agent import AGENT_WEBSOCKET_PATH
 {%- endif %}
 from app.core.config import settings
 from app.db.session import close_db, get_db_context
+{%- if enable_teams and use_postgresql %}
+from app.services import usage_metering
+{%- endif %}
 {%- if enable_logfire %}
 from app.core.logfire_setup import instrument_app, setup_logfire
 {%- if logfire_database %}
@@ -325,6 +328,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[{% if enable_redis or enable_
         await state["redis"].close()
 {%- endif %}
 
+{%- if enable_teams and use_postgresql %}
+    # Keelstone: the token usage of the last turns is written before the database closes.
+    await usage_metering.finish_writes()
+{%- endif %}
 {%- if use_taskiq %}
     if not taskiq_broker.is_worker_process:
         await taskiq_broker.shutdown()

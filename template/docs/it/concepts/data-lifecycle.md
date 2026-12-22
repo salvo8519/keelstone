@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 9c5f00694a30
+source_hash: a8b6eaae5795
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -225,7 +225,19 @@ prompt, risposta o documento viene memorizzato. La tabella è partizionata per m
 crea in anticipo la partizione del mese successivo ed elimina una partizione quando tutto il suo
 mese è più vecchio di `USAGE_RETENTION_MONTHS`, quindi un evento è conservato almeno per quel
 periodo e meno di un mese in più. `usage_daily` contiene i totali per organizzazione, giorno,
-provider e modello; il task elimina i giorni più vecchi del periodo di conservazione. L'uso è
+provider e modello; il task elimina i giorni più vecchi del periodo di conservazione. Una
+chiamata viene scritta appena termina. Una chiamata per cui il provider non ha dichiarato i
+conteggi, o che l'utente ha interrotto durante lo streaming, viene registrata con token stimati
+dai caratteri inviati e ricevuti (quattro caratteri per token) e marcata `estimated`;
+`usage_daily` conta queste chiamate in `estimated_calls`. Un turno la cui conversazione non è
+stata salvata non esegue il modello, quindi nessun uso resta non registrato. Sono misurate le
+chiamate al modello dei turni di chat dell'agente; le chiamate fuori da un turno (embedding,
+descrizione delle immagini durante l'ingestion, job in background) non sono ancora misurate. Una
+partizione predefinita conserva le righe di un mese la cui partizione manca (lo scheduler era
+fermo); il task le sposta nel loro mese e registra `usage_default_partition_rows`, e la readiness
+probe riporta i mesi di partizioni pronte in anticipo (`usage_partitions`). Ogni istruzione del
+task attende un lock al massimo due secondi e viene ritentata all'esecuzione successiva, così non
+blocca mai la registrazione dell'uso. L'uso è
 scritto solo dalla piattaforma e letto dagli owner e dagli admin della sua organizzazione. Quando
 un utente, una chiave API o una conversazione vengono eliminati, il loro uso resta senza
 quell'identificativo; quando viene eliminata un'organizzazione, il suo uso viene eliminato con

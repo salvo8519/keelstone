@@ -207,6 +207,17 @@ table is partitioned by month (UTC); the task creates the partition of the next 
 time and drops a partition once its whole month is older than `USAGE_RETENTION_MONTHS`, so an
 event is kept at least that long and less than a month longer. `usage_daily` holds the totals
 per organization, day, provider and model; the task deletes the days older than the retention.
+A call is written as soon as it ends. A call the provider reported no counts for, or that the
+user stopped while it streamed, is recorded with tokens estimated from the characters sent and
+received (four characters per token) and marked `estimated`; `usage_daily` counts these calls in
+`estimated_calls`. A turn whose conversation could not be saved does not run the model, so no
+usage goes unrecorded. Measured are the model calls of the agent's chat turns; model calls
+outside a turn (embeddings, image descriptions during ingestion, background jobs) are not
+measured yet. A default partition keeps the rows of a month whose partition is missing (the
+scheduler was down); the task moves them to their month and logs `usage_default_partition_rows`,
+and the readiness probe reports the months of partitions ready ahead (`usage_partitions`). Each
+statement of the task waits at most two seconds for a lock and is retried at the next run, so it
+never holds up the recording of usage.
 Usage is written by the platform only and read by the owners and admins of its organization.
 When a user, an API key or a conversation is deleted, its usage stays without that identifier;
 when an organization is deleted, its usage goes with it.

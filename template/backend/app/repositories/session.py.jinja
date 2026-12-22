@@ -12,7 +12,7 @@ from ipaddress import IPv4Network, IPv6Network
 from uuid import UUID
 
 from sqlalchemy import ColumnElement, and_, case, delete, func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.db.models.session import Session
 from app.db.results import affected_rows
@@ -125,7 +125,7 @@ async def list_in_force(db: AsyncSession, user_id: UUID, *, now: datetime) -> li
     return list(result.scalars().all())
 
 
-async def delete_ended(db: AsyncSession, *, before: datetime) -> int:
+async def delete_ended(db: AsyncSession | AsyncConnection, *, before: datetime) -> int:
     """Keelstone: delete the sessions that ended (revoked, expired or idle past their idle
     lifetime) before ``before``; the number deleted."""
     ended_at = func.least(Session.revoked_at, Session.expires_at, Session.idle_expires_at)

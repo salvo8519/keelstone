@@ -88,6 +88,9 @@ def build_chat_model(
             temperature=temperature,
             api_key=settings.OPENROUTER_API_KEY,
             base_url=OPENROUTER_BASE_URL,
+            # Keelstone: token counts in streams too; langchain-openai asks for them only without
+            # a base_url, and metering estimates a call without counts (app/agents/usage.py).
+            stream_usage=True,
             **_streaming(streaming),
         )
     return _openai(ref.model, temperature, thinking_effort, streaming)
@@ -126,6 +129,9 @@ def _openai(model: str, temperature: float, thinking_effort: str | None, streami
         model=model,
         temperature=temperature,
         api_key=settings.OPENAI_API_KEY,
+        # Keelstone: token counts in streams too, also behind a base URL set in the environment
+        # (a proxy or a compatible gateway); metering estimates a call without counts.
+        stream_usage=True,
         **openai_kwargs,
     )
 {%- endif %}

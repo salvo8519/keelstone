@@ -43,6 +43,9 @@ from app.services.agent import (
     persist_assistant_turn,
     persist_user_turn,
 {%- endif %}
+{%- if use_database and enable_teams and use_postgresql %}
+    TurnRefused,
+{%- endif %}
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
 {%- endif %}
@@ -227,6 +230,11 @@ class AgentSession:
             # nothing - the prompt or the agent's reply - lands in it.
             await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
             return
+{%- if enable_teams and use_postgresql %}
+        except TurnRefused as refused:
+            await send_error(self.websocket, refused.code)
+            return
+{%- endif %}
         if newly_created and self.current_conversation_id:
             await send_event(
                 self.websocket,
@@ -928,6 +936,9 @@ from app.services.agent import (
     persist_assistant_turn,
     persist_user_turn,
 {%- endif %}
+{%- if use_database and enable_teams and use_postgresql %}
+    TurnRefused,
+{%- endif %}
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
 {%- endif %}
@@ -1077,6 +1088,11 @@ class AgentSession:
             # nothing - the prompt or the agent's reply - lands in it.
             await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
             return
+{%- if enable_teams and use_postgresql %}
+        except TurnRefused as refused:
+            await send_error(self.websocket, refused.code)
+            return
+{%- endif %}
         if newly_created and self.current_conversation_id:
             await send_event(
                 self.websocket,
@@ -1424,6 +1440,9 @@ from app.services.agent import (
     persist_assistant_turn,
     persist_user_turn,
 {%- endif %}
+{%- if use_database and enable_teams and use_postgresql %}
+    TurnRefused,
+{%- endif %}
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
 {%- endif %}
@@ -1573,6 +1592,11 @@ class AgentSession:
             # nothing - the prompt or the agent's reply - lands in it.
             await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
             return
+{%- if enable_teams and use_postgresql %}
+        except TurnRefused as refused:
+            await send_error(self.websocket, refused.code)
+            return
+{%- endif %}
         if newly_created and self.current_conversation_id:
             await send_event(
                 self.websocket,
@@ -1921,6 +1945,9 @@ from app.services.agent import (
     persist_assistant_turn,
     persist_user_turn,
 {%- endif %}
+{%- if use_database and enable_teams and use_postgresql %}
+    TurnRefused,
+{%- endif %}
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
 {%- endif %}
@@ -2157,6 +2184,11 @@ class AgentSession:
             # nothing - the prompt or the agent's reply - lands in it.
             await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
             return
+{%- if enable_teams and use_postgresql %}
+        except TurnRefused as refused:
+            await send_error(self.websocket, refused.code)
+            return
+{%- endif %}
         if newly_created and self.current_conversation_id:
             await send_event(
                 self.websocket,
@@ -2567,6 +2599,9 @@ from app.services.agent import (
     persist_assistant_turn,
     persist_user_turn,
 {%- endif %}
+{%- if use_database and enable_teams and use_postgresql %}
+    TurnRefused,
+{%- endif %}
 {%- if enable_teams and enable_rag %}
     resolve_kb_collections,
 {%- endif %}
@@ -2711,6 +2746,11 @@ class AgentSession:
             # nothing - the prompt or the agent's reply - lands in it.
             await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
             return
+{%- if enable_teams and use_postgresql %}
+        except TurnRefused as refused:
+            await send_error(self.websocket, refused.code)
+            return
+{%- endif %}
         if newly_created and self.current_conversation_id:
             await send_event(
                 self.websocket,
