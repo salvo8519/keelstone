@@ -32,8 +32,8 @@ from app.main import app
 from app.repositories import user_repo
 from app.schemas.organization import OrganizationCreate
 from app.services.agent import persist_user_turn
-from app.services.conversation_share import SHARE_LINK_CREATED
-from app.services.member import MEMBER_RESUMED, MEMBER_SUSPENDED, MEMBERSHIP_SUSPENDED, MemberService
+from app.services.conversation_share import SHARE_LINK_CREATED, SHARE_LINK_REVOKED, ConversationShareService
+from app.services.member import LAST_MEMBER, MEMBER_RESUMED, MEMBER_SUSPENDED, MEMBERSHIP_SUSPENDED, MemberService
 from app.services.organization import OrganizationService
 from tests.fakes import MemoryRedis
 from tests.postgres import (
@@ -472,7 +472,7 @@ async def test_shares_and_links_end_with_the_membership(client, team, database) 
         f"{API}/orgs/{team.id}/members/{team.users['member'].id}", headers=team.headers("owner", team.id)
     )
 
-    assert removed.status_code == 204, removed.text
+    assert removed.status_code == 200, removed.text
     async with database.system() as db:
         assert await db.scalar(text("SELECT count(*) FROM conversation_shares")) == 0
     assert (await client.get(f"{API}/conversations/shared/{link.json()['share_token']}")).status_code == 404
@@ -599,3 +599,191 @@ async def test_a_stream_ends_with_the_membership(client, team, database) -> None
 
     assert not await access_still_current(member, member.token_epoch, claims, team.id)
     assert await access_still_current(member, member.token_epoch, claims, team.other)
+
+
+# --- What a membership's end leaves behind (second review) ---------------------------------
+
+
+async def _count_shares(database: SegregatedDatabase) -> int:
+    async with database.system() as db:
+        return await db.scalar(text("SELECT count(*) FROM conversation_shares"))
+
+
+async def test_the_end_of_a_membership_drops_its_shares_whatever_the_path(client, team, database) -> None:
+    """A trigger, not each service: a membership deleted by any path takes its shares and links."""
+    owners = await _conversation(database, team, "owner", team.id)
+    members = await _conversation(database, team, "member", team.id)
+    await client.post(
+        f"{API}/conversations/{owners}/shares",
+        json={"shared_with": str(team.users["member"].id)},
+        headers=team.headers("owner", team.id),
+    )
+    await client.post(
+        f"{API}/conversations/{members}/shares", json={"generate_link": True}, headers=team.headers("member", team.id)
+    )
+    assert await _count_shares(database) == 2
+
+    async with database.system() as db:
+        await db.execute(
+            text("DELETE FROM organization_members WHERE organization_id = :o AND user_id = :u"),
+            {"o": team.id, "u": team.users["member"].id},
+        )
+        await db.commit()
+
+    assert await _count_shares(database) == 0
+
+
+@pytest.mark.parametrize("link", [False, True])
+async def test_a_share_holds_the_membership_it_names_until_it_is_committed(
+    client, team, database, link: bool
+) -> None:
+    """The removal of the grantee (or of the link's creator) waits for the share being created,
+    and then deletes it, instead of missing it."""
+    author = "member" if link else "owner"
+    conversation = await _conversation(database, team, author, team.id)
+    named = team.users["member"]
+    async with database.app() as sharing, database.system() as removing:
+        with acting_as(Principal(user_id=team.users[author].id, organization_id=team.id)):
+            await ConversationShareService(sharing).share_conversation(
+                conversation,
+                team.users[author].id,
+                shared_with=None if link else named.id,
+                generate_link=link,
+            )
+        await removing.execute(text("SET LOCAL lock_timeout = '200ms'"))
+        with pytest.raises(DBAPIError, match="lock"):
+            await removing.execute(
+                text("DELETE FROM organization_members WHERE organization_id = :o AND user_id = :u"),
+                {"o": team.id, "u": named.id},
+            )
+        await sharing.rollback()
+
+
+async def test_the_last_member_cannot_leave(client, team, database) -> None:
+    """An organization is not deleted, nor left without members, as a side effect."""
+    created = await client.post(f"{API}/orgs", json={"name": "Alone"}, headers=team.headers("outsider"))
+    assert created.status_code == 201, created.text
+    alone = created.json()["id"]
+
+    left = await client.post(f"{API}/orgs/{alone}/leave", headers=team.headers("outsider", uuid.UUID(alone)))
+
+    assert left.status_code == 400
+    assert left.json()["code"] == LAST_MEMBER
+    async with database.system() as db:
+        assert await db.scalar(text("SELECT count(*) FROM organization_members WHERE organization_id = :o"), {"o": alone}) == 1
+
+
+async def test_a_removed_creator_neither_reads_nor_rejoins_the_organization(client, team, database) -> None:
+    creator = team.users["owner"]
+    await _make_owner(database, team, "admin")
+    removed = await client.delete(f"{API}/orgs/{team.id}/members/{creator.id}", headers=team.headers("admin", team.id))
+    assert removed.status_code == 200, removed.text
+    async with database.system() as db:
+        await db.execute(text("DELETE FROM organization_members WHERE organization_id = :o"), {"o": team.id})
+        await db.commit()
+
+    async with database.app() as db:
+        with acting_as(Principal(user_id=creator.id)):
+            visible = await db.scalar(text("SELECT count(*) FROM organizations WHERE id = :o"), {"o": team.id})
+            with pytest.raises(DBAPIError, match="row-level security"):
+                await insert_row(db, "organization_members", organization_id=team.id, user_id=creator.id, role="owner")
+    assert visible == 0
+
+
+async def test_an_attachment_follows_its_organization(client, team, database) -> None:
+    """A file attached to a message of the organization is read through the message only: its
+    uploader, once suspended, no longer reads it."""
+    member = team.users["member"]
+    conversation = await _conversation(database, team, "member", team.id)
+    async with database.system() as db:
+        message = await db.scalar(text("SELECT id FROM messages WHERE conversation_id = :c"), {"c": conversation})
+        stored = await insert_row(
+            db,
+            "stored_objects",
+            user_id=member.id,
+            size=1,
+            content_type="text/plain",
+            backend="local",
+            storage_key=f"attachment/{uuid.uuid4()}",
+            status="available",
+        )
+        attached = await insert_row(
+            db,
+            "chat_files",
+            user_id=member.id,
+            message_id=message,
+            filename="notes.txt",
+            mime_type="text/plain",
+            size=1,
+            stored_object_id=stored,
+            file_type="text",
+        )
+        await db.commit()
+    info = f"{API}/files/{attached}/info"
+    assert (await client.get(info, headers=team.headers("member"))).status_code == 200
+
+    await _suspend(client, team, "admin", "member")
+
+    assert (await client.get(info, headers=team.headers("member"))).status_code == 404
+
+
+async def test_the_removal_lists_the_api_keys_the_member_created(client, team, database) -> None:
+    created = await client.post(
+        f"{API}/api-keys", json={"name": "ci", "scopes": ["agent:run"]}, headers=team.headers("admin", team.id)
+    )
+    assert created.status_code == 201, created.text
+
+    removed = await client.delete(
+        f"{API}/orgs/{team.id}/members/{team.users['admin'].id}", headers=team.headers("owner", team.id)
+    )
+
+    assert removed.status_code == 200, removed.text
+    assert [key["id"] for key in removed.json()["api_keys"]] == [created.json()["id"]]
+
+
+async def test_owners_and_administrators_list_and_revoke_the_public_links(client, team, database) -> None:
+    conversation = await _conversation(database, team, "member", team.id)
+    created = await client.post(
+        f"{API}/conversations/{conversation}/shares", json={"generate_link": True}, headers=team.headers("member", team.id)
+    )
+    assert created.status_code == 201, created.text
+    links = f"{API}/orgs/{team.id}/links"
+
+    listed = await client.get(links, headers=team.headers("admin", team.id))
+    assert listed.status_code == 200, listed.text
+    assert [(item["id"], item["conversation_title"], item["shared_by_email"]) for item in listed.json()["items"]] == [
+        (created.json()["id"], "t", "member@example.com")
+    ]
+    for who in ("member", "viewer", "outsider"):
+        assert (await client.get(links, headers=team.headers(who))).status_code in (403, 404)
+        assert (await client.delete(f"{links}/{created.json()['id']}", headers=team.headers(who))).status_code in (403, 404)
+
+    revoked = await client.delete(f"{links}/{created.json()['id']}", headers=team.headers("admin", team.id))
+
+    assert revoked.status_code == 204, revoked.text
+    assert (await client.get(f"{API}/conversations/shared/{created.json()['share_token']}")).status_code == 404
+    async with database.system() as db:
+        audited = (
+            await db.execute(
+                text("SELECT actor_user_id, organization_id, ip_address FROM app_admin_audit_logs WHERE action = :a"),
+                {"a": SHARE_LINK_REVOKED},
+            )
+        ).all()
+    assert [(row[0], row[1]) for row in audited] == [(team.users["admin"].id, team.id)]
+    assert audited[0][2] is not None
+
+
+async def test_the_author_revoking_a_link_is_audited(client, team, database) -> None:
+    conversation = await _conversation(database, team, "member", team.id)
+    created = await client.post(
+        f"{API}/conversations/{conversation}/shares", json={"generate_link": True}, headers=team.headers("member", team.id)
+    )
+    revoked = await client.delete(
+        f"{API}/conversations/{conversation}/shares/{created.json()['id']}", headers=team.headers("member", team.id)
+    )
+    assert revoked.status_code == 204, revoked.text
+    async with database.system() as db:
+        actions = (
+            await db.scalars(text("SELECT actor_user_id FROM app_admin_audit_logs WHERE action = :a"), {"a": SHARE_LINK_REVOKED})
+        ).all()
+    assert actions == [team.users["member"].id]

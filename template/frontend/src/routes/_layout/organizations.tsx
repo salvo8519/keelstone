@@ -12,6 +12,7 @@ import {
   memberColumns,
 } from "@/components/Organizations/columns"
 import { membersQueryOptions } from "@/components/Organizations/membersQuery"
+import { OrganizationLinks } from "@/components/Organizations/OrganizationLinks"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import useAuth from "@/hooks/useAuth"
@@ -132,6 +133,15 @@ function Organizations() {
             organizationId={active.id}
             viewer={{ id: user?.id, role: active.role }}
           />
+        </section>
+      )}
+      {/* Keelstone (block B): owners and administrators manage the organization's public links. */}
+      {active && managesMember(active.role, "member") && (
+        <section className="flex flex-col gap-2">
+          <h2 className="text-lg font-semibold">
+            {t("Public links of {{name}}", { name: active.name })}
+          </h2>
+          <OrganizationLinks key={active.id} organizationId={active.id} />
         </section>
       )}
     </div>

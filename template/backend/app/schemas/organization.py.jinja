@@ -95,6 +95,14 @@ class MemberAccessRead(OrganizationMemberRead):
     api_keys: list[ApiKeyRead] = Field(default_factory=list)
 
 
+class MemberRemovalRead(BaseSchema):
+    """Keelstone (block B): a member removed from the organization, with the API keys of the
+    organization they created that still authenticate (they stay active, as on a suspension)."""
+
+    user_id: _ID
+    api_keys: list[ApiKeyRead] = Field(default_factory=list)
+
+
 class OrganizationMemberUpdate(BaseSchema):
     role: str = Field(description="New role for the member")
 

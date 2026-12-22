@@ -4,11 +4,15 @@
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.conversation import Conversation
 from app.db.models.conversation_share import ConversationShare
+from app.db.models.user import User
+{%- if enable_teams and use_postgresql %}
+from app.db.tenancy import security_schema
+{%- endif %}
 
 
 async def get_by_id(db: AsyncSession, share_id: UUID) -> ConversationShare | None:
@@ -129,6 +133,47 @@ async def update(
     await db.flush()
     await db.refresh(db_share)
     return db_share
+
+
+{%- if enable_teams and use_postgresql %}
+
+
+async def lock_member(db: AsyncSession, conversation_id: UUID, user_id: UUID) -> bool:
+    """Keelstone (block B): lock (FOR SHARE) the membership in force of ``user_id`` in the
+    organization of the conversation, which the acting user must own; whether it did. A share is
+    created under this lock, so the removal of that membership waits and deletes it
+    (``lock_conversation_member`` in app/db/tenancy.py)."""
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    statement = text(f'SELECT "{schema}".lock_conversation_member(:conv, :member)')
+    return bool(await db.scalar(statement, {"conv": conversation_id, "member": user_id}))
+
+
+def _links_of(organization_id: UUID) -> Select[ConversationShare, str | None, str]:
+    return (
+        select(ConversationShare, Conversation.title, User.email)
+        .join(Conversation, Conversation.id == ConversationShare.conversation_id)
+        .outerjoin(User, User.id == ConversationShare.shared_by)
+        .where(Conversation.organization_id == organization_id, ConversationShare.share_token.is_not(None))
+    )
+
+
+async def list_links_of_organization(
+    db: AsyncSession, organization_id: UUID
+) -> list[tuple[ConversationShare, str | None, str | None]]:
+    """Keelstone (block B): the public links of the organization's conversations, newest first,
+    with the conversation's title and the creator's address. System read: the caller checked the
+    role."""
+    result = await db.execute(_links_of(organization_id).order_by(ConversationShare.created_at.desc()))
+    return [(share, title, email) for share, title, email in result.all()]
+
+
+async def get_link_of_organization(
+    db: AsyncSession, organization_id: UUID, share_id: UUID
+) -> ConversationShare | None:
+    result = await db.execute(_links_of(organization_id).where(ConversationShare.id == share_id))
+    row = result.first()
+    return row[0] if row else None
+{%- endif %}
 
 
 async def delete(db: AsyncSession, share_id: UUID) -> bool:

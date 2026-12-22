@@ -31,15 +31,33 @@ names this principle "organization segregation". It has these consequences:
   who is not one grants nothing, and is refused when it is created. A conversation without an
   organization is shared with nobody.
 - `GET /api/v1/conversations/shared-with-me` lists the conversations shared with the user in
-  the active organization only.
+  the active organization only. The chat WebSocket acts in the organization named when it is
+  opened (`organization_id` on the handshake), and creates its conversations there.
+- A file attached to a message belongs where the message is: it is read through the message
+  only, so a member suspended or removed from the organization, its uploader included, no longer
+  reads it.
 - A public link of a conversation works only while its creator is an active member of the
-  conversation's organization: a suspension stops it, a resumption brings it back. Creating a
-  link is audited (`conversation.link.created`), with its creator, the organization and the
-  address of the request.
-- When a membership ends (a member removed or leaving), the shares with that user and the
-  public links they created in the organization are deleted. A suspension keeps them: they
-  grant again when it is lifted. The migration that introduced the rule deleted the shares and
-  links that already crossed an organization.
+  conversation's organization: a suspension stops it, a resumption brings it back. Creating and
+  revoking a link are audited (`conversation.link.created`, `conversation.link.revoked`), with
+  the actor, the organization and the address of the request. Owners and administrators list
+  the organization's links (`GET /api/v1/orgs/{org_id}/links`, with the conversation's title
+  and the creator, never the messages) and revoke any of them
+  (`DELETE /api/v1/orgs/{org_id}/links/{id}`), also from the organizations screen.
+- When a membership ends, by any path (a removal, leaving, the deletion of an account), the
+  shares with that user and the public links they created in the organization are deleted by
+  the database in the same transaction; a share being created at that moment holds the
+  membership it names, so the end waits for it and deletes it too. A suspension keeps them:
+  they grant again when it is lifted.
+- An organization is not deleted, nor left without members, as a side effect: its last member
+  cannot leave (`400`, code `ORGANIZATION_LAST_MEMBER`) and transfers ownership or deletes the
+  organization explicitly. Its creator sees it and becomes its first owner only while it never
+  had a member: a creator removed later can neither read it nor add itself back.
+
+**Upgrading to this rule is irreversible for some rows.** The migration that introduced it
+(`k0021`) deletes the shares and public links that already crossed an organization, and then the
+conversations kept after their author's deletion that are left without any reader
+(`drop_unread_kept_conversations`). A downgrade does not restore them: back the database up
+before upgrading.
 
 ## Suspending a member
 
@@ -63,9 +81,10 @@ members screen offers both to whoever may use them.
   actor, the member, the organization and the address of the request. A suspended member may
   still leave the organization.
 - API keys belong to the organization, not to the member who created them: they stay active
-  when their creator is suspended, so that the systems they serve keep working. The answer of a
-  suspension lists the keys the member created that still authenticate (`api_keys`), and the
-  members screen shows them, for owners and administrators, with the action that revokes each.
+  when their creator is suspended or removed, so that the systems they serve keep working. The
+  answers of a suspension and of a removal list the keys the member created that still
+  authenticate (`api_keys`), and the members screen shows them, for owners and administrators,
+  with the action that revokes each.
 
 ## Isolation in the database
 

@@ -670,3 +670,9 @@ msgstr "L'impersonificazione richiede una sessione propria dell'amministratore"
 
 msgid "The user is not an active member of the conversation's organization"
 msgstr "L'utente non è un membro attivo dell'organizzazione della conversazione"
+
+msgid "You are the last member: transfer ownership or delete the organization"
+msgstr "Sei l'ultimo membro: trasferisci la proprietà o elimina l'organizzazione"
+
+msgid "Only Owner or Admin can manage the public links"
+msgstr "Solo un Owner o un Admin può gestire i link pubblici"

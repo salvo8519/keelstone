@@ -196,5 +196,11 @@
   "Suspended": "Sospeso",
   "API keys created": "Chiavi API create",
   "None": "Nessuna",
-  "Access suspended. API keys this member created stay active: {{count}}. Revoke them in the list of members.": "Accesso sospeso. Le chiavi API create da questo membro restano attive: {{count}}. Revocale nell'elenco dei membri."
+  "Access suspended. API keys this member created stay active: {{count}}. Revoke them in the list of members.": "Accesso sospeso. Le chiavi API create da questo membro restano attive: {{count}}. Revocale nell'elenco dei membri.",
+  "Conversation": "Conversazione",
+  "Untitled": "Senza titolo",
+  "Created by": "Creato da",
+  "Created": "Creato",
+  "Link revoked": "Link revocato",
+  "Public links of {{name}}": "Link pubblici di {{name}}"
 }

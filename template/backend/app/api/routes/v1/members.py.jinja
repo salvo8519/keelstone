@@ -6,10 +6,12 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, Request, status
 
-from app.api.deps import ApiKeySvc, CurrentUser, MemberSvc
+from app.api.deps import ApiKeySvc, CurrentUser, MemberSvc, OrganizationLinkSvc
 from app.schemas.api_key import ApiKeyRead
+from app.schemas.conversation_share import OrganizationLinkList, OrganizationLinkRead
 from app.schemas.organization import (
     MemberAccessRead,
+    MemberRemovalRead,
     OrganizationMemberList,
     OrganizationMemberRead,
     OrganizationMemberUpdate,
@@ -102,19 +104,50 @@ async def resume_member(
     return await _access_changed(request, org_id, target_user_id, service, api_keys, user, suspended=False)
 
 
-@router.delete(
-    "/{org_id}/members/{target_user_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-    response_model=None,
-)
+@router.delete("/{org_id}/members/{target_user_id}", response_model=MemberRemovalRead)
 async def remove_member(
     org_id: UUID,
     target_user_id: UUID,
     service: MemberSvc,
+    api_keys: ApiKeySvc,
     user: CurrentUser,
-) -> None:
-    """Remove a member from the organization. Requires Owner or Admin."""
+) -> Any:
+    """Remove a member from the organization. Requires Owner or Admin.
+
+    The answer lists the organization's API keys the member created that still authenticate:
+    they belong to the organization and stay active, for the owner or administrator to decide
+    on each.
+    """
     await service.remove(org_id, target_user_id, requester_id=user.id)
+    keys = await api_keys.usable_created_by(org_id, target_user_id)
+    return MemberRemovalRead(user_id=target_user_id, api_keys=[ApiKeyRead.model_validate(key) for key in keys])
+
+
+@router.get("/{org_id}/links", response_model=OrganizationLinkList)
+async def list_organization_links(org_id: UUID, service: OrganizationLinkSvc, user: CurrentUser) -> Any:
+    """The public links of the organization's conversations. Requires Owner or Admin."""
+    rows = await service.list_links(org_id, user.id)
+    items = [
+        OrganizationLinkRead(
+            id=share.id,
+            conversation_id=share.conversation_id,
+            conversation_title=title,
+            shared_by=share.shared_by,
+            shared_by_email=email,
+            created_at=share.created_at,
+        )
+        for share, title, email in rows
+    ]
+    return OrganizationLinkList(items=items, total=len(items))
+
+
+@router.delete("/{org_id}/links/{share_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
+async def revoke_organization_link(
+    request: Request, org_id: UUID, share_id: UUID, service: OrganizationLinkSvc, user: CurrentUser
+) -> None:
+    """Revoke a public link of a conversation of the organization (audited). Requires Owner or
+    Admin."""
+    await service.revoke(org_id, share_id, user.id, ip_address=request.client.host if request.client else None)
 
 
 @router.post("/{org_id}/leave", status_code=status.HTTP_204_NO_CONTENT, response_model=None)

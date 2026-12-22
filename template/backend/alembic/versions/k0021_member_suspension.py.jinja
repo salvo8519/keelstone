@@ -21,10 +21,21 @@ conversation's organization) are deleted (drop_shares_outside_organization): the
 any more. The conversations kept after their author's deletion that this leaves without a reader
 are deleted with them, as every change that removes a last reader does.
 
-The downgrade writes the functions without the suspension condition first, then drops the
-columns: every suspended member gets their access back. The deleted shares are not restored.
+Organizations gain ``populated``, set by a trigger at their first membership (backfilled true for
+every existing organization): a creator sees and joins only an organization that never had a
+member. The end of a membership drops, by trigger, the shares and links it leaves granting
+nothing. Files attached to a message are read through the message only.
+
+Irreversible: the shares and links deleted here, and the conversations kept after their author's
+deletion that this leaves without a reader (drop_unread_kept_conversations), are not restored by
+the downgrade. Back the database up before upgrading.
+
+The downgrade writes the functions and the policies of organizations without the suspension and
+populated conditions first, removes the triggers, then drops the columns: every suspended member
+gets their access back.
 """
 
+from dataclasses import replace
 from unittest.mock import patch
 
 import sqlalchemy as sa
@@ -40,8 +51,15 @@ branch_labels = None
 depends_on = None
 
 TABLE = "organization_members"
+ORGANIZATIONS = "organizations"
 # Tables whose policies read the rules of this migration.
-SEGREGATED = {TABLE, "organizations", "conversations", "conversation_shares"}
+SEGREGATED = {TABLE, ORGANIZATIONS, "conversations", "conversation_shares", "chat_files"}
+# The rule of an organization without members, as k0020 had it (no column).
+WITHOUT_MEMBERS = "NOT @.has_members({alias}id)"
+
+
+def _segregated() -> set[str]:
+    return SEGREGATED & set(sa.inspect(op.get_bind()).get_table_names())
 
 
 def upgrade() -> None:
@@ -50,8 +68,12 @@ def upgrade() -> None:
     op.create_foreign_key(
         op.f(f"{TABLE}_suspended_by_fkey"), TABLE, "users", ["suspended_by"], ["id"], ondelete="SET NULL"
     )
+    # Every existing organization was populated when it was created (its first owner joins in the
+    # same transaction); new ones start unpopulated.
+    op.add_column(ORGANIZATIONS, sa.Column("populated", sa.Boolean(), nullable=False, server_default=sa.true()))
+    op.alter_column(ORGANIZATIONS, "populated", server_default=sa.false())
     op.execute("SET LOCAL check_function_bodies = off")
-    for statement in segregation_statements(SEGREGATED):
+    for statement in segregation_statements(_segregated()):
         op.execute(statement)
     security = security_schema("public")
     op.execute(f'SELECT "{security}".drop_shares_outside_organization(NULL)')
@@ -59,10 +81,23 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # The functions as k0020 left them, before the column they read goes.
-    with patch.object(tenancy, "MEMBERSHIP_IN_FORCE", "true"):
-        for statement in segregation_statements(set()):
+    # The functions and the policies of organizations without the columns, before they go.
+    previous = [
+        replace(policy, using=policy.using.replace(tenancy._never_populated(), WITHOUT_MEMBERS.format(alias="")), requires=())
+        if policy.using and "populated" in policy.requires
+        else policy
+        for policy in tenancy.POLICIES[ORGANIZATIONS]
+    ]
+    with (
+        patch.object(tenancy, "MEMBERSHIP_IN_FORCE", "true"),
+        patch.object(tenancy, "ORGANIZATION_NEVER_POPULATED", WITHOUT_MEMBERS),
+        patch.dict(tenancy.POLICIES, {ORGANIZATIONS: previous}),
+    ):
+        for statement in segregation_statements({TABLE, ORGANIZATIONS}):
             op.execute(statement)
+    for trigger in (tenancy.MEMBERSHIP_END_TRIGGER, tenancy.POPULATED_TRIGGER):
+        op.execute(f'DROP TRIGGER IF EXISTS {trigger} ON "{TABLE}"')
+    op.drop_column(ORGANIZATIONS, "populated")
     op.drop_constraint(op.f(f"{TABLE}_suspended_by_fkey"), TABLE, type_="foreignkey")
     op.drop_column(TABLE, "suspended_by")
     op.drop_column(TABLE, "suspended_at")

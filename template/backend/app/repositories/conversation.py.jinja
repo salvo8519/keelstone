@@ -585,18 +585,4 @@ async def drop_unread_kept_conversations(db: AsyncSession) -> int:
     schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
     return int(await db.scalar(text(f'SELECT "{schema}".drop_unread_kept_conversations()')) or 0)
 
-
-async def drop_shares_outside_organization(db: AsyncSession, organization_id: UUID) -> int:
-    """Keelstone (block B, organization segregation): delete the shares of the organization's
-    conversations that grant nothing because their grantee, or the creator of a public link, holds
-    no membership in it any more; the number deleted.
-
-    Called, in the same transaction, when a member is removed or leaves, before
-    ``drop_unread_kept_conversations``. The database function does it with the owner's rights
-    (``drop_shares_outside_organization`` in ``app/db/tenancy.py``): the shares of others are not
-    the requester's to delete under row level security.
-    """
-    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
-    statement = text(f'SELECT "{schema}".drop_shares_outside_organization(:org)')
-    return int(await db.scalar(statement, {"org": organization_id}) or 0)
 {%- endif %}

@@ -25,6 +25,8 @@ _MANAGER_ROLES = (OrgRole.OWNER.value, OrgRole.ADMIN.value)
 MEMBERSHIP_SUSPENDED = "MEMBERSHIP_SUSPENDED"
 MEMBER_SUSPENDED = "member.suspended"
 MEMBER_RESUMED = "member.resumed"
+# Keelstone (block B): the code of the refusal of the last member who tries to leave.
+LAST_MEMBER = "ORGANIZATION_LAST_MEMBER"
 MemberWithUser = tuple[OrganizationMember, str, str | None, str | None]
 
 
@@ -153,6 +155,13 @@ class MemberService:
             total = await member_repo.count_for_org(self.db, organization_id)
             if total > 1:
                 raise BadRequestError(message="Transfer ownership before leaving the organization")
+            # Keelstone (block B): an organization is not deleted, nor left without members, as a
+            # side effect: its deletion is explicit (OrganizationDeletionService).
+            raise BadRequestError(
+                message="You are the last member: transfer ownership or delete the organization",
+                code=LAST_MEMBER,
+                details={"org_id": str(organization_id)},
+            )
 
         await member_repo.delete(self.db, membership)
 {%- if enable_teams and use_postgresql and use_jwt %}
@@ -198,10 +207,9 @@ class MemberService:
 {%- if enable_teams and use_postgresql and use_jwt %}
 
     async def _drop_what_grants_nothing(self, organization_id: UUID) -> None:
-        """Keelstone: after a membership ends, the shares with that user and the public links they
-        created in the organization grant nothing (organization segregation) and are deleted; a
-        conversation kept after its author's deletion goes with its last reader."""
-        await conversation_repo.drop_shares_outside_organization(self.db, organization_id)
+        """Keelstone: after a membership ends, a conversation kept after its author's deletion goes
+        with its last reader. The shares and public links the end leaves granting nothing were
+        deleted by the database already (MEMBERSHIP_END_TRIGGER in app/db/tenancy.py)."""
         await conversation_repo.drop_unread_kept_conversations(self.db)
 {%- endif %}
 

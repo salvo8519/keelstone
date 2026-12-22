@@ -1279,6 +1279,18 @@ def get_public_share_service(db: SystemDBSession) -> ConversationShareService:
 
 
 PublicShareSvc = Annotated[ConversationShareService, Depends(get_public_share_service)]
+{%- if enable_teams %}
+from app.services.conversation_share import OrganizationLinkService
+
+
+def get_organization_link_service(db: SystemDBSession) -> OrganizationLinkService:
+    """Keelstone (block B): the public links of an organization, for its owners and
+    administrators (the service checks the role before any read)."""
+    return OrganizationLinkService(db)
+
+
+OrganizationLinkSvc = Annotated[OrganizationLinkService, Depends(get_organization_link_service)]
+{%- endif %}
 {%- endif %}
 {%- if use_ai %}
 

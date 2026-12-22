@@ -1428,6 +1428,23 @@ export type MemberAccessRead = {
 };
 
 /**
+ * MemberRemovalRead
+ *
+ * Keelstone (block B): a member removed from the organization, with the API keys of the
+ * organization they created that still authenticate (they stay active, as on a suspension).
+ */
+export type MemberRemovalRead = {
+    /**
+     * User Id
+     */
+    user_id: string;
+    /**
+     * Api Keys
+     */
+    api_keys?: Array<ApiKeyRead>;
+};
+
+/**
  * MessageCreate
  *
  * Schema for creating a message.
@@ -1811,6 +1828,53 @@ export type OrganizationDeletion = {
      * The current password; required when the account has one.
      */
     current_password?: string | null;
+};
+
+/**
+ * OrganizationLinkList
+ */
+export type OrganizationLinkList = {
+    /**
+     * Items
+     */
+    items: Array<OrganizationLinkRead>;
+    /**
+     * Total
+     */
+    total: number;
+};
+
+/**
+ * OrganizationLinkRead
+ *
+ * Keelstone (block B): a public link of a conversation of the organization, for its owners
+ * and administrators: the conversation's title and the link's creator, not its messages.
+ */
+export type OrganizationLinkRead = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Conversation Id
+     */
+    conversation_id: string;
+    /**
+     * Conversation Title
+     */
+    conversation_title?: string | null;
+    /**
+     * Shared By
+     */
+    shared_by?: string | null;
+    /**
+     * Shared By Email
+     */
+    shared_by_email?: string | null;
+    /**
+     * Created At
+     */
+    created_at: string;
 };
 
 /**
@@ -6557,7 +6621,7 @@ export type membersRemoveMemberResponses = {
     /**
      * Successful Response
      */
-    204: void;
+    200: MemberRemovalRead;
 };
 
 export type membersRemoveMemberResponse = membersRemoveMemberResponses[keyof membersRemoveMemberResponses];
@@ -6663,6 +6727,70 @@ export type membersResumeMemberResponses = {
 };
 
 export type membersResumeMemberResponse = membersResumeMemberResponses[keyof membersResumeMemberResponses];
+
+export type membersListOrganizationLinksData = {
+    body?: never;
+    path: {
+        /**
+         * Org Id
+         */
+        org_id: string;
+    };
+    query?: never;
+    url: '/api/v1/orgs/{org_id}/links';
+};
+
+export type membersListOrganizationLinksErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type membersListOrganizationLinksError = membersListOrganizationLinksErrors[keyof membersListOrganizationLinksErrors];
+
+export type membersListOrganizationLinksResponses = {
+    /**
+     * Successful Response
+     */
+    200: OrganizationLinkList;
+};
+
+export type membersListOrganizationLinksResponse = membersListOrganizationLinksResponses[keyof membersListOrganizationLinksResponses];
+
+export type membersRevokeOrganizationLinkData = {
+    body?: never;
+    path: {
+        /**
+         * Org Id
+         */
+        org_id: string;
+        /**
+         * Share Id
+         */
+        share_id: string;
+    };
+    query?: never;
+    url: '/api/v1/orgs/{org_id}/links/{share_id}';
+};
+
+export type membersRevokeOrganizationLinkErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type membersRevokeOrganizationLinkError = membersRevokeOrganizationLinkErrors[keyof membersRevokeOrganizationLinkErrors];
+
+export type membersRevokeOrganizationLinkResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type membersRevokeOrganizationLinkResponse = membersRevokeOrganizationLinkResponses[keyof membersRevokeOrganizationLinkResponses];
 
 export type membersLeaveOrganizationData = {
     body?: never;

@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 4689e0411eed -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: cc0ebd356db4 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -33,16 +33,35 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   condivisione con un utente che non lo è non concede nulla, ed è rifiutata quando viene
   creata. Una conversazione senza organizzazione non si condivide con nessuno.
 - `GET /api/v1/conversations/shared-with-me` elenca solo le conversazioni condivise con
-  l'utente nell'organizzazione attiva.
+  l'utente nell'organizzazione attiva. Il WebSocket della chat agisce nell'organizzazione
+  indicata quando viene aperto (`organization_id` nell'handshake), e vi crea le sue
+  conversazioni.
+- Un file allegato a un messaggio appartiene dove sta il messaggio: si legge solo attraverso il
+  messaggio, quindi un membro sospeso o rimosso dall'organizzazione, compreso chi lo ha
+  caricato, non lo legge più.
 - Un link pubblico di una conversazione funziona solo finché il suo autore è membro attivo
   dell'organizzazione della conversazione: una sospensione lo ferma, un ripristino lo riattiva.
-  La creazione di un link è registrata nell'audit (`conversation.link.created`), con l'autore,
-  l'organizzazione e l'indirizzo della richiesta.
-- Quando un'appartenenza finisce (un membro rimosso o che lascia), le condivisioni con
-  quell'utente e i link pubblici che ha creato nell'organizzazione vengono eliminati. Una
-  sospensione li conserva: tornano a valere quando viene revocata. La migrazione che ha
-  introdotto la regola ha eliminato le condivisioni e i link che già attraversavano
-  un'organizzazione.
+  Creazione e revoca di un link sono registrate nell'audit (`conversation.link.created`,
+  `conversation.link.revoked`), con chi agisce, l'organizzazione e l'indirizzo della richiesta.
+  Owner e admin elencano i link dell'organizzazione (`GET /api/v1/orgs/{org_id}/links`, con il
+  titolo della conversazione e l'autore, mai i messaggi) e revocano qualsiasi link
+  (`DELETE /api/v1/orgs/{org_id}/links/{id}`), anche dalla schermata delle organizzazioni.
+- Quando un'appartenenza finisce, per qualunque via (una rimozione, l'uscita, l'eliminazione di
+  un account), le condivisioni con quell'utente e i link pubblici che ha creato
+  nell'organizzazione vengono eliminati dal database nella stessa transazione; una
+  condivisione in creazione in quel momento blocca l'appartenenza che indica, quindi la fine
+  la attende e la elimina. Una sospensione li conserva: tornano a valere quando viene revocata.
+- Un'organizzazione non viene eliminata, né lasciata senza membri, come effetto collaterale: il
+  suo ultimo membro non può uscire (`400`, codice `ORGANIZATION_LAST_MEMBER`) e trasferisce la
+  proprietà o elimina esplicitamente l'organizzazione. Chi la crea la vede e ne diventa il primo
+  owner solo finché non ha mai avuto membri: un creatore rimosso in seguito non può né leggerla
+  né aggiungersi di nuovo.
+
+**L'aggiornamento a questa regola è irreversibile per alcune righe.** La migrazione che l'ha
+introdotta (`k0021`) elimina le condivisioni e i link pubblici che già attraversavano
+un'organizzazione, e poi le conversazioni conservate dopo l'eliminazione del loro autore rimaste
+senza alcun lettore (`drop_unread_kept_conversations`). Un downgrade non le ripristina: fai un
+backup del database prima di aggiornare.
 
 ## Sospendere un membro
 
@@ -68,10 +87,10 @@ restituirlo. La schermata dei membri offre entrambe le azioni a chi può usarle.
   `member.resumed`) con l'autore, il membro, l'organizzazione e l'indirizzo della richiesta. Un
   membro sospeso può comunque lasciare l'organizzazione.
 - Le API key appartengono all'organizzazione, non al membro che le ha create: restano attive
-  quando il loro autore viene sospeso, così i sistemi che servono continuano a funzionare. La
-  risposta di una sospensione elenca le chiavi create dal membro che ancora autenticano
-  (`api_keys`), e la schermata dei membri le mostra, a owner e admin, con l'azione che revoca
-  ciascuna.
+  quando il loro autore viene sospeso o rimosso, così i sistemi che servono continuano a
+  funzionare. Le risposte di una sospensione e di una rimozione elencano le chiavi create dal
+  membro che ancora autenticano (`api_keys`), e la schermata dei membri le mostra, a owner e
+  admin, con l'azione che revoca ciascuna.
 
 ## Isolamento nel database
 

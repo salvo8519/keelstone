@@ -604,10 +604,22 @@ class TestMigrations:
                     to=to,
                     t=token,
                 )
+            assert self._sql(
+                "SELECT count(*) FROM information_schema.columns WHERE table_name = 'organizations'"
+                " AND column_name = 'populated'"
+            ) == [(0,)]
+            assert self._sql(
+                "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'organization_members'::regclass AND NOT tgisinternal"
+            ) == [(0,)]
             self._alembic("upgrade", "head")
             assert state() == (2, True, True)
             kept = {row[0] for row in self._sql("SELECT id FROM conversation_shares WHERE conversation_id = :c", c=conversation)}
             assert kept == {shares["member"], shares["member_link"]}
+            # Organizations that existed are populated; the triggers of memberships are back.
+            assert self._sql("SELECT populated FROM organizations WHERE id = :o", o=org) == [(True,)]
+            assert self._sql(
+                "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'organization_members'::regclass AND NOT tgisinternal"
+            ) == [(2,)]
         finally:
             self._alembic("upgrade", "head")
             self._sql("DELETE FROM conversations WHERE id = :c", c=conversation)

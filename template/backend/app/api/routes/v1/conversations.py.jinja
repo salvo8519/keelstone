@@ -474,13 +474,16 @@ async def list_shares(
     dependencies=IN_ACTIVE_ORGANIZATION,
 )
 async def revoke_share(
+    request: Request,
     conversation_id: UUID,
     share_id: UUID,
     share_service: ConversationShareSvc,
     current_user: CurrentUser,
 ) -> None:
-    """Revoke a conversation share."""
-    await share_service.revoke_share(share_id, current_user.id)
+    """Revoke a conversation share; revoking a public link is audited."""
+    await share_service.revoke_share(
+        share_id, current_user.id, ip_address=request.client.host if request.client else None
+    )
 
 
 {%- endif %}

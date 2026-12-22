@@ -16,6 +16,8 @@ __all__ = [
     "ConversationShareRead",
     "ConversationShareList",
     "SharedConversationRead",
+    "OrganizationLinkRead",
+    "OrganizationLinkList",
     "AdminConversationRead",
     "AdminConversationList",
     "AdminUserRead",
@@ -97,6 +99,23 @@ class SharedLinkRead(BaseSchema):
     id: UUID
     permission: str
     share_token: str | None = None
+
+
+class OrganizationLinkRead(BaseSchema):
+    """Keelstone (block B): a public link of a conversation of the organization, for its owners
+    and administrators: the conversation's title and the link's creator, not its messages."""
+
+    id: UUID
+    conversation_id: UUID
+    conversation_title: str | None = None
+    shared_by: UUID | None = None
+    shared_by_email: str | None = None
+    created_at: datetime
+
+
+class OrganizationLinkList(BaseSchema):
+    items: list[OrganizationLinkRead]
+    total: int
 
 
 class SharedConversationRead(BaseSchema):

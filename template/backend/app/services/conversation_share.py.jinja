@@ -12,14 +12,33 @@ from app.repositories import conversation_repo, conversation_share_repo, user_re
 {%- if enable_teams %}
 from app.core.audit import record_audit
 from app.repositories import member_repo
+from app.db.models.conversation_share import ConversationShare
+from app.db.models.organization import OrgRole
 from app.services.member import ensure_in_force
 {%- endif %}
 
 logger = logging.getLogger(__name__)
 {%- if enable_teams %}
 
-# Keelstone (block B): the audit action of a public link created for a conversation.
+# Keelstone (block B): the audit actions of a public link created for a conversation, and revoked.
 SHARE_LINK_CREATED = "conversation.link.created"
+SHARE_LINK_REVOKED = "conversation.link.revoked"
+_LINK_MANAGERS = (OrgRole.OWNER.value, OrgRole.ADMIN.value)
+
+
+async def _audit_link_revoked(
+    db: AsyncSession, share: ConversationShare, actor_id: UUID, organization_id: UUID | None, ip_address: str | None
+) -> None:
+    await record_audit(
+        db,
+        actor_user_id=actor_id,
+        action=SHARE_LINK_REVOKED,
+        organization_id=organization_id,
+        target_type="conversation",
+        target_id=str(share.conversation_id),
+        details={"share_id": str(share.id)},
+        ip_address=ip_address,
+    )
 {%- endif %}
 
 
@@ -70,6 +89,14 @@ class ConversationShareService:
         share_token = None
 
         if generate_link:
+{%- if enable_teams and use_postgresql %}
+            # Keelstone: the creator's membership is held until the link is committed, so that
+            # their removal meanwhile waits and deletes it (MEMBERSHIP_END_TRIGGER).
+            if organization_id is not None and not await conversation_share_repo.lock_member(
+                self.db, conversation_id, shared_by
+            ):
+                raise NotFoundError(message="Conversation not found", details={"conversation_id": str(conversation_id)})
+{%- endif %}
             share_token = secrets.token_urlsafe(32)
             share = await conversation_share_repo.create(
                 self.db,
@@ -102,9 +129,11 @@ class ConversationShareService:
             raise NotFoundError(message="User not found", details={"user_id": str(shared_with)})
 {%- if enable_teams %}
         # Keelstone: nothing is shared across organizations (row level security refuses it too).
-        if organization_id is None or await member_repo.get(
-            self.db, organization_id=organization_id, user_id=shared_with
-        ) is None:
+        # The grantee's membership is held until the share is committed, so that their removal
+        # meanwhile waits and deletes it (MEMBERSHIP_END_TRIGGER).
+        if organization_id is None or not await conversation_share_repo.lock_member(
+            self.db, conversation_id, shared_with
+        ):
             raise NotFoundError(
                 message="The user is not an active member of the conversation's organization",
                 details={"user_id": str(shared_with)},
@@ -137,7 +166,7 @@ class ConversationShareService:
 
         return await conversation_share_repo.get_shares_for_conversation(self.db, conversation_id)
 
-    async def revoke_share(self, share_id: UUID, user_id: UUID) -> None:
+    async def revoke_share(self, share_id: UUID, user_id: UUID, *, ip_address: str | None = None) -> None:
         """Revoke a share. Owner of conversation or the shared_with user can revoke."""
         share = await conversation_share_repo.get_by_id(self.db, share_id)
         if not share:
@@ -147,6 +176,13 @@ class ConversationShareService:
         if share.shared_by != user_id and share.shared_with != user_id:
             raise AuthorizationError(message="Not authorized to revoke this share")
 
+{%- if enable_teams %}
+        if share.share_token is not None:
+            conv = await conversation_repo.get_conversation_by_id(self.db, share.conversation_id)
+            await _audit_link_revoked(
+                self.db, share, user_id, conv.organization_id if conv else None, ip_address
+            )
+{%- endif %}
         await conversation_share_repo.delete(self.db, share_id)
 {%- if enable_teams and use_postgresql and use_jwt %}
         # Keelstone: a conversation kept after its author's deletion goes with its last reader.
@@ -206,6 +242,48 @@ class ConversationShareService:
                 "share_token": share.share_token,
             },
         }
+
+
+{%- if enable_teams and use_postgresql %}
+
+
+class OrganizationLinkService:
+    """Keelstone (block B): the public links of an organization's conversations, for its owners
+    and administrators, who list them and revoke any of them (audited). Members' conversations
+    stay private: only the link, the conversation's title and its creator are shown.
+
+    Runs in a system session (the links of other members are not visible to the requester under
+    row level security): the requester's role in force is checked first, and every query names
+    the organization.
+    """
+
+    def __init__(self, db: AsyncSession) -> None:
+        self.db = db
+
+    async def _require_manager(self, organization_id: UUID, requester_id: UUID) -> None:
+        membership = await member_repo.get(
+            self.db, organization_id=organization_id, user_id=requester_id, include_suspended=True
+        )
+        ensure_in_force(membership, organization_id)
+        if membership is None or membership.role not in _LINK_MANAGERS:
+            raise AuthorizationError(message="Only Owner or Admin can manage the public links")
+
+    async def list_links(
+        self, organization_id: UUID, requester_id: UUID
+    ) -> list[tuple[ConversationShare, str | None, str | None]]:
+        await self._require_manager(organization_id, requester_id)
+        return await conversation_share_repo.list_links_of_organization(self.db, organization_id)
+
+    async def revoke(
+        self, organization_id: UUID, share_id: UUID, requester_id: UUID, *, ip_address: str | None = None
+    ) -> None:
+        await self._require_manager(organization_id, requester_id)
+        share = await conversation_share_repo.get_link_of_organization(self.db, organization_id, share_id)
+        if share is None:
+            raise NotFoundError(message="Share not found", details={"share_id": str(share_id)})
+        await _audit_link_revoked(self.db, share, requester_id, organization_id, ip_address)
+        await conversation_share_repo.delete(self.db, share_id)
+{%- endif %}
 
 
 {%- else %}
