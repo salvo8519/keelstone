@@ -46,7 +46,7 @@ from app.db.session import get_db_context
 from app.schemas.conversation import ConversationCreate
 from app.services.agent import in_turn, persist_assistant_turn, persist_user_turn, refused_turn_error
 {%- if enable_teams and use_postgresql %}
-from app.services.agent import TurnRefused, send_refusal
+from app.services.agent import TurnRefused, organization_to_continue, send_refusal
 {%- endif %}
 from pydantic_ai import (
     AgentRunResultEvent,
@@ -227,14 +227,23 @@ async def project_chat_websocket(
         # later write uses. Upstream created the new one but kept writing to the path's id, and
         # took any error for a missing conversation.
         async with get_db_context() as db:
-            conv_service = get_conversation_service(db)
             try:
-                await conv_service.get_conversation(
+                await get_conversation_service(db).get_conversation(
                     conversation_id{% if websocket_auth_jwt %}, user_id=user.id{% endif %}
                 )
                 created = False
             except NotFoundError:
-                conv = await conv_service.create_conversation(
+                created = True
+{%- if enable_teams and use_postgresql and websocket_auth_jwt %}
+        # Keelstone: a conversation of another organization where the user may continue it is
+        # hidden here by row level security, but not replaced by a new one: each turn is refused
+        # with that organization named (persist_user_turn), so that the client can switch to it.
+        if created and await organization_to_continue(str(conversation_id), user.id) not in (None, organization_id):
+            created = False
+{%- endif %}
+        if created:
+            async with get_db_context() as db:
+                conv = await get_conversation_service(db).create_conversation(
                     ConversationCreate(
 {%- if websocket_auth_jwt %}
                         user_id=user.id,
@@ -245,9 +254,7 @@ async def project_chat_websocket(
                         project_id=project_id,
                     )
                 )
-                conversation_id = conv.id
-                created = True
-        if created:
+            conversation_id = conv.id
             await send_event(
                 websocket,
                 "conversation_created",

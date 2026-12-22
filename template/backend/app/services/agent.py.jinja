@@ -446,7 +446,7 @@ async def persist_user_turn(
         # named, so that the client can switch; to anyone else the answer is the same as for a
         # conversation that does not exist (no oracle of what other organizations hold).
         elsewhere = (
-            await _organization_open_to(current_conversation_id, user.id) if active_organization is not None else None
+            await organization_to_continue(current_conversation_id, user.id) if active_organization is not None else None
         )
         if elsewhere is not None and elsewhere != active_organization:
             raise TurnRefused(AgentError.CONVERSATION_IN_OTHER_ORGANIZATION, organization_id=str(elsewhere)) from None
@@ -511,8 +511,9 @@ async def _persist_prompt(
 {%- if enable_teams and use_postgresql and websocket_auth_jwt %}
 
 
-async def _organization_open_to(conversation_id: str | None, user_id: Any) -> UUID | None:
-    """The organization from which ``user_id`` may continue a conversation refused here, if any."""
+async def organization_to_continue(conversation_id: str | None, user_id: Any) -> UUID | None:
+    """Keelstone: the organization from which ``user_id`` may continue a conversation refused (or
+    hidden) in the active one, if any (``conversation_repo.organization_open_to``)."""
     if conversation_id is None or not _is_uuid(conversation_id):
         return None
     try:
