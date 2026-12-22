@@ -27,7 +27,6 @@ from app.core.security import (
     create_magic_link_token,
     create_refresh_token,
     get_password_hash,
-    issue_session_tokens,
 )
 from app.db.models.user import User, UserRole
 from app.db.tenancy import Principal
@@ -39,7 +38,15 @@ from app.schemas.user import UserUpdate
 from app.services.organization import OrganizationService
 from app.services.user import UserService
 from tests.fakes import {% if enable_rag %}FakeVectorStore, {% endif %}MemoryRedis
-from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database, serving
+from tests.postgres import (
+    SegregatedDatabase,
+    acting_as,
+    insert_row,
+    require_postgres,
+    segregated_database,
+    serving,
+    started_session,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -124,8 +131,10 @@ async def _execute(database: SegregatedDatabase, statement: str, **params: Any) 
         await db.commit()
 
 
-def _bearer(user: User) -> dict[str, str]:
-    return {"Authorization": f"Bearer {issue_session_tokens(user)[0]}"}
+async def _bearer(database: SegregatedDatabase, user: User) -> dict[str, str]:
+    """The access token of a new session of ``user``, registered as a sign-in registers it."""
+    access, _ = await started_session(database, user)
+    return {"Authorization": f"Bearer {access}"}
 
 
 def _proof() -> dict[str, str]:
@@ -133,9 +142,11 @@ def _proof() -> dict[str, str]:
     return {"current_password": PASSWORD}
 
 
-def _delete_me(client: AsyncClient, user: User, headers: dict[str, str] | None = None) -> Any:
-    return client.request(
-        "DELETE", f"{API}/users/me", json={"current_password": PASSWORD}, headers=headers or _bearer(user)
+async def _delete_me(
+    client: AsyncClient, database: SegregatedDatabase, user: User, headers: dict[str, str] | None = None
+) -> Any:
+    return await client.request(
+        "DELETE", f"{API}/users/me", json={"current_password": PASSWORD}, headers=headers or await _bearer(database, user)
     )
 
 
@@ -161,9 +172,9 @@ async def test_a_request_deactivates_the_account_ends_its_sessions_and_schedules
     client, database, mailbox
 ) -> None:
     ada = await _user(database, "ada@example.com")
-    old_session = _bearer(ada)
+    old_session = await _bearer(database, ada)
 
-    answer = await _delete_me(client, ada)
+    answer = await _delete_me(client, database, ada)
 
     assert answer.status_code == 202, answer.text
     body = answer.json()
@@ -217,7 +228,7 @@ async def test_the_only_owner_of_an_organization_with_members_is_refused(client,
     bob = await _user(database, "bob@example.com")
     team = await _team(database, "Team", owner=ada.id, members={bob.id: "member"})
 
-    refused = await _delete_me(client, ada)
+    refused = await _delete_me(client, database, ada)
 
     assert refused.status_code == 409, refused.text
     problem = refused.json()
@@ -231,7 +242,7 @@ async def test_the_only_owner_of_an_organization_with_members_is_refused(client,
 
     # With a second owner the organization keeps an owner: the request is accepted.
     await _execute(database, "UPDATE organization_members SET role = 'owner' WHERE user_id = :u AND organization_id = :o", u=bob.id, o=team)
-    assert (await _delete_me(client, ada)).status_code == 202
+    assert (await _delete_me(client, database, ada)).status_code == 202
 
 
 async def test_an_administrators_account_is_deleted_only_once_the_role_is_removed(client, database) -> None:
@@ -243,22 +254,22 @@ async def test_an_administrators_account_is_deleted_only_once_the_role_is_remove
         (other, f"{API}/admin/users/{other.id}"),
         (other, f"{API}/users/{other.id}"),
     ):
-        refused = await client.request("DELETE", route, json=_proof(), headers=_bearer(root))
+        refused = await client.request("DELETE", route, json=_proof(), headers=await _bearer(database, root))
         assert refused.status_code == 409, (route, refused.text)
         assert refused.json()["details"]["reason"] == account_deletion.ADMINISTRATOR
         stored = await _reload(database, user.id)
         assert stored is not None and stored.is_active and stored.deletion_requested_at is None
     # A plain user again: the deletion goes ahead.
-    demoted = await client.patch(f"{API}/admin/users/{other.id}", json={"role": "user"}, headers=_bearer(root))
+    demoted = await client.patch(f"{API}/admin/users/{other.id}", json={"role": "user"}, headers=await _bearer(database, root))
     assert demoted.status_code == 200, demoted.text
-    assert (await client.request("DELETE", f"{API}/admin/users/{other.id}", json=_proof(), headers=_bearer(root))).status_code == 202
+    assert (await client.request("DELETE", f"{API}/admin/users/{other.id}", json=_proof(), headers=await _bearer(database, root))).status_code == 202
 
 
 async def test_a_deactivated_account_is_not_scheduled_so_a_cancellation_cannot_reactivate_it(client, database) -> None:
     root = await _admin(database)
     ada = await _user(database, "ada@example.com", is_active=False)
 
-    refused = await client.request("DELETE", f"{API}/admin/users/{ada.id}", json=_proof(), headers=_bearer(root))
+    refused = await client.request("DELETE", f"{API}/admin/users/{ada.id}", json=_proof(), headers=await _bearer(database, root))
 
     assert refused.status_code == 409, refused.text
     assert refused.json()["details"]["reason"] == account_deletion.ACCOUNT_INACTIVE
@@ -278,7 +289,7 @@ async def test_pending_invitations_sent_go_with_the_request(client, database) ->
                                     token_hash=uuid.uuid4().hex, expires_at=later, status="accepted")
         await s.commit()
 
-    assert (await _delete_me(client, ada)).status_code == 202
+    assert (await _delete_me(client, database, ada)).status_code == 202
 
     assert {i for (i,) in await _rows(database, "SELECT id FROM invitations")} == {accepted}
     assert pending
@@ -293,13 +304,13 @@ async def test_an_administrator_cannot_reactivate_a_scheduled_account_by_editing
     await account_deletion.request_deletion(ada.id, actor_id=ada.id)
 
     for route in (f"{API}/admin/users/{ada.id}", f"{API}/users/{ada.id}"):
-        refused = await client.patch(route, json={"is_active": True}, headers=_bearer(root))
+        refused = await client.patch(route, json={"is_active": True}, headers=await _bearer(database, root))
         assert refused.status_code == 409, refused.text
         assert refused.json()["details"]["cancel"].endswith(f"/admin/users/{ada.id}/deletion")
     stored = await _reload(database, ada.id)
     assert stored is not None and not stored.is_active and stored.deletion_requested_at is not None
     # Other changes are not refused.
-    renamed = await client.patch(f"{API}/admin/users/{ada.id}", json={"full_name": "A."}, headers=_bearer(root))
+    renamed = await client.patch(f"{API}/admin/users/{ada.id}", json={"full_name": "A."}, headers=await _bearer(database, root))
     assert renamed.status_code == 200, renamed.text
 
 
@@ -311,7 +322,7 @@ async def test_a_scheduled_account_cannot_be_made_an_administrator(client, datab
     await account_deletion.request_deletion(ada.id, actor_id=ada.id)
 
     for route in (f"{API}/admin/users/{ada.id}", f"{API}/users/{ada.id}"):
-        refused = await client.patch(route, json={"role": "admin"}, headers=_bearer(root))
+        refused = await client.patch(route, json={"role": "admin"}, headers=await _bearer(database, root))
         assert refused.status_code == 409, refused.text
         assert refused.json()["details"]["reason"] == "deletion_scheduled"
     stored = await _reload(database, ada.id)
@@ -397,7 +408,7 @@ async def test_a_scheduled_account_reactivated_by_other_means_still_cannot_sign_
 
 async def test_every_way_of_signing_in_is_refused_during_the_grace_period(client, database) -> None:
     ada = await _user(database, "ada@example.com")
-    refresh = issue_session_tokens(ada)[1]
+    _, refresh = await started_session(database, ada)
     await account_deletion.request_deletion(ada.id, actor_id=ada.id)
     stored = await _reload(database, ada.id)
     assert stored is not None
@@ -463,8 +474,8 @@ async def test_an_administrator_schedules_a_deletion_on_the_same_path(client, da
     ada = await _user(database, "ada@example.com")
     bob = await _user(database, "bob@example.com")
 
-    by_admin = await client.request("DELETE", f"{API}/admin/users/{ada.id}", json=_proof(), headers=_bearer(root))
-    by_users_route = await client.request("DELETE", f"{API}/users/{bob.id}", json=_proof(), headers=_bearer(root))
+    by_admin = await client.request("DELETE", f"{API}/admin/users/{ada.id}", json=_proof(), headers=await _bearer(database, root))
+    by_users_route = await client.request("DELETE", f"{API}/users/{bob.id}", json=_proof(), headers=await _bearer(database, root))
 
     for answer, user in ((by_admin, ada), (by_users_route, bob)):
         assert answer.status_code == 202, answer.text
@@ -478,9 +489,9 @@ async def test_an_administrator_schedules_a_deletion_on_the_same_path(client, da
     )
     assert sorted(audit) == sorted([(root.id, str(ada.id)), (root.id, str(bob.id))])
     assert mailbox.send_account_deletion_scheduled.await_count == 2
-    unknown = await client.request("DELETE", f"{API}/admin/users/{uuid.uuid4()}", json=_proof(), headers=_bearer(root))
+    unknown = await client.request("DELETE", f"{API}/admin/users/{uuid.uuid4()}", json=_proof(), headers=await _bearer(database, root))
     assert unknown.status_code == 404
-    assert (await client.delete(f"{API}/admin/users/{bob.id}", headers=_bearer(ada))).status_code == 401
+    assert (await client.delete(f"{API}/admin/users/{bob.id}", headers=await _bearer(database, ada))).status_code == 401
 
 
 @pytest.mark.parametrize("route", ["/admin/users/{id}", "/users/{id}"])
@@ -492,22 +503,25 @@ async def test_an_administrator_proves_their_identity_again_to_delete_an_account
     ada = await _user(database, "ada@example.com")
     url = API + route.format(id=ada.id)
 
-    refused = await client.request("DELETE", url, json=proof, headers=_bearer(root))
+    refused = await client.request("DELETE", url, json=proof, headers=await _bearer(database, root))
 
     assert refused.status_code == 400, refused.text
     stored = await _reload(database, ada.id)
     assert stored is not None and stored.is_active and stored.deletion_requested_at is None
-    assert (await client.request("DELETE", url, json=_proof(), headers=_bearer(root))).status_code == 202
+    assert (await client.request("DELETE", url, json=_proof(), headers=await _bearer(database, root))).status_code == 202
 
 
 async def test_an_administrator_without_a_password_needs_a_recent_sign_in(client, database) -> None:
-    from app.core.security import create_access_token, new_session_id
+    from app.core.security import create_access_token
     from app.services.user import REAUTHENTICATION_WINDOW
+    from tests.postgres import registered_session_id
 
     root = await _user(database, "root@example.com", role="admin", is_app_admin=True, hashed_password=None)
     ada = await _user(database, "ada@example.com")
     stale = int(datetime.now(UTC).timestamp() - REAUTHENTICATION_WINDOW.total_seconds() - 5)
-    token = create_access_token(root.id, version=root.token_epoch, signed_in_at=stale, session_id=new_session_id())
+    token = create_access_token(
+        root.id, version=root.token_epoch, signed_in_at=stale, session_id=await registered_session_id(database, root)
+    )
 
     refused = await client.delete(f"{API}/admin/users/{ada.id}", headers={"Authorization": f"Bearer {token}"})
 
@@ -523,8 +537,8 @@ async def test_an_administrator_cancels_a_scheduled_deletion(client, database) -
     bob = await _user(database, "bob@example.com")
     await account_deletion.request_deletion(ada.id, actor_id=ada.id)
 
-    assert (await client.delete(f"{API}/admin/users/{ada.id}/deletion", headers=_bearer(bob))).status_code == 403
-    cancelled = await client.delete(f"{API}/admin/users/{ada.id}/deletion", headers=_bearer(root))
+    assert (await client.delete(f"{API}/admin/users/{ada.id}/deletion", headers=await _bearer(database, bob))).status_code == 403
+    cancelled = await client.delete(f"{API}/admin/users/{ada.id}/deletion", headers=await _bearer(database, root))
 
     assert cancelled.status_code == 200, cancelled.text
     assert cancelled.json()["deletion_requested_at"] is None and cancelled.json()["is_active"] is True
@@ -532,7 +546,7 @@ async def test_an_administrator_cancels_a_scheduled_deletion(client, database) -
     assert stored is not None and stored.is_active and stored.deletion_requested_at is None
     signed_in = await client.post(f"{API}/auth/login", data={"username": "ada@example.com", "password": PASSWORD})
     assert signed_in.status_code == 200, signed_in.text
-    assert (await client.delete(f"{API}/admin/users/{ada.id}/deletion", headers=_bearer(root))).status_code == 404
+    assert (await client.delete(f"{API}/admin/users/{ada.id}/deletion", headers=await _bearer(database, root))).status_code == 404
     await _make_due(database, ada.id)
     assert (await _purge(database)).purged == 0, "a cancelled request is never purged"
     actions = await _rows(database, "SELECT action FROM app_admin_audit_logs WHERE target_id = :t", t=str(ada.id))
@@ -1213,8 +1227,8 @@ async def test_a_deletion_is_cancelled_until_its_purge_starts(client, database, 
     monkeypatch.setattr(account_deletion, "_pseudonymise_audit", AsyncMock(return_value=False))
     assert (await _purge(database, ids=[bob.id])).purged == 0
 
-    refused = await client.delete(f"{API}/admin/users/{bob.id}/deletion", headers=_bearer(root))
-    accepted = await client.delete(f"{API}/admin/users/{ada.id}/deletion", headers=_bearer(root))
+    refused = await client.delete(f"{API}/admin/users/{bob.id}/deletion", headers=await _bearer(database, root))
+    accepted = await client.delete(f"{API}/admin/users/{ada.id}/deletion", headers=await _bearer(database, root))
 
     assert refused.status_code == 409, refused.text
     assert refused.json()["details"]["reason"] == account_deletion.PURGE_STARTED
@@ -1251,7 +1265,7 @@ async def test_an_account_scheduled_for_deletion_cannot_be_impersonated(client, 
     ada = await _user(database, "ada@example.com")
     await account_deletion.request_deletion(ada.id, actor_id=ada.id)
 
-    refused = await client.post(f"{API}/admin/users/{ada.id}/impersonate", headers=_bearer(root))
+    refused = await client.post(f"{API}/admin/users/{ada.id}/impersonate", headers=await _bearer(database, root))
 
     assert refused.status_code == 409, refused.text
     assert "access_token" not in refused.text
@@ -1310,7 +1324,7 @@ async def test_with_no_grace_period_the_request_asks_for_the_purge_and_the_notic
 
     monkeypatch.setattr(outbox, "request_delivery", broker_down)
     monkeypatch.setattr(account_deletion, "request_purge", worker)
-    answer = await _delete_me(client, ada)
+    answer = await _delete_me(client, database, ada)
 
     assert answer.status_code == 202, answer.text
     assert answer.json()["purge_after"] == answer.json()["requested_at"]
@@ -1328,7 +1342,7 @@ async def test_a_grace_period_keeps_the_purge_for_the_schedule(client, database,
     ada = await _user(database, "ada@example.com")
     asked = AsyncMock()
     monkeypatch.setattr(account_deletion, "request_purge", asked)
-    assert (await _delete_me(client, ada)).status_code == 202
+    assert (await _delete_me(client, database, ada)).status_code == 202
     asked.assert_not_awaited()
 
 

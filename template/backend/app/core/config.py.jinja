@@ -101,8 +101,9 @@ SECRETS_WHEN_DEPLOYED = (
     "PROMETHEUS_AUTH_TOKEN",
 )
 # Keelstone: a deployed access token lives at most this long. It is checked against its session
-# (the user's token version) on every request, but a revoked session keeps a token already
-# held by a browser or a program until it expires; refresh tokens carry the long sessions.
+# (the user's token version and the session's row) on every request, so an ended session stops
+# it at once; the limit bounds a stolen token whose session stays open, and refresh tokens carry
+# the long sessions.
 MAX_DEPLOYED_ACCESS_TOKEN_MINUTES = 60
 {%- if use_openrouter %}
 # Keelstone: OpenRouter's OpenAI-compatible API, for chat models and embeddings.

@@ -5,7 +5,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.core.config import settings
-from app.core.revoked_tokens import LOADED_KEY
 from app.core.security import SessionClaims, issue_session_tokens
 
 
@@ -13,12 +12,11 @@ class MemoryRedis:
     """The few Redis operations the sign-in routes use (app/core/revoked_tokens.py), in memory.
 
     Lifetimes are recorded in ``ttls`` but not applied. ``now`` is the clock of this Redis
-    (``TIME``): a test that needs time to pass moves it. ``loaded``: the cache of ended sessions
-    is complete, so the check of an access token needs no database.
+    (``TIME``): a test that needs time to pass moves it.
     """
 
-    def __init__(self, *, loaded: bool = False) -> None:
-        self.values: dict[str, str] = {LOADED_KEY: "1"} if loaded else {}
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
         self.ttls: dict[str, int | None] = {}
         self.now = time.time()
 
@@ -32,9 +30,6 @@ class MemoryRedis:
     async def get(self, key: str) -> str | None:
         return self.values.get(key)
 
-    async def get_many(self, *keys: str) -> list[str | None]:
-        return [self.values.get(key) for key in keys]
-
     async def exists(self, key: str) -> bool:
         return key in self.values
 
@@ -42,7 +37,7 @@ class MemoryRedis:
         return self.now
 
 
-OPERATIONS = ("set", "get", "get_many", "exists", "time")
+OPERATIONS = ("set", "get", "exists", "time")
 
 
 class FailingRedis:
@@ -65,10 +60,6 @@ class FailingRedis:
     async def get(self, key: str) -> str | None:
         self._check("get")
         return await self.inner.get(key)
-
-    async def get_many(self, *keys: str) -> list[str | None]:
-        self._check("get_many")
-        return await self.inner.get_many(*keys)
 
     async def exists(self, key: str) -> bool:
         self._check("exists")

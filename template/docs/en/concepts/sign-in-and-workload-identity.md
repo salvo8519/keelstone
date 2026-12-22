@@ -241,21 +241,15 @@ cache had forgotten: a session ended before a restart of Redis stays ended.
 
 Every authenticated request checks the session of its access token too, so a sign-out, a device
 signed out and a reused refresh token stop the session's access tokens at once, not when they
-expire. The check is one round trip to Redis (`MGET` of the session's key and of a mark that the
-cache is complete). When Redis has lost its keys (a flush, a restart without persistence) the
-mark is missing: the table decides for the request, and one request copies the sessions ended
-within an access token's lifetime back into the cache. When Redis does not answer the request is
-refused with `503` and the code `SESSION_STORE_UNAVAILABLE`, not `401`, so the browser keeps its
-session and retries. A sign-out everywhere, a password change and a deactivation raise the
-session version, which every request reads with its user from PostgreSQL. An access token
-without a session id is refused, except an impersonation, which has no session and ends with
-its administrator's rights and session version; API keys and workload credentials are checked
-by their own rules.
-
-Two limits remain, each bounded by `ACCESS_TOKEN_EXPIRE_MINUTES` (at most 60 in staging and
-production): a session ended while Redis did not answer is recorded in PostgreSQL but not in the
-cache, and a Redis restored from a snapshot older than an ending forgets it. Run Redis with
-append-only persistence to keep the second one to a second of writes.
+expire. The check is part of the statement that reads the request's user from PostgreSQL (the
+user is returned only while the session named by the token is neither ended nor past its
+absolute or idle end, by the clock of the database): it adds no query and does not use Redis,
+so requests are served and endings hold when Redis does not answer or has lost its keys. The
+WebSocket handshake and the check before each agent turn use the same read. A sign-out
+everywhere, a password change and a deactivation raise the session version, read with the same
+user. An access token without a session id, or naming a session that is not in force, is
+refused, except an impersonation, which has no session and ends with its administrator's rights
+and session version; API keys and workload credentials are checked by their own rules.
 
 `GET /api/v1/sessions` lists the sessions of the signed-in user still in force, the most
 recently used first, with the one of the request marked `is_current`. `DELETE
@@ -300,8 +294,9 @@ The records of exchanged refresh tokens and the one-time codes of single sign-on
 too, so during the outage sessions are not renewed and single sign-on does not complete: a
 refresh and the exchange of a sign-on code answer `503` with the code
 `SESSION_STORE_UNAVAILABLE` and a `Retry-After` header. Sign-outs are still recorded, in
-PostgreSQL. Access tokens keep working until they expire (60 minutes at most in staging and
-production), after which their users sign in again once Redis answers.
+PostgreSQL, and stop the session's access tokens at once. Other access tokens keep working until
+they expire (60 minutes at most in staging and production), after which their users sign in
+again once Redis answers.
 
 An access token issued by a platform administrator to act as a user (impersonation) names the
 administrator and their session version in the `act` claim. While it is used, every log record

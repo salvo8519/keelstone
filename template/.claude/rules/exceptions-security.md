@@ -41,7 +41,8 @@ JWT auth (`core/security.py`):
 - Token payload: `{"exp", "sub": user_id, "type": "access"|"refresh", "ver": token_epoch}`,
   plus `jti` and `sid` (refresh: token and session ids, rotated and ended in
   `app/core/revoked_tokens.py`; access tokens carry the `sid` of their session too: every
-  request checks it against the ended sessions, and logs and spans name it), `act`
+  request reads its user with that session in force, `UserService.get_signed_in`, and logs
+  and spans name it), `act`
   (impersonation: administrator id and session version)
   and `auth_time` (sign-in time, kept by rotations; `UserService.confirm_identity`)
 - A change of credentials raises `users.token_epoch` (`UserService`), ending every session

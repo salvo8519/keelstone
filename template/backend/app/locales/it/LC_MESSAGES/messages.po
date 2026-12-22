@@ -644,9 +644,6 @@ msgstr "Un amministratore che agisce come utente non può far uscire i dispositi
 msgid "The service is busy right now. Try again in a few seconds."
 msgstr "Il servizio è occupato in questo momento. Riprova tra qualche secondo."
 
-msgid "Your session cannot be checked right now. Try again in a few minutes."
-msgstr "Al momento non è possibile verificare la tua sessione. Riprova tra qualche minuto."
-
 msgid "Your access to this organization is suspended"
 msgstr "Il tuo accesso a questa organizzazione è sospeso"
 

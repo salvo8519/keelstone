@@ -1,25 +1,30 @@
 """Access tokens stop when their session ends, against a real database (Keelstone, block B).
 
-Every authenticated request checks the session of its access token (``sid``) against the cache of
-ended sessions in Redis, in one round trip, so a sign-out, a device sign-out and a detected reuse
-take effect at once instead of when the access token expires. A password change, a deactivation
-and a sign-out from every device raise the session version, which the request reads with the user
-(tests/test_session_revocation_postgres.py). When Redis does not answer the request is refused
-with 503, not 401, so the browser keeps its session; when Redis has lost its keys the table
-decides and the cache is filled again.
+Every authenticated request reads its user together with the session of its access token
+(``sid``) in one statement, so a sign-out, a device sign-out and a detected reuse take effect at
+once instead of when the access token expires, without a round trip of its own and without
+Redis. A password change, a deactivation and a sign-out from every device raise the session
+version, read with the same user (tests/test_session_revocation_postgres.py).
 """
 
-from collections.abc import AsyncIterator
+import re
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import jwt
 import pytest
+from fastapi import WebSocketException
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.api import deps
 from app.api.deps import get_redis
 from app.core.config import settings
-from app.core.revoked_tokens import LOADED_KEY, SESSION_PREFIX
-from app.core.security import create_access_token, get_password_hash
+from app.core.security import ACCESS, create_access_token, get_password_hash, read_session_token
 from app.core.session_cookies import REFRESH_COOKIE
 from app.db.models.user import User
 from app.main import app
@@ -33,22 +38,7 @@ pytestmark = pytest.mark.anyio
 API = settings.API_V1_STR
 TRUSTED = settings.CORS_ORIGINS[0]
 PASSWORD = "access-password-1"
-
-
-class CountingRedis(MemoryRedis):
-    """A ``MemoryRedis`` that counts the round trips of each request."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.calls: list[str] = []
-
-    async def get_many(self, *keys: str) -> list[str | None]:
-        self.calls.append("get_many")
-        return await super().get_many(*keys)
-
-    async def exists(self, key: str) -> bool:
-        self.calls.append("exists")
-        return await super().exists(key)
+READS_USERS = re.compile(r"\bFROM users\b")
 
 
 @pytest.fixture
@@ -59,8 +49,8 @@ async def database() -> AsyncIterator[SegregatedDatabase]:
 
 
 @pytest.fixture
-def redis() -> CountingRedis:
-    return CountingRedis()
+def redis() -> MemoryRedis:
+    return MemoryRedis()
 
 
 @pytest.fixture
@@ -95,10 +85,26 @@ def _sid(tokens: dict[str, str]) -> str:
     return jwt.decode(tokens["access_token"], options={"verify_signature": False})["sid"]
 
 
-async def _me(client: AsyncClient, tokens: dict[str, str], **headers: str) -> Any:
+async def _me(client: AsyncClient, tokens: dict[str, str]) -> Any:
     return await client.get(
-        f"{API}/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}", **headers}
+        f"{API}/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}"}
     )
+
+
+@contextmanager
+def _statements(sessions: async_sessionmaker[AsyncSession]) -> Iterator[list[str]]:
+    """The SQL statements sent through the engine of ``sessions`` within the block."""
+    engine = sessions.kw["bind"].sync_engine
+    sent: list[str] = []
+
+    def record(connection: Any, cursor: Any, statement: str, *args: Any) -> None:
+        sent.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        yield sent
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
 
 
 async def test_an_access_token_stops_at_once_when_its_session_signs_out(client, database) -> None:
@@ -158,18 +164,72 @@ async def test_the_access_tokens_of_a_reused_session_stop_at_once(client, databa
     assert (await _me(client, renewed.json())).status_code == 401
 
 
-async def test_a_request_is_refused_with_503_when_redis_does_not_answer(client, database) -> None:
+async def _handshake(token: str) -> Any:
+    """Open a WebSocket with ``token`` as the agent route does (``get_current_user_ws``)."""
+    socket = SimpleNamespace(
+        headers={"sec-websocket-protocol": f"access_token.{token}"}, state=SimpleNamespace()
+    )
+    system = deps.system_session
+
+    @asynccontextmanager
+    async def db_context() -> AsyncIterator[Any]:
+        async with system("test: websocket") as session:
+            yield session
+
+    with patch.object(deps, "get_db_context", db_context):
+        return await deps.get_current_user_ws(socket, None)  # type: ignore[arg-type]
+
+
+async def test_a_websocket_of_an_ended_session_neither_opens_nor_takes_a_turn(
+    client, database
+) -> None:
+    user = await _user(database, "ada@example.com")
+    laptop, phone = (
+        await _sign_in(client, "ada@example.com"),
+        await _sign_in(client, "ada@example.com"),
+    )
+    opened = await _handshake(phone["access_token"])
+    claims = read_session_token(phone["access_token"], ACCESS)
+    assert opened.id == user.id
+    assert await deps.session_still_current(opened, user.token_epoch, claims)
+
+    ended = await client.delete(
+        f"{API}/sessions/{_sid(phone)}",
+        headers={"Authorization": f"Bearer {laptop['access_token']}"},
+    )
+
+    assert ended.status_code == 204, ended.text
+    with pytest.raises(WebSocketException) as refused:
+        await _handshake(phone["access_token"])
+    assert refused.value.code == 4001
+    assert not await deps.session_still_current(opened, user.token_epoch, claims)
+    # A token naming no session takes no turn either (an impersonation names its administrator).
+    unnamed = create_access_token(user.id, version=user.token_epoch)
+    assert not await deps.session_still_current(
+        opened, user.token_epoch, read_session_token(unnamed, ACCESS)
+    )
+
+
+async def test_requests_work_and_sign_outs_hold_when_redis_does_not_answer(
+    client, database
+) -> None:
     await _user(database, "ada@example.com")
-    tokens = await _sign_in(client, "ada@example.com")
+    laptop, phone, program = [await _sign_in(client, "ada@example.com") for _ in range(3)]
     app.dependency_overrides[get_redis] = DownRedis
 
-    refused = await _me(client, tokens, **{"Accept-Language": "it"})
+    assert (await _me(client, laptop)).status_code == 200
+    device = await client.delete(
+        f"{API}/sessions/{_sid(phone)}",
+        headers={"Authorization": f"Bearer {laptop['access_token']}"},
+    )
+    logged_out = await client.post(
+        f"{API}/auth/logout", json={"refresh_token": program["refresh_token"]}
+    )
 
-    # Not 401: the frontend signs out only on 401, so the browser keeps its session.
-    assert refused.status_code == 503, refused.text
-    assert refused.json()["code"] == "SESSION_STORE_UNAVAILABLE"
-    assert refused.headers["Retry-After"]
-    assert refused.json()["detail"].startswith("Al momento")
+    assert (device.status_code, logged_out.status_code) == (204, 204)
+    assert (await _me(client, phone)).status_code == 401
+    assert (await _me(client, program)).status_code == 401
+    assert (await _me(client, laptop)).status_code == 200
 
 
 async def test_an_ended_session_stays_refused_when_redis_loses_its_keys(
@@ -185,22 +245,36 @@ async def test_an_ended_session_stays_refused_when_redis_loses_its_keys(
 
     assert (await _me(client, ended)).status_code == 401
     assert (await _me(client, kept)).status_code == 200
-    # The table filled the cache again: the next requests need Redis alone.
-    assert SESSION_PREFIX + _sid(ended) in redis.values
-    assert LOADED_KEY in redis.values
 
 
-async def test_an_authenticated_request_costs_one_round_trip_to_redis(
-    client, database, redis
+async def test_the_session_is_checked_in_the_statement_that_reads_the_user(
+    client, database
 ) -> None:
     await _user(database, "ada@example.com")
     tokens = await _sign_in(client, "ada@example.com")
-    await _me(client, tokens)  # the first request after a start may fill the cache
-    redis.calls.clear()
 
-    assert (await _me(client, tokens)).status_code == 200
+    with _statements(database.app) as request, _statements(database.system) as system:
+        answer = await _me(client, tokens)
 
-    assert redis.calls == ["get_many"]
+    assert answer.status_code == 200, answer.text
+    # One read of the user, which also checks the session: no statement of its own, no system
+    # session, so an authenticated request costs the database what it cost before the check.
+    reads_user = [statement for statement in request if READS_USERS.search(statement)]
+    assert len(reads_user) == 1, request
+    assert [statement for statement in request if "user_sessions" in statement] == reads_user
+    assert system == []
+
+
+async def test_an_access_token_of_an_unknown_session_is_refused(client, database) -> None:
+    user = await _user(database, "ada@example.com")
+    unknown = create_access_token(
+        user.id, version=user.token_epoch, session_id="00000000-0000-4000-8000-000000000000"
+    )
+    malformed = create_access_token(user.id, version=user.token_epoch, session_id="not-a-session")
+
+    for token in (unknown, malformed):
+        response = await client.get(f"{API}/auth/me", headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 401
 
 
 async def test_an_access_token_without_a_session_is_refused(client, database) -> None:

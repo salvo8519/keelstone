@@ -25,7 +25,7 @@ from sqlalchemy import text
 from app.api.deps import get_redis
 from app.core.config import settings
 from app.core.exceptions import AuthenticationError, AuthorizationError, NotFoundError
-from app.core.security import create_access_token, get_password_hash, issue_session_tokens, new_session_id
+from app.core.security import create_access_token, get_password_hash
 from app.db.base import Base
 from app.db.models.user import User
 from app.db.tenancy import Principal
@@ -35,7 +35,16 @@ from app.services import organization_deletion, outbox
 from app.services.file_storage import avatar_folder
 from app.services.organization import OrganizationService
 from tests.fakes import {% if enable_rag %}FakeVectorStore, {% endif %}MemoryRedis
-from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database, serving
+from tests.postgres import (
+    SegregatedDatabase,
+    acting_as,
+    insert_row,
+    registered_session_id,
+    require_postgres,
+    segregated_database,
+    serving,
+    started_session,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -97,14 +106,25 @@ async def _ids(database: SegregatedDatabase, table: str) -> set[uuid.UUID]:
     return {row_id for (row_id,) in await _rows(database, f"SELECT id FROM {table}")}
 
 
-def _bearer(user: User) -> dict[str, str]:
-    return {"Authorization": f"Bearer {issue_session_tokens(user)[0]}"}
+async def _bearer(database: SegregatedDatabase, user: User) -> dict[str, str]:
+    """The access token of a new session of ``user``, registered as a sign-in registers it."""
+    access, _ = await started_session(database, user)
+    return {"Authorization": f"Bearer {access}"}
 
 
-def _delete(client: AsyncClient, org: uuid.UUID, user: User, proof: Any = None, headers: Any = None) -> Any:
+async def _delete(
+    client: AsyncClient,
+    database: SegregatedDatabase,
+    org: uuid.UUID,
+    user: User,
+    proof: Any = None,
+    headers: Any = None,
+) -> Any:
     """The owner's request, with the current password unless ``proof`` says otherwise."""
     body = {"current_password": PASSWORD} if proof is None else proof
-    return client.request("DELETE", f"{API}/orgs/{org}", json=body, headers=headers or _bearer(user))
+    return await client.request(
+        "DELETE", f"{API}/orgs/{org}", json=body, headers=headers or await _bearer(database, user)
+    )
 
 
 async def _drain_avatars(database: SegregatedDatabase) -> AsyncMock:
@@ -192,7 +212,7 @@ async def test_the_owner_deletes_the_organization_with_everything_in_it(client, 
     ada, bob, team, other = world["ada"], world["bob"], world["team"], world["other"]
 
     with patch.object(organization_deletion, "delete_avatar", new=AsyncMock()) as removed_before_commit:
-        answer = await _delete(client, team, ada)
+        answer = await _delete(client, database, team, ada)
 
     assert answer.status_code == 204, answer.text
     removed_before_commit.assert_not_awaited()
@@ -231,7 +251,7 @@ async def test_the_owner_deletes_the_organization_with_everything_in_it(client, 
     assert store.vectors == {("kb_bob", "v3"), ("kb_other", "v4")}
 {%- endif %}
     # The members see it gone; Bob keeps Other.
-    listed = await client.get(f"{API}/orgs", headers=_bearer(bob))
+    listed = await client.get(f"{API}/orgs", headers=await _bearer(database, bob))
     assert {org["id"] for org in listed.json()["items"]} == {str(other), str(await _personal(database, bob.id))}
 
 
@@ -252,7 +272,7 @@ async def test_only_the_owner_deletes_a_team_organization(
     org = {"team": world["team"], "personal": await _personal(database, user.id), "unknown": uuid.uuid4()}[target]
     before = {table: await _rows(database, f"SELECT count(*) FROM {table}") for table in ("organizations", "conversations", "organization_members")}
 
-    refused = await _delete(client, org, user)
+    refused = await _delete(client, database, org, user)
 
     assert refused.status_code == status_code, refused.text
     after = {table: await _rows(database, f"SELECT count(*) FROM {table}") for table in before}
@@ -281,7 +301,7 @@ async def test_never_a_success_while_the_organization_row_stays(client, database
 
 
 async def test_the_avatar_is_removed_again_while_the_storage_fails(client, database, world) -> None:
-    assert (await _delete(client, world["team"], world["ada"])).status_code == 204
+    assert (await _delete(client, database, world["team"], world["ada"])).status_code == 204
     (event,) = (await _rows(database, "SELECT id FROM outbox_events WHERE kind = :k", k=organization_deletion.AVATAR_KIND))[0]
     storage = MagicMock()
     storage.delete = AsyncMock(side_effect=OSError("storage unavailable"))
@@ -304,16 +324,22 @@ async def test_the_avatar_is_removed_again_while_the_storage_fails(client, datab
 @pytest.mark.parametrize("proof", [{}, {"current_password": None}, {"current_password": "wrong-password-1"}])
 async def test_the_owner_proves_their_identity_again(client, database, world, proof: dict) -> None:
     """A session alone (a stolen cookie, an unlocked computer) does not delete an organization."""
-    refused = await _delete(client, world["team"], world["ada"], proof=proof)
+    refused = await _delete(client, database, world["team"], world["ada"], proof=proof)
 
     assert refused.status_code == 400, refused.text
     assert await _rows(database, "SELECT count(*) FROM organizations WHERE id = :o", o=world["team"]) == [(1,)]
-    assert await _rows(database, "SELECT count(*) FROM app_admin_audit_logs") == [(0,)]
+    # The sign-in of the session is audited; the deletion is not.
+    deleted = "SELECT count(*) FROM app_admin_audit_logs WHERE action = :a"
+    assert await _rows(database, deleted, a=organization_deletion.DELETED) == [(0,)]
 
 
-def _access_token(user: User, *, signed_in_at: int | None, actor: User | None = None) -> dict[str, str]:
+async def _access_token(
+    database: SegregatedDatabase, user: User, *, signed_in_at: int | None, actor: User | None = None
+) -> dict[str, str]:
+    # An impersonation has no session; a token of the user's own sign-in names a registered one.
+    session_id = None if actor else await registered_session_id(database, user)
     token = create_access_token(
-        user.id, version=user.token_epoch, signed_in_at=signed_in_at, actor=actor, session_id=new_session_id()
+        user.id, version=user.token_epoch, signed_in_at=signed_in_at, actor=actor, session_id=session_id
     )
     return {"Authorization": f"Bearer {token}"}
 
@@ -324,14 +350,14 @@ async def test_an_owner_without_a_password_needs_a_recent_sign_in(client, databa
     ada = await _user(database, "ada@example.com", password=False)
     team = await _team(database, "Team", owner=ada.id, members={})
     now = int(datetime.now(UTC).timestamp())
-    stale = _access_token(ada, signed_in_at=now - int(REAUTHENTICATION_WINDOW.total_seconds()) - 5)
+    stale = await _access_token(database, ada, signed_in_at=now - int(REAUTHENTICATION_WINDOW.total_seconds()) - 5)
 
-    refused = await _delete(client, team, ada, proof={}, headers=stale)
+    refused = await _delete(client, database, team, ada, proof={}, headers=stale)
 
     assert refused.status_code == 403, refused.text
     assert refused.json()["details"]["reason"] == "recent_sign_in_required"
     assert await _rows(database, "SELECT count(*) FROM organizations WHERE id = :o", o=team) == [(1,)]
-    recent = await _delete(client, team, ada, proof={}, headers=_access_token(ada, signed_in_at=now))
+    recent = await _delete(client, database, team, ada, proof={}, headers=await _access_token(database, ada, signed_in_at=now))
     assert recent.status_code == 204, recent.text
 
 
@@ -345,7 +371,7 @@ async def test_an_administrator_impersonating_the_owner_cannot_delete(client, da
         await db.commit()
     team = await _team(database, "Team", owner=ada.id, members={})
 
-    refused = await _delete(client, team, ada, proof={}, headers=_access_token(ada, signed_in_at=None, actor=root))
+    refused = await _delete(client, database, team, ada, proof={}, headers=await _access_token(database, ada, signed_in_at=None, actor=root))
 
     assert refused.status_code == 403, refused.text
     assert refused.json()["details"]["reason"] == "recent_sign_in_required"
@@ -359,11 +385,11 @@ async def test_password_guesses_share_the_budget_of_every_re_authentication(clie
 
     ada = world["ada"]
     for n in range(DEFAULT_RATE_LIMITS[RateLimitCategory.REAUTH].per_user or 0):
-        guess = await client.patch(f"{API}/users/me/password", headers=_bearer(ada),
+        guess = await client.patch(f"{API}/users/me/password", headers=await _bearer(database, ada),
                                    json={"current_password": f"guess-{n:04d}", "new_password": "new-password-9"})
         assert guess.status_code == 400, guess.text
 
-    refused = await _delete(client, world["team"], ada)
+    refused = await _delete(client, database, world["team"], ada)
 
     assert refused.status_code == 429, refused.text
     assert refused.json()["details"]["category"] == RateLimitCategory.REAUTH
@@ -517,7 +543,7 @@ async def test_a_collection_another_document_uses_is_not_dropped(client, databas
         await insert_row(s, "rag_documents", knowledge_base_id=None, organization_id=world["other"], collection_name="kb_team",
                          filename="legacy.pdf", filetype="pdf", vector_document_id="v9", status="done")
         await s.commit()
-    assert (await _delete(client, world["team"], world["ada"])).status_code == 204
+    assert (await _delete(client, database, world["team"], world["ada"])).status_code == 204
 
     store = FakeVectorStore({"kb_team": {"v1", "v9"}, "loose": {"v2"}})
     events = [e for (e,) in await _rows(database, "SELECT id FROM outbox_events WHERE kind LIKE 'vector_store.%'")]

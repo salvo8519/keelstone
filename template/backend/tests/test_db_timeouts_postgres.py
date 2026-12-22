@@ -16,11 +16,11 @@ from app.api.exception_handlers import database_busy
 from app.core.config import settings
 from app.core.exceptions import DatabaseBusyError
 from app.core.i18n import gettext
-from app.core.security import get_password_hash, issue_session_tokens
+from app.core.security import get_password_hash
 from app.db.session import ENGINE_SETTINGS
 from app.main import app
 from app.repositories import user_repo
-from tests.postgres import SegregatedDatabase, require_postgres, segregated_database, serving
+from tests.postgres import SegregatedDatabase, require_postgres, segregated_database, serving, started_session
 
 pytestmark = pytest.mark.anyio
 
@@ -64,7 +64,8 @@ async def test_a_request_that_waits_too_long_for_a_lock_answers_busy(database) -
             assert await session.scalar(text("SHOW lock_timeout")) == expected
 
     transport = ASGITransport(app=app, raise_app_exceptions=False)
-    headers = {"Authorization": f"Bearer {issue_session_tokens(user)[0]}", "Accept-Language": "it"}
+    access, _ = await started_session(database, user)
+    headers = {"Authorization": f"Bearer {access}", "Accept-Language": "it"}
     with serving(app, database):
         async with (
             AsyncClient(transport=transport, base_url="http://test") as ac,

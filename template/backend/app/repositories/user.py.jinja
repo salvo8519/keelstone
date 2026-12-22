@@ -13,11 +13,27 @@ from app.db.models.user import User, UserRole
 from app.db.models.conversation import Conversation
 {%- endif %}
 from app.db.results import affected_rows
+{%- if enable_session_management %}
+from app.repositories.session import in_force_for
+{%- endif %}
 
 
 async def get_by_id(db: AsyncSession, user_id: UUID) -> User | None:
     """Get user by ID."""
     return await db.get(User, user_id)
+{%- if enable_session_management %}
+
+
+async def get_in_session(db: AsyncSession, user_id: UUID, session_id: UUID) -> User | None:
+    """Keelstone: the user while their session ``session_id`` is in force, in one statement.
+
+    The user of every authenticated request is read this way (app/api/deps.py): a session
+    signed out, signed out on another device or ended by a reused refresh token stops its access
+    tokens at once, at no cost beyond the read of the user that every request already made.
+    """
+    result = await db.execute(select(User).where(User.id == user_id, in_force_for(session_id, User.id)))
+    return result.scalar_one_or_none()
+{%- endif %}
 
 
 async def get_by_id_for_update(db: AsyncSession, user_id: UUID) -> User | None:

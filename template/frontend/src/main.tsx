@@ -71,8 +71,8 @@ client.instance.interceptors.response.use(undefined, async (error) => {
 })
 
 // Only 401 ends the session (endsSession). A 403 is a missing role or scope in the active
-// organization (upstream signed the user out on 403 too), a 503 a session that cannot be
-// checked right now. Upstream also ended it on the 401 of a wrong password or an expired link,
+// organization (upstream signed the user out on 403 too), a 503 a busy database or session
+// store. Upstream also ended it on the 401 of a wrong password or an expired link,
 // reloading the page before its message could be read.
 const handleApiError = (error: Error) => {
   if (endsSession(error)) {

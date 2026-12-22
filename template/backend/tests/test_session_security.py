@@ -62,6 +62,7 @@ def users(user: SimpleNamespace) -> AsyncIterator[MagicMock]:
     service = MagicMock()
     service.authenticate = AsyncMock(return_value=user)
     service.get_by_id = AsyncMock(return_value=user)
+    service.get_signed_in = AsyncMock(return_value=user)
     override_user_service(app, service)
     yield service
     app.dependency_overrides.clear()
@@ -109,6 +110,7 @@ async def test_the_token_of_a_deleted_user_is_unauthorized_not_missing(
 ) -> None:
     tokens = await _sign_in(client)
     users.get_by_id = AsyncMock(side_effect=NotFoundError(message="User not found"))
+    users.get_signed_in = AsyncMock(side_effect=NotFoundError(message="User not found"))
     me = await client.get(
         f"{API}/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}"}
     )

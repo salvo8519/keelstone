@@ -50,11 +50,6 @@ class RedisClient:
             return value.decode("utf-8")
         return value
 
-    async def get_many(self, *keys: str) -> list[str | None]:
-        """Keelstone: the values of ``keys`` in one round trip (``MGET``), None for a missing key."""
-        values: list[str | bytes | None] = await self.raw.mget(keys)
-        return [value.decode("utf-8") if isinstance(value, bytes) else value for value in values]
-
     async def set(
         self,
         key: str,

@@ -33,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import record_audit
 from app.core.config import settings
 from app.core.exceptions import NotFoundError, StoreUnavailableError
-from app.core.revoked_tokens import REUSE_GRACE, TokenStore, refill_window, remember_ended, session_ended
+from app.core.revoked_tokens import REUSE_GRACE, TokenStore, remember_ended
 from app.core.security import SessionClaims, issue_session_tokens
 from app.db.models.audit_log import SUBJECT_DETAIL
 from app.db.models.session import USER_AGENT_LENGTH, Session
@@ -118,25 +118,6 @@ async def _audit_end(db: AsyncSession, session: Session, *, actor_id: UUID | Non
         target_id=str(session.id),
         details={"reason": reason, SUBJECT_DETAIL: str(session.user_id)},
     )
-
-
-async def access_session_ended(store: TokenStore, session_id: str) -> bool:
-    """Whether the session of an access token (its ``sid``) ended: the cache of ended sessions
-    answers in one round trip; the table answers when the cache has lost its keys
-    (``session_ended``). Every authenticated request asks (app/api/deps.py)."""
-    sid = uuid_or_none(session_id)
-    if sid is None:
-        return True
-
-    async def ended_in_table() -> bool:
-        async with system_session("access token: session ended") as db:
-            return await session_repo.is_ended(db, sid)
-
-    async def recent_ends() -> list[str]:
-        async with system_session("ended sessions cache: refill") as db:
-            return [str(ended) for ended in await session_repo.ended_since(db, _now() - refill_window())]
-
-    return await session_ended(store, session_id, ended_in_table=ended_in_table, recent_ends=recent_ends)
 
 
 class SessionRegistry:

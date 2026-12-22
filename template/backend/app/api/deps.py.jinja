@@ -62,7 +62,7 @@ Redis = Annotated[RedisClient, Depends(get_redis)]
 
 from app.services.user import UserService
 {%- if enable_session_management %}
-from app.services.session import SessionRegistry, SessionService, access_session_ended
+from app.services.session import SessionRegistry, SessionService
 {%- endif %}
 {%- endif %}
 {%- if enable_webhooks and use_database %}
@@ -347,11 +347,11 @@ async def get_current_user(
     return user
 {%- else %}
 async def get_access_claims(request: Request, bearer: Annotated[str | None, Depends(oauth2_scheme)]) -> SessionClaims:
-    """Keelstone: the verified claims of the request's access token, before any store is used.
+    """Keelstone: the verified claims of the request's access token, before the database is used.
 
     The token comes from the ``Authorization`` header (programs) or from the HttpOnly session
     cookie (browsers); a cookie on an unsafe method must come from a trusted origin. A request
-    without a valid token is refused here, so it never reaches the database or Redis.
+    without a valid token is refused here, so it never reaches the database.
     """
     token = bearer
     if token is None:
@@ -369,12 +369,9 @@ async def get_access_claims(request: Request, bearer: Annotated[str | None, Depe
 async def get_current_user(
     request: Request,
     # Keelstone: first, so that FastAPI refuses a request without a valid token before it opens
-    # the stores below.
+    # the database session below.
     claims: Annotated[SessionClaims, Depends(get_access_claims)],
     user_service: UserSvc,
-{%- if enable_session_management and enable_redis %}
-    redis: Redis,
-{%- endif %}
 ) -> User:
     """Get current authenticated user from JWT token.
 
@@ -383,14 +380,6 @@ async def get_current_user(
     Raises:
         AuthenticationError: If token is invalid or user not found.
     """
-{%- if enable_session_management and enable_redis %}
-    # Keelstone: the session of the token must not have ended (a sign-out, a device signed out,
-    # a reused refresh token): one round trip to the cache of ended sessions, a 503 when Redis
-    # does not answer. An impersonation has no session: it lasts as long as its administrator's
-    # rights and session version (below). Any other token without a session cannot be checked.
-    if not claims.actor_id and (claims.session_id is None or await access_session_ended(redis, claims.session_id)):
-        raise AuthenticationError(message="Invalid or expired token")
-{%- endif %}
     # Keelstone: the claims of the request, for routes that ask for a recent sign-in.
     request.state.session_claims = claims
 {%- if enable_teams and use_postgresql %}
@@ -399,7 +388,9 @@ async def get_current_user(
     await bind_user(user_service.db, claims.user_id)
 {%- endif %}
     try:
-        user = await user_service.get_by_id(claims.user_id)
+        # Keelstone: read with the session of the token, which must still be in force (a
+        # sign-out, a device signed out or a reused refresh token stops it at once).
+        user = await user_service.get_signed_in(claims)
     except NotFoundError:
         raise AuthenticationError(message="Invalid or expired token") from None
     ensure_can_sign_in(user)
@@ -772,7 +763,9 @@ async def get_current_user_ws(
     async with get_db_context() as db:
         user_service = UserService(db)
         try:
-            user = await user_service.get_by_id(claims.user_id)
+            # Keelstone: the same read as get_current_user: a token of an ended session does
+            # not open a connection.
+            user = await user_service.get_signed_in(claims)
         except NotFoundError:
             raise WebSocketException(code=4001, reason="User not found") from None
 
@@ -817,20 +810,23 @@ async def session_still_current(
     """
     from datetime import UTC, datetime
 
-    from app.repositories import session_repo, user_repo
-    from app.services.session import uuid_or_none
+    from app.repositories import user_repo
 
-    now = datetime.now(UTC)
-    if claims is not None and claims.expires_at <= now.timestamp():
+    if claims is not None and claims.expires_at <= datetime.now(UTC).timestamp():
         return False
-    session_id = uuid_or_none(claims.session_id) if claims is not None else None
     # The user's own rows, by the ids the handshake verified: a declared system read, which does
-    # not depend on the connection's principal reaching this task.
+    # not depend on the connection's principal reaching this task. With the handshake's claims,
+    # the same read as every request (UserService.get_signed_in): the user with the session.
     async with system_session("websocket: session still current") as db:
-        current = await user_repo.get_by_id(db, user.id)
-        if current is None or not current.is_active or current.token_epoch != version:
+        try:
+            current = (
+                await UserService(db).get_signed_in(claims)
+                if claims is not None
+                else await user_repo.get_by_id(db, user.id)
+            )
+        except NotFoundError:
             return False
-        if session_id is not None and not await session_repo.in_force(db, session_id, user_id=user.id, now=now):
+        if current is None or current.id != user.id or not current.is_active or current.token_epoch != version:
             return False
     return claims is None or not claims.actor_id or await actor_still_current(claims)
 

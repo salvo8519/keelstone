@@ -91,7 +91,7 @@ describe("endsSession", () => {
     assert.equal(endsSession(failure(401, "/auth/login"), "", ORIGIN), false)
   })
 
-  test("a session that cannot be checked (503) or a suspended access (403) does not", () => {
+  test("a busy server (503) or a suspended access (403) does not", () => {
     assert.equal(endsSession(failure(503, "/users/me"), "", ORIGIN), false)
     assert.equal(endsSession(failure(403, "/conversations"), "", ORIGIN), false)
   })

@@ -60,8 +60,8 @@ export const presentsCredential = (
 /**
  * Whether a failed request ends the browser's session: a 401 of the API to a request that
  * presents no credential of its own. Any other failure fails the request alone: a 503 (the
- * session cannot be checked right now, the database is busy) or a 403 (a role, an access to
- * the organization suspended) keeps the user signed in.
+ * database is busy, sessions cannot be renewed right now) or a 403 (a role, an access to the
+ * organization suspended) keeps the user signed in.
  */
 export const endsSession = (
   error: unknown,

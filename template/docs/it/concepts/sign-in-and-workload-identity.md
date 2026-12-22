@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 59f8ca4186e5 -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: afdc388a3a72 -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -259,23 +259,17 @@ sessione chiusa prima di un riavvio di Redis resta chiusa.
 
 Ogni richiesta autenticata controlla anche la sessione del suo token di accesso, quindi
 un'uscita, un dispositivo disconnesso e un token di refresh riusato fermano subito i token di
-accesso della sessione, non quando scadono. Il controllo è un solo giro verso Redis (`MGET`
-della chiave della sessione e di un segno che la cache è completa). Quando Redis ha perso le sue
-chiavi (un flush, un riavvio senza persistenza) il segno manca: per quella richiesta decide la
-tabella, e una richiesta ricopia nella cache le sessioni chiuse entro la durata di un token di
-accesso. Quando Redis non risponde la richiesta è rifiutata con `503` e il codice
-`SESSION_STORE_UNAVAILABLE`, non `401`, così il browser mantiene la sessione e riprova.
-L'uscita da tutti i dispositivi, il cambio di password e la disattivazione alzano la versione
-della sessione, che ogni richiesta legge da PostgreSQL insieme all'utente. Un token di accesso
-senza id di sessione è rifiutato, tranne un'impersonificazione, che non ha sessione e finisce
-con i diritti e la versione di sessione del suo amministratore; API key e credenziali dei
-workload seguono regole proprie.
-
-Restano due limiti, ciascuno limitato da `ACCESS_TOKEN_EXPIRE_MINUTES` (al massimo 60 in
-staging e in produzione): una sessione chiusa mentre Redis non rispondeva è registrata in
-PostgreSQL ma non nella cache, e un Redis ripristinato da uno snapshot precedente a una chiusura
-la dimentica. Usare Redis con la persistenza append-only riduce il secondo a un secondo di
-scritture.
+accesso della sessione, non quando scadono. Il controllo fa parte dell'istruzione che legge da
+PostgreSQL l'utente della richiesta (l'utente viene restituito solo finché la sessione indicata
+dal token non è chiusa né oltre la sua scadenza assoluta o per inattività, secondo l'orologio
+del database): non aggiunge query e non usa Redis, quindi le richieste sono servite e le
+chiusure restano valide anche quando Redis non risponde o ha perso le sue chiavi. L'handshake
+WebSocket e il controllo prima di ogni turno dell'agente usano la stessa lettura. L'uscita da
+tutti i dispositivi, il cambio di password e la disattivazione alzano la versione della
+sessione, letta insieme allo stesso utente. Un token di accesso senza id di sessione, o che
+indica una sessione non più in vigore, è rifiutato, tranne un'impersonificazione, che non ha
+sessione e finisce con i diritti e la versione di sessione del suo amministratore; API key e
+credenziali dei workload seguono regole proprie.
 
 `GET /api/v1/sessions` elenca le sessioni ancora valide dell'utente collegato, dalla più
 recentemente usata, con quella della richiesta marcata `is_current`. `DELETE
@@ -324,9 +318,9 @@ Anche i registri dei token di refresh già scambiati e i codici monouso del sing
 in Redis, quindi durante il guasto le sessioni non si rinnovano e il single sign-on non si
 completa: un refresh e lo scambio di un codice di single sign-on rispondono `503` con il codice
 `SESSION_STORE_UNAVAILABLE` e un'intestazione `Retry-After`. Le uscite vengono comunque
-registrate, in PostgreSQL. I token di accesso continuano a funzionare fino alla scadenza (al
-massimo 60 minuti in staging e in produzione), dopo di che i loro utenti accedono di nuovo
-quando Redis risponde.
+registrate, in PostgreSQL, e fermano subito i token di accesso della sessione. Gli altri token di
+accesso continuano a funzionare fino alla scadenza (al massimo 60 minuti in staging e in
+produzione), dopo di che i loro utenti accedono di nuovo quando Redis risponde.
 
 Un token di accesso emesso da un amministratore della piattaforma per agire come un utente
 (impersonazione) indica l'amministratore e la sua versione di sessione nel claim `act`. Mentre

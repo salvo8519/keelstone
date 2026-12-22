@@ -40,6 +40,7 @@ def users(user: SimpleNamespace) -> MagicMock:
     service = MagicMock()
     service.authenticate = AsyncMock(return_value=user)
     service.get_by_id = AsyncMock(return_value=user)
+    service.get_signed_in = AsyncMock(return_value=user)
     override_user_service(app, service)
     yield service
     app.dependency_overrides.clear()
