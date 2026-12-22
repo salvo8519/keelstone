@@ -345,7 +345,7 @@ async def test_the_shutdown_waits_for_the_usage_being_written(database: Segregat
             usage_metering.end_call("a", provider=None, model=None, input_tokens=1, output_tokens=1)
             await usage_metering.finish_writes()
             assert await _count(database) == 1
-{%- if (use_pydantic_ai or use_langgraph) and websocket_auth_jwt %}
+{%- if (use_pydantic_ai or use_langgraph or use_deepagents) and websocket_auth_jwt %}
 
 
 # --- Agent turns -----------------------------------------------------------------------------
@@ -644,7 +644,11 @@ def _fake_model(monkeypatch: pytest.MonkeyPatch, *, slow: bool = False) -> list[
     from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
     from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 
-    from app.agents.langgraph_assistant import LangGraphAssistant
+{%- if use_langgraph %}
+    from app.agents.langgraph_assistant import LangGraphAssistant as Assistant
+{%- else %}
+    from app.agents.deepagents_assistant import DeepAgentsAssistant as Assistant
+{%- endif %}
 
     usage = {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}
 
@@ -683,8 +687,11 @@ def _fake_model(monkeypatch: pytest.MonkeyPatch, *, slow: bool = False) -> list[
         def _get_ls_params(self, stop: Any = None, **kwargs: Any) -> Any:
             return {"ls_provider": "fake", "ls_model_name": "fake-model", "ls_model_type": "chat"}
 
+        def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+            return self
+
     model = Model()
-    monkeypatch.setattr(LangGraphAssistant, "_create_model", lambda self: model)
+    monkeypatch.setattr(Assistant, "_create_model", lambda self: model)
 {%- endif %}
     return received
 {%- endif %}

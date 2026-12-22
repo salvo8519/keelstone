@@ -42,6 +42,24 @@ billing) and `webhooks` with `webhook_deliveries` (`enable_webhooks`).
 | `connector_credentials` | C | New, replaces the credential part of `sync_sources.config` | `organization_id`, `connector_type`, `name`, `secret` (encrypted with `DATA_ENCRYPTION_KEYS`), `created_by`, `rotated_at` | One credential serves several connectors and sync sources; cloning a source references the credential instead of copying it. |
 | `knowledge_bases.ingestion_settings` | E | New column | JSONB validated by a Pydantic schema: strategy, chunk size, overlap, parser, OCR | `embedding_model` and its dimension are fixed at creation. Each document stores the settings it was ingested with (`rag_documents.ingestion_settings`). |
 
+### Usage attribution
+
+Decided by the maintainer during block B (#69): usage is counted for the company, that is the
+organization as a legal entity, with the detail of each user available inside it.
+
+- A turn's usage belongs to the organization the connection acts in: the active organization,
+  resolved and checked on the server as for every request (`?organization_id=` on the agent
+  WebSocket, the user's personal organization when none is named), not the organization of
+  whatever conversation the user can edit.
+- A new conversation is created in the active organization.
+- Continuing a conversation of another organization is refused with a stable error
+  (`conversation_in_other_organization`) instead of switching organization on the user's
+  behalf: the client switches explicitly, so cost never moves between companies and the rule
+  matches tenant isolation. A member removed from the active organization runs no more turns
+  in it (`organization_not_available`).
+- Every row keeps the user (or the API key), so the reads of an organization can break its usage
+  down by person.
+
 ### Migration ranges
 
 Each block writes its migrations in its own range and rebases the chain on merge: block A

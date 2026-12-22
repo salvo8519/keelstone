@@ -64,8 +64,17 @@ def frames(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         id=uuid.uuid4(), email="u@example.com", role="user", is_app_admin=False, is_active=True, token_epoch=0
     )
     app.dependency_overrides[get_current_user_ws] = lambda: user
+{%- if enable_teams and use_postgresql %}
+    # The connection's organization, resolved from the database otherwise (usage attribution).
+    from app.api.deps import get_active_organization_ws
+
+    app.dependency_overrides[get_active_organization_ws] = lambda: uuid.uuid4()
+{%- endif %}
     yield received
     app.dependency_overrides.pop(get_current_user_ws, None)
+{%- if enable_teams and use_postgresql %}
+    app.dependency_overrides.pop(get_active_organization_ws, None)
+{%- endif %}
 
 
 def test_a_model_the_deployment_does_not_offer_never_reaches_the_agent(frames: list[dict[str, Any]]) -> None:

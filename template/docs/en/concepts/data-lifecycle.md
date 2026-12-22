@@ -207,7 +207,7 @@ table is partitioned by month (UTC); the task creates the partition of the next 
 time and drops a partition once its whole month is older than `USAGE_RETENTION_MONTHS`, so an
 event is kept at least that long and less than a month longer. `usage_daily` holds the totals
 per organization, day, provider and model; the task deletes the days older than the retention.
-A call is written as soon as it ends. A call the provider reported no counts for, or that the
+Usage is counted for the company: the organization the chat connection acts in (named with `?organization_id=` on the agent WebSocket, the user's personal organization otherwise), with the user on every row. A new conversation is created in that organization; a conversation of another organization is refused (`conversation_in_other_organization`) until the client switches to it. A call is written as soon as it ends. A call the provider reported no counts for, or that the
 user stopped while it streamed, is recorded with tokens estimated from the characters sent and
 received (four characters per token) and marked `estimated`; `usage_daily` counts these calls in
 `estimated_calls`. A turn whose conversation could not be saved does not run the model, so no
