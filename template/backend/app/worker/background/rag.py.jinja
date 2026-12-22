@@ -13,6 +13,7 @@ from pathlib import Path
 from app.db.session import get_db_context
 from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.services.knowledge_base import collection_tenant, source_tenant
+from app.services.rag.file_logs import file_ref, log_file_error
 from app.services.rag.ingestion import IngestionService
 from app.core.exceptions import NotFoundError
 from app.services.rag.models import IngestionFailure
@@ -49,6 +50,7 @@ async def ingest_document_in_background(
                 tenant=tenant,
                 replace=replace,
                 source_path=source_path,
+                ref=rag_document_id,
             )
         async with get_db_context() as db:
             # Keelstone: a document deleted during its ingestion takes the vectors just written.
@@ -59,7 +61,7 @@ async def ingest_document_in_background(
                 ingestion=ingestion,
             )
     except Exception:
-        logger.exception("background_ingestion_failed")
+        log_file_error(logger, "background_ingestion_failed: %s", rag_document_id, ref=rag_document_id, names=[source_path])
         try:
             async with get_db_context() as db:
                 await RAGDocumentService(db).fail_ingestion(
@@ -92,6 +94,7 @@ async def sync_local_in_background(
         files = local_sync_files(path)
         total = len(files)
         for filepath in files:
+            ref = file_ref(str(filepath))
             try:
                 result = await svc.ingest_file(
                     filepath=filepath,
@@ -99,9 +102,10 @@ async def sync_local_in_background(
                     tenant=tenant,
                     replace=(mode == "full"),
                     source_path=str(filepath),
+                    ref=ref,
                 )
             except Exception:
-                logger.exception("sync_file_failed: %s", filepath)
+                log_file_error(logger, "sync_file_failed: %s", ref, ref=ref, names=[filepath])
                 failed += 1
                 continue
             # Keelstone: a failed ingestion is a result, not an exception.
@@ -168,6 +172,7 @@ async def sync_source_in_background(source_id: str, sync_log_id: str) -> None:
             ingested = failed = 0
             with tempfile.TemporaryDirectory() as tmp_dir:
                 for f in files:
+                    ref = file_ref(f.source_path)
                     try:
                         # Keelstone: the connector's credentials, as on the task workers.
                         local_path = await connector.download_file(f, Path(tmp_dir), config=config)
@@ -177,9 +182,10 @@ async def sync_source_in_background(source_id: str, sync_log_id: str) -> None:
                             tenant=tenant,
                             replace=(source.sync_mode == "full"),
                             source_path=f.source_path,
+                            ref=ref,
                         )
                     except Exception:
-                        logger.exception("connector_file_failed: %s", f.name)
+                        log_file_error(logger, "connector_file_failed: %s", ref, ref=ref, names=[f.source_path, f.name])
                         failed += 1
                         continue
                     if result.indexed_id is not None:

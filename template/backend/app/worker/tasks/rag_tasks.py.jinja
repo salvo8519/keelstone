@@ -27,6 +27,7 @@ from app.repositories import sync_source as sync_source_repo
 from app.services.rag.config import DocumentExtensions, rag_status_channel
 from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.services.rag.documents import DocumentProcessor
+from app.services.rag.file_logs import file_ref, log_file_error
 from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import IngestionFailure
 from app.services.knowledge_base import collection_tenant, source_tenant
@@ -63,11 +64,11 @@ async def _with_ingestion_service(
 @shared_task(bind=True, max_retries=2, soft_time_limit=300, time_limit=360)
 def ingest_document_task(self: Any, rag_document_id: str, collection_name: str, stored_object_id: str, source_path: str, replace: bool = False) -> dict[str, Any]:
     """Process a document: parse, chunk, embed, store in vector DB."""
-    logger.info("Starting ingestion: %s -> %s", source_path, collection_name)
+    logger.info("Starting ingestion: %s -> %s", rag_document_id, collection_name)
     try:
         return asyncio.run(_run_ingestion(rag_document_id, collection_name, stored_object_id, source_path, replace))
     except Exception as exc:
-        logger.exception("Ingestion failed")
+        log_file_error(logger, "Ingestion of %s failed", rag_document_id, ref=rag_document_id, names=[source_path])
         # Keelstone: the document becomes an error only when no retry is left; meanwhile it stays
         # processing, so a user's retry cannot run a second ingestion beside the automatic one.
         if self.request.retries >= self.max_retries:
@@ -92,11 +93,11 @@ def sync_collection_task(self: Any, sync_log_id: str, source: str, collection_na
 @broker.task
 async def ingest_document_task(rag_document_id: str, collection_name: str, stored_object_id: str, source_path: str, replace: bool = False) -> dict[str, Any]:
     """Process a document: parse, chunk, embed, store in vector DB."""
-    logger.info("Starting ingestion: %s -> %s", source_path, collection_name)
+    logger.info("Starting ingestion: %s -> %s", rag_document_id, collection_name)
     try:
         return await _run_ingestion(rag_document_id, collection_name, stored_object_id, source_path, replace)
     except Exception as exc:
-        logger.error("Ingestion failed: %s", exc)
+        log_file_error(logger, "Ingestion of %s failed", rag_document_id, ref=rag_document_id, names=[source_path])
         await _update_status(rag_document_id, "error", error_message=IngestionFailure.INTERNAL)
         raise
 
@@ -116,11 +117,11 @@ async def sync_collection_task(sync_log_id: str, source: str, collection_name: s
 
 async def ingest_document_task(ctx: dict, rag_document_id: str, collection_name: str, stored_object_id: str, source_path: str, replace: bool = False) -> dict[str, Any]:
     """Process a document: parse, chunk, embed, store in vector DB."""
-    logger.info("Starting ingestion: %s -> %s", source_path, collection_name)
+    logger.info("Starting ingestion: %s -> %s", rag_document_id, collection_name)
     try:
         return await _run_ingestion(rag_document_id, collection_name, stored_object_id, source_path, replace)
     except Exception as exc:
-        logger.error("Ingestion failed: %s", exc)
+        log_file_error(logger, "Ingestion of %s failed", rag_document_id, ref=rag_document_id, names=[source_path])
         await _update_status(rag_document_id, "error", error_message=IngestionFailure.INTERNAL)
         raise
 
@@ -204,11 +205,11 @@ async def check_scheduled_syncs(ctx: dict) -> None:
 @flow(name="ingest-document", log_prints=True)
 async def ingest_document_flow(rag_document_id: str, collection_name: str, stored_object_id: str, source_path: str, replace: bool = False) -> dict[str, Any]:
     """Process a document: parse, chunk, embed, store in vector DB."""
-    logger.info("Starting ingestion: %s -> %s", source_path, collection_name)
+    logger.info("Starting ingestion: %s -> %s", rag_document_id, collection_name)
     try:
         return await _run_ingestion(rag_document_id, collection_name, stored_object_id, source_path, replace)
     except Exception as exc:
-        logger.error("Ingestion failed: %s", exc)
+        log_file_error(logger, "Ingestion of %s failed", rag_document_id, ref=rag_document_id, names=[source_path])
         await _update_status(rag_document_id, "error", error_message=IngestionFailure.INTERNAL)
         raise
 
@@ -267,7 +268,7 @@ async def _ingest(ingestion_service: IngestionService, rag_document_id: str, col
             file_path = Path(tmp_dir) / f"{rag_document_id}{Path(source_path).suffix.lower()}"
             async with get_worker_db_context() as db:
                 await StoredObjectService(db).copy_to_file(UUID(stored_object_id), file_path)
-            result = await ingestion_service.ingest_file(filepath=file_path, collection_name=collection_name, tenant=tenant, replace=replace, source_path=source_path)
+            result = await ingestion_service.ingest_file(filepath=file_path, collection_name=collection_name, tenant=tenant, replace=replace, source_path=source_path, ref=rag_document_id)
         async with get_worker_db_context() as db:
             documents = RAGDocumentService(db)
             status = await documents.finish_ingestion(
@@ -277,13 +278,15 @@ async def _ingest(ingestion_service: IngestionService, rag_document_id: str, col
                 ingestion=ingestion_service,
             )
             if status == "deleted":
-                return {"status": status, "document_id": result.document_id, "filename": source_path}
+                return {"status": status, "document_id": result.document_id}
             organization_id = (await documents.get_document(rag_document_id)).organization_id
         await _notify_ws(organization_id, rag_document_id, status, source_path)
-        logger.info("Ingestion %s: %s", status, source_path)
-        return {"status": status, "document_id": result.document_id, "filename": source_path}
+        # Keelstone: the document's id, not its file name, in the log and in the task's result
+        # (the task backend logs results).
+        logger.info("Ingestion %s: %s", status, rag_document_id)
+        return {"status": status, "document_id": result.document_id}
     except Exception:
-        logger.exception("Ingestion of %s failed", source_path)
+        log_file_error(logger, "Ingestion of %s failed", rag_document_id, ref=rag_document_id, names=[source_path])
         await _update_status(rag_document_id, "error", error_message=IngestionFailure.INTERNAL)
         raise
 
@@ -320,6 +323,7 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
                 return {"status": "cancelled", "ingested": ingested, "updated": updated, "skipped": skipped, "failed": failed}
 
         source_path = str(filepath.resolve())
+        ref = file_ref(source_path)
         if mode in ("new_only", "update_only"):
             existing_id = await ingestion_service.find_existing(collection_name, source_path)
 
@@ -343,7 +347,7 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
                     skipped += 1
                     continue
         try:
-            result = await ingestion_service.ingest_file(filepath=filepath, collection_name=collection_name, tenant=tenant, replace=True)
+            result = await ingestion_service.ingest_file(filepath=filepath, collection_name=collection_name, tenant=tenant, replace=True, ref=ref)
             # Keelstone: the rule of RAGDocumentService.finish_ingestion: done with the id written.
             if (indexed_id := result.indexed_id) is not None:
                 if result.message and "replaced" in result.message:
@@ -362,8 +366,10 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
                     )
             else:
                 failed += 1
-        except Exception as e:
-            logger.warning("Sync file error %s: %s", filepath.name, e)
+        except Exception:
+            log_file_error(
+                logger, "Sync %s: %s failed", sync_log_id, ref, ref=ref, names=[source_path, filepath], level=logging.WARNING
+            )
             failed += 1
 
     async with get_worker_db_context() as db:
@@ -473,6 +479,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             for remote_file in files:
+                ref = file_ref(remote_file.source_path)
                 try:
                     local_path = await connector.download_file(remote_file, Path(tmp_dir), config=config)
                     result = await ingestion_svc.ingest_file(
@@ -481,6 +488,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                         tenant=tenant,
                         replace=(sync_mode == "full"),
                         source_path=remote_file.source_path,
+                        ref=ref,
                     )
                     # Keelstone: upstream counted a failed file as ingested.
                     if result.indexed_id is not None:
@@ -488,7 +496,10 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                     else:
                         failed += 1
                 except Exception:
-                    logger.exception("Failed to sync %s", remote_file.name)
+                    log_file_error(
+                        logger, "Source %s: %s failed", source_id, ref, ref=ref,
+                        names=[remote_file.source_path, remote_file.name],
+                    )
                     failed += 1
     except Exception:
         logger.exception("Source sync failed for %s", source_id)

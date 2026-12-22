@@ -23,6 +23,10 @@ Logs are JSON lines on standard output, ready for Loki, Elasticsearch or CloudWa
 (`LOG_FORMAT=text` for a terminal). Each record carries `timestamp`, `level`, `logger`,
 `message`, any `extra=` fields, the `request_id` of the HTTP request and, when tracing is on,
 `trace_id` and `span_id`. E-mail addresses, tokens and passwords are redacted for every logger.
+Ingestion and sync never log a file's name, which is often personal data (a CV, a contract):
+their lines name the document by its id, or a file without a document by a reference to its
+path (`file-` and the first 12 hexadecimal digits of its SHA-256), the text and traceback of
+their errors included. The command line still prints names to the terminal of its operator.
 
 Each record also names the work it belongs to, with the fields known at that point:
 `organization_id`, `user_id`, `principal_type` (`user`, `api_key` or `workload`),

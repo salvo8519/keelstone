@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 6cb5fc0c01e0
+source_hash: 25508b56423b
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -261,6 +261,18 @@ scritto solo dalla piattaforma e letto dagli owner e dagli admin della sua organ
 un utente, una chiave API o una conversazione vengono eliminati, il loro uso resta senza
 quell'identificativo; quando viene eliminata un'organizzazione, il suo uso viene eliminato con
 essa.
+
+Owner e admin leggono l'uso dell'organizzazione attiva nella schermata Consumi e su
+`GET /api/v1/usage/summary`, `/usage/days`, `/usage/users` e `/usage/conversations`: i totali di
+un periodo di giorni (UTC, estremi inclusi; per impostazione predefinita gli ultimi 30 giorni, al
+massimo un anno) e, una pagina di al massimo 50 righe alla volta, la loro ripartizione per giorno
+e modello, per persona o chiave API e per conversazione, dalla più grande. Ogni riga mostra a
+parte le chiamate con token stimati (`estimated_calls`). Una persona è indicata per nome e
+indirizzo email solo finché è membro dell'organizzazione: un ex membro compare con il suo
+identificativo. Una conversazione è indicata per titolo solo se chi legge può aprirla; altrimenti
+il suo uso compare senza titolo. Membri, viewer, membri sospesi, altre organizzazioni e chiavi API
+non leggono nulla. L'amministrazione della piattaforma legge qualsiasi organizzazione su
+`/api/v1/admin/usage/{organization_id}/...`.
 
 Il registro delle sessioni conserva una sessione terminata (uscita, revocata, scaduta o inattiva
 oltre la sua durata) per `SESSION_RETENTION_DAYS` dalla fine, poi il task la elimina.

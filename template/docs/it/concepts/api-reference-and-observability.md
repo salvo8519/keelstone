@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 3accacd4ed0a -->
+<!-- i18n source: concepts/api-reference-and-observability.md source_hash: b7786b0d93bb -->
 # Riferimento API e osservabilità
 
 ## Riferimento API
@@ -25,7 +25,11 @@ I log sono righe JSON sullo standard output, pronte per Loki, Elasticsearch o Cl
 (`LOG_FORMAT=text` per il terminale). Ogni record riporta `timestamp`, `level`, `logger`,
 `message`, gli eventuali campi passati con `extra=`, il `request_id` della richiesta HTTP e,
 con il tracing attivo, `trace_id` e `span_id`. Indirizzi email, token e password vengono
-oscurati per ogni logger.
+oscurati per ogni logger. Ingestione e sincronizzazione non scrivono mai nei log il nome di un
+file, che spesso è un dato personale (un CV, un contratto): le loro righe indicano il documento
+con il suo id, o un file senza documento con un riferimento al suo percorso (`file-` e le prime
+12 cifre esadecimali del suo SHA-256), testo e traceback dei loro errori compresi. La riga di
+comando continua a mostrare i nomi sul terminale di chi la usa.
 
 Ogni record indica anche il lavoro a cui appartiene, con i campi noti in quel momento:
 `organization_id`, `user_id`, `principal_type` (`user`, `api_key` o `workload`),

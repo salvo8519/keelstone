@@ -1,4 +1,4 @@
-import { Building2, Home, KeyRound, Users } from "lucide-react"
+import { BarChart3, Building2, Home, KeyRound, Users } from "lucide-react"
 
 import { SidebarAppearance } from "@/components/Common/Appearance"
 import { LanguageSwitcher } from "@/components/Common/LanguageSwitcher"
@@ -20,6 +20,7 @@ const baseItems: Item[] = [
   { icon: Home, title: t("Dashboard"), path: "/" },
   { icon: Building2, title: t("Organizations"), path: "/organizations" },
   { icon: KeyRound, title: t("API keys"), path: "/api-keys" },
+  { icon: BarChart3, title: t("Usage"), path: "/usage" },
 ]
 
 export function AppSidebar() {

@@ -1297,6 +1297,24 @@ def get_admin_user_service(db: AdminDBSession, background: BackgroundTasks) -> U
 
 
 AdminUserSvc = Annotated[UserService, Depends(get_admin_user_service)]
+from app.services.usage_report import UsageReport
+
+
+def get_usage_report(org: RequireAdminPlus, db: DBSession) -> UsageReport:
+    """Keelstone (block B): the usage of the active organization, for its owners and admins. The
+    request's session is bound to the organization: row level security applies to the reads."""
+    return UsageReport(db, org.id)
+
+
+async def get_any_usage_report(organization_id: UUID, db: AdminDBSession) -> UsageReport:
+    """Keelstone (block B): the usage of any organization, for the platform administration."""
+    if await organization_repo.get_by_id(db, organization_id) is None:
+        raise NotFoundError(message="Organization not found", details={"org_id": str(organization_id)})
+    return UsageReport(db, organization_id)
+
+
+OrganizationUsage = Annotated[UsageReport, Depends(get_usage_report)]
+AnyOrganizationUsage = Annotated[UsageReport, Depends(get_any_usage_report)]
 {%- if use_ai %}
 
 

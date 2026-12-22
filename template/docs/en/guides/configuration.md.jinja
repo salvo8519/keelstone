@@ -537,6 +537,21 @@ parser to configure.
 | `ARQ_REDIS_DB` | `2` | Redis database number for ARQ |
 {%- endif %}
 
+{%- if enable_email %}
+
+## E-mail
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `EMAIL_PROVIDER` | `{{ email_provider }}` | Delivery provider; any other value selects the development log provider |
+
+The log provider delivers nothing: it writes each e-mail to the logs with its recipient, its
+subject and, in development only, the first 200 characters of its text, so that a developer
+without a mail server can follow a sign-in or reset link. That text carries those links, which
+are credentials while they last: staging and production refuse to start with this provider,
+and a deployed environment that used it anyway would log no text.
+{%- endif %}
+
 {%- if enable_cors %}
 
 ## CORS

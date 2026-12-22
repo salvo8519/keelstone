@@ -1,0 +1,80 @@
+{%- if enable_teams and use_postgresql and use_jwt %}
+"""Token usage of an organization, as its owners and admins read it (Keelstone, block B).
+
+Counted for the organization, with the detail of each person, API key and conversation inside
+it (decision record 0001, "Usage attribution"). ``estimated_calls`` counts the calls whose tokens
+were estimated because the provider reported none: they are part of every total and shown apart.
+"""
+
+from datetime import date
+from uuid import UUID
+
+from app.schemas.base import BaseSchema
+
+# The period read when none is given: the last USAGE_DEFAULT_DAYS days, today (UTC) included.
+USAGE_DEFAULT_DAYS = 30
+# The longest period one request reads: a year, within the retention of the raw events.
+USAGE_MAX_DAYS = 366
+# The largest page of a breakdown, and the default.
+USAGE_PAGE = 50
+
+
+class UsageTotals(BaseSchema):
+    calls: int
+    input_tokens: int
+    output_tokens: int
+    # Input tokens read from the provider's prompt cache (part of input_tokens).
+    cached_tokens: int
+    estimated_calls: int
+
+
+class UsageSummary(UsageTotals):
+    """The totals of the organization over the period (``start`` and ``end`` included, UTC)."""
+
+    organization_id: UUID
+    start: date
+    end: date
+
+
+class UsageDayRead(UsageTotals):
+    day: date
+    provider: str
+    model: str
+
+
+class UsageUserRead(UsageTotals):
+    """The usage of a person or of an API key. ``full_name`` and ``email`` are given for members
+    of the organization only: a person who has left it is shown by ``user_id``. Both ids are
+    empty for usage whose author was deleted."""
+
+    user_id: UUID | None = None
+    full_name: str | None = None
+    email: str | None = None
+    api_key_id: UUID | None = None
+    api_key_name: str | None = None
+
+
+class UsageConversationRead(UsageTotals):
+    """The usage of a conversation. ``title`` is given only when the reader may open the
+    conversation; ``conversation_id`` is empty for usage of deleted conversations."""
+
+    conversation_id: UUID | None = None
+    title: str | None = None
+
+
+class UsageDayList(BaseSchema):
+    items: list[UsageDayRead]
+    total: int
+
+
+class UsageUserList(BaseSchema):
+    items: list[UsageUserRead]
+    total: int
+
+
+class UsageConversationList(BaseSchema):
+    items: list[UsageConversationRead]
+    total: int
+{%- else %}
+"""Usage schemas - not configured."""
+{%- endif %}

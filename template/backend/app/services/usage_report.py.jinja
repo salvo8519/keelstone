@@ -1,0 +1,92 @@
+{%- if enable_teams and use_postgresql and use_jwt %}
+"""Reads of an organization's token usage (Keelstone, block B; decision record 0001).
+
+Neither upstream reads usage per organization and person: vstorm's credits system exposes the
+balance and the transactions of the billing, which stay off. The report reads the daily totals
+(``usage_daily``) for the period and the days, and the events (``usage_events``) for the
+breakdowns per person and per conversation.
+
+The caller chooses the session: the request's, bound to the active organization, where row
+level security lets only its owners and admins read; or the platform administration's system
+session, which reads any organization.
+"""
+
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.exceptions import ValidationError
+from app.repositories import usage_event_repo
+from app.schemas.usage import (
+    USAGE_DEFAULT_DAYS,
+    USAGE_MAX_DAYS,
+    UsageConversationList,
+    UsageConversationRead,
+    UsageDayList,
+    UsageDayRead,
+    UsageSummary,
+    UsageUserList,
+    UsageUserRead,
+)
+
+
+@dataclass(frozen=True)
+class UsagePeriod:
+    """Days (UTC), both included."""
+
+    start: date
+    end: date
+
+    @classmethod
+    def of(cls, start: date | None, end: date | None, *, today: date | None = None) -> "UsagePeriod":
+        """The period asked for: by default the last ``USAGE_DEFAULT_DAYS`` days to ``end``
+        (today); refused when it runs backwards or is longer than ``USAGE_MAX_DAYS``."""
+        end = end or today or datetime.now(UTC).date()
+        start = start or end - timedelta(days=USAGE_DEFAULT_DAYS - 1)
+        if start > end:
+            raise ValidationError(
+                message="The period starts after it ends",
+                details={"start": start.isoformat(), "end": end.isoformat()},
+            )
+        if (end - start).days + 1 > USAGE_MAX_DAYS:
+            raise ValidationError(
+                message="The period is too long",
+                details={"max_days": USAGE_MAX_DAYS},
+            )
+        return cls(start, end)
+
+
+class UsageReport:
+    """The usage of one organization."""
+
+    def __init__(self, db: AsyncSession, organization_id: UUID) -> None:
+        self.db = db
+        self.organization_id = organization_id
+
+    async def summary(self, period: UsagePeriod) -> UsageSummary:
+        totals = await usage_event_repo.totals(self.db, self.organization_id, period.start, period.end)
+        return UsageSummary(organization_id=self.organization_id, start=period.start, end=period.end, **totals)
+
+    async def by_day(self, period: UsagePeriod, *, skip: int, limit: int) -> UsageDayList:
+        rows, total = await usage_event_repo.by_day(
+            self.db, self.organization_id, period.start, period.end, skip=skip, limit=limit
+        )
+        return UsageDayList(items=[UsageDayRead.model_validate(dict(row)) for row in rows], total=total)
+
+    async def by_user(self, period: UsagePeriod, *, skip: int, limit: int) -> UsageUserList:
+        rows, total = await usage_event_repo.by_user(
+            self.db, self.organization_id, period.start, period.end, skip=skip, limit=limit
+        )
+        return UsageUserList(items=[UsageUserRead.model_validate(dict(row)) for row in rows], total=total)
+
+    async def by_conversation(self, period: UsagePeriod, *, skip: int, limit: int) -> UsageConversationList:
+        rows, total = await usage_event_repo.by_conversation(
+            self.db, self.organization_id, period.start, period.end, skip=skip, limit=limit
+        )
+        items = [UsageConversationRead.model_validate(dict(row)) for row in rows]
+        return UsageConversationList(items=items, total=total)
+{%- else %}
+"""Usage report - not configured."""
+{%- endif %}

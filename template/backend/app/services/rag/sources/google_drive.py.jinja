@@ -19,6 +19,7 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
 from app.core.config import settings
+from app.services.rag.file_logs import file_ref
 from app.services.rag.sources.base import BaseDocumentSource, SourceFile
 
 logger = logging.getLogger(__name__)
@@ -142,6 +143,7 @@ class GoogleDriveSource(BaseDocumentSource):
             while not done:
                 _, done = downloader.next_chunk()
 
-        logger.info("Downloaded %s from Google Drive (%d bytes)", name, dest_path.stat().st_size)
+        # Keelstone: the file's reference, not its name (app/services/rag/file_logs.py).
+        logger.info("Downloaded %s from Google Drive (%d bytes)", file_ref(file_id), dest_path.stat().st_size)
         return dest_path
 {%- endif %}

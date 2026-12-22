@@ -10,6 +10,7 @@ import httpx
 from app.core.config import settings
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.embeddings import EmbeddingService
+from app.services.rag.file_logs import file_ref, log_file_error
 from app.services.rag.models import Document, IngestionFailure, IngestionResult, IngestionStatus
 from app.services.rag.vectorstore import BaseVectorStore
 {%- if use_milvus %}
@@ -100,26 +101,32 @@ class IngestionService:
         tenant: str,
         replace: bool = True,
         source_path: str = "",
+        ref: str | None = None,
     ) -> IngestionResult:
         """`source_path` accepts URI schemes like gdrive://id or s3://bucket/key.
+
+        Keelstone: the log lines name the file by ``ref`` (the id of its document when the caller
+        has one, ``file_ref`` of its path otherwise), never by its name (app/services/rag/file_logs.py).
 
         Keelstone: a failure returns a result with status ``ERROR`` and an ``IngestionFailure``
         as its message, never the exception text, which goes to the log. The vectors of the
         version being replaced are removed only after the new ones are written, so a failed
         replacement keeps the previous version searchable (upstream deleted it first).
         """
+        ref = ref or file_ref(source_path or filepath)
+        names = (filepath, source_path)
         try:
             document: Document = await self.processor.process_file(filepath)
         except _TRANSIENT_ERRORS:
             # Keelstone: a parser service out of reach or a timeout is not a damaged file: the
             # owner is told to retry, not to replace the file.
-            logger.exception("Ingestion of %s failed: the parser could not run", filepath.name)
+            log_file_error(logger, "Ingestion of %s failed: the parser could not run", ref, ref=ref, names=names)
             return self._failed(filepath, IngestionFailure.INTERNAL)
         except Exception:
-            logger.exception("Ingestion of %s failed: the file could not be parsed", filepath.name)
+            log_file_error(logger, "Ingestion of %s failed: the file could not be parsed", ref, ref=ref, names=names)
             return self._failed(filepath, IngestionFailure.UNREADABLE)
         if not document.chunked_pages:
-            logger.warning("Ingestion of %s failed: no text to index", filepath.name)
+            logger.warning("Ingestion of %s failed: no text to index", ref)
             return self._failed(filepath, IngestionFailure.NO_TEXT)
 
         inserting = False
@@ -149,9 +156,9 @@ class IngestionService:
 
             if existing_id:
                 await self.store.delete_document(collection_name, existing_id)
-                logger.info("Replaced existing document %s for '%s'", existing_id, filepath.name)
+                logger.info("Replaced existing document %s for %s", existing_id, ref)
         except Exception:
-            logger.exception("Ingestion of %s failed: the document could not be indexed", filepath.name)
+            log_file_error(logger, "Ingestion of %s failed: the document could not be indexed", ref, ref=ref, names=names)
             # Keelstone: vectors of the new version may be stored (a partial insert, an insert
             # applied after a client timeout, or a failed removal of the previous version); no
             # row owns them, so they are removed here and the previous version stays alone.
@@ -159,7 +166,9 @@ class IngestionService:
                 try:
                     await self.store.delete_document(collection_name, document.id)
                 except Exception:
-                    logger.exception("The vectors of the failed version of %s were not removed", filepath.name)
+                    log_file_error(
+                        logger, "The vectors of the failed version of %s were not removed", ref, ref=ref, names=names
+                    )
             return self._failed(filepath, IngestionFailure.INDEXING)
 
         action = "replaced" if existing_id else "ingested"

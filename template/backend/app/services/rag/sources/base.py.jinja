@@ -13,6 +13,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.services.rag.file_logs import file_ref, log_file_error
 from app.services.rag.models import ingestion_failure_message
 
 logger = logging.getLogger(__name__)
@@ -101,15 +102,17 @@ class BaseDocumentSource(ABC):
         with tempfile.TemporaryDirectory(prefix="rag_sync_") as tmp_dir:
             dest = Path(tmp_dir)
             for source_file in files:
+                # Pass source-specific path for deduplication
+                source_uri = f"{source_file.path or source_file.id}"
+                ref = file_ref(source_uri)
                 try:
                     local_path = await self.download_file(source_file.id, dest)
-                    # Pass source-specific path for deduplication
-                    source_uri = f"{source_file.path or source_file.id}"
                     ingest_result = await ingestion_service.ingest_file(
                         filepath=local_path,
                         collection_name=collection_name,
                         tenant=tenant,
                         source_path=source_uri,
+                        ref=ref,
                     )
                     if ingest_result.status.value == "done":
                         result.ingested += 1
@@ -118,8 +121,11 @@ class BaseDocumentSource(ABC):
                         result.errors.append(f"{source_file.name}: {ingestion_failure_message(ingest_result.error_message)}")
                 except Exception as e:
                     result.failed += 1
+                    # The errors are printed to the operator's terminal; the log names the reference.
                     result.errors.append(f"{source_file.name}: {e}")
-                    logger.error("Failed to sync %s: %s", source_file.name, e)
+                    log_file_error(
+                        logger, "Failed to sync %s", ref, ref=ref, names=[source_uri, source_file.name, source_file.id]
+                    )
 
         return result
 {%- endif %}

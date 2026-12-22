@@ -484,6 +484,14 @@ def create_app() -> FastAPI:
             "description": "Slash commands of the current user",
         },
         {
+            "name": "usage",
+            "description": "Token usage of the active organization, for its owners and admins",
+        },
+        {
+            "name": "admin:usage",
+            "description": "Platform administration: token usage of any organization",
+        },
+        {
             "name": "admin:users",
             "description": "Platform administration: users",
         },

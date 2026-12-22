@@ -1,0 +1,165 @@
+{%- if enable_rag %}
+"""File names stay out of the logs of ingestion and sync (Keelstone, block B).
+
+A file name is personal data more often than not ("Jane Doe CV.pdf"). Ingestion and sync name a
+file by the id of its document, or by a reference to its path, in every log line, the text and
+traceback of the errors of parsers and stores included.
+"""
+
+import logging
+import uuid
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from app.services.rag.config import RAGSettings
+from app.services.rag.documents import DocumentProcessor
+from app.services.rag.file_logs import file_ref, log_file_error
+from app.services.rag.ingestion import IngestionService
+
+pytestmark = pytest.mark.anyio
+
+PERSON = "Jane Doe"
+OTHER_PERSON = "Mario Rossi"
+
+
+def _logged(caplog: pytest.LogCaptureFixture) -> str:
+    """Everything the captured records would write: message, exception and extra fields."""
+    formatter = logging.Formatter()
+    return "\n".join(f"{formatter.format(record)} {vars(record)}" for record in caplog.records)
+
+
+def _service(store: MagicMock) -> IngestionService:
+    return IngestionService(processor=DocumentProcessor(settings=RAGSettings()), vector_store=store)
+
+
+def _store(**overrides: object) -> MagicMock:
+    store = MagicMock(insert_document=AsyncMock(), delete_document=AsyncMock(), get_documents=AsyncMock(return_value=[]))
+    for name, value in overrides.items():
+        setattr(store, name, value)
+    return store
+
+
+def test_a_file_reference_is_stable_and_does_not_show_the_name() -> None:
+    ref = file_ref(f"/data/{PERSON} CV.pdf")
+    assert ref == file_ref(Path(f"/data/{PERSON} CV.pdf"))
+    assert ref.startswith("file-") and "Jane" not in ref
+    assert file_ref("s3://bucket/a.pdf") != file_ref("s3://bucket/b.pdf")
+
+
+def test_an_error_is_logged_with_its_traceback_and_without_the_names(caplog: pytest.LogCaptureFixture) -> None:
+    path = f"/srv/sync/{PERSON} CV.pdf"
+    logger = logging.getLogger("tests.file_logs")
+    with caplog.at_level(logging.ERROR, logger="tests.file_logs"):
+        try:
+            raise ValueError(f"cannot open '{path}' nor '{PERSON} CV.pdf'")
+        except ValueError:
+            log_file_error(logger, "Ingestion of %s failed", "doc-1", ref="doc-1", names=[path])
+    logged = _logged(caplog)
+    assert PERSON not in logged
+    assert "ValueError" in logged and "doc-1" in logged and "Traceback" in logged
+
+
+async def test_a_damaged_file_is_logged_by_its_reference(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    damaged = tmp_path / f"{PERSON} CV.pdf"
+    damaged.write_bytes(b"%PDF-1.7 this is not a PDF body")
+    with caplog.at_level(logging.DEBUG):
+        await _service(_store()).ingest_file(damaged, "kb", tenant="app", source_path=str(damaged))
+    assert caplog.records, "the failure is logged"
+    assert PERSON not in _logged(caplog)
+    assert file_ref(str(damaged)) in _logged(caplog)
+
+
+async def test_a_store_error_naming_the_path_is_logged_without_it(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    text = tmp_path / f"{PERSON} notes.txt"
+    text.write_text("Invoices are paid in 30 days.", encoding="utf-8")
+    store = _store(insert_document=AsyncMock(side_effect=ConnectionError(f"upload of {text} refused")))
+    with caplog.at_level(logging.DEBUG):
+        await _service(store).ingest_file(text, "kb", tenant="app", source_path=text.name, ref="doc-42")
+    logged = _logged(caplog)
+    assert PERSON not in logged
+    assert "doc-42" in logged and "ConnectionError" in logged
+{%- if enable_teams and use_postgresql and (use_celery or use_taskiq or use_arq) %}
+
+
+@pytest.fixture
+async def worker(monkeypatch: pytest.MonkeyPatch):
+    """The ingestion tasks of the worker on a throwaway database, with a fake vector store."""
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.db.session import _managed_session
+    from app.worker.tasks import rag_tasks
+    from tests.postgres import require_postgres, segregated_database
+
+    await require_postgres("ingestion logs")
+    async with segregated_database() as db:
+
+        @asynccontextmanager
+        async def worker_session() -> AsyncIterator[AsyncSession]:
+            async with _managed_session(db.system) as session:
+                yield session
+
+        monkeypatch.setattr(rag_tasks, "get_worker_db_context", worker_session)
+        monkeypatch.setattr(rag_tasks, "collection_tenant", AsyncMock(return_value="app"))
+        monkeypatch.setattr(rag_tasks, "_notify_ws", AsyncMock())
+        yield db, rag_tasks
+
+
+async def test_an_upload_is_logged_by_its_document_id(
+    worker: tuple, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from app.db.models.rag_document import RAGDocument
+    from app.services.stored_object import StoredObjectService
+
+    db, rag_tasks = worker
+    async with db.system() as session:
+        document = RAGDocument(collection_name="kb", filename=f"{PERSON} CV.pdf", filesize=1, filetype="pdf")
+        session.add(document)
+        await session.commit()
+
+    async def copy_damaged(self: object, object_id: object, path: Path) -> None:
+        path.write_bytes(b"%PDF-1.7 damaged")
+
+    monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: _service(_store()))
+    monkeypatch.setattr(StoredObjectService, "copy_to_file", copy_damaged)
+    with caplog.at_level(logging.DEBUG):
+        result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), f"{PERSON} CV.pdf", False)
+
+    assert result["status"] == "error"
+    assert PERSON not in str(result), "the task's result is logged by the task backend"
+    logged = _logged(caplog)
+    assert PERSON not in logged
+    assert str(document.id) in logged
+
+
+async def test_a_local_sync_is_logged_by_file_references(
+    worker: tuple, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    from app.db.models.sync_log import SyncLog
+    from app.services import rag_sync
+
+    db, rag_tasks = worker
+    damaged = tmp_path / f"{PERSON} CV.pdf"
+    damaged.write_bytes(b"%PDF-1.7 damaged")
+    notes = tmp_path / f"{OTHER_PERSON} notes.txt"
+    notes.write_text("Invoices are paid in 30 days.", encoding="utf-8")
+    async with db.system() as session:
+        log = SyncLog(source="local", collection_name="kb", mode="full")
+        session.add(log)
+        await session.commit()
+    store = _store(insert_document=AsyncMock(side_effect=ConnectionError(f"upload of {notes} refused")))
+    monkeypatch.setattr(rag_sync, "local_sync_files", lambda path: [damaged, notes])
+
+    with caplog.at_level(logging.DEBUG):
+        result = await rag_tasks._sync(_service(store), str(log.id), "local", "kb", "full", str(tmp_path))
+
+    assert result["failed"] == 2
+    logged = _logged(caplog)
+    assert PERSON not in logged and OTHER_PERSON not in logged
+    assert file_ref(str(damaged.resolve())) in logged and file_ref(str(notes.resolve())) in logged
+{%- endif %}
+{%- endif %}
