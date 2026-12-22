@@ -7,6 +7,9 @@ from uuid import UUID
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
 
 from app.api.deps import CurrentUser, FileUploadSvc
+{%- if enable_teams and use_postgresql %}
+from app.api.deps import ActiveOrg
+{%- endif %}
 from app.core.exceptions import NotFoundError
 from app.schemas.file import FileInfo, FileUploadResponse
 
@@ -17,9 +20,18 @@ router = APIRouter(prefix="/files", tags=["files"])
 async def upload_file(
     file_upload_svc: FileUploadSvc,
     current_user: CurrentUser,
+{%- if enable_teams and use_postgresql %}
+    active_org: ActiveOrg,
+{%- endif %}
     file: UploadFile = File(...),
 ) -> Any:
-    """Upload a file for use in chat."""
+    """Upload a file for use in chat, in the active organization.
+
+    The file is read in the organization it was uploaded in, until it is attached to a message.
+    \f
+    Keelstone (#88): a file uploaded in an organization is stored as that organization's object;
+    in the personal organization, as a personal object of the uploader.
+    """
     # Keelstone: type and declared size are checked before the content is read into memory.
     file_upload_svc.check_upload(file.content_type, file.size or 0)
     data = await file.read()
@@ -28,6 +40,9 @@ async def upload_file(
         file_data=data,
         filename=file.filename or "unknown",
         content_type=file.content_type,
+{%- if enable_teams and use_postgresql %}
+        organization_id=None if active_org.is_personal_of(current_user.id) else active_org.id,
+{%- endif %}
     )
     return FileUploadResponse(
         id=chat_file.id,
@@ -43,6 +58,10 @@ async def download_file(
     file_id: UUID,
     file_upload_svc: FileUploadSvc,
     current_user: CurrentUser,
+{%- if enable_teams and use_postgresql %}
+    # Keelstone (#88): bound, so the database reads the file in the active organization.
+    active_org: ActiveOrg,
+{%- endif %}
     disposition: str = "inline",
 ) -> Any:
     """Serve a file. Only the owner can access their files.
@@ -74,6 +93,9 @@ async def get_file_info(
     file_id: UUID,
     file_upload_svc: FileUploadSvc,
     current_user: CurrentUser,
+{%- if enable_teams and use_postgresql %}
+    active_org: ActiveOrg,
+{%- endif %}
 ) -> Any:
     """Get file metadata. Only the owner can access."""
     try:

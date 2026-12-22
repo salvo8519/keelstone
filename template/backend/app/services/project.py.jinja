@@ -11,9 +11,12 @@ from uuid import UUID, uuid4 as _uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.exceptions import AlreadyExistsError, AuthorizationError, NotFoundError
+from app.core.exceptions import AlreadyExistsError, AuthorizationError, BadRequestError, NotFoundError
 from app.db.models.project import Project, ProjectMember
 from app.repositories import project_repo
+{%- if enable_teams and use_postgresql %}
+from app.repositories import member_repo
+{%- endif %}
 from app.schemas.project import ProjectCreate, ProjectMemberCreate, ProjectMemberUpdate, ProjectUpdate
 
 logger = logging.getLogger(__name__)
@@ -28,6 +31,17 @@ def _role_gte(role: str, min_role: str) -> bool:
         return _ROLE_ORDER.index(role) >= _ROLE_ORDER.index(min_role)
     except ValueError:
         return False
+
+
+{%- if enable_teams and use_postgresql %}
+
+
+def _required(organization_id: UUID | None) -> UUID:
+    """Keelstone (#88): every project belongs to an organization, the request's active one."""
+    if organization_id is None:
+        raise NotFoundError(message="Project not found")
+    return organization_id
+{%- endif %}
 
 
 class ProjectService:
@@ -79,8 +93,8 @@ class ProjectService:
         except Exception as exc:  # pragma: no cover
             logger.warning("Could not remove Docker resources for %s: %s", container_name, exc)
 
-    async def create(self, data: ProjectCreate, *, owner_id: UUID) -> Project:
-        """Create a project and provision its Docker volume."""
+    async def create(self, data: ProjectCreate, *, owner_id: UUID, organization_id: UUID | None = None) -> Project:
+        """Create a project, in the active organization, and provision its Docker volume."""
         project_id = _uuid4()
         container_name, volume_name = self._make_names(str(project_id))
         project = await project_repo.create_project(
@@ -92,18 +106,30 @@ class ProjectService:
             image=data.image,
             container_name=container_name,
             volume_name=volume_name,
+{%- if enable_teams and use_postgresql %}
+            organization_id=_required(organization_id),
+{%- endif %}
         )
         self._create_docker_volume(volume_name)
         return project
 
-    async def get(self, project_id: UUID, *, user_id: UUID | None = None) -> Project:
+    async def get(
+        self, project_id: UUID, *, user_id: UUID | None = None, organization_id: UUID | None = None
+    ) -> Project:
         """Get a project by ID, optionally verifying read access.
 
+        Keelstone (#88): a project is reached in its organization only (``organization_id``, the
+        active one), as row level security has it.
+
         Raises:
-            NotFoundError: If the project does not exist.
+            NotFoundError: If the project does not exist, or belongs to another organization.
             AuthorizationError: If user_id is given and has no access.
         """
         project = await project_repo.get_project_by_id(self.db, project_id)
+{%- if enable_teams and use_postgresql %}
+        if project is not None and project.organization_id != _required(organization_id):
+            project = None
+{%- endif %}
         if not project:
             raise NotFoundError(
                 message="Project not found",
@@ -120,21 +146,28 @@ class ProjectService:
         skip: int = 0,
         limit: int = 50,
         include_archived: bool = False,
+        organization_id: UUID | None = None,
     ) -> tuple[list[Project], int]:
-        """List projects accessible to a user (owned + member)."""
+        """List projects accessible to a user (owned + member) in the active organization."""
         items = await project_repo.get_projects_for_user(
-            self.db, user_id, skip=skip, limit=limit, include_archived=include_archived
+            self.db, user_id, skip=skip, limit=limit, include_archived=include_archived,
+{%- if enable_teams and use_postgresql %}
+            organization_id=_required(organization_id),
+{%- endif %}
         )
         total = await project_repo.count_projects_for_user(
-            self.db, user_id, include_archived=include_archived
+            self.db, user_id, include_archived=include_archived,
+{%- if enable_teams and use_postgresql %}
+            organization_id=_required(organization_id),
+{%- endif %}
         )
         return items, total
 
     async def update(
-        self, project_id: UUID, data: ProjectUpdate, *, user_id: UUID
+        self, project_id: UUID, data: ProjectUpdate, *, user_id: UUID, organization_id: UUID | None = None
     ) -> Project:
         """Update a project. Requires admin role or ownership."""
-        project = await self.get(project_id)
+        project = await self.get(project_id, organization_id=organization_id)
         await self._assert_access(project, user_id, min_role="admin")
         update_data = data.model_dump(exclude_unset=True)
         if not update_data:
@@ -143,9 +176,9 @@ class ProjectService:
             self.db, db_project=project, update_data=update_data
         )
 
-    async def archive(self, project_id: UUID, *, user_id: UUID) -> Project:
+    async def archive(self, project_id: UUID, *, user_id: UUID, organization_id: UUID | None = None) -> Project:
         """Archive (soft-delete) a project. Only owner can archive."""
-        project = await self.get(project_id)
+        project = await self.get(project_id, organization_id=organization_id)
         if project.owner_id != user_id:
             raise AuthorizationError(message="Only the project owner can archive it")
         result = await project_repo.archive_project(self.db, project_id)
@@ -153,9 +186,9 @@ class ProjectService:
             raise NotFoundError(message="Project not found", details={"project_id": str(project_id)})
         return result
 
-    async def delete(self, project_id: UUID, *, user_id: UUID) -> None:
+    async def delete(self, project_id: UUID, *, user_id: UUID, organization_id: UUID | None = None) -> None:
         """Hard-delete a project and its Docker resources. Only owner can delete."""
-        project = await self.get(project_id)
+        project = await self.get(project_id, organization_id=organization_id)
         if project.owner_id != user_id:
             raise AuthorizationError(message="Only the project owner can delete it")
         container_name = project.container_name
@@ -164,10 +197,10 @@ class ProjectService:
         self._remove_docker_resources(container_name, volume_name)
 
     async def list_members(
-        self, project_id: UUID, *, user_id: UUID
+        self, project_id: UUID, *, user_id: UUID, organization_id: UUID | None = None
     ) -> list[ProjectMember]:
         """List members of a project. Requires viewer access."""
-        project = await self.get(project_id)
+        project = await self.get(project_id, organization_id=organization_id)
         await self._assert_access(project, user_id, min_role="viewer")
         return await project_repo.get_project_members(self.db, project_id)
 
@@ -177,9 +210,10 @@ class ProjectService:
         data: ProjectMemberCreate,
         *,
         inviter_id: UUID,
+        organization_id: UUID | None = None,
     ) -> ProjectMember:
         """Add a member to a project. Requires admin role or ownership."""
-        project = await self.get(project_id)
+        project = await self.get(project_id, organization_id=organization_id)
         await self._assert_access(project, inviter_id, min_role="admin")
 
         existing = await project_repo.get_project_member(
@@ -196,6 +230,14 @@ class ProjectService:
                 message="Project owner already has full access",
                 details={"user_id": str(data.user_id)},
             )
+{%- if enable_teams and use_postgresql %}
+        # Keelstone (#88): a project member is a member in force of the project's organization.
+        if await member_repo.get(self.db, organization_id=project.organization_id, user_id=data.user_id) is None:
+            raise BadRequestError(
+                message="Project members must be members of the project's organization",
+                details={"user_id": str(data.user_id)},
+            )
+{%- endif %}
 
         return await project_repo.add_project_member(
             self.db,
@@ -212,9 +254,10 @@ class ProjectService:
         data: ProjectMemberUpdate,
         *,
         requester_id: UUID,
+        organization_id: UUID | None = None,
     ) -> ProjectMember:
         """Update a member's role. Requires admin role or ownership."""
-        project = await self.get(project_id)
+        project = await self.get(project_id, organization_id=organization_id)
         await self._assert_access(project, requester_id, min_role="admin")
 
         member = await project_repo.get_project_member(self.db, project_id, target_user_id)
@@ -233,12 +276,13 @@ class ProjectService:
         target_user_id: UUID,
         *,
         requester_id: UUID,
+        organization_id: UUID | None = None,
     ) -> None:
         """Remove a member from a project.
 
         Admin/owner can remove anyone; members can remove themselves.
         """
-        project = await self.get(project_id)
+        project = await self.get(project_id, organization_id=organization_id)
 
         if target_user_id == requester_id:
             if project.owner_id == requester_id:
@@ -271,9 +315,10 @@ class ProjectService:
 
         member = await project_repo.get_project_member(self.db, project.id, user_id)
         if not member or not _role_gte(member.role, min_role):
+            # Keelstone (#88): a static message, so the catalog translates it; the role in details.
             raise AuthorizationError(
-                message=f"Project access requires '{min_role}' role",
-                details={"project_id": str(project.id)},
+                message="Your project role does not allow this action",
+                details={"project_id": str(project.id), "required_role": min_role},
             )
 
     async def get_user_role(self, project_id: UUID, user_id: UUID) -> str | None:

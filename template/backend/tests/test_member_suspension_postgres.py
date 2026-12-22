@@ -721,10 +721,13 @@ async def test_an_attachment_follows_its_organization(client, team, database) ->
         )
         await db.commit()
     info = f"{API}/files/{attached}/info"
-    assert (await client.get(info, headers=team.headers("member"))).status_code == 200
+    assert (await client.get(info, headers=team.headers("member", team.id))).status_code == 200
+    # Keelstone (#88): read in the conversation's organization only, not from the personal one.
+    assert (await client.get(info, headers=team.headers("member"))).status_code == 404
 
     await _suspend(client, team, "admin", "member")
 
+    assert (await client.get(info, headers=team.headers("member", team.id))).status_code == 403
     assert (await client.get(info, headers=team.headers("member"))).status_code == 404
 
 

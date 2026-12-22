@@ -10,10 +10,11 @@ member or viewer. The frontend lets the user choose the active organization; eve
 carries it in the `X-Organization-Id` header, and the backend checks the membership before
 using it.
 
-The database separates tenants by membership: a user's requests can read the rows of the
-organizations the user belongs to. The active organization decides where new organization data
-goes and what the screens list. Conversations are bounded by it too (see below). API keys act
-for their one organization only.
+The database separates tenants by membership and by the active organization: a user's
+requests read the rows of the active organization, as a member in force, and their personal
+resources only while the active organization is their personal one (see below). The active
+organization also decides where new data goes and what the screens list. API keys act for their
+one organization only.
 
 ## Organization segregation
 
@@ -39,9 +40,24 @@ names this principle "organization segregation". It has these consequences:
   turn in it (`organization_not_available`, `membership_suspended`), and neither does a turn
   paused on a question of the agent or on a pending action, when the client answers or resumes
   it; an ended session closes the connection at that point too.
+- Personal resources live in the user's personal organization and are reached only while the
+  request acts in it: personal knowledge bases (their documents, sync sources and vectors
+  included), personal stored objects and the chat files uploaded there. Acting in another
+  organization, the user sees none of them, so they are no bridge between organizations. A
+  personal knowledge base is created in the personal organization only (`400` elsewhere).
+- An organization's knowledge bases, documents, sync sources and stored objects are reached by
+  its members in force while it is the active organization, and by its API keys.
+- A chat file (`POST /api/v1/files/upload`) is uploaded in the active organization: its content
+  is stored as an object of that organization, or as a personal object in the personal
+  organization, and until it is attached to a message it is read there only.
 - A file attached to a message belongs where the message is: it is read through the message
   only, so a member suspended or removed from the organization, its uploader included, no longer
-  reads it.
+  reads it. The uploader of a personal file attached before this rule still reads its content
+  with the message.
+- A project of the `pydantic_deep` answer belongs to the organization it is created in. Its
+  owner and its project members reach it there only, as members in force of that organization,
+  and only members of that organization become project members (`400` otherwise). The project
+  chat acts in the organization named on its handshake.
 - A public link of a conversation works only while its creator is an active member of the
   conversation's organization: a suspension stops it, a resumption brings it back. Creating and
   revoking a link are audited (`conversation.link.created`, `conversation.link.revoked`), with
@@ -60,6 +76,11 @@ names this principle "organization segregation". It has these consequences:
   cannot leave (`400`, code `ORGANIZATION_LAST_MEMBER`) and transfers ownership or deletes the
   organization explicitly. Its creator sees it and becomes its first owner only while it never
   had a member: a creator removed later can neither read it nor add itself back.
+
+**Upgrading to the rule of personal resources moves no data between organizations.** The
+migration that introduced it (`k0023`) assigns each existing personal knowledge base, with its
+documents and the sync sources that feed it, to its owner's personal organization, where they
+were created or not; nothing is deleted. Chat files uploaded before it stay personal.
 
 **Upgrading to this rule is irreversible for some rows.** The migration that introduced it
 (`k0021`) deletes the shares and public links that already crossed an organization, and then the
@@ -109,7 +130,7 @@ every transaction of the application login writes it into transaction-local sett
 | Principal | Set by | Sees |
 | --- | --- | --- |
 | User | a JWT or a session | their own rows, their organizations' rows, the people they share an organization with |
-| Organization | the active organization, after the membership check | where new organization data is written, and the only organization whose conversations the request reaches; the other boundaries stay the user's memberships |
+| Organization | the active organization, after the membership check | where new data is written, and the only organization whose rows the request reaches; personal resources only when it is the user's personal organization |
 | Service | an API key | its organization's data, not members' private conversations; it cannot manage keys |
 | None | no authentication | nothing: the policies fail closed |
 
@@ -160,8 +181,8 @@ a possible future step.
 
 ## Knowledge bases and vectors
 
-A knowledge base is personal (its owner only), of an organization (its members) or of the
-application (every user). Who reads a knowledge base is not who changes it: a personal one is
+A knowledge base is personal (its owner only, in their personal organization), of an
+organization (its members, in that organization) or of the application (every user). Who reads a knowledge base is not who changes it: a personal one is
 changed by its owner, an organization's by its owners, administrators and members, and the
 application's by platform administrators only, through the system session, because every
 tenant reads it. A collection belongs to one knowledge base (a unique index), and the columns
@@ -175,7 +196,8 @@ The vector store has no row level security of its own, so it gets two barriers:
    resolves its collections on the server from the conversation, never from the model or the
    client, and drops an organization the user no longer belongs to.
 2. **Which vectors.** Every vector carries the tenant of its knowledge base (`user:<id>`,
-   `org:<id>` or `app`), and every search states the tenants of its reader: a filter in
+   `org:<id>` or `app`), and every search states the tenants of its reader (`user:<id>` only in
+   the reader's personal organization): a filter in
    Qdrant (a tenant index, Qdrant's multitenancy pattern), a `WHERE` clause in pgvector. A
    search without a reader returns nothing. Only the command line, for administration, may
    search every tenant.

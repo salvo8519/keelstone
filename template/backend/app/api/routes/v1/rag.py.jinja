@@ -212,11 +212,11 @@ async def search_documents(
     """Search for relevant document chunks. Supports multi-collection search."""
     # Keelstone: second barrier, in the vector store: only vectors of the reader's tenants.
 {%- if enable_teams and use_jwt %}
-    tenants = TenantFilter.for_reader(user.id, active_org.id)
+    tenants = TenantFilter.for_reader(user.id, active_org.id, personal=active_org.is_personal_of(user.id))
 {%- elif use_jwt %}
-    tenants = TenantFilter.for_reader(user.id, None)
+    tenants = TenantFilter.for_reader(user.id, None, personal=True)
 {%- else %}
-    tenants = TenantFilter.for_reader(None, None)
+    tenants = TenantFilter.for_reader(None, None, personal=False)
 {%- endif %}
 {%- if enable_teams and use_jwt %}
     # Keelstone: only the collections of knowledge bases the user can see in the active

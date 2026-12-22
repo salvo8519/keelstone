@@ -284,6 +284,12 @@ class Organization(Base, TimestampMixin):
         cascade="all, delete-orphan",
     )
 
+    def is_personal_of(self, user_id: uuid.UUID) -> bool:
+        """Whether this is the personal organization of ``user_id`` (Keelstone, #88): where that
+        user's personal resources live. The database has the same rule (own_personal_organization,
+        app/db/tenancy.py)."""
+        return self.is_personal and self.created_by_user_id == user_id
+
     def __repr__(self) -> str:
         return f"<Organization(id={self.id}, slug={self.slug}, personal={self.is_personal})>"
 

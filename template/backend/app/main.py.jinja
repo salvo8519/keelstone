@@ -475,6 +475,12 @@ def create_app() -> FastAPI:
             "name": "files",
             "description": "Files attached to chat messages",
         },
+{%- if use_pydantic_deep and use_jwt %}
+        {
+            "name": "projects",
+            "description": "Projects of the active organization, their members and workspaces",
+        },
+{%- endif %}
         {
             "name": "demos",
             "description": "Conversations published as public demos",

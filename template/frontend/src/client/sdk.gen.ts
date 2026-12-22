@@ -1421,7 +1421,9 @@ export class FilesService {
     /**
      * Upload File
      *
-     * Upload a file for use in chat.
+     * Upload a file for use in chat, in the active organization.
+     *
+     * The file is read in the organization it was uploaded in, until it is attached to a message.
      */
     public static uploadFile<ThrowOnError extends boolean = true>(options: Options<filesUploadFileData, ThrowOnError>): RequestResult<filesUploadFileResponses, filesUploadFileErrors, ThrowOnError> {
         return (options.client ?? client).post<filesUploadFileResponses, filesUploadFileErrors, ThrowOnError>({
@@ -1440,7 +1442,9 @@ export class FilesService {
     /**
      * Upload File
      *
-     * Upload a file for use in chat.
+     * Upload a file for use in chat, in the active organization.
+     *
+     * The file is read in the organization it was uploaded in, until it is attached to a message.
      */
     public static uploadFile2<ThrowOnError extends boolean = true>(options: Options<filesUploadFileData, ThrowOnError>): RequestResult<filesUploadFileResponses, filesUploadFileErrors, ThrowOnError> {
         return (options.client ?? client).post<filesUploadFileResponses, filesUploadFileErrors, ThrowOnError>({

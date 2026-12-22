@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 2c4828550a51 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 65c635e82541 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -11,10 +11,11 @@ admin, member o viewer. Il frontend permette di scegliere l'organizzazione attiv
 richiesta la porta nell'header `X-Organization-Id`, e il backend verifica l'appartenenza prima
 di usarla.
 
-Il database separa i tenant in base all'appartenenza: le richieste di un utente possono leggere
-le righe delle organizzazioni a cui appartiene. L'organizzazione attiva decide dove vanno i
-nuovi dati dell'organizzazione e cosa elencano le schermate. Anche le conversazioni sono
-delimitate da essa (vedi sotto). Le API key agiscono solo per la loro organizzazione.
+Il database separa i tenant in base all'appartenenza e all'organizzazione attiva: le richieste
+di un utente leggono le righe dell'organizzazione attiva, come membro attivo, e le sue risorse
+personali solo quando l'organizzazione attiva è quella personale (vedi sotto). L'organizzazione
+attiva decide anche dove vanno i nuovi dati e cosa elencano le schermate. Le API key agiscono
+solo per la loro organizzazione.
 
 ## Segregazione delle organizzazioni
 
@@ -42,9 +43,25 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   `membership_suspended`), e nemmeno un turno in pausa su una domanda dell'agente o su
   un'azione in attesa, quando il client risponde o lo riprende; anche una sessione terminata
   chiude la connessione in quel momento.
+- Le risorse personali stanno nell'organizzazione personale dell'utente e si raggiungono solo
+  quando la richiesta agisce in essa: le knowledge base personali (con i loro documenti, le
+  sorgenti di sincronizzazione e i vettori), gli oggetti personali e i file di chat caricati lì.
+  Agendo in un'altra organizzazione l'utente non ne vede nessuna, quindi non fanno da ponte tra
+  organizzazioni. Una knowledge base personale si crea solo nell'organizzazione personale
+  (altrove `400`).
+- Knowledge base, documenti, sorgenti di sincronizzazione e oggetti di un'organizzazione li
+  raggiungono i suoi membri attivi mentre è l'organizzazione attiva, e le sue API key.
+- Un file di chat (`POST /api/v1/files/upload`) si carica nell'organizzazione attiva: il suo
+  contenuto è salvato come oggetto di quell'organizzazione, o come oggetto personale
+  nell'organizzazione personale, e finché non è allegato a un messaggio si legge solo lì.
 - Un file allegato a un messaggio appartiene dove sta il messaggio: si legge solo attraverso il
   messaggio, quindi un membro sospeso o rimosso dall'organizzazione, compreso chi lo ha
-  caricato, non lo legge più.
+  caricato, non lo legge più. Chi ha caricato un file personale allegato prima di questa regola
+  ne legge ancora il contenuto con il messaggio.
+- Un progetto della risposta `pydantic_deep` appartiene all'organizzazione in cui è creato. Il
+  proprietario e i membri del progetto lo raggiungono solo lì, come membri attivi di
+  quell'organizzazione, e solo i membri di quell'organizzazione diventano membri del progetto
+  (altrimenti `400`). La chat del progetto agisce nell'organizzazione indicata all'apertura.
 - Un link pubblico di una conversazione funziona solo finché il suo autore è membro attivo
   dell'organizzazione della conversazione: una sospensione lo ferma, un ripristino lo riattiva.
   Creazione e revoca di un link sono registrate nell'audit (`conversation.link.created`,
@@ -64,6 +81,12 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   proprietà o elimina esplicitamente l'organizzazione. Chi la crea la vede e ne diventa il primo
   owner solo finché non ha mai avuto membri: un creatore rimosso in seguito non può né leggerla
   né aggiungersi di nuovo.
+
+**L'aggiornamento alla regola delle risorse personali non sposta dati tra organizzazioni.** La
+migrazione che l'ha introdotta (`k0023`) assegna ogni knowledge base personale esistente, con i
+suoi documenti e le sorgenti di sincronizzazione che la alimentano, all'organizzazione personale
+del proprietario, ovunque fosse stata creata; non elimina nulla. I file di chat caricati prima
+restano personali.
 
 **L'aggiornamento a questa regola è irreversibile per alcune righe.** La migrazione che l'ha
 introdotta (`k0021`) elimina le condivisioni e i link pubblici che già attraversavano
@@ -115,7 +138,7 @@ e ogni transazione del login applicativo lo scrive in impostazioni locali alla t
 | Principal | Impostato da | Vede |
 | --- | --- | --- |
 | Utente | un JWT o una sessione | le proprie righe, quelle delle sue organizzazioni, le persone con cui condivide un'organizzazione |
-| Organizzazione | l'organizzazione attiva, dopo la verifica dell'appartenenza | dove vengono scritti i nuovi dati dell'organizzazione, e l'unica organizzazione le cui conversazioni la richiesta raggiunge; gli altri confini restano le appartenenze dell'utente |
+| Organizzazione | l'organizzazione attiva, dopo la verifica dell'appartenenza | dove vengono scritti i nuovi dati, e l'unica organizzazione le cui righe la richiesta raggiunge; le risorse personali solo quando è l'organizzazione personale dell'utente |
 | Servizio | una API key | i dati della sua organizzazione, non le conversazioni private dei membri; non può gestire le chiavi |
 | Nessuno | nessuna autenticazione | niente: le policy falliscono in modo chiuso |
 
@@ -169,7 +192,8 @@ eliminerebbe questo limite ed è un possibile passo futuro.
 
 ## Knowledge base e vettori
 
-Una knowledge base è personale (solo il proprietario), di un'organizzazione (i suoi membri) o
+Una knowledge base è personale (solo il proprietario, nella sua organizzazione personale), di
+un'organizzazione (i suoi membri, in quell'organizzazione) o
 dell'applicazione (tutti gli utenti). Chi legge una knowledge base non è chi la modifica: una
 personale la modifica il proprietario, una di un'organizzazione i suoi owner, admin e membri,
 e quelle dell'applicazione solo gli amministratori della piattaforma, attraverso la sessione di
@@ -184,7 +208,8 @@ La vector store non ha una propria row level security, quindi ha due barriere:
    L'agente risolve le sue collezioni sul server a partire dalla conversazione, mai dal modello
    o dal client, e scarta un'organizzazione di cui l'utente non è più membro.
 2. **Quali vettori.** Ogni vettore porta il tenant della sua knowledge base (`user:<id>`,
-   `org:<id>` o `app`) e ogni ricerca dichiara i tenant del suo lettore: un filtro in Qdrant
+   `org:<id>` o `app`) e ogni ricerca dichiara i tenant del suo lettore (`user:<id>` solo
+   nell'organizzazione personale del lettore): un filtro in Qdrant
    (un indice di tenant, il pattern di multitenancy di Qdrant), una clausola `WHERE` in
    pgvector. Una ricerca senza lettore non restituisce nulla. Solo la riga di comando, per
    l'amministrazione, può cercare in tutti i tenant.

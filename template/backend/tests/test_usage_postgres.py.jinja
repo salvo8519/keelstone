@@ -1218,11 +1218,12 @@ async def _project_chat(
     conversation: uuid.UUID,
     *,
     in_personal: bool = False,
+    project_in_personal: bool = False,
 ) -> tuple[Any, uuid.UUID, uuid.UUID]:
     """Run a project chat of a user acting in a company: (user, personal organization, company).
-    With ``in_personal`` the conversation of the path exists, in the user's personal organization.
-    The project lookup is stubbed: the projects table has no policy yet (read nowhere under row
-    level security), which is a gap of its own."""
+    With ``in_personal`` the conversation of the path exists, in the user's personal organization;
+    with ``project_in_personal`` the project does. The project is read by the real service, under
+    row level security (#88)."""
     from app.api.routes.v1 import agent as agent_route
     from app.db.session import _managed_session
     from app.main import app
@@ -1242,7 +1243,7 @@ async def _project_chat(
         assert personal is not None
         project = await insert_row(
             db, "projects", owner_id=user.id, name="P", container_name=f"pd-{uuid.uuid4()}",
-            volume_name=f"pd-vol-{uuid.uuid4()}",
+            volume_name=f"pd-vol-{uuid.uuid4()}", organization_id=personal.id if project_in_personal else company,
         )
         if in_personal:
             await insert_row(
@@ -1255,13 +1256,8 @@ async def _project_chat(
         async with _managed_session(database.app) as session:
             yield session
 
-    class Projects:
-        async def get(self, project_id: uuid.UUID, *, user_id: uuid.UUID | None = None) -> None:
-            return None
-
     for module in (agent_route, agent_service):
         monkeypatch.setattr(module, "get_db_context", application_session)
-    monkeypatch.setattr(agent_route, "get_project_service", lambda db: Projects())
     with serving(app, database), acting_as(Principal(user_id=user.id, organization_id=company)):
         await agent_route.project_chat_websocket(
             project, conversation, socket, user=user, organization_id=company  # type: ignore[arg-type]
@@ -1295,6 +1291,20 @@ async def test_a_project_chat_turn_is_metered_in_a_conversation_of_the_active_or
         (company, user.id, created)
     }
     assert len({row["turn_id"] for row in rows}) == 2
+
+
+async def test_a_project_of_another_organization_is_not_found_and_not_charged(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): acting in the company, the user's project of the personal organization is
+    not found: the connection closes before any turn."""
+    received = _deep_model(monkeypatch)
+    socket = _ProjectSocket("hello")
+    await _project_chat(database, monkeypatch, socket, uuid.uuid4(), project_in_personal=True)
+
+    assert socket.closed is not None and socket.closed[0] == 4004
+    assert socket.of("conversation_created") == []
+    assert received == [] and await _usage_rows(database) == []
 
 
 async def test_a_project_chat_of_another_organization_is_refused_not_charged(

@@ -107,8 +107,15 @@ async def world(database: SegregatedDatabase) -> dict[str, Any]:
             w[name] = await insert_row(s, "knowledge_bases", scope="org", organization_id=org, name=name,
                                        collection_name=name)
         w["kb_app"] = await insert_row(s, "knowledge_bases", scope="app", name="kb_app", collection_name="kb_app")
+        # Keelstone (#88): a personal knowledge base lives in its owner's personal organization.
+        w["root_personal"] = (
+            await s.execute(
+                text("SELECT id FROM organizations WHERE is_personal AND created_by_user_id = :u"), {"u": root.id}
+            )
+        ).scalar_one()
         w["kb_root_personal"] = await insert_row(s, "knowledge_bases", scope="personal", owner_user_id=root.id,
-                                                 name="kb_root_personal", collection_name="kb_root_personal")
+                                                 organization_id=w["root_personal"], name="kb_root_personal",
+                                                 collection_name="kb_root_personal")
         w["source"] = await insert_row(s, "sync_sources", organization_id=w["alpha"], name="drive",
                                        connector_type=CONNECTOR, collection_name="kb_alpha",
                                        config={"bucket": "reports", "secret_access_key": encrypt_secret(SECRET)})
@@ -369,8 +376,10 @@ async def test_detaching_a_source_keeps_its_scope(
 async def test_the_integrations_offered_to_a_knowledge_base_are_the_ones_it_accepts(
     client: AsyncClient, database: SegregatedDatabase, world: dict[str, Any]
 ) -> None:
-    in_alpha = await _as(database, world["root"], world["alpha"])
-    offered = await client.get(f"{API}/kb/{world['kb_root_personal']}/sync-sources/org-integrations", headers=in_alpha)
+    url = f"{API}/kb/{world['kb_root_personal']}/sync-sources/org-integrations"
+    # Keelstone (#88): a personal knowledge base is not reached from another organization.
+    assert (await client.get(url, headers=await _as(database, world["root"], world["alpha"]))).status_code == 404
+    offered = await client.get(url, headers=await _as(database, world["root"], world["root_personal"]))
     assert offered.status_code == 200, offered.text
     assert str(world["source"]) not in {item["id"] for item in offered.json()["items"]}
 

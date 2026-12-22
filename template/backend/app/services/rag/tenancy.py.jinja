@@ -6,7 +6,8 @@ may search (``KnowledgeBaseService``). This module adds a second, independent ba
 the vector store, as row level security does for the database: every vector carries the
 tenant of its knowledge base, and every search must state which tenants the reader may see.
 
-* ``user:<id>``  a personal knowledge base, visible to its owner only;
+* ``user:<id>``  a personal knowledge base, visible to its owner only, in their personal
+  organization;
 * ``org:<id>``   an organization's knowledge base, visible to its members;
 * ``app``        a knowledge base of the application, visible to every user.
 
@@ -55,10 +56,16 @@ class TenantFilter:
     unrestricted: bool = False
 
     @classmethod
-    def for_reader(cls, user_id: UUID | None, organization_id: UUID | None) -> TenantFilter:
-        """A user (``None``: anonymous) in an organization they are a member of (or none)."""
+    def for_reader(
+        cls, user_id: UUID | None, organization_id: UUID | None, *, personal: bool
+    ) -> TenantFilter:
+        """A user (``None``: anonymous) in an organization they are a member of (or none).
+
+        ``personal``: the user acts in their personal organization (or the project has no
+        organizations), the only place their personal vectors are read (Keelstone, #88).
+        """
         tenants = {APP_TENANT}
-        if user_id is not None:
+        if user_id is not None and personal:
             tenants.add(user_tenant(user_id))
         if organization_id is not None:
             tenants.add(organization_tenant(organization_id))

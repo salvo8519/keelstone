@@ -27,14 +27,20 @@ async def get_projects_for_user(
     skip: int = 0,
     limit: int = 50,
     include_archived: bool = False,
+{%- if enable_teams and use_postgresql %}
+    organization_id: UUID,
+{%- endif %}
 ) -> list[Project]:
-    """Get projects where user is owner or member."""
+    """Get projects where user is owner or member{% if enable_teams and use_postgresql %}, in one organization{% endif %}."""
     member_project_ids = select(ProjectMember.project_id).where(
         ProjectMember.user_id == user_id
     )
     query = select(Project).where(
         or_(Project.owner_id == user_id, Project.id.in_(member_project_ids))
     )
+{%- if enable_teams and use_postgresql %}
+    query = query.where(Project.organization_id == organization_id)
+{%- endif %}
     if not include_archived:
         query = query.where(Project.archived_at.is_(None))
     query = (
@@ -51,6 +57,9 @@ async def count_projects_for_user(
     user_id: UUID,
     *,
     include_archived: bool = False,
+{%- if enable_teams and use_postgresql %}
+    organization_id: UUID,
+{%- endif %}
 ) -> int:
     """Count projects accessible to a user."""
     member_project_ids = select(ProjectMember.project_id).where(
@@ -59,6 +68,9 @@ async def count_projects_for_user(
     query = select(func.count(Project.id)).where(
         or_(Project.owner_id == user_id, Project.id.in_(member_project_ids))
     )
+{%- if enable_teams and use_postgresql %}
+    query = query.where(Project.organization_id == organization_id)
+{%- endif %}
     if not include_archived:
         query = query.where(Project.archived_at.is_(None))
     result = await db.execute(query)
@@ -75,9 +87,15 @@ async def create_project(
     image: str = "python:3.12-slim",
     container_name: str,
     volume_name: str,
+{%- if enable_teams and use_postgresql %}
+    organization_id: UUID,
+{%- endif %}
 ) -> Project:
     """Create a new project record."""
     project = Project(
+{%- if enable_teams and use_postgresql %}
+        organization_id=organization_id,
+{%- endif %}
         owner_id=owner_id,
         name=name,
         description=description,
