@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy import case, func, select, text, tuple_, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 {%- if use_jwt %}
 from sqlalchemy import String, literal
 from app.db.models.chat_file import ChatFile
@@ -430,6 +431,11 @@ async def create_message(
     db.add(message)
     await db.flush()
     await db.refresh(message)
+    # Keelstone: a new message has no tool calls and no files yet. Stated, so that serializing it
+    # (MessageRead) does not load them lazily, which an async session refuses (MissingGreenlet:
+    # POST /conversations/{id}/messages answered 500).
+    set_committed_value(message, "tool_calls", [])
+    set_committed_value(message, "files", [])
 
     await db.execute(
         sql_update(Conversation)
@@ -578,4 +584,5 @@ async def drop_unread_kept_conversations(db: AsyncSession) -> int:
     """
     schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
     return int(await db.scalar(text(f'SELECT "{schema}".drop_unread_kept_conversations()')) or 0)
+
 {%- endif %}

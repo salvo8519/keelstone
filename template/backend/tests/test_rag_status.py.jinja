@@ -1,6 +1,7 @@
 {%- if enable_rag and enable_redis and enable_teams %}
 """Ingestion status events stay inside their organization (Keelstone)."""
 
+import asyncio
 import uuid
 from unittest.mock import MagicMock
 
@@ -22,6 +23,61 @@ def test_the_service_listens_to_the_organization_channel() -> None:
     organization_id = uuid.uuid4()
     service = RAGStatusService(MagicMock(), organization_id)
     assert service.channel == rag_status_channel(organization_id)
+
+
+class _QuietPubSub:
+    """A channel that publishes ``events`` once, then nothing."""
+
+    def __init__(self, events: list[str]) -> None:
+        self.events = list(events)
+        self.unsubscribed = False
+
+    async def subscribe(self, channel: str) -> None:
+        self.channel = channel
+
+    async def unsubscribe(self, channel: str) -> None:
+        self.unsubscribed = True
+
+    async def get_message(self, ignore_subscribe_messages: bool, timeout: float | None) -> dict | None:
+        if self.events:
+            return {"type": "message", "data": self.events.pop(0)}
+        await asyncio.sleep(timeout or 0)
+        return None
+
+
+async def _stream(still_allowed) -> tuple[list[str], _QuietPubSub]:
+    pubsub = _QuietPubSub(["first"])
+    service = RAGStatusService(MagicMock(pubsub=lambda: pubsub), uuid.uuid4())
+    received = []
+    async with asyncio.timeout(5):
+        async for event in service.stream_events(still_allowed, 0.01):
+            received.append(event.raw_data)
+    return received, pubsub
+
+
+@pytest.mark.anyio
+async def test_the_stream_ends_when_the_access_ends() -> None:
+    """Keelstone (block B): a stream outlives its request; it checks the caller's access again and
+    ends once it no longer holds."""
+    checks = iter([True, True, False])
+
+    async def still_allowed() -> bool:
+        return next(checks)
+
+    received, pubsub = await _stream(still_allowed)
+
+    assert received == ["first"]
+    assert pubsub.unsubscribed
+
+
+@pytest.mark.anyio
+async def test_the_stream_ends_when_the_access_cannot_be_checked() -> None:
+    async def unavailable() -> bool:
+        raise ConnectionError("database down")
+
+    received, pubsub = await _stream(unavailable)
+
+    assert received == ["first"] and pubsub.unsubscribed
 
 
 @pytest.mark.anyio

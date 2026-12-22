@@ -49,3 +49,12 @@ export const shouldAdopt = (
   signedIn: boolean,
   storedId: string | null,
 ): adopt is string => adopt !== null && signedIn && storedId === null
+
+/**
+ * Whether a member of role `actor` may suspend, resume or remove a member of role `target`: an
+ * owner any member, an administrator members and viewers (MemberService in the backend, which
+ * decides; this only hides what it would refuse).
+ */
+export const managesMember = (actor: string, target: string): boolean =>
+  actor === "owner" ||
+  (actor === "admin" && (target === "member" || target === "viewer"))

@@ -643,3 +643,39 @@ msgstr "Un amministratore che agisce come utente non può far uscire i dispositi
 
 msgid "The service is busy right now. Try again in a few seconds."
 msgstr "Il servizio è occupato in questo momento. Riprova tra qualche secondo."
+
+msgid "Your access to this organization is suspended"
+msgstr "Il tuo accesso a questa organizzazione è sospeso"
+
+msgid "Your access to the organization of this conversation is suspended."
+msgstr "Il tuo accesso all'organizzazione di questa conversazione è sospeso."
+
+msgid "Only Owner or Admin can suspend members"
+msgstr "Solo un Owner o un Admin può sospendere i membri"
+
+msgid "You cannot suspend your own access"
+msgstr "Non puoi sospendere il tuo stesso accesso"
+
+msgid "Only an Owner can suspend another Owner"
+msgstr "Solo un Owner può sospendere un altro Owner"
+
+msgid "Admin cannot suspend another Admin"
+msgstr "Un Admin non può sospendere un altro Admin"
+
+msgid "Cannot suspend the last Owner"
+msgstr "Non è possibile sospendere l'ultimo Owner"
+
+msgid "Impersonation needs the administrator's own session"
+msgstr "L'impersonificazione richiede una sessione propria dell'amministratore"
+
+msgid "The user is not an active member of the conversation's organization"
+msgstr "L'utente non è un membro attivo dell'organizzazione della conversazione"
+
+msgid "You are the last member: transfer ownership or delete the organization"
+msgstr "Sei l'ultimo membro: trasferisci la proprietà o elimina l'organizzazione"
+
+msgid "Only Owner or Admin can manage the public links"
+msgstr "Solo un Owner o un Admin può gestire i link pubblici"
+
+msgid "The change conflicted with another one in progress. Try again."
+msgstr "La modifica è entrata in conflitto con un'altra in corso. Riprova."

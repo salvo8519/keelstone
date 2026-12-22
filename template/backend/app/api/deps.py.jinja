@@ -254,7 +254,7 @@ FileUploadSvc = Annotated[FileUploadService, Depends(get_file_upload_service)]
 {%- if enable_teams %}
 from app.repositories import member_repo, organization_repo
 from app.services.organization import OrganizationService
-from app.services.member import MemberService
+from app.services.member import MemberService, ensure_in_force
 from app.services.invitation import InvitationService
 
 
@@ -346,20 +346,12 @@ async def get_current_user(
 
     return user
 {%- else %}
-async def get_current_user(
-    request: Request,
-    bearer: Annotated[str | None, Depends(oauth2_scheme)],
-    user_service: UserSvc,
-) -> User:
-    """Get current authenticated user from JWT token.
+async def get_access_claims(request: Request, bearer: Annotated[str | None, Depends(oauth2_scheme)]) -> SessionClaims:
+    """Keelstone: the verified claims of the request's access token, before the database is used.
 
-    Returns the full User object including role information.
-
-    Keelstone: the token comes from the ``Authorization`` header (programs) or from the HttpOnly
-    session cookie (browsers); a cookie on an unsafe method must come from a trusted origin.
-
-    Raises:
-        AuthenticationError: If token is invalid or user not found.
+    The token comes from the ``Authorization`` header (programs) or from the HttpOnly session
+    cookie (browsers); a cookie on an unsafe method must come from a trusted origin. A request
+    without a valid token is refused here, so it never reaches the database.
     """
     token = bearer
     if token is None:
@@ -371,6 +363,23 @@ async def get_current_user(
     claims = read_session_token(token, ACCESS)
     if claims is None:
         raise AuthenticationError(message="Invalid or expired token")
+    return claims
+
+
+async def get_current_user(
+    request: Request,
+    # Keelstone: first, so that FastAPI refuses a request without a valid token before it opens
+    # the database session below.
+    claims: Annotated[SessionClaims, Depends(get_access_claims)],
+    user_service: UserSvc,
+) -> User:
+    """Get current authenticated user from JWT token.
+
+    Returns the full User object including role information.
+
+    Raises:
+        AuthenticationError: If token is invalid or user not found.
+    """
     # Keelstone: the claims of the request, for routes that ask for a recent sign-in.
     request.state.session_claims = claims
 {%- if enable_teams and use_postgresql %}
@@ -379,7 +388,9 @@ async def get_current_user(
     await bind_user(user_service.db, claims.user_id)
 {%- endif %}
     try:
-        user = await user_service.get_by_id(claims.user_id)
+        # Keelstone: read with the session of the token, which must still be in force (a
+        # sign-out, a device signed out or a reused refresh token stops it at once).
+        user = await user_service.get_signed_in(claims)
     except NotFoundError:
         raise AuthenticationError(message="Invalid or expired token") from None
     ensure_can_sign_in(user)
@@ -489,6 +500,11 @@ async def get_active_organization(
         org = await organization_repo.get_personal_for_user(db, user.id)
         if not org:
             raise NotFoundError(message="Personal organization not found — please re-register")
+        # Keelstone (block B): the same refusal as with the header, should an owner of the
+        # personal organization have suspended its creator.
+        ensure_in_force(
+            await member_repo.get(db, organization_id=org.id, user_id=user.id, include_suspended=True), org.id
+        )
 {%- if use_postgresql %}
         await bind_organization(db, org.id)
 {%- endif %}
@@ -496,7 +512,10 @@ async def get_active_organization(
         bind_telemetry(organization_id=org.id)
         return org
 
-    membership = await member_repo.get(db, organization_id=x_organization_id, user_id=user.id)
+    membership = await member_repo.get(db, organization_id=x_organization_id, user_id=user.id, include_suspended=True)
+    # Keelstone (block B): a member whose access an owner or administrator suspended is refused
+    # in this organization at once (403, MEMBERSHIP_SUSPENDED), and only in it.
+    ensure_in_force(membership, x_organization_id)
     if not membership:
         raise NotFoundError(
             message="Organization not found or access denied",
@@ -749,7 +768,9 @@ async def get_current_user_ws(
     async with get_db_context() as db:
         user_service = UserService(db)
         try:
-            user = await user_service.get_by_id(claims.user_id)
+            # Keelstone: the same read as get_current_user: a token of an ended session does
+            # not open a connection.
+            user = await user_service.get_signed_in(claims)
         except NotFoundError:
             raise WebSocketException(code=4001, reason="User not found") from None
 
@@ -794,23 +815,48 @@ async def session_still_current(
     """
     from datetime import UTC, datetime
 
-    from app.repositories import session_repo, user_repo
-    from app.services.session import uuid_or_none
+    from app.repositories import user_repo
 
-    now = datetime.now(UTC)
-    if claims is not None and claims.expires_at <= now.timestamp():
+    if claims is not None and claims.expires_at <= datetime.now(UTC).timestamp():
         return False
-    session_id = uuid_or_none(claims.session_id) if claims is not None else None
     # The user's own rows, by the ids the handshake verified: a declared system read, which does
-    # not depend on the connection's principal reaching this task.
+    # not depend on the connection's principal reaching this task. With the handshake's claims,
+    # the same read as every request (UserService.get_signed_in): the user with the session.
     async with system_session("websocket: session still current") as db:
-        current = await user_repo.get_by_id(db, user.id)
-        if current is None or not current.is_active or current.token_epoch != version:
+        try:
+            current = (
+                await UserService(db).get_signed_in(claims)
+                if claims is not None
+                else await user_repo.get_by_id(db, user.id)
+            )
+        except NotFoundError:
             return False
-        if session_id is not None and not await session_repo.in_force(db, session_id, user_id=user.id, now=now):
+        if current is None or current.id != user.id or not current.is_active or current.token_epoch != version:
             return False
     return claims is None or not claims.actor_id or await actor_still_current(claims)
 
+
+
+{%- if enable_teams %}
+
+
+# Keelstone (block B): how often a stream that outlives its request (the server-sent events of
+# ingestion status) checks again that its caller may still receive it.
+STREAM_ACCESS_RECHECK_SECONDS = 30.0
+
+
+async def access_still_current(
+    user: User, version: int, claims: SessionClaims | None, organization_id: UUID
+) -> bool:
+    """Keelstone (block B): whether a stream opened by ``user`` in ``organization_id`` may go on:
+    the session it was opened with is still current (``session_still_current``) and the user's
+    membership of the organization is still in force (not suspended, not removed)."""
+    if not await session_still_current(user, version, claims):
+        return False
+    # The user's own membership, by the ids the request verified: a declared system read.
+    async with system_session("stream: membership still in force") as db:
+        return await member_repo.get(db, organization_id=organization_id, user_id=user.id) is not None
+{%- endif %}
 
 
 # Keelstone: how an open WebSocket closes before a turn its session no longer allows, or when the
@@ -839,19 +885,26 @@ async def actor_still_current(claims: SessionClaims) -> bool:
     """Keelstone: whether the administrator named by an impersonation token may still act.
 
     The administrator must exist, be active, still be a platform administrator (the admin role
-    and the is_app_admin flag, ``User.has_role``) and be in the session version the token was
-    issued in: a demotion, a deactivation or a sign-out from every device ends the
-    impersonations they started.
+    and the is_app_admin flag, ``User.has_role``), be in the session version the token was
+    issued in and still be signed in to the session it names (``act.sid``): a demotion, a
+    deactivation, a sign-out from every device, or the end of that session (a sign-out, the
+    device signed out, a reused refresh token) ends the impersonations they started. A token
+    naming no session is refused.
     """
     from app.repositories import user_repo
+    from app.services.session import uuid_or_none
 
     try:
         actor_id = UUID(str(claims.actor_id))
     except ValueError:
         return False
-    # The administrator need not share an organization with the user: a declared system read.
+    actor_session_id = uuid_or_none(claims.actor_session_id)
+    if actor_session_id is None:
+        return False
+    # The administrator need not share an organization with the user: a declared system read,
+    # the administrator with their session in one statement (as get_current_user reads a user).
     async with system_session("impersonation: administrator still current") as db:
-        actor = await user_repo.get_by_id(db, actor_id)
+        actor = await user_repo.get_in_session(db, actor_id, actor_session_id)
     return (
         actor is not None
         and bool(actor.is_active)
@@ -1226,6 +1279,18 @@ def get_public_share_service(db: SystemDBSession) -> ConversationShareService:
 
 
 PublicShareSvc = Annotated[ConversationShareService, Depends(get_public_share_service)]
+{%- if enable_teams %}
+from app.services.conversation_share import OrganizationLinkService
+
+
+def get_organization_link_service(db: SystemDBSession) -> OrganizationLinkService:
+    """Keelstone (block B): the public links of an organization, for its owners and
+    administrators (the service checks the role before any read)."""
+    return OrganizationLinkService(db)
+
+
+OrganizationLinkSvc = Annotated[OrganizationLinkService, Depends(get_organization_link_service)]
+{%- endif %}
 {%- endif %}
 {%- if use_ai %}
 

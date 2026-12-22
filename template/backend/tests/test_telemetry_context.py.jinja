@@ -97,11 +97,12 @@ def _user() -> MagicMock:
 async def test_authentication_binds_the_user_and_the_session() -> None:
     user = _user()
     access, refresh = issue_session_tokens(user)
-    service = MagicMock(get_by_id=AsyncMock(return_value=user))
+    service = MagicMock(get_signed_in=AsyncMock(return_value=user))
     request = Request({"type": "http", "headers": [], "method": "GET", "path": "/"})
 
     async def work() -> telemetry_context.TelemetryContext:
-        await deps.get_current_user(request, access, service)
+        claims = await deps.get_access_claims(request, access)
+        await deps.get_current_user(request, claims, service)
         return telemetry_context.current()
 
     bound = await _isolated(work)
@@ -122,6 +123,8 @@ async def test_the_active_organization_is_bound(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(
         deps.organization_repo, "get_personal_for_user", AsyncMock(return_value=organization)
     )
+    # Keelstone (block B): the creator's membership of the personal organization, in force.
+    monkeypatch.setattr(deps.member_repo, "get", AsyncMock(return_value=MagicMock(suspended_at=None)))
 
     async def work() -> telemetry_context.TelemetryContext:
         await deps.get_active_organization(_user(), MagicMock(), None)

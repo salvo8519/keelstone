@@ -3,16 +3,25 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { createFileRoute } from "@tanstack/react-router"
 import { useState } from "react"
 
+import { ApiKeysService } from "@/client"
+import { apiKeysQueryKey } from "@/components/ApiKeys/CreateApiKey"
 import { DataTable } from "@/components/Common/DataTable"
 import AddOrganization from "@/components/Organizations/AddOrganization"
-import { memberColumns } from "@/components/Organizations/columns"
+import {
+  type MemberViewer,
+  memberColumns,
+} from "@/components/Organizations/columns"
 import { membersQueryOptions } from "@/components/Organizations/membersQuery"
+import { OrganizationLinks } from "@/components/Organizations/OrganizationLinks"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import useAuth from "@/hooks/useAuth"
 import useOrganizations from "@/hooks/useOrganizations"
 import { t } from "@/i18n"
+import { managesMember } from "@/lib/organizations"
 import { firstPage, offsetQuery } from "@/lib/pagination"
 import { roleLabel } from "@/lib/roles"
+import { tenantQueryOptions } from "@/lib/session"
 
 export const Route = createFileRoute("/_layout/organizations")({
   component: Organizations,
@@ -23,8 +32,27 @@ export const Route = createFileRoute("/_layout/organizations")({
 
 // Keelstone: one page of members at a time, paged by the API (skip and limit). The list read
 // the first 50 members, the default limit of the API, so the others were never listed.
-function Members({ organizationId }: { organizationId: string }) {
+function Members({
+  organizationId,
+  viewer,
+}: {
+  organizationId: string
+  viewer: Pick<MemberViewer, "id" | "role">
+}) {
   const [pagination, setPagination] = useState(firstPage)
+  // Keelstone (block B): owners and administrators see the API keys each member created, to
+  // revoke those of a member whose access they suspend (the keys stay active otherwise).
+  const managesKeys =
+    viewer.role !== undefined && managesMember(viewer.role, "member")
+  const keysQuery = tenantQueryOptions(
+    apiKeysQueryKey,
+    organizationId,
+    async (options) => (await ApiKeysService.listApiKeys(options)).data,
+  )
+  const { data: apiKeys } = useQuery({
+    ...keysQuery,
+    enabled: managesKeys && keysQuery.enabled,
+  })
   const { data, isPlaceholderData } = useQuery({
     // Tenant data: the organization is in the path and in the key.
     ...membersQueryOptions(organizationId, offsetQuery(pagination)),
@@ -35,7 +63,7 @@ function Members({ organizationId }: { organizationId: string }) {
   })
   return (
     <DataTable
-      columns={memberColumns}
+      columns={memberColumns({ ...viewer, organizationId, apiKeys })}
       data={data?.items ?? []}
       serverPagination={{
         pagination,
@@ -50,6 +78,7 @@ function Members({ organizationId }: { organizationId: string }) {
 
 function Organizations() {
   const { organizations, active, switchTo } = useOrganizations()
+  const { user } = useAuth()
 
   return (
     <div className="flex flex-col gap-6">
@@ -99,7 +128,20 @@ function Organizations() {
             {t("Members of {{name}}", { name: active.name })}
           </h2>
           {/* A new organization starts from its first page of members. */}
-          <Members key={active.id} organizationId={active.id} />
+          <Members
+            key={active.id}
+            organizationId={active.id}
+            viewer={{ id: user?.id, role: active.role }}
+          />
+        </section>
+      )}
+      {/* Keelstone (block B): owners and administrators manage the organization's public links. */}
+      {active && managesMember(active.role, "member") && (
+        <section className="flex flex-col gap-2">
+          <h2 className="text-lg font-semibold">
+            {t("Public links of {{name}}", { name: active.name })}
+          </h2>
+          <OrganizationLinks key={active.id} organizationId={active.id} />
         </section>
       )}
     </div>

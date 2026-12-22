@@ -12,9 +12,9 @@ refresh cookie and may renew at the same moment: a rotated token is accepted aga
 token of the session too, which the user's sign-out still ends.
 
 Ending every session of a user is done by raising the user's session version instead
-(``app/core/security.py``), which needs no list. Access tokens are not listed: they are
-short-lived (``MAX_DEPLOYED_ACCESS_TOKEN_MINUTES``) and browsers lose their cookie when
-signing out.
+(``app/core/security.py``), which needs no list. Access tokens are not listed here: every
+request reads its user together with the session of its access token from PostgreSQL
+(``user_repo.get_in_session``), so an ended session stops them at once without Redis.
 
 Keelstone (block B): PostgreSQL holds the sessions (``user_sessions``, app/services/session.py)
 and is the source of truth: a session ended there stays ended when Redis loses its keys. The

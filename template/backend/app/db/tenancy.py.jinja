@@ -27,11 +27,16 @@ The rules (``POLICIES``) mirror the application's access model:
   belongs to its user; a member's conversations are private to them and to whom they share
   them with, also from the organization's owners and admins (they get aggregates only,
   through the system session);
+* organizations are segregated (decision record 0003, "organization segregation"): a
+  conversation of an organization is reached only by active members of that organization,
+  and only while the request acts in it (its active organization), its author included; it
+  is shared only with active members of the same organization;
 * organization data (organization stored objects included) is visible to the organization's
   members, and to its API keys; a conversation without an author belongs to the API keys of its
   organization, unless its author's account was deleted (``author_deleted``: kept only for the
   members it was shared with, app/services/account_deletion.py);
 * managing API keys, members and invitations needs the owner or admin role, in the database too;
+* a suspended membership (``MEMBERSHIP_IN_FORCE``) grants nothing in its organization;
 * an organization's knowledge bases, documents and sync sources are changed by its owners,
   admins and members (``ORG_WRITER_ROLES``); viewers read them. The application's knowledge
   bases are changed by the platform administration only, through the system session;
@@ -121,7 +126,41 @@ def _writes(rule: str) -> list[Policy]:
     ]
 
 
+
+
+def _reachable(column: str) -> str:
+    """Keelstone (block B, organization segregation): the organization in ``column`` lets the
+    acting principal reach its conversations: none (a personal conversation, its author's alone),
+    or one the principal is in force in (``in_organization``) that is also the transaction's
+    active organization when one is bound (a request acts in one organization at a time)."""
+    return (
+        f"({column} IS NULL OR ({S}.in_organization({column})"
+        f" AND {column} = COALESCE({S}.current_organization_id(), {column})))"
+    )
+
+
+# Keelstone (block B, k0021): an organization that never had a member (``populated`` is set by a
+# trigger at its first membership and never cleared). Its creator sees it and becomes its first
+# owner while it is in this state only: a creator removed later can neither read it nor add itself
+# back, even once every member is gone. ``{alias}`` is the table alias with its dot, or "". The
+# downgrade of k0021 writes the rules without the column.
+ORGANIZATION_NEVER_POPULATED = "NOT {alias}populated"
+
+
+def _never_populated(alias: str = "") -> str:
+    return ORGANIZATION_NEVER_POPULATED.format(alias=alias)
+
+
+_MESSAGE_VISIBLE = "EXISTS (SELECT 1 FROM messages m WHERE m.id = message_id)"
+_OWN_FILE = f"user_id = {ME} AND (message_id IS NULL OR {_MESSAGE_VISIBLE})"
 _CONVERSATION_WRITERS = f"{S}.conversation_access(conversation_id) IN ('owner', 'edit')"
+# Keelstone (block B, organization segregation): a share is written by the conversation's owner,
+# and a share with a user only with an active member of the conversation's organization. A public
+# link (no grantee) is valid only while its creator is one (ConversationShareService.get_by_token).
+_SHARE_WRITABLE = (
+    f"shared_by = {ME} AND {S}.conversation_access(conversation_id) = 'owner'"
+    f" AND (shared_with IS NULL OR {S}.conversation_member(conversation_id, shared_with))"
+)
 _ORG_ADMIN = f"{S}.has_org_role(organization_id, ARRAY['owner', 'admin'])"
 # The rules of MemberService, in the database: an owner manages every membership; an admin
 # manages members and viewers only, and grants no role above them.
@@ -217,8 +256,17 @@ POLICIES: dict[str, list[Policy]] = {
         Policy("UPDATE", using=f"id = {ME}", check=f"id = {ME}"),
     ],
     "organizations": [
-        Policy("SELECT", using=f"{S}.in_organization(id) OR created_by_user_id = {ME}"),
-        Policy("INSERT", check=f"created_by_user_id = {ME}"),
+        # Keelstone (block B): its creator sees an organization that never had a member (the
+        # moment it is created, before its first owner is added); after that, its members in
+        # force only.
+        Policy(
+            "SELECT",
+            using=f"{S}.in_organization(id) OR (created_by_user_id = {ME} AND {_never_populated()})",
+            requires=("populated",),
+        ),
+        # Keelstone (block B): a new organization is created unpopulated (the column is frozen for
+        # updates; this keeps an insert from setting it either).
+        Policy("INSERT", check=f"created_by_user_id = {ME} AND {_never_populated()}", requires=("populated",)),
         Policy(
             "UPDATE",
             using=f"{S}.has_org_role(id, ARRAY['owner', 'admin'])",
@@ -229,12 +277,13 @@ POLICIES: dict[str, list[Policy]] = {
     "organization_members": [
         Policy("SELECT", using=f"user_id = {ME} OR {S}.in_organization(organization_id)"),
         # An organization's creator becomes its first owner, once: a creator removed later
-        # cannot add itself back. Everyone else is added by an owner or admin, or through an
-        # invitation (system session).
+        # cannot add itself back (created_organization: an organization that never had a
+        # member). Everyone else is added by an owner or admin, or through an invitation (system
+        # session).
         Policy(
             "INSERT",
             check=f"{_MEMBERSHIP_MANAGER} OR (user_id = {ME} AND role::text = 'owner'"
-            f" AND {S}.created_organization(organization_id) AND NOT {S}.has_members(organization_id))",
+            f" AND {S}.created_organization(organization_id))",
         ),
         Policy("UPDATE", using=_MEMBERSHIP_MANAGER, check=_MEMBERSHIP_MANAGER),
         Policy("DELETE", using=f"{_MEMBERSHIP_MANAGER} OR user_id = {ME}"),
@@ -244,8 +293,14 @@ POLICIES: dict[str, list[Policy]] = {
     "conversations": [
         # Keelstone: conversation_access is the one rule of who reads a conversation, the API
         # keys of its organization included (a conversation without an author is theirs unless
-        # its author's account was deleted: author_deleted).
-        Policy("SELECT", using=f"user_id = {ME} OR {S}.conversation_access(id) IS NOT NULL"),
+        # its author's account was deleted: author_deleted). Its author too: a suspended or
+        # removed author no longer reads the conversations of that organization.
+        # The author's own row is read from its columns: the row an insert returns is not yet
+        # visible to conversation_access.
+        Policy(
+            "SELECT",
+            using=f"{_reachable('organization_id')} AND (user_id = {ME} OR {S}.conversation_access(id) IS NOT NULL)",
+        ),
         # A public demo is shown to anonymous visitors: only the platform administration marks
         # one (system session), so a conversation is never created as one.
         # Keelstone: nor as a conversation kept after its author's deletion (author_deleted).
@@ -265,16 +320,9 @@ POLICIES: dict[str, list[Policy]] = {
     ],
     "conversation_shares": [
         Policy("SELECT", using=f"shared_by = {ME} OR shared_with = {ME}"),
-        Policy(
-            "INSERT",
-            check=f"shared_by = {ME} AND {S}.conversation_access(conversation_id) = 'owner'",
-        ),
+        Policy("INSERT", check=_SHARE_WRITABLE),
         # A share stays on a conversation its author owns: it cannot be moved to another one.
-        Policy(
-            "UPDATE",
-            using=f"shared_by = {ME}",
-            check=f"shared_by = {ME} AND {S}.conversation_access(conversation_id) = 'owner'",
-        ),
+        Policy("UPDATE", using=f"shared_by = {ME}", check=_SHARE_WRITABLE),
         Policy("DELETE", using=f"shared_by = {ME} OR shared_with = {ME}"),
     ],
     "messages": [
@@ -294,15 +342,15 @@ POLICIES: dict[str, list[Policy]] = {
     "message_ratings": _all(
         f"user_id = {ME} AND EXISTS (SELECT 1 FROM messages m WHERE m.id = message_id)"
     ),
+    # Keelstone (block B): a file attached to a message belongs where the message is: it is read
+    # through the message only (conversation_access), so a member suspended or removed from the
+    # organization, its uploader included, no longer reads it. A file not yet attached is its
+    # uploader's. Changes need the uploader and, once attached, the message.
     "chat_files": [
-        Policy(
-            "SELECT",
-            using=f"user_id = {ME}"
-            " OR (message_id IS NOT NULL AND EXISTS (SELECT 1 FROM messages m WHERE m.id = message_id))",
-        ),
+        Policy("SELECT", using=f"CASE WHEN message_id IS NULL THEN user_id = {ME} ELSE {_MESSAGE_VISIBLE} END"),
         Policy("INSERT", check=f"user_id = {ME}"),
-        Policy("UPDATE", using=f"user_id = {ME}", check=f"user_id = {ME}"),
-        Policy("DELETE", using=f"user_id = {ME}"),
+        Policy("UPDATE", using=_OWN_FILE, check=_OWN_FILE),
+        Policy("DELETE", using=_OWN_FILE),
     ],
     "user_slash_commands": _all(f"user_id = {ME}"),
     # Contents of documents and chat files: personal objects to their user, organization
@@ -401,6 +449,8 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     ),
     "conversations": ("user_id", "organization_id", "is_demo", "author_deleted"),
     "conversation_shares": ("shared_by",),
+    # Keelstone (block B): set by a trigger at the first membership, never by a request.
+    "organizations": ("populated",),
     "organization_members": ("organization_id", "user_id"),
     "stored_objects": (
         "organization_id", "user_id", "backend", "storage_key", "previous_backend", "previous_key"
@@ -427,7 +477,22 @@ NON_DECREASING_COLUMNS: dict[str, tuple[str, ...]] = {
 # in the session registry, whichever path raised it, so the list of sessions shows none of them
 # in force. ``revoked_by`` is the acting user of the transaction (NULL in system sessions).
 SESSION_VERSION = ("users", "token_epoch", "user_sessions")
+
+# Keelstone (block B, k0021): a suspended membership grants nothing in its organization: the
+# functions below that read memberships for the acting user count only those in force. The
+# downgrade of k0021 writes them without it ("true").
+MEMBERSHIP_IN_FORCE = "{alias}.suspended_at IS NULL"
+
+
+def _in_force(alias: str) -> str:
+    return MEMBERSHIP_IN_FORCE.format(alias=alias)
+
+
 SESSION_VERSION_TRIGGER = f"{POLICY_PREFIX}token_epoch_ends_sessions"
+# Keelstone (block B, k0021): triggers on organization_members (the end of a membership drops the
+# shares it leaves granting nothing; the first one marks its organization populated).
+MEMBERSHIP_END_TRIGGER = f"{POLICY_PREFIX}membership_end_drops_shares"
+POPULATED_TRIGGER = f"{POLICY_PREFIX}first_membership_populates"
 
 
 def definer_clause(schema: str, volatility: str = "STABLE") -> str:
@@ -444,6 +509,11 @@ def _functions(schema: str) -> list[str]:
     membership and share tables without recursing into those tables' own policies."""
     member = (
         "SELECT EXISTS (SELECT 1 FROM organization_members m"
+        f" WHERE m.organization_id = org AND m.user_id = {S}.current_user_id() AND {_in_force('m')})"
+    )
+    # A membership of the acting user, in force or suspended (a suspended member may still leave).
+    own_membership = (
+        "EXISTS (SELECT 1 FROM organization_members m"
         f" WHERE m.organization_id = org AND m.user_id = {S}.current_user_id())"
     )
     definer = definer_clause(schema)
@@ -462,39 +532,77 @@ def _functions(schema: str) -> list[str]:
             $$ SELECT org IS NOT NULL AND (
                 ({S}.is_service() AND org = {S}.current_organization_id())
                 OR (NOT {S}.is_service() AND EXISTS (SELECT 1 FROM organization_members m
-                    WHERE m.organization_id = org AND m.user_id = {S}.current_user_id()))) $$""",
+                    WHERE m.organization_id = org AND m.user_id = {S}.current_user_id()
+                    AND {_in_force('m')}))) $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.has_org_role(org uuid, roles text[]) RETURNS boolean {definer} AS
             $$ SELECT NOT {S}.is_service() AND EXISTS (SELECT 1 FROM organization_members m
                 WHERE m.organization_id = org AND m.user_id = {S}.current_user_id()
-                AND m.role::text = ANY (roles)) $$""",
+                AND m.role::text = ANY (roles) AND {_in_force('m')}) $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.shares_organization(other uuid) RETURNS boolean {definer} AS
             $$ SELECT EXISTS (SELECT 1 FROM organization_members mine
                 JOIN organization_members theirs ON theirs.organization_id = mine.organization_id
-                WHERE mine.user_id = {S}.current_user_id() AND theirs.user_id = other) $$""",
+                WHERE mine.user_id = {S}.current_user_id() AND theirs.user_id = other
+                AND {_in_force('mine')}) $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.has_members(org uuid) RETURNS boolean {definer} AS
             $$ SELECT EXISTS (SELECT 1 FROM organization_members m WHERE m.organization_id = org) $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.created_organization(org uuid) RETURNS boolean {definer} AS
             $$ SELECT EXISTS (SELECT 1 FROM organizations o
-                WHERE o.id = org AND o.created_by_user_id = {S}.current_user_id()) $$""",
+                WHERE o.id = org AND o.created_by_user_id = {S}.current_user_id()
+                AND {_never_populated('o.')}) $$""",
 {%- if enable_rag %}
         # Whether a collection belongs to a knowledge base, visible to the user or not (the
         # policies of sync sources; the knowledge bases' own policy hides the others).
         f"""CREATE OR REPLACE FUNCTION {S}.knowledge_base_collection(name text) RETURNS boolean {definer} AS
             $$ SELECT EXISTS (SELECT 1 FROM knowledge_bases k WHERE k.collection_name = name) $$""",
 {%- endif %}
-        # 'owner', 'edit', 'view' or NULL: how the acting user may use a conversation. A
+        # 'owner', 'edit', 'view' or NULL: how the acting principal may use a conversation. A
         # conversation without an author belongs to the API keys of its organization, unless its
         # author's account was deleted (kept for the members it was shared with, k0012).
+        # Keelstone (block B, organization segregation): a conversation of an organization is
+        # reached only by a principal in force in it (in_organization: an active membership, or an
+        # API key of that organization), and only in the transaction's active organization when
+        # one is bound; a share grants nothing to anyone else, and a conversation without an
+        # organization is its author's alone.
         f"""CREATE OR REPLACE FUNCTION {S}.conversation_access(conv uuid) RETURNS text {definer} AS
             $$ SELECT CASE
+                WHEN NOT {_reachable('c.organization_id')} THEN NULL
                 WHEN c.user_id IS NOT NULL AND c.user_id = {S}.current_user_id() THEN 'owner'
                 WHEN c.user_id IS NULL AND NOT c.author_deleted AND {S}.is_service()
                     AND c.organization_id = {S}.current_organization_id() THEN 'owner'
+                WHEN c.organization_id IS NULL THEN NULL
                 ELSE (SELECT s.permission::text FROM conversation_shares s
                       WHERE s.conversation_id = c.id AND s.shared_with = {S}.current_user_id()
                       ORDER BY (s.permission::text = 'edit') DESC LIMIT 1)
                END
                FROM conversations c WHERE c.id = conv $$""",
+        # Keelstone (block B): whether ``member`` holds a membership in force in the organization
+        # of the conversation (who a share may name).
+        f"""CREATE OR REPLACE FUNCTION {S}.conversation_member(conv uuid, member uuid) RETURNS boolean {definer} AS
+            $$ SELECT EXISTS (SELECT 1 FROM conversations c JOIN organization_members m
+                ON m.organization_id = c.organization_id
+                WHERE c.id = conv AND m.user_id = member AND {_in_force('m')}) $$""",
+        # Keelstone (block B): deletes the shares that grant nothing because they cross an
+        # organization: a share with a user who holds no membership (in force or suspended) in
+        # the conversation's organization, or of a conversation without one; a public link whose
+        # creator holds none. ``org`` limits it to one organization (NULL: all). Called by the
+        # removal of a member and by a member leaving (app/services/member.py) in their
+        # transaction, and by k0021 for the shares made before the rule; it deletes only rows
+        # that grant nothing. A suspension keeps the rows: they grant again when it is lifted.
+        f"""CREATE OR REPLACE FUNCTION {S}.drop_shares_outside_organization(org uuid) RETURNS integer
+            {definer_clause(schema, "VOLATILE")} AS
+            $$ WITH gone AS (
+                DELETE FROM conversation_shares s USING conversations c
+                WHERE c.id = s.conversation_id AND (org IS NULL OR c.organization_id = org)
+                  AND CASE
+                    WHEN s.shared_with IS NOT NULL THEN c.organization_id IS NULL OR NOT EXISTS (
+                        SELECT 1 FROM organization_members m
+                        WHERE m.organization_id = c.organization_id AND m.user_id = s.shared_with)
+                    ELSE c.organization_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM organization_members m
+                        WHERE m.organization_id = c.organization_id AND m.user_id = s.shared_by)
+                  END
+                RETURNING 1)
+               SELECT count(*)::integer FROM gone $$""",
         # Keelstone: deletes the conversations kept after their author's deletion that no member of
         # their organization may read any more (no share to a member): the last reader was
         # purged, left, was removed or gave the share up (app/repositories/conversation.py,
@@ -520,7 +628,48 @@ def _functions(schema: str) -> list[str]:
         f"""CREATE OR REPLACE FUNCTION {S}.lock_organization(org uuid) RETURNS boolean
             {definer_clause(schema, "VOLATILE")} AS
             $$ SELECT EXISTS (SELECT 1 FROM (SELECT o.id FROM organizations o
-                WHERE o.id = org AND {S}.in_organization(org) FOR SHARE OF o) locked) $$""",
+                WHERE o.id = org AND ({S}.in_organization(org) OR {own_membership})
+                FOR SHARE OF o) locked) $$""",
+        # Keelstone (block B): locks the acting user's own membership in an organization (FOR
+        # SHARE) for the rest of the transaction; whether it did. A change of memberships reads its
+        # requester under this lock, so a suspension or a change of role of the requester in
+        # progress is waited for and seen. The application login cannot lock the row itself: a
+        # lock needs the UPDATE policy, which an administrator's own row does not pass.
+        # Keelstone (block B): locks (FOR SHARE) the membership in force of ``member`` in the
+        # organization of a conversation the acting user owns; whether it did. A share names its
+        # grantee, and a public link its creator, under this lock, so that the removal of that
+        # membership waits for the share and then deletes it (MEMBERSHIP_END_TRIGGER), instead of
+        # missing a share committed meanwhile. Only the memberships conversation_member accepts.
+        f"""CREATE OR REPLACE FUNCTION {S}.lock_conversation_member(conv uuid, member uuid) RETURNS boolean
+            {definer_clause(schema, "VOLATILE")} AS
+            $$ SELECT {S}.conversation_access(conv) = 'owner' AND EXISTS (SELECT 1 FROM (
+                SELECT m.id FROM conversations c JOIN organization_members m
+                    ON m.organization_id = c.organization_id
+                WHERE c.id = conv AND m.user_id = member AND {_in_force('m')}
+                FOR SHARE OF m) locked) $$""",
+        # Keelstone (block B): trigger of MEMBERSHIP_END_TRIGGER. Whichever path ends a
+        # membership (a removal, leaving, a purge, a future one), the shares and links that it
+        # leaves granting nothing go with it: once per statement and organization (``ended`` is
+        # the statement's deleted rows).
+        f"""CREATE OR REPLACE FUNCTION {S}.membership_end_drops_shares() RETURNS trigger LANGUAGE plpgsql AS
+            $$ BEGIN
+                PERFORM {S}.drop_shares_outside_organization(org)
+                    FROM (SELECT DISTINCT organization_id AS org FROM ended) orgs;
+                RETURN NULL;
+            END $$""",
+        # Keelstone (block B): trigger of POPULATED_TRIGGER: an organization is populated at its
+        # first membership, with the owner's rights (no request may write the column).
+        f"""CREATE OR REPLACE FUNCTION {S}.mark_populated() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                UPDATE organizations SET populated = true WHERE id = NEW.organization_id AND NOT populated;
+                RETURN NULL;
+            END $$""",
+        f"""CREATE OR REPLACE FUNCTION {S}.lock_own_membership(org uuid) RETURNS boolean
+            {definer_clause(schema, "VOLATILE")} AS
+            $$ SELECT EXISTS (SELECT 1 FROM (SELECT m.id FROM organization_members m
+                WHERE m.organization_id = org AND m.user_id = {S}.current_user_id()
+                FOR SHARE OF m) locked) $$""",
         # Trigger of NON_DECREASING_COLUMNS; the column is the trigger's argument.
         f"""CREATE OR REPLACE FUNCTION {S}.refuse_decrease() RETURNS trigger LANGUAGE plpgsql AS
             $$ BEGIN
@@ -699,7 +848,31 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
         statements.append(_non_decreasing_statement(table, column, schema))
     if table == SESSION_VERSION[0]:
         statements.append(_session_version_statement(schema))
+    if table == "organization_members":
+        statements.append(_membership_triggers_statement(schema))
     return statements
+
+
+def _membership_triggers_statement(schema: str) -> str:
+    """The triggers of ``MEMBERSHIP_END_TRIGGER`` and ``POPULATED_TRIGGER``, once the column they
+    need exists (earlier migrations apply the policies of organization_members before k0021)."""
+    return _resolve(
+        f"""
+        DO $$ BEGIN
+            DROP TRIGGER IF EXISTS {MEMBERSHIP_END_TRIGGER} ON "organization_members";
+            DROP TRIGGER IF EXISTS {POPULATED_TRIGGER} ON "organization_members";
+            IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = '{schema}'
+                       AND table_name = 'organizations' AND column_name = 'populated') THEN
+                CREATE TRIGGER {MEMBERSHIP_END_TRIGGER} AFTER DELETE ON "organization_members"
+                    REFERENCING OLD TABLE AS ended
+                    FOR EACH STATEMENT EXECUTE FUNCTION {S}.membership_end_drops_shares();
+                CREATE TRIGGER {POPULATED_TRIGGER} AFTER INSERT ON "organization_members"
+                    FOR EACH ROW EXECUTE FUNCTION {S}.mark_populated();
+            END IF;
+        END $$
+        """,
+        schema,
+    )
 
 
 def _session_version_statement(schema: str) -> str:

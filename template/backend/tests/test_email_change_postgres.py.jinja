@@ -17,14 +17,14 @@ from httpx import ASGITransport, AsyncClient
 
 from app.api.deps import get_redis
 from app.core.config import settings
-from app.core.security import create_password_reset_token, get_password_hash, issue_session_tokens, verify_password
+from app.core.security import create_password_reset_token, get_password_hash, verify_password
 from app.db.models.user import User
 from app.main import app
 from app.repositories import user_repo
 from app.services import outbox
 from app.services.organization import OrganizationService
 from tests.fakes import MemoryRedis
-from tests.postgres import SegregatedDatabase, require_postgres, segregated_database, serving
+from tests.postgres import SegregatedDatabase, require_postgres, segregated_database, serving, started_session
 
 pytestmark = pytest.mark.anyio
 
@@ -104,8 +104,10 @@ async def _reload(database: SegregatedDatabase, user_id: Any) -> User:
         return user
 
 
-def _bearer(user: User) -> dict[str, str]:
-    return {"Authorization": f"Bearer {issue_session_tokens(user)[0]}"}
+async def _bearer(database: SegregatedDatabase, user: User) -> dict[str, str]:
+    """The access token of a new session of ``user``, registered as a sign-in registers it."""
+    access, _ = await started_session(database, user)
+    return {"Authorization": f"Bearer {access}"}
 
 
 def _fragment_token(url: str) -> str:
@@ -119,9 +121,9 @@ def _link_token(mailbox: MagicMock) -> str:
     return _fragment_token(mailbox.send_email_change.await_args.kwargs["confirm_url"])
 
 
-async def _change(client: AsyncClient, mailbox: MagicMock, user: User, new_email: str) -> None:
+async def _change(client: AsyncClient, database: SegregatedDatabase, mailbox: MagicMock, user: User, new_email: str) -> None:
     """Request and confirm a change of address, as the user would."""
-    requested = await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": new_email}, headers=_bearer(user))
+    requested = await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": new_email}, headers=await _bearer(database, user))
     assert requested.status_code == 202, requested.text
     confirmed = await client.post(f"{API}/auth/email/confirm", json={"token": _link_token(mailbox)})
     assert confirmed.status_code == 200, confirmed.text
@@ -130,11 +132,11 @@ async def _change(client: AsyncClient, mailbox: MagicMock, user: User, new_email
 async def test_a_new_address_is_pending_until_its_link_is_followed(client, database, mailbox) -> None:
     ada = await _user(database, "ada@example.com")
 
-    requested = await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@new.example"}, headers=_bearer(ada))
+    requested = await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@new.example"}, headers=await _bearer(database, ada))
 
     assert requested.status_code == 202, requested.text
     assert mailbox.send_email_change.await_args.kwargs["to"] == "ada@new.example"
-    me = await client.get(f"{API}/users/me", headers=_bearer(ada))
+    me = await client.get(f"{API}/users/me", headers=await _bearer(database, ada))
     assert me.json()["email"] == "ada@example.com"
 
     token = _link_token(mailbox)
@@ -152,18 +154,18 @@ async def test_the_profile_update_refuses_an_address(client, database) -> None:
     ada = await _user(database, "ada@example.com")
 
     response = await client.patch(
-        f"{API}/users/me", json={"full_name": "Ada", "email": "ada@new.example"}, headers=_bearer(ada)
+        f"{API}/users/me", json={"full_name": "Ada", "email": "ada@new.example"}, headers=await _bearer(database, ada)
     )
 
     assert response.status_code == 422
     after = await _reload(database, ada.id)
     assert (after.email, after.full_name) == ("ada@example.com", None)
-    assert (await client.patch(f"{API}/users/me", json={"full_name": "Ada"}, headers=_bearer(ada))).status_code == 200
+    assert (await client.patch(f"{API}/users/me", json={"full_name": "Ada"}, headers=await _bearer(database, ada))).status_code == 200
 
 
 async def test_a_link_to_an_address_taken_meanwhile_changes_nothing(client, database, mailbox) -> None:
     ada = await _user(database, "ada@example.com")
-    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "bob@example.com"}, headers=_bearer(ada))
+    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "bob@example.com"}, headers=await _bearer(database, ada))
     await _user(database, "bob@example.com")
 
     confirmed = await client.post(f"{API}/auth/email/confirm", json={"token": _link_token(mailbox)})
@@ -174,8 +176,8 @@ async def test_a_link_to_an_address_taken_meanwhile_changes_nothing(client, data
 
 async def test_a_link_issued_before_a_sign_out_everywhere_is_void(client, database, mailbox) -> None:
     ada = await _user(database, "ada@example.com")
-    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@new.example"}, headers=_bearer(ada))
-    await client.post(f"{API}/auth/logout-all", headers=_bearer(ada))
+    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@new.example"}, headers=await _bearer(database, ada))
+    await client.post(f"{API}/auth/logout-all", headers=await _bearer(database, ada))
 
     confirmed = await client.post(f"{API}/auth/email/confirm", json={"token": _link_token(mailbox)})
 
@@ -188,12 +190,12 @@ async def test_a_request_for_the_current_or_a_taken_address_sends_nothing(client
     account in any organization; nothing reaches the taken address."""
     ada = await _user(database, "ada@example.com")
     await _user(database, "bob@other.example")  # in another organization
-    free = await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@new.example"}, headers=_bearer(ada))
+    free = await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@new.example"}, headers=await _bearer(database, ada))
     mailbox.reset_mock()
 
-    same = await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ADA@example.com"}, headers=_bearer(ada))
+    same = await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ADA@example.com"}, headers=await _bearer(database, ada))
     assert mailbox.mock_calls == [] and _sent_to(mailbox, "ada@example.com") == []
-    taken = await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "bob@other.example"}, headers=_bearer(ada))
+    taken = await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "bob@other.example"}, headers=await _bearer(database, ada))
 
     assert free.status_code == same.status_code == taken.status_code == 202
     assert free.json() == same.json() == taken.json()
@@ -223,7 +225,7 @@ async def test_only_an_unexpired_change_link_of_an_active_account_confirms(clien
     for token in (reset_link, expired, "not-a-signed-link"):
         refused = await client.post(f"{API}/auth/email/confirm", json={"token": token})
         assert refused.status_code == 401, token
-    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@new.example"}, headers=_bearer(ada))
+    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@new.example"}, headers=await _bearer(database, ada))
     async with database.system() as db:
         await user_repo.update(db, db_user=await user_repo.get_by_id(db, ada.id), update_data={"is_active": False})
         await db.commit()
@@ -237,9 +239,9 @@ async def test_only_an_unexpired_change_link_of_an_active_account_confirms(clien
 async def test_a_link_for_one_account_cannot_be_replayed_after_another_change(client, database, mailbox) -> None:
     """Two links outstanding: the first one followed voids the other (bound to the address)."""
     ada = await _user(database, "ada@example.com")
-    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@one.example"}, headers=_bearer(ada))
+    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@one.example"}, headers=await _bearer(database, ada))
     first = _link_token(mailbox)
-    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@two.example"}, headers=_bearer(ada))
+    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@two.example"}, headers=await _bearer(database, ada))
     second = _link_token(mailbox)
 
     assert (await client.post(f"{API}/auth/email/confirm", json={"token": second})).status_code == 200
@@ -255,7 +257,7 @@ async def test_a_change_needs_the_current_password(client, database, mailbox, pr
     """A session alone (a stolen cookie, an unlocked computer) cannot move the account."""
     ada = await _user(database, "ada@example.com")
 
-    refused = await client.post(f"{API}/users/me/email", json={"email": "ada@new.example", **proof}, headers=_bearer(ada))
+    refused = await client.post(f"{API}/users/me/email", json={"email": "ada@new.example", **proof}, headers=await _bearer(database, ada))
 
     assert refused.status_code == 400
     assert mailbox.mock_calls == []
@@ -275,14 +277,14 @@ async def test_password_guesses_leave_the_sign_in_limit_alone(client, database, 
         guess = await client.patch(
             f"{API}/users/me/password",
             json={"current_password": f"guess-{n:04d}", "new_password": "new-password-9"},
-            headers=_bearer(ada),
+            headers=await _bearer(database, ada),
         )
         assert guess.status_code == 400, guess.text
 
     right = await client.patch(
         f"{API}/users/me/password",
         json={"current_password": PASSWORD, "new_password": "new-password-9"},
-        headers=_bearer(ada),
+        headers=await _bearer(database, ada),
     )
     colleague = await client.post(f"{API}/auth/login", data={"username": "bob@example.com", "password": PASSWORD})
 
@@ -315,7 +317,7 @@ async def test_password_guesses_share_one_budget_across_routes(client, database,
             wrong = await other.patch(
                 f"{API}/users/me/password",
                 json={"current_password": f"guess-{n:04d}", "new_password": "new-password-9"},
-                headers=_bearer(ada),
+                headers=await _bearer(database, ada),
             )
         assert wrong.status_code == 400, wrong.text
 
@@ -323,17 +325,17 @@ async def test_password_guesses_share_one_budget_across_routes(client, database,
         change = await other.patch(
             f"{API}/users/me/password",
             json={"current_password": PASSWORD, "new_password": "new-password-9"},
-            headers=_bearer(ada),
+            headers=await _bearer(database, ada),
         )
     async with elsewhere(2) as other:
         move = await other.post(
             f"{API}/users/me/email",
             json={"email": "ada@new.example", "current_password": PASSWORD},
-            headers=_bearer(ada),
+            headers=await _bearer(database, ada),
         )
     async with elsewhere(3) as other:
         delete = await other.request(
-            "DELETE", f"{API}/users/me", json={"current_password": PASSWORD}, headers=_bearer(ada)
+            "DELETE", f"{API}/users/me", json={"current_password": PASSWORD}, headers=await _bearer(database, ada)
         )
 
     for refused in (change, move, delete):
@@ -352,7 +354,7 @@ async def test_password_changes_are_limited_per_client_ip(client, database) -> N
         await client.patch(
             f"{API}/users/me/password",
             json={"current_password": "wrong-password-0", "new_password": "new-password-9"},
-            headers=_bearer(user),
+            headers=await _bearer(database, user),
         )
         for user in users
     ]
@@ -368,8 +370,8 @@ async def test_the_own_record_tells_whether_the_account_has_a_password(client, d
     ada = await _user(database, "ada@example.com")
     sso = await _user(database, "sso@example.com", hashed_password=None)
 
-    mine = (await client.get(f"{API}/users/me", headers=_bearer(ada))).json()
-    theirs = (await client.get(f"{API}/users/me", headers=_bearer(sso))).json()
+    mine = (await client.get(f"{API}/users/me", headers=await _bearer(database, ada))).json()
+    theirs = (await client.get(f"{API}/users/me", headers=await _bearer(database, sso))).json()
 
     assert (mine["has_password"], theirs["has_password"]) == (True, False)
     assert "hashed_password" not in mine
@@ -393,20 +395,18 @@ async def test_the_own_record_does_not_read_the_password_hash(client, database) 
         patch.object(user_service, "system_session", recording),
         patch.object(user_repo, "get_password_hash", AsyncMock(side_effect=AssertionError("hash read"))),
     ):
-        me = await client.get(f"{API}/users/me", headers=_bearer(ada))
+        me = await client.get(f"{API}/users/me", headers=await _bearer(database, ada))
 
     assert me.status_code == 200, me.text
     assert me.json()["has_password"] is True
     assert reasons == ["own profile: whether the account has a password"]
 
 
-def _access_signed_in(user: User, seconds_ago: int) -> dict[str, str]:
+async def _access_signed_in(database: SegregatedDatabase, user: User, seconds_ago: int) -> dict[str, str]:
     """A bearer token of a session that started ``seconds_ago`` seconds ago."""
     import time
 
-    from app.core.security import create_access_token
-
-    token = create_access_token(user.id, version=user.token_epoch, signed_in_at=int(time.time()) - seconds_ago)
+    token, _ = await started_session(database, user, signed_in_at=int(time.time()) - seconds_ago)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -416,21 +416,24 @@ async def test_an_account_without_a_password_needs_a_recent_sign_in(client, data
     window = int(REAUTHENTICATION_WINDOW.total_seconds())
     sso = await _user(database, "sso@example.com", hashed_password=None)
 
-    stale = await client.post(f"{API}/users/me/email", json={"email": "sso@new.example"}, headers=_access_signed_in(sso, window + 5))
+    stale = await client.post(f"{API}/users/me/email", json={"email": "sso@new.example"}, headers=await _access_signed_in(database, sso, window + 5))
     assert stale.status_code == 403
     assert stale.json()["details"]["reason"] == "recent_sign_in_required"
     assert mailbox.mock_calls == []
 
-    fresh = await client.post(f"{API}/users/me/email", json={"email": "sso@new.example"}, headers=_access_signed_in(sso, 10))
+    fresh = await client.post(f"{API}/users/me/email", json={"email": "sso@new.example"}, headers=await _access_signed_in(database, sso, 10))
     assert fresh.status_code == 202, fresh.text
 
 
 async def test_a_token_without_a_sign_in_time_is_not_a_recent_sign_in(client, database, mailbox) -> None:
     """Impersonation tokens and tokens issued before the upgrade carry no ``auth_time``."""
     from app.core.security import create_access_token
+    from tests.postgres import registered_session_id
 
     sso = await _user(database, "sso@example.com", hashed_password=None)
-    token = create_access_token(sso.id, version=sso.token_epoch)
+    token = create_access_token(
+        sso.id, version=sso.token_epoch, session_id=await registered_session_id(database, sso)
+    )
 
     refused = await client.post(
         f"{API}/users/me/email", json={"email": "sso@new.example"}, headers={"Authorization": f"Bearer {token}"}
@@ -499,11 +502,11 @@ async def test_deleting_the_account_needs_the_current_password(client, database,
     """A session alone (a stolen cookie, an unlocked computer) cannot delete the account."""
     ada = await _user(database, "ada@example.com")
 
-    refused = await _delete_me(client, _bearer(ada), **proof)
+    refused = await _delete_me(client, await _bearer(database, ada), **proof)
 
     assert refused.status_code == 400, refused.text
     deletions.assert_not_awaited()
-    accepted = await _delete_me(client, _bearer(ada), current_password=PASSWORD)
+    accepted = await _delete_me(client, await _bearer(database, ada), current_password=PASSWORD)
     assert accepted.status_code == 202, accepted.text
     assert deletions.await_args.args == (ada.id,)
 
@@ -514,12 +517,12 @@ async def test_deleting_an_account_without_a_password_needs_a_recent_sign_in(cli
     window = int(REAUTHENTICATION_WINDOW.total_seconds())
     sso = await _user(database, "sso@example.com", hashed_password=None)
 
-    stale = await _delete_me(client, _access_signed_in(sso, window + 5))
+    stale = await _delete_me(client, await _access_signed_in(database, sso, window + 5))
     assert stale.status_code == 403
     assert stale.json()["details"]["reason"] == "recent_sign_in_required"
     deletions.assert_not_awaited()
 
-    fresh = await _delete_me(client, _access_signed_in(sso, 10))
+    fresh = await _delete_me(client, await _access_signed_in(database, sso, 10))
     assert fresh.status_code == 202, fresh.text
     assert deletions.await_args.args == (sso.id,)
 {%- if enable_rate_limiting %}
@@ -561,10 +564,10 @@ async def test_password_routes_fail_closed_while_the_limiter_is_down(
     answers = {
         "login": await client.post(f"{API}/auth/login", data={"username": "ada@example.com", "password": PASSWORD}),
         "password": await client.patch(
-            f"{API}/users/me/password", json={**proof, "new_password": "new-password-9"}, headers=_bearer(ada)
+            f"{API}/users/me/password", json={**proof, "new_password": "new-password-9"}, headers=await _bearer(database, ada)
         ),
-        "email": await client.post(f"{API}/users/me/email", json={**proof, "email": "ada@new.example"}, headers=_bearer(ada)),
-        "delete": await _delete_me(client, {**_bearer(ada), "Accept-Language": "it"}, **proof),
+        "email": await client.post(f"{API}/users/me/email", json={**proof, "email": "ada@new.example"}, headers=await _bearer(database, ada)),
+        "delete": await _delete_me(client, {**await _bearer(database, ada), "Accept-Language": "it"}, **proof),
     }
 
     for route, answer in answers.items():
@@ -582,8 +585,9 @@ async def test_password_routes_fail_closed_while_the_limiter_is_down(
 
 async def test_during_a_redis_outage_sessions_neither_renew_nor_end(client, database, limiter_down) -> None:
     """The whole Redis is down: the limiter and the records of refresh tokens. A refresh passes
-    the limiter (category ``refresh`` fails open) and is refused by the token store; an access
-    token keeps working until it expires."""
+    the limiter (category ``refresh`` fails open) and is refused by the token store; a request
+    with an access token is served, since its session is checked in PostgreSQL with its user
+    (Keelstone, block B)."""
     from app.core.security import create_refresh_token
     from tests.fakes import DownRedis
 
@@ -592,7 +596,7 @@ async def test_during_a_redis_outage_sessions_neither_renew_nor_end(client, data
     app.dependency_overrides[get_redis] = DownRedis
 
     renewed = await client.post(f"{API}/auth/refresh", json={"refresh_token": refresh})
-    me = await client.get(f"{API}/users/me", headers=_bearer(ada))
+    me = await client.get(f"{API}/users/me", headers=await _bearer(database, ada))
 
     assert renewed.status_code == 503, renewed.text
     assert renewed.json()["code"] == "SESSION_STORE_UNAVAILABLE"
@@ -607,7 +611,7 @@ async def test_during_a_redis_outage_sessions_neither_renew_nor_end(client, data
 async def test_the_address_in_force_is_told_of_a_request_and_of_the_change(client, database, mailbox) -> None:
     ada = await _user(database, "ada@example.com", full_name="Ada")
 
-    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@new.example"}, headers=_bearer(ada))
+    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@new.example"}, headers=await _bearer(database, ada))
 
     token = _link_token(mailbox)
     requested = mailbox.send_email_change_requested.await_args.kwargs
@@ -677,7 +681,7 @@ async def test_account_emails_are_sent_after_the_response(client, database, mail
         getattr(mailbox, method).side_effect = lambda *args, _m=method, **kwargs: events.append(_m)
 
     async with AsyncClient(transport=ASGITransport(app=_spied(events)), base_url="http://test") as spied:
-        answer = await spied.post(f"{API}{path}", json=body, headers=_bearer(ada))
+        answer = await spied.post(f"{API}{path}", json=body, headers=await _bearer(database, ada))
 
     assert answer.status_code in (200, 202), answer.text
     assert mail in events
@@ -693,7 +697,7 @@ async def test_the_welcome_of_an_account_created_by_an_administrator_follows_the
 
     async with AsyncClient(transport=ASGITransport(app=_spied(events)), base_url="http://test") as spied:
         created = await spied.post(
-            f"{API}/users", json={"email": "new@example.com", "password": PASSWORD}, headers=_bearer(admin)
+            f"{API}/users", json={"email": "new@example.com", "password": PASSWORD}, headers=await _bearer(database, admin)
         )
 
     assert created.status_code == 201, created.text
@@ -706,7 +710,7 @@ async def test_no_email_leaves_when_the_transaction_fails(client, database, mail
 
     ada = await _user(database, "ada@example.com")
     await client.post(
-        f"{API}/users/me/email", json={"email": "ada@new.example", "current_password": PASSWORD}, headers=_bearer(ada)
+        f"{API}/users/me/email", json={"email": "ada@new.example", "current_password": PASSWORD}, headers=await _bearer(database, ada)
     )
     token = _link_token(mailbox)
     mailbox.reset_mock()
@@ -739,7 +743,7 @@ async def test_a_reset_link_sent_to_the_previous_address_is_void_after_a_change(
     assert (await client.post(f"{API}/auth/password-reset/request", json={"email": "ada@example.com"})).status_code == 200
     old_link = _fragment_token(mailbox.send_password_reset.await_args.kwargs["reset_url"])
 
-    await _change(client, mailbox, ada, "ada@new.example")
+    await _change(client, database, mailbox, ada, "ada@new.example")
 
     reset = await client.post(
         f"{API}/auth/password-reset/confirm", json={"token": old_link, "new_password": "taken-over-1"}
@@ -756,14 +760,14 @@ async def test_a_sign_in_link_sent_to_the_previous_address_is_void_after_a_chang
     assert (await client.post(f"{API}/auth/magic-link/request", json={"email": "ada@example.com"})).status_code == 200
     old_link = _fragment_token(mailbox.send_magic_link.await_args.kwargs["magic_url"])
 
-    await _change(client, mailbox, ada, "ada@new.example")
+    await _change(client, database, mailbox, ada, "ada@new.example")
 
     assert (await client.post(f"{API}/auth/magic-link/verify", json={"token": old_link})).status_code == 401
 
 
 async def test_links_sent_to_the_address_in_force_still_work(client, database, mailbox) -> None:
     ada = await _user(database, "ada@example.com")
-    await _change(client, mailbox, ada, "ada@new.example")
+    await _change(client, database, mailbox, ada, "ada@new.example")
     await client.post(f"{API}/auth/magic-link/request", json={"email": "ada@new.example"})
     link = _fragment_token(mailbox.send_magic_link.await_args.kwargs["magic_url"])
 
@@ -859,10 +863,10 @@ async def test_a_change_link_cannot_be_replayed_after_a_round_trip(client, datab
     """A to B, then B back to A: the first link names A and the same session version again,
     but every confirmed change raised the magic-link epoch it carries."""
     ada = await _user(database, "ada@example.com")
-    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@b.example"}, headers=_bearer(ada))
+    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "ada@b.example"}, headers=await _bearer(database, ada))
     to_b = _link_token(mailbox)
     assert (await client.post(f"{API}/auth/email/confirm", json={"token": to_b})).status_code == 200
-    await _change(client, mailbox, ada, "ada@example.com")
+    await _change(client, database, mailbox, ada, "ada@example.com")
 
     replayed = await client.post(f"{API}/auth/email/confirm", json={"token": to_b})
 
@@ -902,7 +906,7 @@ async def test_two_change_links_confirmed_at_once_change_the_address_once(
     ada = await _user(database, "ada@example.com")
     links = []
     for address in ("ada@one.example", "ada@two.example"):
-        await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": address}, headers=_bearer(ada))
+        await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": address}, headers=await _bearer(database, ada))
         links.append(_link_token(mailbox))
 
     answers = await asyncio.gather(
@@ -928,10 +932,10 @@ async def test_change_requests_are_limited_per_user(client, database, mailbox) -
     assert 0 < limit < (DEFAULT_RATE_LIMITS[RateLimitCategory.REAUTH].per_user or 0)
 
     statuses = [
-        (await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": f"ada@{n}.example"}, headers=_bearer(ada))).status_code
+        (await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": f"ada@{n}.example"}, headers=await _bearer(database, ada))).status_code
         for n in range(limit + 1)
     ]
-    other = await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "bob@new.example"}, headers=_bearer(bob))
+    other = await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": "bob@new.example"}, headers=await _bearer(database, bob))
 
     assert statuses == [202] * limit + [429]
     assert other.status_code == 202
@@ -948,7 +952,7 @@ async def test_change_requests_are_limited_per_client_ip(client, database, mailb
     for n in range(per_ip + 1):
         user = users[n // per_user]
         answers.append(
-            await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": f"new{n}@example.com"}, headers=_bearer(user))
+            await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": f"new{n}@example.com"}, headers=await _bearer(database, user))
         )
 
     assert [answer.status_code for answer in answers] == [202] * per_ip + [429]
@@ -1015,8 +1019,8 @@ async def _sso_sign_in(database: SegregatedDatabase, email: str) -> User:
 async def test_an_identity_cannot_wait_on_an_address_for_its_owner(client, database) -> None:
     """The proof of concept: change the address, the owner resets, sign in again by SSO."""
     attacker = await _sso_sign_in(database, "attacker@evil.example")
-    await client.patch(f"{API}/users/me", json={"email": VICTIM}, headers=_bearer(attacker))
-    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": VICTIM}, headers=_bearer(attacker))
+    await client.patch(f"{API}/users/me", json={"email": VICTIM}, headers=await _bearer(database, attacker))
+    await client.post(f"{API}/users/me/email", json={"current_password": PASSWORD, "email": VICTIM}, headers=await _bearer(database, attacker))
 
     registered = await client.post(f"{API}/auth/register", json={"email": VICTIM, "password": "victim-pass-1"})
     assert registered.status_code == 202

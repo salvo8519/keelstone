@@ -1,0 +1,129 @@
+{%- if enable_teams and use_postgresql %}
+"""suspension of a member's access to one organization (Keelstone, block B)
+
+Revision ID: k0021_member_suspension
+Revises: k0020_user_sessions
+Create Date: 2026-12-22T00:00:00+00:00
+
+Adds organization_members.suspended_at and suspended_by (decision record 0001): an owner or
+administrator suspends a member's access to their organization instead of ending sessions, which
+span every organization of the user (app/services/member.py). The functions of row level
+security count only memberships in force (MEMBERSHIP_IN_FORCE, app/db/tenancy.py), so a suspended
+member reaches none of the organization's rows; the policies of organization_members are applied
+again so that owners and administrators may write the new columns.
+
+Organization segregation (decision record 0003): a conversation of an organization is reached only
+by its active members, in the request's active organization, and shared only with them
+(conversation_access, conversation_member). The policies of organizations, conversations and
+conversation_shares are applied again with these rules, and the shares made before them that
+cross an organization (a grantee, or the creator of a public link, without a membership in the
+conversation's organization) are deleted (drop_shares_outside_organization): they grant nothing
+any more. The conversations kept after their author's deletion that this leaves without a reader
+are deleted with them, as every change that removes a last reader does.
+
+Organizations gain ``populated``, set by a trigger at their first membership (backfilled true for
+every existing organization): a creator sees and joins only an organization that never had a
+member. The end of a membership drops, by trigger, the shares and links it leaves granting
+nothing. Files attached to a message are read through the message only.
+
+Irreversible: the shares and links deleted here, and the conversations kept after their author's
+deletion that this leaves without a reader (drop_unread_kept_conversations), are not restored by
+the downgrade. Back the database up before upgrading.
+
+The downgrade writes the functions and the policies of organizations without the suspension and
+populated conditions first, removes the triggers, then drops the columns: every suspended member
+gets their access back.
+"""
+
+from dataclasses import replace
+from unittest.mock import patch
+
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects import postgresql
+
+from app.db import tenancy
+from app.db.tenancy import security_schema, segregation_statements
+
+revision = "k0021_member_suspension"
+down_revision = "k0020_user_sessions"
+branch_labels = None
+depends_on = None
+
+TABLE = "organization_members"
+ORGANIZATIONS = "organizations"
+# Tables whose policies read the rules of this migration.
+SEGREGATED = {TABLE, ORGANIZATIONS, "conversations", "conversation_shares", "chat_files"}
+CHAT_FILES = "chat_files"
+# The rule of an organization without members, as k0020 had it (no column).
+WITHOUT_MEMBERS = "NOT @.has_members({alias}id)"
+# The policies of chat_files as k0020 left them: a file read by its uploader or with its message.
+_ME = tenancy.ME
+PREVIOUS_CHAT_FILES = [
+    tenancy.Policy("SELECT", using=f"user_id = {_ME} OR (message_id IS NOT NULL AND {tenancy._MESSAGE_VISIBLE})"),
+    tenancy.Policy("INSERT", check=f"user_id = {_ME}"),
+    tenancy.Policy("UPDATE", using=f"user_id = {_ME}", check=f"user_id = {_ME}"),
+    tenancy.Policy("DELETE", using=f"user_id = {_ME}"),
+]
+# Functions this migration adds that nothing reads once it is undone.
+ADDED_FUNCTIONS = (
+    "lock_conversation_member(uuid, uuid)",
+    "lock_own_membership(uuid)",
+    "membership_end_drops_shares()",
+    "mark_populated()",
+)
+
+
+def _segregated() -> set[str]:
+    return SEGREGATED & set(sa.inspect(op.get_bind()).get_table_names())
+
+
+def upgrade() -> None:
+    op.add_column(TABLE, sa.Column("suspended_at", sa.DateTime(timezone=True), nullable=True))
+    op.add_column(TABLE, sa.Column("suspended_by", postgresql.UUID(as_uuid=True), nullable=True))
+    op.create_foreign_key(
+        op.f(f"{TABLE}_suspended_by_fkey"), TABLE, "users", ["suspended_by"], ["id"], ondelete="SET NULL"
+    )
+    # Every existing organization was populated when it was created (its first owner joins in the
+    # same transaction); new ones start unpopulated.
+    op.add_column(ORGANIZATIONS, sa.Column("populated", sa.Boolean(), nullable=False, server_default=sa.true()))
+    op.alter_column(ORGANIZATIONS, "populated", server_default=sa.false())
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements(_segregated()):
+        op.execute(statement)
+    security = security_schema("public")
+    op.execute(f'SELECT "{security}".drop_shares_outside_organization(NULL)')
+    op.execute(f'SELECT "{security}".drop_unread_kept_conversations()')
+
+
+def downgrade() -> None:
+    # The functions and the policies of organizations and chat_files without the columns and the
+    # rules of this migration, before the columns go.
+    without = WITHOUT_MEMBERS.format(alias="")
+
+    def previous(rule: str | None) -> str | None:
+        return rule.replace(tenancy._never_populated(), without) if rule else rule
+
+    organizations = [
+        replace(policy, using=previous(policy.using), check=previous(policy.check), requires=())
+        if "populated" in policy.requires
+        else policy
+        for policy in tenancy.POLICIES[ORGANIZATIONS]
+    ]
+    with (
+        patch.object(tenancy, "MEMBERSHIP_IN_FORCE", "true"),
+        patch.object(tenancy, "ORGANIZATION_NEVER_POPULATED", WITHOUT_MEMBERS),
+        patch.dict(tenancy.POLICIES, {ORGANIZATIONS: organizations, CHAT_FILES: PREVIOUS_CHAT_FILES}),
+    ):
+        for statement in segregation_statements({TABLE, ORGANIZATIONS} | (_segregated() & {CHAT_FILES})):
+            op.execute(statement)
+    for trigger in (tenancy.MEMBERSHIP_END_TRIGGER, tenancy.POPULATED_TRIGGER):
+        op.execute(f'DROP TRIGGER IF EXISTS {trigger} ON "{TABLE}"')
+    security = security_schema("public")
+    for function in ADDED_FUNCTIONS:
+        op.execute(f'DROP FUNCTION IF EXISTS "{security}".{function}')
+    op.drop_column(ORGANIZATIONS, "populated")
+    op.drop_constraint(op.f(f"{TABLE}_suspended_by_fkey"), TABLE, type_="foreignkey")
+    op.drop_column(TABLE, "suspended_by")
+    op.drop_column(TABLE, "suspended_at")
+{%- endif %}

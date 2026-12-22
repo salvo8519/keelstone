@@ -13,7 +13,7 @@ import { client } from "./client/client.gen"
 import { ThemeProvider } from "./components/theme-provider"
 import { Toaster } from "./components/ui/sonner"
 import { currentLanguage } from "./i18n"
-import { API_URL, presentsCredential } from "./lib/api"
+import { API_URL, endsSession, presentsCredential } from "./lib/api"
 import { renewalEndsSession, renewOnce } from "./lib/renewal"
 import { clearOnAccountChange, session, withOrganization } from "./lib/session"
 import "./index.css"
@@ -70,15 +70,12 @@ client.instance.interceptors.response.use(undefined, async (error) => {
   return client.instance.request(request)
 })
 
-// Only 401 ends the session. A 403 is a missing role or scope in the active organization
-// (upstream signed the user out on 403 too). Upstream also ended it on the 401 of a wrong
-// password or an expired link, reloading the page before its message could be read.
+// Only 401 ends the session (endsSession). A 403 is a missing role or scope in the active
+// organization (upstream signed the user out on 403 too), a 503 a busy database or session
+// store. Upstream also ended it on the 401 of a wrong password or an expired link,
+// reloading the page before its message could be read.
 const handleApiError = (error: Error) => {
-  if (
-    error instanceof AxiosError &&
-    error.response?.status === 401 &&
-    !presentsCredential(error.config?.url)
-  ) {
+  if (endsSession(error)) {
     session.signOut()
     window.location.href = "/login"
   }

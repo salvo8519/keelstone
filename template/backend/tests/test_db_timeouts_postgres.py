@@ -5,22 +5,25 @@ A request waits for a lock, and runs, for a bounded time (``DB_LOCK_TIMEOUT_MS``
 client retries instead of taking it for the end of its session. System work is not bounded.
 """
 
+import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from starlette.requests import Request
 
-from app.api.exception_handlers import database_busy
+from app.api.exception_handlers import database_busy, database_exception_handler
 from app.core.config import settings
 from app.core.exceptions import DatabaseBusyError
 from app.core.i18n import gettext
-from app.core.security import get_password_hash, issue_session_tokens
+from app.core.security import get_password_hash
 from app.db.session import ENGINE_SETTINGS
 from app.main import app
 from app.repositories import user_repo
-from tests.postgres import SegregatedDatabase, require_postgres, segregated_database, serving
+from tests.postgres import SegregatedDatabase, require_postgres, segregated_database, serving, started_session
 
 pytestmark = pytest.mark.anyio
 
@@ -44,6 +47,20 @@ def test_only_the_timeouts_are_a_busy_database() -> None:
     assert not database_busy(error("23505")) and not database_busy(ValueError())
 
 
+async def test_a_deadlock_answers_a_conflict_to_retry() -> None:
+    """Keelstone (block B): a deadlock is a safety net (locks are taken in one order): 409 with a
+    stable code and a static, translated message, never the database's text."""
+    deadlock = DBAPIError("DELETE ...", {}, SimpleNamespace(sqlstate="40P01", args=("deadlock detected",)))
+    request = Request({"type": "http", "method": "DELETE", "path": "/", "headers": [], "query_string": b""})
+
+    answer = await database_exception_handler(request, deadlock)
+
+    assert answer is not None and answer.status_code == 409
+    body = json.loads(bytes(answer.body))
+    assert body["code"] == "DATABASE_CONFLICT"
+    assert "deadlock" not in body["detail"]
+
+
 @pytest.fixture
 async def database(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[SegregatedDatabase]:
     await require_postgres("database timeouts")
@@ -64,7 +81,8 @@ async def test_a_request_that_waits_too_long_for_a_lock_answers_busy(database) -
             assert await session.scalar(text("SHOW lock_timeout")) == expected
 
     transport = ASGITransport(app=app, raise_app_exceptions=False)
-    headers = {"Authorization": f"Bearer {issue_session_tokens(user)[0]}", "Accept-Language": "it"}
+    access, _ = await started_session(database, user)
+    headers = {"Authorization": f"Bearer {access}", "Accept-Language": "it"}
     with serving(app, database):
         async with (
             AsyncClient(transport=transport, base_url="http://test") as ac,

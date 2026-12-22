@@ -3,7 +3,7 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 import redis.asyncio as aioredis
 import redis.exceptions
@@ -27,19 +27,35 @@ class RAGStatusService:
         # Keelstone: only the events of the caller's organization.
         self.channel = rag_status_channel(organization_id)
 
-    async def stream_events(self) -> AsyncIterator[ServerSentEvent]:
+    async def stream_events(
+        self,
+        still_allowed: Callable[[], Awaitable[bool]] | None = None,
+        recheck_seconds: float = 0.0,
+    ) -> AsyncIterator[ServerSentEvent]:
         """Yield ``ServerSentEvent`` items as they arrive on the ``rag_status`` channel.
 
         Cleanup is guaranteed via ``finally`` even if the consumer disconnects
         mid-stream.
+
+        Keelstone (block B): a stream outlives the request that opened it. With ``still_allowed``
+        the caller's access is checked again every ``recheck_seconds``, and the stream ends when
+        it no longer holds or cannot be checked; the browser reconnects and is refused.
         """
         pubsub = self._client.pubsub()
         await pubsub.subscribe(self.channel)
         event_id = 0
+        loop = asyncio.get_running_loop()
+        next_check = loop.time() + recheck_seconds
 
         try:
-            async for message in pubsub.listen():
-                if message["type"] != "message":
+            while True:
+                if still_allowed is not None and loop.time() >= next_check:
+                    if not await _allowed(still_allowed):
+                        return
+                    next_check = loop.time() + recheck_seconds
+                wait = max(next_check - loop.time(), 0.0) if still_allowed is not None else None
+                message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=wait)
+                if message is None or message["type"] != "message":
                     continue
                 payload = message["data"]
                 data = payload.decode() if isinstance(payload, bytes) else payload
@@ -60,6 +76,15 @@ class RAGStatusService:
                 await pubsub.unsubscribe(self.channel)
             except Exception as exc:
                 logger.debug("RAG SSE cleanup error: %s", exc)
+
+
+async def _allowed(still_allowed: Callable[[], Awaitable[bool]]) -> bool:
+    """Keelstone: a check that fails ends the stream (logged without its error)."""
+    try:
+        return await still_allowed()
+    except Exception as error:
+        logger.warning("rag_status_access_check_unavailable", extra={"error_type": type(error).__name__})
+        return False
 {%- else %}
 """RAG status service — not enabled (requires enable_rag and enable_redis)."""
 {%- endif %}

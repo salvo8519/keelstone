@@ -1,13 +1,18 @@
 {%- if use_jwt %}
 """ConversationShare repository (PostgreSQL async)."""
 
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.conversation import Conversation
 from app.db.models.conversation_share import ConversationShare
+from app.db.models.user import User
+{%- if enable_teams and use_postgresql %}
+from app.db.tenancy import security_schema
+{%- endif %}
 
 
 async def get_by_id(db: AsyncSession, share_id: UUID) -> ConversationShare | None:
@@ -49,13 +54,17 @@ async def get_shares_for_conversation(
 
 
 async def get_conversations_shared_with_user(
-    db: AsyncSession, user_id: UUID, *, skip: int = 0, limit: int = 50
+    db: AsyncSession,
+    user_id: UUID,
+    *,
+    organization_id: UUID | None = None,
+    skip: int = 0,
+    limit: int = 50,
 ) -> list[Conversation]:
-    """Get conversations shared with a specific user."""
+    """Get conversations shared with a specific user (Keelstone: of ``organization_id`` only, when
+    given)."""
     result = await db.execute(
-        select(Conversation)
-        .join(ConversationShare, ConversationShare.conversation_id == Conversation.id)
-        .where(ConversationShare.shared_with == user_id)
+        _shared_with(user_id, organization_id, select(Conversation))
         .order_by(Conversation.updated_at.desc())
         .offset(skip)
         .limit(limit)
@@ -64,15 +73,21 @@ async def get_conversations_shared_with_user(
 
 
 async def count_conversations_shared_with_user(
-    db: AsyncSession, user_id: UUID
+    db: AsyncSession, user_id: UUID, *, organization_id: UUID | None = None
 ) -> int:
-    """Count conversations shared with a specific user."""
-    result = await db.scalar(
-        select(func.count())
-        .select_from(ConversationShare)
-        .where(ConversationShare.shared_with == user_id)
-    )
+    """Count conversations shared with a specific user. Keelstone: the conversations the list
+    returns (it counted shares whose conversation the user cannot read)."""
+    result = await db.scalar(_shared_with(user_id, organization_id, select(func.count(Conversation.id))))
     return result or 0
+
+
+def _shared_with(user_id: UUID, organization_id: UUID | None, query: Select[Any]) -> Select[Any]:
+    query = query.select_from(Conversation).join(
+        ConversationShare, ConversationShare.conversation_id == Conversation.id
+    ).where(ConversationShare.shared_with == user_id)
+    if organization_id is not None:
+        query = query.where(Conversation.organization_id == organization_id)
+    return query
 
 
 async def user_has_access(
@@ -118,6 +133,53 @@ async def update(
     await db.flush()
     await db.refresh(db_share)
     return db_share
+
+
+{%- if enable_teams and use_postgresql %}
+
+
+async def lock_member(db: AsyncSession, conversation_id: UUID, user_id: UUID) -> bool:
+    """Keelstone (block B): lock (FOR SHARE) the membership in force of ``user_id`` in the
+    organization of the conversation, which the acting user must own; whether it did. A share is
+    created under this lock, so the removal of that membership waits and deletes it
+    (``lock_conversation_member`` in app/db/tenancy.py)."""
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    statement = text(f'SELECT "{schema}".lock_conversation_member(:conv, :member)')
+    return bool(await db.scalar(statement, {"conv": conversation_id, "member": user_id}))
+
+
+def _links_of(organization_id: UUID) -> Select[ConversationShare, str | None, str]:
+    return (
+        select(ConversationShare, Conversation.title, User.email)
+        .join(Conversation, Conversation.id == ConversationShare.conversation_id)
+        .outerjoin(User, User.id == ConversationShare.shared_by)
+        .where(Conversation.organization_id == organization_id, ConversationShare.share_token.is_not(None))
+    )
+
+
+async def list_links_of_organization(
+    db: AsyncSession, organization_id: UUID, *, skip: int, limit: int
+) -> tuple[list[tuple[ConversationShare, str | None, str | None]], int]:
+    """Keelstone (block B): one page of the public links of the organization's conversations,
+    newest first, with the conversation's title and the creator's address, and their number.
+    System read: the caller checked the role."""
+    result = await db.execute(
+        _links_of(organization_id)
+        .order_by(ConversationShare.created_at.desc(), ConversationShare.id)
+        .offset(skip)
+        .limit(limit)
+    )
+    total = await db.scalar(select(func.count()).select_from(_links_of(organization_id).subquery()))
+    return [(share, title, email) for share, title, email in result.all()], total or 0
+
+
+async def get_link_of_organization(
+    db: AsyncSession, organization_id: UUID, share_id: UUID
+) -> ConversationShare | None:
+    result = await db.execute(_links_of(organization_id).where(ConversationShare.id == share_id))
+    row = result.first()
+    return row[0] if row else None
+{%- endif %}
 
 
 async def delete(db: AsyncSession, share_id: UUID) -> bool:

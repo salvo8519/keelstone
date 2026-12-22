@@ -15,7 +15,7 @@ from uuid import uuid4
 
 import jwt
 import pytest
-from fastapi import WebSocketException
+from fastapi import Request, WebSocketException
 from httpx import AsyncClient
 
 from app.api import deps
@@ -62,6 +62,7 @@ def users(user: SimpleNamespace) -> AsyncIterator[MagicMock]:
     service = MagicMock()
     service.authenticate = AsyncMock(return_value=user)
     service.get_by_id = AsyncMock(return_value=user)
+    service.get_signed_in = AsyncMock(return_value=user)
     override_user_service(app, service)
     yield service
     app.dependency_overrides.clear()
@@ -109,6 +110,7 @@ async def test_the_token_of_a_deleted_user_is_unauthorized_not_missing(
 ) -> None:
     tokens = await _sign_in(client)
     users.get_by_id = AsyncMock(side_effect=NotFoundError(message="User not found"))
+    users.get_signed_in = AsyncMock(side_effect=NotFoundError(message="User not found"))
     me = await client.get(
         f"{API}/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}"}
     )
@@ -218,18 +220,32 @@ async def test_an_impersonation_token_names_the_administrator(client: AsyncClien
     service = MagicMock(impersonation_target=AsyncMock(return_value=user))
     db = MagicMock(execute=AsyncMock())
     checker = deps.CurrentAdmin.__metadata__[0].dependency
-    app.dependency_overrides[checker] = lambda: admin
+    session_id = str(uuid4())
+    acting: dict[str, object] = {"actor_id": None}
+
+    def signed_in_admin(request: Request) -> object:
+        # What get_current_user leaves for the route: the claims of the administrator's token.
+        request.state.session_claims = SimpleNamespace(session_id=session_id, **acting)
+        return admin
+
+    app.dependency_overrides[checker] = signed_in_admin
     app.dependency_overrides[deps.get_admin_db_session] = lambda: db
     app.dependency_overrides[deps.get_admin_user_service] = lambda: service
     try:
         response = await client.post(f"{API}/admin/users/{user.id}/impersonate")
+        # Keelstone (block B): an administrator acting through an impersonation has no session of
+        # their own to name, and starts none.
+        acting["actor_id"] = str(uuid4())
+        chained = await client.post(f"{API}/admin/users/{user.id}/impersonate")
     finally:
         app.dependency_overrides.clear()
 
     assert response.status_code == 200, response.text
     claims = jwt.decode(response.json()["access_token"], options={"verify_signature": False})
     assert claims["sub"] == str(user.id)
-    assert claims["act"] == {"sub": str(admin.id), "ver": admin.token_epoch}
+    # Keelstone (block B): the administrator's session too, so that its end ends the token.
+    assert claims["act"] == {"sub": str(admin.id), "ver": admin.token_epoch, "sid": session_id}
+    assert chained.status_code == 403
 
 
 async def test_actions_and_logs_under_impersonation_name_the_administrator(
@@ -241,7 +257,9 @@ async def test_actions_and_logs_under_impersonation_name_the_administrator(
 
     admin = _user(email="root@example.com", role="admin", is_app_admin=True)
     admin_id = admin.id
-    token = create_access_token(str(user.id), version=user.token_epoch, actor=admin)
+    token = create_access_token(
+        str(user.id), version=user.token_epoch, actor=admin, actor_session_id=str(uuid4())
+    )
     seen: dict[str, object] = {}
 
     @app.get("/_test/impersonation")

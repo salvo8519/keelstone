@@ -36,7 +36,6 @@ from app.core.security import (
     LINK_USED,
     LINK_WRONG_ACCOUNT,
     get_password_hash,
-    issue_session_tokens,
 )
 from app.core.session_cookies import ACCESS_COOKIE
 from app.db.models.organization import Invitation, InvitationStatus, Organization, OrganizationMember
@@ -45,7 +44,7 @@ from app.main import app
 from app.repositories import invitation_repo, user_repo
 from app.services.organization import OrganizationService
 from tests.fakes import MemoryRedis
-from tests.postgres import SegregatedDatabase, require_postgres, segregated_database, serving
+from tests.postgres import SegregatedDatabase, require_postgres, segregated_database, serving, started_session
 
 pytestmark = pytest.mark.anyio
 
@@ -112,23 +111,25 @@ async def _user(database: SegregatedDatabase, email: str, *, verified: bool = Tr
         return user
 
 
-def _bearer(user: User) -> dict[str, str]:
-    return {"Authorization": f"Bearer {issue_session_tokens(user)[0]}"}
+async def _bearer(database: SegregatedDatabase, user: User) -> dict[str, str]:
+    """The access token of a new session of ``user``, registered as a sign-in registers it."""
+    access, _ = await started_session(database, user)
+    return {"Authorization": f"Bearer {access}"}
 
 
 _LAST: dict[str, Any] = {}
 
 
-async def _invite(client: AsyncClient, owner: User, email: str = INVITEE) -> tuple[str, str]:
+async def _invite(client: AsyncClient, database: SegregatedDatabase, owner: User, email: str = INVITEE) -> tuple[str, str]:
     """A team organization of ``owner`` and an invitation to ``email``: the organization's id and
     the token the e-mail carries (``_LAST`` keeps the answer of the creation)."""
-    created = await client.post(f"{API}/orgs", json={"name": "Acme Team"}, headers=_bearer(owner))
+    created = await client.post(f"{API}/orgs", json={"name": "Acme Team"}, headers=await _bearer(database, owner))
     assert created.status_code == 201, created.text
     org_id = created.json()["id"]
     invited = await client.post(
         f"{API}/orgs/{org_id}/invitations",
         json={"email": email, "role": "member"},
-        headers={**_bearer(owner), "X-Organization-Id": org_id},
+        headers={**await _bearer(database, owner), "X-Organization-Id": org_id},
     )
     assert invited.status_code == 201, invited.text
     _LAST["created"] = invited
@@ -171,7 +172,7 @@ def _reason(response: Any) -> str | None:
 async def test_the_link_carries_the_token_in_the_fragment(client, database, mailbox) -> None:
     owner = await _user(database, "ada@example.com")
 
-    _, token = await _invite(client, owner)
+    _, token = await _invite(client, database, owner)
 
     link = urlparse(mailbox.send_invitation.await_args.kwargs["accept_url"])
     assert link.path == "/invitations"
@@ -183,22 +184,22 @@ async def test_the_link_carries_the_token_in_the_fragment(client, database, mail
 async def test_the_invitee_accepts_with_the_token_in_the_body(client, database) -> None:
     owner = await _user(database, "ada@example.com")
     invitee = await _user(database, INVITEE)
-    org_id, token = await _invite(client, owner)
+    org_id, token = await _invite(client, database, owner)
 
-    accepted = await client.post(ACCEPT, json={"token": token}, headers=_bearer(invitee))
+    accepted = await client.post(ACCEPT, json={"token": token}, headers=await _bearer(database, invitee))
 
     assert accepted.status_code == 204, accepted.text
     assert await _is_member(database, org_id, invitee)
-    again = await client.post(ACCEPT, json={"token": token}, headers=_bearer(invitee))
+    again = await client.post(ACCEPT, json={"token": token}, headers=await _bearer(database, invitee))
     assert (again.status_code, _reason(again)) == (400, LINK_USED)
 
 
 async def test_the_token_is_no_longer_accepted_in_the_path(client, database) -> None:
     owner = await _user(database, "ada@example.com")
     invitee = await _user(database, INVITEE)
-    org_id, token = await _invite(client, owner)
+    org_id, token = await _invite(client, database, owner)
 
-    answer = await client.post(f"{API}/invitations/{token}/accept", headers=_bearer(invitee))
+    answer = await client.post(f"{API}/invitations/{token}/accept", headers=await _bearer(database, invitee))
 
     assert answer.status_code in (404, 405)
     assert not await _is_member(database, org_id, invitee)
@@ -216,10 +217,10 @@ async def test_the_token_is_no_longer_accepted_in_the_path(client, database) -> 
 async def test_a_refusal_names_its_reason(client, database, fields, status_code, reason) -> None:
     owner = await _user(database, "ada@example.com")
     invitee = await _user(database, INVITEE)
-    org_id, token = await _invite(client, owner)
+    org_id, token = await _invite(client, database, owner)
     await _set_invitation(database, token, **fields)
 
-    refused = await client.post(ACCEPT, json={"token": token}, headers=_bearer(invitee))
+    refused = await client.post(ACCEPT, json={"token": token}, headers=await _bearer(database, invitee))
 
     assert (refused.status_code, _reason(refused)) == (status_code, reason)
     assert not await _is_member(database, org_id, invitee)
@@ -228,7 +229,7 @@ async def test_a_refusal_names_its_reason(client, database, fields, status_code,
 async def test_an_unknown_token_is_invalid(client, database) -> None:
     invitee = await _user(database, INVITEE)
 
-    refused = await client.post(ACCEPT, json={"token": "not-a-token"}, headers=_bearer(invitee))
+    refused = await client.post(ACCEPT, json={"token": "not-a-token"}, headers=await _bearer(database, invitee))
 
     assert (refused.status_code, _reason(refused)) == (404, LINK_INVALID)
 
@@ -236,12 +237,12 @@ async def test_an_unknown_token_is_invalid(client, database) -> None:
 async def test_the_invitation_of_a_deleted_organization_is_invalid(client, database) -> None:
     owner = await _user(database, "ada@example.com")
     invitee = await _user(database, INVITEE)
-    org_id, token = await _invite(client, owner)
+    org_id, token = await _invite(client, database, owner)
     async with database.system() as db:
         await db.execute(delete(Organization).where(Organization.id == org_id))
         await db.commit()
 
-    refused = await client.post(ACCEPT, json={"token": token}, headers=_bearer(invitee))
+    refused = await client.post(ACCEPT, json={"token": token}, headers=await _bearer(database, invitee))
 
     assert (refused.status_code, _reason(refused)) == (404, LINK_INVALID)
 
@@ -250,14 +251,14 @@ async def test_another_account_is_refused_without_ending_its_session(client, dat
     """A 403, not a 401: the browser would take a 401 for an expired session and sign out."""
     owner = await _user(database, "ada@example.com")
     other = await _user(database, "carol@example.com")
-    org_id, token = await _invite(client, owner)
+    org_id, token = await _invite(client, database, owner)
 
-    refused = await client.post(ACCEPT, json={"token": token}, headers=_bearer(other))
+    refused = await client.post(ACCEPT, json={"token": token}, headers=await _bearer(database, other))
 
     assert (refused.status_code, _reason(refused)) == (403, LINK_WRONG_ACCOUNT)
     assert not await _is_member(database, org_id, other)
     still_pending = await client.post(
-        ACCEPT, json={"token": token}, headers=_bearer(await _user(database, INVITEE))
+        ACCEPT, json={"token": token}, headers=await _bearer(database, await _user(database, INVITEE))
     )
     assert still_pending.status_code == 204, still_pending.text
 
@@ -266,9 +267,9 @@ async def test_an_unconfirmed_address_cannot_accept(client, database) -> None:
     """Anyone can register the invited address: only its confirmed owner joins."""
     owner = await _user(database, "ada@example.com")
     unconfirmed = await _user(database, INVITEE, verified=False)
-    org_id, token = await _invite(client, owner)
+    org_id, token = await _invite(client, database, owner)
 
-    refused = await client.post(ACCEPT, json={"token": token}, headers=_bearer(unconfirmed))
+    refused = await client.post(ACCEPT, json={"token": token}, headers=await _bearer(database, unconfirmed))
 
     assert (refused.status_code, _reason(refused)) == (403, LINK_UNVERIFIED)
     assert not await _is_member(database, org_id, unconfirmed)
@@ -277,7 +278,7 @@ async def test_an_unconfirmed_address_cannot_accept(client, database) -> None:
         assert confirmed is not None
         await user_repo.update(db, db_user=confirmed, update_data={"email_verified": True})
         await db.commit()
-    accepted = await client.post(ACCEPT, json={"token": token}, headers=_bearer(unconfirmed))
+    accepted = await client.post(ACCEPT, json={"token": token}, headers=await _bearer(database, unconfirmed))
     assert accepted.status_code == 204, accepted.text
 
 
@@ -286,9 +287,9 @@ async def test_only_a_confirmed_invitee_declines_the_invitation(client, database
     accepting (#11). The token travels in the body."""
     owner = await _user(database, "ada@example.com")
     unconfirmed = await _user(database, INVITEE, verified=False)
-    org_id, token = await _invite(client, owner)
+    org_id, token = await _invite(client, database, owner)
 
-    refused = await client.post(DECLINE, json={"token": token}, headers=_bearer(unconfirmed))
+    refused = await client.post(DECLINE, json={"token": token}, headers=await _bearer(database, unconfirmed))
 
     assert (refused.status_code, _reason(refused)) == (403, LINK_UNVERIFIED)
     assert (await _invitation(database, token)).status == InvitationStatus.PENDING.value
@@ -297,11 +298,11 @@ async def test_only_a_confirmed_invitee_declines_the_invitation(client, database
         assert confirmed is not None
         await user_repo.update(db, db_user=confirmed, update_data={"email_verified": True})
         await db.commit()
-    declined = await client.post(DECLINE, json={"token": token}, headers=_bearer(unconfirmed))
+    declined = await client.post(DECLINE, json={"token": token}, headers=await _bearer(database, unconfirmed))
     assert declined.status_code == 204, declined.text
     assert (await _invitation(database, token)).status == InvitationStatus.REJECTED.value
     # Declined: the link no longer works, and nobody joined.
-    again = await client.post(ACCEPT, json={"token": token}, headers=_bearer(unconfirmed))
+    again = await client.post(ACCEPT, json={"token": token}, headers=await _bearer(database, unconfirmed))
     assert (again.status_code, _reason(again)) == (400, LINK_REVOKED)
     assert not await _is_member(database, org_id, unconfirmed)
 
@@ -316,68 +317,68 @@ async def test_only_a_confirmed_invitee_declines_the_invitation(client, database
 async def test_a_decline_is_refused_with_its_reason(client, database, who, token_of, status_code, reason) -> None:
     owner = await _user(database, "ada@example.com")
     users = {"invitee": await _user(database, INVITEE), "other": await _user(database, "carol@example.com")}
-    _, token = await _invite(client, owner)
+    _, token = await _invite(client, database, owner)
 
     refused = await client.post(
-        DECLINE, json={"token": token if token_of == "invite" else "not-a-token"}, headers=_bearer(users[who])
+        DECLINE, json={"token": token if token_of == "invite" else "not-a-token"}, headers=await _bearer(database, users[who])
     )
 
     assert (refused.status_code, _reason(refused)) == (status_code, reason)
     assert (await _invitation(database, token)).status == InvitationStatus.PENDING.value
 
 
-async def _list(client: AsyncClient, org_id: str, user: User) -> Any:
-    return await client.get(f"{API}/orgs/{org_id}/invitations", headers={**_bearer(user), "X-Organization-Id": org_id})
+async def _list(client: AsyncClient, database: SegregatedDatabase, org_id: str, user: User) -> Any:
+    return await client.get(f"{API}/orgs/{org_id}/invitations", headers={**await _bearer(database, user), "X-Organization-Id": org_id})
 
 
-async def _revoke(client: AsyncClient, org_id: str, invitation_id: str, user: User) -> Any:
+async def _revoke(client: AsyncClient, database: SegregatedDatabase, org_id: str, invitation_id: str, user: User) -> Any:
     return await client.delete(
-        f"{API}/orgs/{org_id}/invitations/{invitation_id}", headers={**_bearer(user), "X-Organization-Id": org_id}
+        f"{API}/orgs/{org_id}/invitations/{invitation_id}", headers={**await _bearer(database, user), "X-Organization-Id": org_id}
     )
 
 
 async def test_an_admin_revokes_an_invitation_by_its_id(client, database) -> None:
     owner = await _user(database, "ada@example.com")
     invitee = await _user(database, INVITEE)
-    org_id, token = await _invite(client, owner)
+    org_id, token = await _invite(client, database, owner)
     invitation_id = _LAST["created"].json()["id"]
 
-    revoked = await _revoke(client, org_id, invitation_id, owner)
+    revoked = await _revoke(client, database, org_id, invitation_id, owner)
 
     assert revoked.status_code == 204, revoked.text
     assert (await _invitation(database, token)).status == InvitationStatus.REVOKED.value
-    refused = await client.post(ACCEPT, json={"token": token}, headers=_bearer(invitee))
+    refused = await client.post(ACCEPT, json={"token": token}, headers=await _bearer(database, invitee))
     assert (refused.status_code, _reason(refused)) == (400, LINK_REVOKED)
-    assert (await _revoke(client, org_id, invitation_id, owner)).status_code == 400, "only pending ones"
+    assert (await _revoke(client, database, org_id, invitation_id, owner)).status_code == 400, "only pending ones"
 
 
 async def test_only_the_admins_of_its_organization_revoke_an_invitation(client, database) -> None:
     owner = await _user(database, "ada@example.com")
     member = await _user(database, "mallory@example.com")
     stranger = await _user(database, "eve@example.com")
-    org_id, token = await _invite(client, owner)
+    org_id, token = await _invite(client, database, owner)
     invitation_id = _LAST["created"].json()["id"]
     async with database.system() as db:
         db.add(OrganizationMember(organization_id=org_id, user_id=member.id, role="member"))
         await db.commit()
     # Eve's own team, where the invitation does not exist.
-    eve_org, _ = await _invite(client, stranger, email="zoe@example.com")
+    eve_org, _ = await _invite(client, database, stranger, email="zoe@example.com")
 
-    assert (await _revoke(client, org_id, invitation_id, member)).status_code == 403
-    assert (await _revoke(client, eve_org, invitation_id, stranger)).status_code == 404
+    assert (await _revoke(client, database, org_id, invitation_id, member)).status_code == 403
+    assert (await _revoke(client, database, eve_org, invitation_id, stranger)).status_code == 404
     # An invitation is revoked through its own organization, even by an admin of both.
     async with database.system() as db:
         db.add(OrganizationMember(organization_id=eve_org, user_id=owner.id, role="admin"))
         await db.commit()
-    assert (await _revoke(client, eve_org, invitation_id, owner)).status_code == 404
+    assert (await _revoke(client, database, eve_org, invitation_id, owner)).status_code == 404
     assert (await _invitation(database, token)).status == InvitationStatus.PENDING.value
 
 
 async def test_no_response_returns_the_token_and_the_database_keeps_its_hash(client, database) -> None:
     owner = await _user(database, "ada@example.com")
-    org_id, token = await _invite(client, owner)
+    org_id, token = await _invite(client, database, owner)
 
-    listed = await _list(client, org_id, owner)
+    listed = await _list(client, database, org_id, owner)
 
     assert listed.status_code == 200, listed.text
     for answer in (_LAST["created"], listed):
@@ -406,9 +407,9 @@ def test_no_invitation_route_takes_a_token_in_its_path() -> None:
 async def test_the_token_is_no_longer_revoked_in_the_path(client, database) -> None:
     owner = await _user(database, "ada@example.com")
     invitee = await _user(database, INVITEE)
-    _, token = await _invite(client, owner)
+    _, token = await _invite(client, database, owner)
 
-    answer = await client.delete(f"{API}/invitations/{token}", headers=_bearer(invitee))
+    answer = await client.delete(f"{API}/invitations/{token}", headers=await _bearer(database, invitee))
 
     assert answer.status_code in (404, 405)
     assert (await _invitation(database, token)).status == InvitationStatus.PENDING.value
@@ -416,7 +417,7 @@ async def test_the_token_is_no_longer_revoked_in_the_path(client, database) -> N
 
 async def test_without_a_session_the_accept_is_refused(client, database) -> None:
     owner = await _user(database, "ada@example.com")
-    _, token = await _invite(client, owner)
+    _, token = await _invite(client, database, owner)
 
     refused = await client.post(ACCEPT, json={"token": token})
 
@@ -428,8 +429,9 @@ async def test_a_page_of_another_site_cannot_accept_with_the_session_cookie(
 ) -> None:
     owner = await _user(database, "ada@example.com")
     invitee = await _user(database, INVITEE)
-    org_id, token = await _invite(client, owner)
-    cookie = {"Cookie": f"{ACCESS_COOKIE}={issue_session_tokens(invitee)[0]}"}
+    org_id, token = await _invite(client, database, owner)
+    access, _ = await started_session(database, invitee)
+    cookie = {"Cookie": f"{ACCESS_COOKIE}={access}"}
 
     foreign = await client.post(
         ACCEPT, json={"token": token}, headers={**cookie, "Origin": "https://evil.example"}
@@ -454,15 +456,15 @@ async def test_no_log_record_names_the_token(client, database, caplog) -> None:
     invitee = await _user(database, INVITEE)
     caplog.set_level(logging.DEBUG)
     caplog.clear()
-    org_id, token = await _invite(client, owner)
-    _, declined = await _invite(client, owner, email="dan@example.com")
-    _, revoked = await _invite(client, owner, email="zoe@example.com")
+    org_id, token = await _invite(client, database, owner)
+    _, declined = await _invite(client, database, owner, email="dan@example.com")
+    _, revoked = await _invite(client, database, owner, email="zoe@example.com")
 
-    await _list(client, org_id, owner)
-    await client.post(DECLINE, json={"token": declined}, headers=_bearer(other))
-    await _revoke(client, org_id, _LAST["created"].json()["id"], owner)
-    await client.post(ACCEPT, json={"token": token}, headers=_bearer(other))
-    await client.post(ACCEPT, json={"token": token}, headers=_bearer(invitee))
+    await _list(client, database, org_id, owner)
+    await client.post(DECLINE, json={"token": declined}, headers=await _bearer(database, other))
+    await _revoke(client, database, org_id, _LAST["created"].json()["id"], owner)
+    await client.post(ACCEPT, json={"token": token}, headers=await _bearer(database, other))
+    await client.post(ACCEPT, json={"token": token}, headers=await _bearer(database, invitee))
 
     assert await _is_member(database, org_id, invitee)
     assert caplog.records
@@ -482,12 +484,12 @@ async def test_accepts_are_limited_per_user(client, database) -> None:
     assert limit > 0
 
     statuses = [
-        (await client.post(ACCEPT, json={"token": f"guess-{n}"}, headers=_bearer(invitee))).status_code
+        (await client.post(ACCEPT, json={"token": f"guess-{n}"}, headers=await _bearer(database, invitee))).status_code
         for n in range(limit + 1)
     ]
-    other_answer = await client.post(ACCEPT, json={"token": "guess"}, headers=_bearer(other))
+    other_answer = await client.post(ACCEPT, json={"token": "guess"}, headers=await _bearer(database, other))
     # Declining guesses the same token: the same budget.
-    decline = await client.post(DECLINE, json={"token": "guess"}, headers=_bearer(invitee))
+    decline = await client.post(DECLINE, json={"token": "guess"}, headers=await _bearer(database, invitee))
 
     assert statuses == [404] * limit + [429]
     assert other_answer.status_code == 404

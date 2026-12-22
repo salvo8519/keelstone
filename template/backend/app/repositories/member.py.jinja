@@ -1,14 +1,23 @@
 {%- if enable_teams %}
 """OrganizationMember repository (PostgreSQL async)."""
 
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db.models.organization import OrgRole, OrganizationMember
 from app.db.models.user import User
+from app.db.tenancy import security_schema
+
+
+def in_force() -> ColumnElement[bool]:
+    """Keelstone (block B): the condition of a membership in force (not suspended), the one rule of
+    the application's queries; row level security has its own (``MEMBERSHIP_IN_FORCE`` in
+    app/db/tenancy.py). Every lookup that decides access uses ``get`` or this condition."""
+    return OrganizationMember.suspended_at.is_(None)
 
 
 async def get(
@@ -17,15 +26,24 @@ async def get(
     organization_id: UUID,
     user_id: UUID,
     lock: bool = False,
+    include_suspended: bool = False,
+    fresh: bool = False,
 ) -> OrganizationMember | None:
+    """The membership of ``user_id`` in force in the organization; a suspended one only with
+    ``include_suspended`` (Keelstone: a suspended member has no access to the organization).
+    ``fresh`` reads the row again over what the session holds (after a lock)."""
     query = select(OrganizationMember).where(
         OrganizationMember.organization_id == organization_id,
         OrganizationMember.user_id == user_id,
     )
+    if not include_suspended:
+        query = query.where(in_force())
     if lock:
         # Keelstone: read for a decision (FOR SHARE): a change of the role in progress is waited
         # for and seen, and none starts until the transaction ends.
-        query = query.with_for_update(read=True).execution_options(populate_existing=True)
+        query = query.with_for_update(read=True)
+    if lock or fresh:
+        query = query.execution_options(populate_existing=True)
     result = await db.execute(query)
     return result.scalar_one_or_none()
 
@@ -117,6 +135,39 @@ async def update_role(
     role: str,
 ) -> OrganizationMember:
     member.role = role
+    await db.flush()
+    await db.refresh(member)
+    return member
+
+
+async def lock_own(db: AsyncSession, organization_id: UUID) -> bool:
+    """Keelstone (block B): lock the acting user's own membership in the organization (FOR SHARE)
+    until the transaction ends; whether there was one (``lock_own_membership`` in
+    app/db/tenancy.py, which may lock a row the application login could not)."""
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    return bool(await db.scalar(text(f'SELECT "{schema}".lock_own_membership(:org)'), {"org": organization_id}))
+
+
+async def lock_owners(db: AsyncSession, organization_id: UUID) -> list[OrganizationMember]:
+    """Keelstone: the owners of the organization, locked (FOR UPDATE, in id order) and read
+    again, so that two changes that could each leave it without an owner in force wait for each
+    other and the second sees the first."""
+    result = await db.execute(
+        select(OrganizationMember)
+        .where(OrganizationMember.organization_id == organization_id, OrganizationMember.role == OrgRole.OWNER.value)
+        .order_by(OrganizationMember.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return list(result.scalars().all())
+
+
+async def set_suspended(
+    db: AsyncSession, member: OrganizationMember, *, at: datetime | None, by: UUID | None
+) -> OrganizationMember:
+    """Suspend the membership at ``at`` by ``by``, or resume it (``at`` None)."""
+    member.suspended_at = at
+    member.suspended_by = by
     await db.flush()
     await db.refresh(member)
     return member

@@ -137,6 +137,13 @@ async def started_session(
     )
 
 
+async def registered_session_id(database: SegregatedDatabase, user: Any) -> str:
+    """The id (``sid``) of a session registered for ``user``, for an access token a test builds
+    itself: every request reads its user with the session of its token (app/api/deps.py)."""
+    access, _ = await started_session(database, user)
+    return jwt.decode(access, options={"verify_signature": False})["sid"]
+
+
 @contextmanager
 def acting_as(principal: Principal | None) -> Iterator[None]:
     """Run the block as ``principal`` (what authentication does for a request)."""

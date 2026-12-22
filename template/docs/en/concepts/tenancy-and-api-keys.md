@@ -10,10 +10,83 @@ member or viewer. The frontend lets the user choose the active organization; eve
 carries it in the `X-Organization-Id` header, and the backend checks the membership before
 using it.
 
-The database separates tenants by membership: a user's requests can read the rows of every
-organization the user belongs to, whichever is active. The active organization decides where
-new organization data goes and what the screens list; it is not a second boundary inside the
-user's own organizations. API keys are the exception: a key acts for its one organization only.
+The database separates tenants by membership: a user's requests can read the rows of the
+organizations the user belongs to. The active organization decides where new organization data
+goes and what the screens list. Conversations are bounded by it too (see below). API keys act
+for their one organization only.
+
+## Organization segregation
+
+Organizations are kept apart as companies are in an ERP: nothing is shared across
+organizations, a user who belongs to two organizations is a separate member in each, and the
+organization always pays for what is done in it. Decision record 0003 of the Keelstone project
+names this principle "organization segregation". It has these consequences:
+
+- A conversation of an organization is read and written only by active members of that
+  organization, and only while the request acts in it (its active organization). Its author
+  included: a member of organizations A and B does not read a conversation of A while acting
+  in B, and a suspended or removed member reads none of A's conversations. Row level security
+  enforces it, for the conversation and for its messages, tool calls and ratings.
+- A conversation is shared only with an active member of its organization. A share with a user
+  who is not one grants nothing, and is refused when it is created. A conversation without an
+  organization is shared with nobody.
+- `GET /api/v1/conversations/shared-with-me` lists the conversations shared with the user in
+  the active organization only. The chat WebSocket acts in the organization named when it is
+  opened (`organization_id` on the handshake), and creates its conversations there.
+- A file attached to a message belongs where the message is: it is read through the message
+  only, so a member suspended or removed from the organization, its uploader included, no longer
+  reads it.
+- A public link of a conversation works only while its creator is an active member of the
+  conversation's organization: a suspension stops it, a resumption brings it back. Creating and
+  revoking a link are audited (`conversation.link.created`, `conversation.link.revoked`), with
+  the actor, the organization and the address of the request. Owners and administrators list
+  the organization's links, a page at a time (`GET /api/v1/orgs/{org_id}/links`, with the conversation's title
+  and the creator, never the messages) and revoke any of them
+  (`DELETE /api/v1/orgs/{org_id}/links/{id}`), also from the organizations screen.
+- When a membership ends, by any path (a removal, leaving, the deletion of an account), the
+  shares with that user and the public links they created in the organization are deleted by
+  the database in the same transaction; a share being created at that moment holds the
+  organization and then the membership it names, in the order a removal and a deletion take
+  them, so the end waits for it and deletes it too. Should two changes still wait for each other,
+  the database stops one and the API answers `409` with the code `DATABASE_CONFLICT`, to retry. A suspension keeps them:
+  they grant again when it is lifted.
+- An organization is not deleted, nor left without members, as a side effect: its last member
+  cannot leave (`400`, code `ORGANIZATION_LAST_MEMBER`) and transfers ownership or deletes the
+  organization explicitly. Its creator sees it and becomes its first owner only while it never
+  had a member: a creator removed later can neither read it nor add itself back.
+
+**Upgrading to this rule is irreversible for some rows.** The migration that introduced it
+(`k0021`) deletes the shares and public links that already crossed an organization, and then the
+conversations kept after their author's deletion that are left without any reader
+(`drop_unread_kept_conversations`). A downgrade does not restore them: back the database up
+before upgrading.
+
+## Suspending a member
+
+A session gives access to every organization of its user, and the client chooses the
+organization a session starts in, so an organization's owners and administrators do not end
+their members' sessions. They suspend a member's access to their own organization instead:
+`POST /api/v1/orgs/{org_id}/members/{user_id}/suspend`, and `.../resume` to give it back. The
+members screen offers both to whoever may use them.
+
+- The refusal is immediate: every request with that organization active answers `403` with the
+  code `MEMBERSHIP_SUSPENDED`, row level security grants a suspended membership no row of the
+  organization, so the next turn of an open chat in a conversation of that organization finds
+  no conversation, and a stream of ingestion events of that organization ends within 30 seconds
+  (`STREAM_ACCESS_RECHECK_SECONDS`). The frontend keeps the user signed in.
+- The member's other organizations, personal one included, and their sessions are untouched.
+- The roles are those of removing a member: an owner suspends any member, an administrator
+  members and viewers; nobody suspends themselves; a suspended owner does not count as an owner,
+  so the last owner in force cannot be suspended or removed, and ownership is not transferred
+  to a suspended member.
+- Every suspension and resumption is audited (`member.suspended`, `member.resumed`) with its
+  actor, the member, the organization and the address of the request. A suspended member may
+  still leave the organization.
+- API keys belong to the organization, not to the member who created them: they stay active
+  when their creator is suspended or removed, so that the systems they serve keep working. The
+  answers of a suspension and of a removal list the keys the member created that still
+  authenticate (`api_keys`), and the members screen shows them, for owners and administrators,
+  with the action that revokes each.
 
 ## Isolation in the database
 
@@ -30,17 +103,19 @@ every transaction of the application login writes it into transaction-local sett
 | Principal | Set by | Sees |
 | --- | --- | --- |
 | User | a JWT or a session | their own rows, their organizations' rows, the people they share an organization with |
-| Organization | the active organization, after the membership check | where new organization data is written; the database boundary stays the user's memberships |
+| Organization | the active organization, after the membership check | where new organization data is written, and the only organization whose conversations the request reaches; the other boundaries stay the user's memberships |
 | Service | an API key | its organization's data, not members' private conversations; it cannot manage keys |
 | None | no authentication | nothing: the policies fail closed |
 
 **Policies per table and command.** Highlights:
 
-- a conversation is private to its author unless shared; owners and administrators of an
+- a conversation is private to its author unless shared, with active members of its
+  organization only, and is reached in its organization only; owners and administrators of an
   organization see aggregates (tool usage, ratings), never members' chats;
 - roles are checked in the database too: only owners and administrators manage API keys,
   members and invitations; an administrator manages members and viewers only, the owner role
-  is granted by an owner, and an organization's creator becomes its owner once;
+  is granted by an owner, and an organization's creator becomes its owner once; a suspended
+  membership counts for nothing;
 - viewers read an organization's knowledge bases, documents and sync sources; owners,
   administrators and members change them. A document is written only with a knowledge base
   the user may write, in that knowledge base's collection, whatever organization the row

@@ -62,7 +62,7 @@ class TestPersistUserTurn:
     async def test_a_view_only_share_is_refused(self):
         user = MagicMock(id=uuid.uuid4())
         service = _service(
-            get_conversation=AsyncMock(return_value=MagicMock(title="t")),
+            get_conversation=AsyncMock(return_value=MagicMock(title="t", organization_id=None)),
             add_message=AsyncMock(
                 side_effect=AuthorizationError(
                     message="You do not have edit permission for this conversation"
@@ -78,7 +78,7 @@ class TestPersistUserTurn:
     @pytest.mark.anyio
     async def test_other_failures_are_still_logged_and_the_turn_goes_on(self):
         service = _service(
-            get_conversation=AsyncMock(return_value=MagicMock(title="t")),
+            get_conversation=AsyncMock(return_value=MagicMock(title="t", organization_id=None)),
             add_message=AsyncMock(side_effect=RuntimeError("database hiccup")),
         )
 
