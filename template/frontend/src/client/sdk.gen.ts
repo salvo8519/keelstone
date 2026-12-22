@@ -732,7 +732,7 @@ export class ConversationsService {
     /**
      * List Shared With Me
      *
-     * List conversations shared with the current user.
+     * List conversations shared with the current user in the active organization.
      */
     public static listSharedWithMe<ThrowOnError extends boolean = true>(options?: Options<conversationsListSharedWithMeData, ThrowOnError>): RequestResult<conversationsListSharedWithMeResponses, conversationsListSharedWithMeErrors, ThrowOnError> {
         return (options?.client ?? client).get<conversationsListSharedWithMeResponses, conversationsListSharedWithMeErrors, ThrowOnError>({
@@ -963,7 +963,7 @@ export class ConversationsService {
     /**
      * Share Conversation
      *
-     * Share a conversation with another user or generate a public link.
+     * Share a conversation with another member of its organization or generate a public link.
      */
     public static shareConversation<ThrowOnError extends boolean = true>(options: Options<conversationsShareConversationData, ThrowOnError>): RequestResult<conversationsShareConversationResponses, conversationsShareConversationErrors, ThrowOnError> {
         return (options.client ?? client).post<conversationsShareConversationResponses, conversationsShareConversationErrors, ThrowOnError>({
@@ -1841,7 +1841,8 @@ export class MembersService {
      * Suspend Member
      *
      * Suspend a member's access to this organization at once; their other organizations and
-     * their sessions are untouched. Requires Owner, or Admin for members and viewers.
+     * their sessions are untouched. Requires Owner, or Admin for members and viewers. The answer
+     * lists the organization's API keys the member created that still authenticate.
      */
     public static suspendMember<ThrowOnError extends boolean = true>(options: Options<membersSuspendMemberData, ThrowOnError>): RequestResult<membersSuspendMemberResponses, membersSuspendMemberErrors, ThrowOnError> {
         return (options.client ?? client).post<membersSuspendMemberResponses, membersSuspendMemberErrors, ThrowOnError>({

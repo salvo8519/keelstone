@@ -4,10 +4,12 @@
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Query, Request, status
 
-from app.api.deps import CurrentUser, MemberSvc
+from app.api.deps import ApiKeySvc, CurrentUser, MemberSvc
+from app.schemas.api_key import ApiKeyRead
 from app.schemas.organization import (
+    MemberAccessRead,
     OrganizationMemberList,
     OrganizationMemberRead,
     OrganizationMemberUpdate,
@@ -57,17 +59,47 @@ async def update_member_role(
     return _read(*await service.change_role(org_id, target_user_id, data.role, requester_id=user.id))
 
 
-@router.post("/{org_id}/members/{target_user_id}/suspend", response_model=OrganizationMemberRead)
-async def suspend_member(org_id: UUID, target_user_id: UUID, service: MemberSvc, user: CurrentUser) -> Any:
+async def _access_changed(
+    request: Request,
+    org_id: UUID,
+    target_user_id: UUID,
+    service: MemberSvc,
+    api_keys: ApiKeySvc,
+    user: CurrentUser,
+    *,
+    suspended: bool,
+) -> MemberAccessRead:
+    changed = await service.suspend(
+        org_id,
+        target_user_id,
+        requester_id=user.id,
+        suspended=suspended,
+        ip_address=request.client.host if request.client else None,
+    )
+    # Keelstone: the organization's API keys the member created stay active; they are listed so
+    # that the owner or administrator decides on each (docs/en/concepts/tenancy-and-api-keys.md).
+    keys = await api_keys.usable_created_by(org_id, target_user_id)
+    return MemberAccessRead(
+        **_read(*changed).model_dump(), api_keys=[ApiKeyRead.model_validate(key) for key in keys]
+    )
+
+
+@router.post("/{org_id}/members/{target_user_id}/suspend", response_model=MemberAccessRead)
+async def suspend_member(
+    request: Request, org_id: UUID, target_user_id: UUID, service: MemberSvc, api_keys: ApiKeySvc, user: CurrentUser
+) -> Any:
     """Suspend a member's access to this organization at once; their other organizations and
-    their sessions are untouched. Requires Owner, or Admin for members and viewers."""
-    return _read(*await service.suspend(org_id, target_user_id, requester_id=user.id))
+    their sessions are untouched. Requires Owner, or Admin for members and viewers. The answer
+    lists the organization's API keys the member created that still authenticate."""
+    return await _access_changed(request, org_id, target_user_id, service, api_keys, user, suspended=True)
 
 
-@router.post("/{org_id}/members/{target_user_id}/resume", response_model=OrganizationMemberRead)
-async def resume_member(org_id: UUID, target_user_id: UUID, service: MemberSvc, user: CurrentUser) -> Any:
+@router.post("/{org_id}/members/{target_user_id}/resume", response_model=MemberAccessRead)
+async def resume_member(
+    request: Request, org_id: UUID, target_user_id: UUID, service: MemberSvc, api_keys: ApiKeySvc, user: CurrentUser
+) -> Any:
     """Give a suspended member their access to this organization back. Same roles as suspending."""
-    return _read(*await service.suspend(org_id, target_user_id, requester_id=user.id, suspended=False))
+    return await _access_changed(request, org_id, target_user_id, service, api_keys, user, suspended=False)
 
 
 @router.delete(

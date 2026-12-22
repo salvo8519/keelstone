@@ -50,6 +50,16 @@ async def list_for_org(db: AsyncSession, organization_id: UUID) -> list[ApiKey]:
     return list(result.scalars().all())
 
 
+async def list_created_by(db: AsyncSession, organization_id: UUID, user_id: UUID) -> list[ApiKey]:
+    """Keelstone (block B): the organization's keys created by ``user_id``, newest first."""
+    result = await db.execute(
+        select(ApiKey)
+        .where(ApiKey.organization_id == organization_id, ApiKey.created_by_user_id == user_id)
+        .order_by(ApiKey.created_at.desc())
+    )
+    return list(result.scalars().all())
+
+
 async def update(db: AsyncSession, key: ApiKey, **fields: Any) -> ApiKey:
     for name, value in fields.items():
         setattr(key, name, value)

@@ -18,11 +18,12 @@ from unittest.mock import patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
-from app.api.deps import get_redis
+from app.api.deps import access_still_current, get_redis
 from app.core.config import settings
-from app.core.exceptions import AuthorizationError
-from app.core.security import get_password_hash
+from app.core.exceptions import NotFoundError
+from app.core.security import ACCESS, get_password_hash, read_session_token
 from app.db.models.organization import OrganizationMember, OrgRole
 from app.db.models.user import User
 from app.db.session import _managed_session
@@ -31,7 +32,8 @@ from app.main import app
 from app.repositories import user_repo
 from app.schemas.organization import OrganizationCreate
 from app.services.agent import persist_user_turn
-from app.services.member import MEMBER_RESUMED, MEMBER_SUSPENDED, MEMBERSHIP_SUSPENDED
+from app.services.conversation_share import SHARE_LINK_CREATED
+from app.services.member import MEMBER_RESUMED, MEMBER_SUSPENDED, MEMBERSHIP_SUSPENDED, MemberService
 from app.services.organization import OrganizationService
 from tests.fakes import MemoryRedis
 from tests.postgres import (
@@ -343,7 +345,257 @@ async def test_an_open_chat_refuses_the_next_turn_in_that_organization(
     assert (await turn(team.id))[2] == str(team.id)
     await _suspend(client, team, "admin", "member")
 
-    with pytest.raises(AuthorizationError) as refused:
+    # Keelstone (organization segregation): the database no longer shows a suspended member the
+    # conversations of that organization, their own included, so the turn finds none.
+    with pytest.raises(NotFoundError):
         await turn(team.id)
-    assert refused.value.code == MEMBERSHIP_SUSPENDED
     assert (await turn(team.other))[2] == str(team.other)
+
+
+# --- Organization segregation (decision record 0003) ---------------------------------------
+
+
+async def _conversation(database: SegregatedDatabase, team: Team, who: str, organization: uuid.UUID) -> uuid.UUID:
+    async with database.system() as db:
+        conversation = await insert_row(
+            db, "conversations", user_id=team.users[who].id, organization_id=organization, title="t"
+        )
+        await insert_row(db, "messages", conversation_id=conversation, role="user", content="secret")
+        await db.commit()
+    return conversation
+
+
+async def _read(
+    client: AsyncClient, team: Team, who: str, conversation: uuid.UUID, organization: uuid.UUID | None
+) -> tuple[int, int]:
+    headers = team.headers(who, organization)
+    one = await client.get(f"{API}/conversations/{conversation}", headers=headers)
+    messages = await client.get(f"{API}/conversations/{conversation}/messages", headers=headers)
+    return one.status_code, messages.status_code
+
+
+async def test_a_suspended_member_reads_and_publishes_no_conversation_of_the_organization(
+    client, team, database
+) -> None:
+    conversation = await _conversation(database, team, "member", team.id)
+    assert await _read(client, team, "member", conversation, team.id) == (200, 200)
+
+    await _suspend(client, team, "admin", "member")
+
+    refused = await client.get(f"{API}/conversations/{conversation}", headers=team.headers("member", team.id))
+    assert refused.status_code == 403 and refused.json()["code"] == MEMBERSHIP_SUSPENDED
+    for organization in (None, team.other):
+        assert await _read(client, team, "member", conversation, organization) == (404, 404)
+        link = await client.post(
+            f"{API}/conversations/{conversation}/shares",
+            json={"generate_link": True},
+            headers=team.headers("member", organization),
+        )
+        assert link.status_code == 404, link.text
+    assert (
+        await client.post(
+            f"{API}/conversations/{conversation}/shares",
+            json={"generate_link": True},
+            headers=team.headers("member", team.id),
+        )
+    ).json()["code"] == MEMBERSHIP_SUSPENDED
+    async with database.system() as db:
+        assert await db.scalar(text("SELECT count(*) FROM conversation_shares")) == 0
+
+
+async def test_a_conversation_is_read_in_its_own_organization_only(client, team, database) -> None:
+    """The member belongs to both organizations: acting in one, the other's conversations are hidden."""
+    mine = await _conversation(database, team, "member", team.id)
+    shared = await _conversation(database, team, "owner", team.id)
+    created = await client.post(
+        f"{API}/conversations/{shared}/shares",
+        json={"shared_with": str(team.users["member"].id)},
+        headers=team.headers("owner", team.id),
+    )
+    assert created.status_code == 201, created.text
+
+    assert await _read(client, team, "member", mine, team.id) == (200, 200)
+    assert await _read(client, team, "member", mine, team.other) == (404, 404)
+    assert await _read(client, team, "member", shared, team.other) == (404, 404)
+    lists = {
+        organization: (
+            await client.get(f"{API}/conversations/shared-with-me", headers=team.headers("member", organization))
+        ).json()
+        for organization in (team.id, team.other)
+    }
+    assert [item["id"] for item in lists[team.id]["items"]] == [str(shared)]
+    assert lists[team.id]["total"] == 1
+    assert lists[team.other] == {"items": [], "total": 0}
+
+
+async def test_a_conversation_is_shared_only_with_active_members_of_its_organization(
+    client, team, database
+) -> None:
+    conversation = await _conversation(database, team, "owner", team.id)
+
+    def share(who: str) -> Any:
+        return client.post(
+            f"{API}/conversations/{conversation}/shares",
+            json={"shared_with": str(team.users[who].id), "permission": "edit"},
+            headers=team.headers("owner", team.id),
+        )
+
+    assert (await share("outsider")).status_code == 404
+    assert (await share("viewer")).status_code == 201
+    assert await _read(client, team, "viewer", conversation, team.id) == (200, 200)
+
+    await _suspend(client, team, "owner", "viewer")
+    assert (await share("member")).status_code == 201
+    async with database.app() as db:
+        with acting_as(Principal(user_id=team.users["viewer"].id)):
+            assert await db.scalar(text("SELECT count(*) FROM conversations")) == 0
+
+    await _suspend(client, team, "owner", "viewer", "resume")
+    assert await _read(client, team, "viewer", conversation, team.id) == (200, 200)
+
+
+async def test_shares_and_links_end_with_the_membership(client, team, database) -> None:
+    """A removed member's shares and links grant nothing and are deleted with the membership."""
+    owners = await _conversation(database, team, "owner", team.id)
+    members = await _conversation(database, team, "member", team.id)
+    await client.post(
+        f"{API}/conversations/{owners}/shares",
+        json={"shared_with": str(team.users["member"].id)},
+        headers=team.headers("owner", team.id),
+    )
+    link = await client.post(
+        f"{API}/conversations/{members}/shares", json={"generate_link": True}, headers=team.headers("member", team.id)
+    )
+    assert link.status_code == 201, link.text
+
+    removed = await client.delete(
+        f"{API}/orgs/{team.id}/members/{team.users['member'].id}", headers=team.headers("owner", team.id)
+    )
+
+    assert removed.status_code == 204, removed.text
+    async with database.system() as db:
+        assert await db.scalar(text("SELECT count(*) FROM conversation_shares")) == 0
+    assert (await client.get(f"{API}/conversations/shared/{link.json()['share_token']}")).status_code == 404
+
+
+async def test_a_public_link_works_only_while_its_creator_is_an_active_member(client, team, database) -> None:
+    conversation = await _conversation(database, team, "member", team.id)
+    created = await client.post(
+        f"{API}/conversations/{conversation}/shares",
+        json={"generate_link": True},
+        headers=team.headers("member", team.id),
+    )
+    assert created.status_code == 201, created.text
+    public = f"{API}/conversations/shared/{created.json()['share_token']}"
+    opened = await client.get(public)
+    # Keelstone: the answer matches its schema (it answered 500) and shows the messages only.
+    assert opened.status_code == 200, opened.text
+    assert [message["content"] for message in opened.json()["conversation"]["messages"]] == ["secret"]
+    assert "user_id" not in opened.json()["conversation"]
+
+    await _suspend(client, team, "admin", "member")
+    assert (await client.get(public)).status_code == 404
+    await _suspend(client, team, "admin", "member", "resume")
+    assert (await client.get(public)).status_code == 200
+
+    async with database.system() as db:
+        audited = (
+            await db.execute(
+                text(
+                    "SELECT actor_user_id, organization_id, target_id, ip_address FROM app_admin_audit_logs"
+                    " WHERE action = :a"
+                ),
+                {"a": SHARE_LINK_CREATED},
+            )
+        ).all()
+    assert [tuple(row)[:3] for row in audited] == [(team.users["member"].id, team.id, str(conversation))]
+    assert audited[0].ip_address is not None
+
+
+async def test_a_message_is_added_over_http(client, team, database) -> None:
+    """Keelstone: the new message was serialized with lazy relations (500, MissingGreenlet)."""
+    conversation = await _conversation(database, team, "member", team.id)
+
+    added = await client.post(
+        f"{API}/conversations/{conversation}/messages",
+        json={"role": "user", "content": "hello"},
+        headers=team.headers("member", team.id),
+    )
+
+    assert added.status_code == 201, added.text
+    assert added.json()["tool_calls"] == [] and added.json()["files"] == []
+
+
+async def test_a_suspended_creator_does_not_see_the_organization(client, team, database) -> None:
+    await _make_owner(database, team, "admin")
+    assert (await _suspend(client, team, "admin", "owner")).status_code == 200
+    async with database.app() as db:
+        with acting_as(Principal(user_id=team.users["owner"].id)):
+            visible = await db.scalar(text("SELECT count(*) FROM organizations WHERE id = :o"), {"o": team.id})
+    assert visible == 0
+
+
+# --- What a suspension leaves in place ------------------------------------------------------
+
+
+async def test_the_suspension_lists_the_api_keys_the_member_created(client, team, database) -> None:
+    """Keys belong to the organization: they stay active, and the suspension names them."""
+    created = await client.post(
+        f"{API}/api-keys", json={"name": "ci", "scopes": ["agent:run"]}, headers=team.headers("admin", team.id)
+    )
+    assert created.status_code == 201, created.text
+    key = created.json()
+
+    suspended = await _suspend(client, team, "owner", "admin")
+
+    assert suspended.status_code == 200, suspended.text
+    assert [listed["id"] for listed in suspended.json()["api_keys"]] == [key["id"]]
+    assert suspended.json()["api_keys"][0]["created_by_user_id"] == str(team.users["admin"].id)
+    introspected = await client.get(f"{API}/api-keys/introspect", headers={settings.API_KEY_HEADER: key["token"]})
+    assert introspected.status_code == 200
+    revoked = await client.delete(f"{API}/api-keys/{key['id']}", headers=team.headers("owner", team.id))
+    assert revoked.status_code == 204
+    assert (await _suspend(client, team, "owner", "admin", "resume")).json()["api_keys"] == []
+
+
+async def test_suspensions_record_the_address_they_came_from(client, team, database) -> None:
+    await _suspend(client, team, "admin", "member")
+    await _suspend(client, team, "admin", "member", "resume")
+    async with database.system() as db:
+        addresses = (
+            await db.scalars(
+                text("SELECT ip_address FROM app_admin_audit_logs WHERE action IN (:s, :r)"),
+                {"s": MEMBER_SUSPENDED, "r": MEMBER_RESUMED},
+            )
+        ).all()
+    assert len(addresses) == 2 and all(addresses)
+
+
+async def test_a_change_of_membership_holds_its_requester_until_it_ends(client, team, database) -> None:
+    """An administrator suspending a member holds their own membership: the owner's suspension of
+    that administrator waits, so it cannot slip in while the administrator still acts."""
+    admin = team.users["admin"]
+    async with database.app() as acting, database.app() as other:
+        with acting_as(Principal(user_id=admin.id)):
+            requester = await MemberService(acting)._requester(team.id, admin.id, lock=True)
+        assert requester is not None
+        with acting_as(Principal(user_id=team.users["owner"].id)):
+            await other.execute(text("SET LOCAL lock_timeout = '200ms'"))
+            with pytest.raises(DBAPIError, match="lock"):
+                await other.execute(
+                    text("UPDATE organization_members SET suspended_at = now() WHERE user_id = :u AND organization_id = :o"),
+                    {"u": admin.id, "o": team.id},
+                )
+        await acting.rollback()
+
+
+async def test_a_stream_ends_with_the_membership(client, team, database) -> None:
+    """The server-sent events of ingestion check the session and the membership again."""
+    member = team.users["member"]
+    claims = read_session_token(team.tokens["member"], ACCESS)
+
+    assert await access_still_current(member, member.token_epoch, claims, team.id)
+    await _suspend(client, team, "admin", "member")
+
+    assert not await access_still_current(member, member.token_epoch, claims, team.id)
+    assert await access_still_current(member, member.token_epoch, claims, team.other)

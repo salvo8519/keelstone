@@ -1,7 +1,7 @@
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from app.api.deps import ConversationSvc
@@ -19,7 +19,7 @@ from app.api.deps import MessageRatingSvc
 {%- endif %}
 {%- endif %}
 {%- if enable_teams and use_jwt %}
-from app.api.deps import ActiveOrg
+from app.api.deps import ActiveOrg, get_active_organization
 {%- endif %}
 from app.core.user_content import content_disposition
 from app.db.models.user import UserRole
@@ -44,7 +44,12 @@ from app.schemas.conversation import (
 {%- endif %}
 )
 {%- if use_jwt %}
-from app.schemas.conversation_share import ConversationShareCreate, ConversationShareList, ConversationShareRead
+from app.schemas.conversation_share import (
+    ConversationShareCreate,
+    ConversationShareList,
+    ConversationShareRead,
+    SharedConversationRead,
+)
 from app.schemas.message_rating import (
     MessageRatingCreate,
     MessageRatingRead,
@@ -52,6 +57,19 @@ from app.schemas.message_rating import (
 {%- endif %}
 
 router = APIRouter()
+
+{%- if enable_teams and use_jwt %}
+
+# Keelstone (block B, organization segregation): a conversation is reached in its organization
+# only. Every route of one conversation acts in the request's active organization
+# (X-Organization-Id, or the personal organization), whose membership must be in force; row level
+# security then hides the conversations of every other organization (conversation_access in
+# app/db/tenancy.py), so a member of two organizations does not read one's conversations while
+# acting in the other.
+IN_ACTIVE_ORGANIZATION = [Depends(get_active_organization)]
+{%- else %}
+IN_ACTIVE_ORGANIZATION: list[Any] = []
+{%- endif %}
 
 
 @router.get("/export", response_model=ConversationExport)
@@ -91,15 +109,25 @@ async def list_conversations_admin(
 async def list_shared_with_me(
     share_service: ConversationShareSvc,
     current_user: CurrentUser,
+{%- if enable_teams %}
+    active_org: ActiveOrg,
+{%- endif %}
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
 ) -> Any:
-    """List conversations shared with the current user."""
-    items, total = await share_service.list_shared_with_me(current_user.id, skip=skip, limit=limit)
+    """List conversations shared with the current user in the active organization."""
+    items, total = await share_service.list_shared_with_me(
+        current_user.id,
+{%- if enable_teams %}
+        organization_id=active_org.id,
+{%- endif %}
+        skip=skip,
+        limit=limit,
+    )
     return ConversationList(items=items, total=total)
 
 
-@router.get("/shared/{token}", response_model=ConversationReadWithMessages)
+@router.get("/shared/{token}", response_model=SharedConversationRead)
 async def get_shared_conversation(
     token: str,
     share_service: PublicShareSvc,
@@ -182,7 +210,11 @@ async def get_tool_stats(
 {%- endif %}
 
 
-@router.get("/{conversation_id}", response_model=ConversationReadWithMessages)
+@router.get(
+    "/{conversation_id}",
+    response_model=ConversationReadWithMessages,
+    dependencies=IN_ACTIVE_ORGANIZATION,
+)
 async def get_conversation(
     conversation_id: UUID,
     conversation_service: ConversationSvc,
@@ -202,7 +234,7 @@ async def get_conversation(
     )
 
 
-@router.patch("/{conversation_id}", response_model=ConversationRead)
+@router.patch("/{conversation_id}", response_model=ConversationRead, dependencies=IN_ACTIVE_ORGANIZATION)
 async def update_conversation(
     conversation_id: UUID,
     data: ConversationUpdate,
@@ -223,7 +255,11 @@ async def update_conversation(
 {%- if enable_teams and enable_rag and use_jwt %}
 
 
-@router.patch("/{conversation_id}/kb-settings", response_model=ConversationRead)
+@router.patch(
+    "/{conversation_id}/kb-settings",
+    response_model=ConversationRead,
+    dependencies=IN_ACTIVE_ORGANIZATION,
+)
 async def update_kb_settings(
     conversation_id: UUID,
     data: ConversationKBSettings,
@@ -242,7 +278,12 @@ async def update_kb_settings(
 {%- endif %}
 
 
-@router.delete("/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
+@router.delete(
+    "/{conversation_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+    dependencies=IN_ACTIVE_ORGANIZATION,
+)
 async def delete_conversation(
     conversation_id: UUID,
     conversation_service: ConversationSvc,
@@ -262,6 +303,7 @@ async def delete_conversation(
 @router.post(
     "/{conversation_id}/archive",
     response_model=ConversationRead,
+    dependencies=IN_ACTIVE_ORGANIZATION,
 )
 async def archive_conversation(
     conversation_id: UUID,
@@ -282,7 +324,7 @@ async def archive_conversation(
     )
 
 
-@router.get("/{conversation_id}/messages", response_model=MessageList)
+@router.get("/{conversation_id}/messages", response_model=MessageList, dependencies=IN_ACTIVE_ORGANIZATION)
 async def list_messages(
     conversation_id: UUID,
     conversation_service: ConversationSvc,
@@ -312,6 +354,7 @@ async def list_messages(
     "/{conversation_id}/messages",
     response_model=MessageRead,
     status_code=status.HTTP_201_CREATED,
+    dependencies=IN_ACTIVE_ORGANIZATION,
 )
 async def add_message(
     conversation_id: UUID,
@@ -337,6 +380,7 @@ async def add_message(
 @router.post(
     "/{conversation_id}/messages/{message_id}/rate",
     response_model=MessageRatingRead,
+    dependencies=IN_ACTIVE_ORGANIZATION,
 )
 async def rate_message(
     conversation_id: UUID,
@@ -362,6 +406,7 @@ async def rate_message(
     "/{conversation_id}/messages/{message_id}/rate",
     status_code=status.HTTP_204_NO_CONTENT,
     response_model=None,
+    dependencies=IN_ACTIVE_ORGANIZATION,
 )
 async def remove_rating(
     conversation_id: UUID,
@@ -382,25 +427,36 @@ async def remove_rating(
 {%- if use_jwt %}
 
 
-@router.post("/{conversation_id}/shares", response_model=ConversationShareRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/{conversation_id}/shares",
+    response_model=ConversationShareRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=IN_ACTIVE_ORGANIZATION,
+)
 async def share_conversation(
+    request: Request,
     conversation_id: UUID,
     data: ConversationShareCreate,
     share_service: ConversationShareSvc,
     current_user: CurrentUser,
 ) -> Any:
-    """Share a conversation with another user or generate a public link."""
+    """Share a conversation with another member of its organization or generate a public link."""
     result = await share_service.share_conversation(
         conversation_id,
         shared_by=current_user.id,
         shared_with=data.shared_with,
         generate_link=data.generate_link,
         permission=data.permission,
+        ip_address=request.client.host if request.client else None,
     )
     return result["share"]
 
 
-@router.get("/{conversation_id}/shares", response_model=ConversationShareList)
+@router.get(
+    "/{conversation_id}/shares",
+    response_model=ConversationShareList,
+    dependencies=IN_ACTIVE_ORGANIZATION,
+)
 async def list_shares(
     conversation_id: UUID,
     share_service: ConversationShareSvc,
@@ -411,7 +467,12 @@ async def list_shares(
     return ConversationShareList(items=shares, total=len(shares))
 
 
-@router.delete("/{conversation_id}/shares/{share_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
+@router.delete(
+    "/{conversation_id}/shares/{share_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+    dependencies=IN_ACTIVE_ORGANIZATION,
+)
 async def revoke_share(
     conversation_id: UUID,
     share_id: UUID,

@@ -1,9 +1,10 @@
 {%- if use_jwt %}
 """ConversationShare repository (PostgreSQL async)."""
 
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.conversation import Conversation
@@ -49,13 +50,17 @@ async def get_shares_for_conversation(
 
 
 async def get_conversations_shared_with_user(
-    db: AsyncSession, user_id: UUID, *, skip: int = 0, limit: int = 50
+    db: AsyncSession,
+    user_id: UUID,
+    *,
+    organization_id: UUID | None = None,
+    skip: int = 0,
+    limit: int = 50,
 ) -> list[Conversation]:
-    """Get conversations shared with a specific user."""
+    """Get conversations shared with a specific user (Keelstone: of ``organization_id`` only, when
+    given)."""
     result = await db.execute(
-        select(Conversation)
-        .join(ConversationShare, ConversationShare.conversation_id == Conversation.id)
-        .where(ConversationShare.shared_with == user_id)
+        _shared_with(user_id, organization_id, select(Conversation))
         .order_by(Conversation.updated_at.desc())
         .offset(skip)
         .limit(limit)
@@ -64,15 +69,21 @@ async def get_conversations_shared_with_user(
 
 
 async def count_conversations_shared_with_user(
-    db: AsyncSession, user_id: UUID
+    db: AsyncSession, user_id: UUID, *, organization_id: UUID | None = None
 ) -> int:
-    """Count conversations shared with a specific user."""
-    result = await db.scalar(
-        select(func.count())
-        .select_from(ConversationShare)
-        .where(ConversationShare.shared_with == user_id)
-    )
+    """Count conversations shared with a specific user. Keelstone: the conversations the list
+    returns (it counted shares whose conversation the user cannot read)."""
+    result = await db.scalar(_shared_with(user_id, organization_id, select(func.count(Conversation.id))))
     return result or 0
+
+
+def _shared_with(user_id: UUID, organization_id: UUID | None, query: Select[Any]) -> Select[Any]:
+    query = query.select_from(Conversation).join(
+        ConversationShare, ConversationShare.conversation_id == Conversation.id
+    ).where(ConversationShare.shared_with == user_id)
+    if organization_id is not None:
+        query = query.where(Conversation.organization_id == organization_id)
+    return query
 
 
 async def user_has_access(

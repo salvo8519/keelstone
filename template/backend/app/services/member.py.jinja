@@ -79,7 +79,7 @@ class MemberService:
         - OWNER cannot be demoted via this method (use transfer_ownership).
         """
         await self._lock_organization(organization_id)
-        requester = await self._requester(organization_id, requester_id)
+        requester = await self._requester(organization_id, requester_id, lock=True)
         if not requester or requester.role not in _MANAGER_ROLES:
             raise AuthorizationError(message="Only Owner or Admin can change member roles")
 
@@ -111,7 +111,7 @@ class MemberService:
         - Last OWNER cannot be removed.
         """
         await self._lock_organization(organization_id)
-        requester = await self._requester(organization_id, requester_id)
+        requester = await self._requester(organization_id, requester_id, lock=True)
         if not requester or requester.role not in _MANAGER_ROLES:
             raise AuthorizationError(message="Only Owner or Admin can remove members")
 
@@ -133,8 +133,7 @@ class MemberService:
 
         await member_repo.delete(self.db, target)
 {%- if enable_teams and use_postgresql and use_jwt %}
-        # Keelstone: a conversation kept after its author's deletion goes with its last reader.
-        await conversation_repo.drop_unread_kept_conversations(self.db)
+        await self._drop_what_grants_nothing(organization_id)
 {%- endif %}
 
     async def leave(self, organization_id: UUID, requester_id: UUID) -> None:
@@ -157,8 +156,7 @@ class MemberService:
 
         await member_repo.delete(self.db, membership)
 {%- if enable_teams and use_postgresql and use_jwt %}
-        # Keelstone: a conversation kept after its author's deletion goes with its last reader.
-        await conversation_repo.drop_unread_kept_conversations(self.db)
+        await self._drop_what_grants_nothing(organization_id)
 {%- endif %}
 
     async def transfer_ownership(
@@ -172,7 +170,7 @@ class MemberService:
         Only the current OWNER may call this.
         """
         await self._lock_organization(organization_id)
-        requester = await self._requester(organization_id, requester_id)
+        requester = await self._requester(organization_id, requester_id, lock=True)
         if not requester or requester.role != OrgRole.OWNER.value:
             raise AuthorizationError(message="Only the Owner can transfer ownership")
 
@@ -197,6 +195,16 @@ class MemberService:
             new_owner_user_id,
         )
 
+{%- if enable_teams and use_postgresql and use_jwt %}
+
+    async def _drop_what_grants_nothing(self, organization_id: UUID) -> None:
+        """Keelstone: after a membership ends, the shares with that user and the public links they
+        created in the organization grant nothing (organization segregation) and are deleted; a
+        conversation kept after its author's deletion goes with its last reader."""
+        await conversation_repo.drop_shares_outside_organization(self.db, organization_id)
+        await conversation_repo.drop_unread_kept_conversations(self.db)
+{%- endif %}
+
     async def _lock_organization(self, organization_id: UUID) -> None:
         """Keelstone (issue #21): a change of membership locks the organization before the
         membership rows, in the order of the deletion of the organization."""
@@ -205,7 +213,13 @@ class MemberService:
 {%- endif %}
 
     async def suspend(
-        self, organization_id: UUID, target_user_id: UUID, requester_id: UUID, *, suspended: bool = True
+        self,
+        organization_id: UUID,
+        target_user_id: UUID,
+        requester_id: UUID,
+        *,
+        suspended: bool = True,
+        ip_address: str | None = None,
     ) -> MemberWithUser:
         """Keelstone (block B): suspend a member's access to this organization, or resume it.
 
@@ -216,7 +230,7 @@ class MemberService:
         Audited with the actor, the member and the organization.
         """
         await self._lock_organization(organization_id)
-        requester = await self._requester(organization_id, requester_id)
+        requester = await self._requester(organization_id, requester_id, lock=True)
         if not requester or requester.role not in _MANAGER_ROLES:
             raise AuthorizationError(message="Only Owner or Admin can suspend members")
         if target_user_id == requester_id:
@@ -249,14 +263,30 @@ class MemberService:
             organization_id=organization_id,
             target_type="user",
             target_id=str(target_user_id),
+            ip_address=ip_address,
         )
         return await self._with_user(updated)
 
-    async def _requester(self, organization_id: UUID, user_id: UUID) -> OrganizationMember | None:
-        """The requester's membership; a suspended one is refused (``ensure_in_force``)."""
+    async def _requester(
+        self, organization_id: UUID, user_id: UUID, *, lock: bool = False
+    ) -> OrganizationMember | None:
+        """The requester's membership; a suspended one is refused (``ensure_in_force``). A change
+        reads it with ``lock`` (FOR SHARE): a suspension or a change of role of the requester in
+        progress is waited for and seen, and none starts until the change ends."""
         membership = await member_repo.get(
             self.db, organization_id=organization_id, user_id=user_id, include_suspended=True
         )
+        if lock and membership is not None:
+            # An owner locks the owners (FOR UPDATE, in id order, itself among them), as the
+            # check of the last owner in force does later: two owners acting on each other wait
+            # for each other instead of each holding a lock the other needs.
+            if membership.role == OrgRole.OWNER.value:
+                await member_repo.lock_owners(self.db, organization_id)
+            else:
+                await member_repo.lock_own(self.db, organization_id)
+            membership = await member_repo.get(
+                self.db, organization_id=organization_id, user_id=user_id, include_suspended=True, fresh=True
+            )
         ensure_in_force(membership, organization_id)
         return membership
 

@@ -338,8 +338,14 @@ async def _access_token(
 ) -> dict[str, str]:
     # An impersonation has no session; a token of the user's own sign-in names a registered one.
     session_id = None if actor else await registered_session_id(database, user)
+    actor_session_id = await registered_session_id(database, actor) if actor else None
     token = create_access_token(
-        user.id, version=user.token_epoch, signed_in_at=signed_in_at, actor=actor, session_id=session_id
+        user.id,
+        version=user.token_epoch,
+        signed_in_at=signed_in_at,
+        actor=actor,
+        actor_session_id=actor_session_id,
+        session_id=session_id,
     )
     return {"Authorization": f"Bearer {token}"}
 

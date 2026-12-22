@@ -301,3 +301,67 @@ async def test_an_impersonation_has_no_session_and_is_still_accepted(client, dat
 
     assert acting.status_code == 200, acting.text
     assert acting.json()["id"] == str(target.id)
+
+
+async def _impersonate(client: AsyncClient, admin: dict[str, str], target: User) -> dict[str, str]:
+    issued = await client.post(
+        f"{API}/admin/users/{target.id}/impersonate",
+        headers={"Authorization": f"Bearer {admin['access_token']}"},
+    )
+    assert issued.status_code == 200, issued.text
+    return issued.json()
+
+
+async def test_an_impersonation_ends_with_the_administrators_session(client, database) -> None:
+    """Keelstone (block B): the token names the administrator's session (``act.sid``); signing that
+    session out ends the impersonation at once, the administrator's other sessions do not."""
+    target = await _user(database, "ada@example.com")
+    await _user(database, "root@example.com", role="admin", is_app_admin=True)
+    laptop, phone = (
+        await _sign_in(client, "root@example.com"),
+        await _sign_in(client, "root@example.com"),
+    )
+    acting = await _impersonate(client, laptop, target)
+    kept = await _impersonate(client, phone, target)
+    assert jwt.decode(acting["access_token"], options={"verify_signature": False})["act"]["sid"] == _sid(laptop)
+    assert (await _me(client, acting)).status_code == 200
+
+    await client.post(f"{API}/auth/logout", json={"refresh_token": laptop["refresh_token"]})
+
+    assert (await _me(client, acting)).status_code == 401
+    assert (await _me(client, kept)).status_code == 200
+
+
+async def test_an_impersonation_ends_when_the_administrators_refresh_token_is_reused(
+    client, database, redis
+) -> None:
+    target = await _user(database, "ada@example.com")
+    await _user(database, "root@example.com", role="admin", is_app_admin=True)
+    admin = await _sign_in(client, "root@example.com")
+    acting = await _impersonate(client, admin, target)
+    renewed = await client.post(f"{API}/auth/refresh", json={"refresh_token": admin["refresh_token"]})
+    assert renewed.status_code == 200
+    assert (await _me(client, acting)).status_code == 200
+    redis.now += 60  # past the grace window of concurrent tabs
+
+    reused = await client.post(f"{API}/auth/refresh", json={"refresh_token": admin["refresh_token"]})
+
+    assert reused.status_code == 401
+    assert (await _me(client, acting)).status_code == 401
+
+
+async def test_an_impersonation_token_naming_no_administrator_session_is_refused(client, database) -> None:
+    target = await _user(database, "ada@example.com")
+    admin = await _user(database, "root@example.com", role="admin", is_app_admin=True)
+    with pytest.raises(ValueError, match="session"):
+        create_access_token(target.id, version=target.token_epoch, actor=admin)
+    claims = {
+        "sub": str(target.id),
+        "type": ACCESS,
+        "ver": target.token_epoch,
+        "act": {"sub": str(admin.id), "ver": admin.token_epoch},
+        "exp": 2**31,
+    }
+    forged = {"access_token": jwt.encode(claims, settings.SECRET_KEY, algorithm=settings.ALGORITHM)}
+
+    assert (await _me(client, forged)).status_code == 401

@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: afdc388a3a72 -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 5adbdafcecc9 -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -268,8 +268,8 @@ WebSocket e il controllo prima di ogni turno dell'agente usano la stessa lettura
 tutti i dispositivi, il cambio di password e la disattivazione alzano la versione della
 sessione, letta insieme allo stesso utente. Un token di accesso senza id di sessione, o che
 indica una sessione non più in vigore, è rifiutato, tranne un'impersonificazione, che non ha
-sessione e finisce con i diritti e la versione di sessione del suo amministratore; API key e
-credenziali dei workload seguono regole proprie.
+una sessione propria e finisce con i diritti, la versione di sessione e la sessione del suo
+amministratore; API key e credenziali dei workload seguono regole proprie.
 
 `GET /api/v1/sessions` elenca le sessioni ancora valide dell'utente collegato, dalla più
 recentemente usata, con quella della richiesta marcata `is_current`. `DELETE
@@ -323,11 +323,15 @@ accesso continuano a funzionare fino alla scadenza (al massimo 60 minuti in stag
 produzione), dopo di che i loro utenti accedono di nuovo quando Redis risponde.
 
 Un token di accesso emesso da un amministratore della piattaforma per agire come un utente
-(impersonazione) indica l'amministratore e la sua versione di sessione nel claim `act`. Mentre
-viene usato, ogni record di log riporta `acting_admin_id` e ogni voce del registro di audit lo
-registra nei dettagli. Ogni richiesta, ogni apertura di WebSocket e ogni turno di una chat
-verificano anche l'amministratore: il token smette di funzionare quando l'amministratore perde
-il ruolo di piattaforma, viene disattivato o esce da tutti i dispositivi.
+(impersonazione) indica l'amministratore, la sua versione di sessione e la sua sessione (`sid`)
+nel claim `act`. Mentre viene usato, ogni record di log riporta `acting_admin_id` e ogni voce
+del registro di audit lo registra nei dettagli. Ogni richiesta, ogni apertura di WebSocket e
+ogni turno di una chat verificano anche l'amministratore, nella stessa istruzione che lo legge
+insieme alla sua sessione: il token smette di funzionare quando l'amministratore perde il ruolo
+di piattaforma, viene disattivato, esce da tutti i dispositivi, o quando finisce la sessione da
+cui è stato emesso (un'uscita, quel dispositivo disconnesso, un token di refresh riusato). Un
+token il cui `act` non indica una sessione è rifiutato, e un amministratore che agisce tramite
+un'impersonazione non può avviarne un'altra.
 
 Le richieste autenticate da un cookie sono accettate solo dalle origini in `CORS_ORIGINS`.
 Quando il browser invia l'intestazione `Origin`, decide da sola: `Origin: null` (un frame in

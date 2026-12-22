@@ -3,6 +3,8 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { createFileRoute } from "@tanstack/react-router"
 import { useState } from "react"
 
+import { ApiKeysService } from "@/client"
+import { apiKeysQueryKey } from "@/components/ApiKeys/CreateApiKey"
 import { DataTable } from "@/components/Common/DataTable"
 import AddOrganization from "@/components/Organizations/AddOrganization"
 import {
@@ -15,8 +17,10 @@ import { Button } from "@/components/ui/button"
 import useAuth from "@/hooks/useAuth"
 import useOrganizations from "@/hooks/useOrganizations"
 import { t } from "@/i18n"
+import { managesMember } from "@/lib/organizations"
 import { firstPage, offsetQuery } from "@/lib/pagination"
 import { roleLabel } from "@/lib/roles"
+import { tenantQueryOptions } from "@/lib/session"
 
 export const Route = createFileRoute("/_layout/organizations")({
   component: Organizations,
@@ -32,9 +36,22 @@ function Members({
   viewer,
 }: {
   organizationId: string
-  viewer: MemberViewer
+  viewer: Pick<MemberViewer, "id" | "role">
 }) {
   const [pagination, setPagination] = useState(firstPage)
+  // Keelstone (block B): owners and administrators see the API keys each member created, to
+  // revoke those of a member whose access they suspend (the keys stay active otherwise).
+  const managesKeys =
+    viewer.role !== undefined && managesMember(viewer.role, "member")
+  const keysQuery = tenantQueryOptions(
+    apiKeysQueryKey,
+    organizationId,
+    async (options) => (await ApiKeysService.listApiKeys(options)).data,
+  )
+  const { data: apiKeys } = useQuery({
+    ...keysQuery,
+    enabled: managesKeys && keysQuery.enabled,
+  })
   const { data, isPlaceholderData } = useQuery({
     // Tenant data: the organization is in the path and in the key.
     ...membersQueryOptions(organizationId, offsetQuery(pagination)),
@@ -45,7 +62,7 @@ function Members({
   })
   return (
     <DataTable
-      columns={memberColumns(viewer)}
+      columns={memberColumns({ ...viewer, organizationId, apiKeys })}
       data={data?.items ?? []}
       serverPagination={{
         pagination,

@@ -44,8 +44,21 @@ export const MemberAccessAction = ({
         ? MembersService.resumeMember({ path })
         : MembersService.suspendMember({ path })
     },
-    onSuccess: () =>
-      showSuccessToast(suspended ? t("Access resumed") : t("Access suspended")),
+    // Keelstone: the API keys the member created stay active; the answer names them, and the
+    // list of members shows them with the action that revokes each.
+    onSuccess: ({ data }) => {
+      const keys = data.api_keys ?? []
+      showSuccessToast(
+        suspended
+          ? t("Access resumed")
+          : keys.length > 0
+            ? t(
+                "Access suspended. API keys this member created stay active: {{count}}. Revoke them in the list of members.",
+                { count: keys.length },
+              )
+            : t("Access suspended"),
+      )
+    },
     onError: (error: Error) => handleError.call(showErrorToast, error),
     onSettled: () =>
       queryClient.invalidateQueries({

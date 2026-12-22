@@ -27,6 +27,10 @@ The rules (``POLICIES``) mirror the application's access model:
   belongs to its user; a member's conversations are private to them and to whom they share
   them with, also from the organization's owners and admins (they get aggregates only,
   through the system session);
+* organizations are segregated (decision record 0003, "organization segregation"): a
+  conversation of an organization is reached only by active members of that organization,
+  and only while the request acts in it (its active organization), its author included; it
+  is shared only with active members of the same organization;
 * organization data (organization stored objects included) is visible to the organization's
   members, and to its API keys; a conversation without an author belongs to the API keys of its
   organization, unless its author's account was deleted (``author_deleted``: kept only for the
@@ -122,7 +126,27 @@ def _writes(rule: str) -> list[Policy]:
     ]
 
 
+
+
+def _reachable(column: str) -> str:
+    """Keelstone (block B, organization segregation): the organization in ``column`` lets the
+    acting principal reach its conversations: none (a personal conversation, its author's alone),
+    or one the principal is in force in (``in_organization``) that is also the transaction's
+    active organization when one is bound (a request acts in one organization at a time)."""
+    return (
+        f"({column} IS NULL OR ({S}.in_organization({column})"
+        f" AND {column} = COALESCE({S}.current_organization_id(), {column})))"
+    )
+
+
 _CONVERSATION_WRITERS = f"{S}.conversation_access(conversation_id) IN ('owner', 'edit')"
+# Keelstone (block B, organization segregation): a share is written by the conversation's owner,
+# and a share with a user only with an active member of the conversation's organization. A public
+# link (no grantee) is valid only while its creator is one (ConversationShareService.get_by_token).
+_SHARE_WRITABLE = (
+    f"shared_by = {ME} AND {S}.conversation_access(conversation_id) = 'owner'"
+    f" AND (shared_with IS NULL OR {S}.conversation_member(conversation_id, shared_with))"
+)
 _ORG_ADMIN = f"{S}.has_org_role(organization_id, ARRAY['owner', 'admin'])"
 # The rules of MemberService, in the database: an owner manages every membership; an admin
 # manages members and viewers only, and grants no role above them.
@@ -218,7 +242,12 @@ POLICIES: dict[str, list[Policy]] = {
         Policy("UPDATE", using=f"id = {ME}", check=f"id = {ME}"),
     ],
     "organizations": [
-        Policy("SELECT", using=f"{S}.in_organization(id) OR created_by_user_id = {ME}"),
+        # Keelstone (block B): its creator sees an organization without members (the moment it
+        # is created, before its first owner is added); once it has members, only those in force.
+        Policy(
+            "SELECT",
+            using=f"{S}.in_organization(id) OR (created_by_user_id = {ME} AND NOT {S}.has_members(id))",
+        ),
         Policy("INSERT", check=f"created_by_user_id = {ME}"),
         Policy(
             "UPDATE",
@@ -245,8 +274,14 @@ POLICIES: dict[str, list[Policy]] = {
     "conversations": [
         # Keelstone: conversation_access is the one rule of who reads a conversation, the API
         # keys of its organization included (a conversation without an author is theirs unless
-        # its author's account was deleted: author_deleted).
-        Policy("SELECT", using=f"user_id = {ME} OR {S}.conversation_access(id) IS NOT NULL"),
+        # its author's account was deleted: author_deleted). Its author too: a suspended or
+        # removed author no longer reads the conversations of that organization.
+        # The author's own row is read from its columns: the row an insert returns is not yet
+        # visible to conversation_access.
+        Policy(
+            "SELECT",
+            using=f"{_reachable('organization_id')} AND (user_id = {ME} OR {S}.conversation_access(id) IS NOT NULL)",
+        ),
         # A public demo is shown to anonymous visitors: only the platform administration marks
         # one (system session), so a conversation is never created as one.
         # Keelstone: nor as a conversation kept after its author's deletion (author_deleted).
@@ -266,16 +301,9 @@ POLICIES: dict[str, list[Policy]] = {
     ],
     "conversation_shares": [
         Policy("SELECT", using=f"shared_by = {ME} OR shared_with = {ME}"),
-        Policy(
-            "INSERT",
-            check=f"shared_by = {ME} AND {S}.conversation_access(conversation_id) = 'owner'",
-        ),
+        Policy("INSERT", check=_SHARE_WRITABLE),
         # A share stays on a conversation its author owns: it cannot be moved to another one.
-        Policy(
-            "UPDATE",
-            using=f"shared_by = {ME}",
-            check=f"shared_by = {ME} AND {S}.conversation_access(conversation_id) = 'owner'",
-        ),
+        Policy("UPDATE", using=f"shared_by = {ME}", check=_SHARE_WRITABLE),
         Policy("DELETE", using=f"shared_by = {ME} OR shared_with = {ME}"),
     ],
     "messages": [
@@ -437,6 +465,8 @@ MEMBERSHIP_IN_FORCE = "{alias}.suspended_at IS NULL"
 
 def _in_force(alias: str) -> str:
     return MEMBERSHIP_IN_FORCE.format(alias=alias)
+
+
 SESSION_VERSION_TRIGGER = f"{POLICY_PREFIX}token_epoch_ends_sessions"
 
 
@@ -455,6 +485,11 @@ def _functions(schema: str) -> list[str]:
     member = (
         "SELECT EXISTS (SELECT 1 FROM organization_members m"
         f" WHERE m.organization_id = org AND m.user_id = {S}.current_user_id() AND {_in_force('m')})"
+    )
+    # A membership of the acting user, in force or suspended (a suspended member may still leave).
+    own_membership = (
+        "EXISTS (SELECT 1 FROM organization_members m"
+        f" WHERE m.organization_id = org AND m.user_id = {S}.current_user_id())"
     )
     definer = definer_clause(schema)
     statements = [
@@ -494,19 +529,54 @@ def _functions(schema: str) -> list[str]:
         f"""CREATE OR REPLACE FUNCTION {S}.knowledge_base_collection(name text) RETURNS boolean {definer} AS
             $$ SELECT EXISTS (SELECT 1 FROM knowledge_bases k WHERE k.collection_name = name) $$""",
 {%- endif %}
-        # 'owner', 'edit', 'view' or NULL: how the acting user may use a conversation. A
+        # 'owner', 'edit', 'view' or NULL: how the acting principal may use a conversation. A
         # conversation without an author belongs to the API keys of its organization, unless its
         # author's account was deleted (kept for the members it was shared with, k0012).
+        # Keelstone (block B, organization segregation): a conversation of an organization is
+        # reached only by a principal in force in it (in_organization: an active membership, or an
+        # API key of that organization), and only in the transaction's active organization when
+        # one is bound; a share grants nothing to anyone else, and a conversation without an
+        # organization is its author's alone.
         f"""CREATE OR REPLACE FUNCTION {S}.conversation_access(conv uuid) RETURNS text {definer} AS
             $$ SELECT CASE
+                WHEN NOT {_reachable('c.organization_id')} THEN NULL
                 WHEN c.user_id IS NOT NULL AND c.user_id = {S}.current_user_id() THEN 'owner'
                 WHEN c.user_id IS NULL AND NOT c.author_deleted AND {S}.is_service()
                     AND c.organization_id = {S}.current_organization_id() THEN 'owner'
+                WHEN c.organization_id IS NULL THEN NULL
                 ELSE (SELECT s.permission::text FROM conversation_shares s
                       WHERE s.conversation_id = c.id AND s.shared_with = {S}.current_user_id()
                       ORDER BY (s.permission::text = 'edit') DESC LIMIT 1)
                END
                FROM conversations c WHERE c.id = conv $$""",
+        # Keelstone (block B): whether ``member`` holds a membership in force in the organization
+        # of the conversation (who a share may name).
+        f"""CREATE OR REPLACE FUNCTION {S}.conversation_member(conv uuid, member uuid) RETURNS boolean {definer} AS
+            $$ SELECT EXISTS (SELECT 1 FROM conversations c JOIN organization_members m
+                ON m.organization_id = c.organization_id
+                WHERE c.id = conv AND m.user_id = member AND {_in_force('m')}) $$""",
+        # Keelstone (block B): deletes the shares that grant nothing because they cross an
+        # organization: a share with a user who holds no membership (in force or suspended) in
+        # the conversation's organization, or of a conversation without one; a public link whose
+        # creator holds none. ``org`` limits it to one organization (NULL: all). Called by the
+        # removal of a member and by a member leaving (app/services/member.py) in their
+        # transaction, and by k0021 for the shares made before the rule; it deletes only rows
+        # that grant nothing. A suspension keeps the rows: they grant again when it is lifted.
+        f"""CREATE OR REPLACE FUNCTION {S}.drop_shares_outside_organization(org uuid) RETURNS integer
+            {definer_clause(schema, "VOLATILE")} AS
+            $$ WITH gone AS (
+                DELETE FROM conversation_shares s USING conversations c
+                WHERE c.id = s.conversation_id AND (org IS NULL OR c.organization_id = org)
+                  AND CASE
+                    WHEN s.shared_with IS NOT NULL THEN c.organization_id IS NULL OR NOT EXISTS (
+                        SELECT 1 FROM organization_members m
+                        WHERE m.organization_id = c.organization_id AND m.user_id = s.shared_with)
+                    ELSE c.organization_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM organization_members m
+                        WHERE m.organization_id = c.organization_id AND m.user_id = s.shared_by)
+                  END
+                RETURNING 1)
+               SELECT count(*)::integer FROM gone $$""",
         # Keelstone: deletes the conversations kept after their author's deletion that no member of
         # their organization may read any more (no share to a member): the last reader was
         # purged, left, was removed or gave the share up (app/repositories/conversation.py,
@@ -532,7 +602,18 @@ def _functions(schema: str) -> list[str]:
         f"""CREATE OR REPLACE FUNCTION {S}.lock_organization(org uuid) RETURNS boolean
             {definer_clause(schema, "VOLATILE")} AS
             $$ SELECT EXISTS (SELECT 1 FROM (SELECT o.id FROM organizations o
-                WHERE o.id = org AND {S}.in_organization(org) FOR SHARE OF o) locked) $$""",
+                WHERE o.id = org AND ({S}.in_organization(org) OR {own_membership})
+                FOR SHARE OF o) locked) $$""",
+        # Keelstone (block B): locks the acting user's own membership in an organization (FOR
+        # SHARE) for the rest of the transaction; whether it did. A change of memberships reads its
+        # requester under this lock, so a suspension or a change of role of the requester in
+        # progress is waited for and seen. The application login cannot lock the row itself: a
+        # lock needs the UPDATE policy, which an administrator's own row does not pass.
+        f"""CREATE OR REPLACE FUNCTION {S}.lock_own_membership(org uuid) RETURNS boolean
+            {definer_clause(schema, "VOLATILE")} AS
+            $$ SELECT EXISTS (SELECT 1 FROM (SELECT m.id FROM organization_members m
+                WHERE m.organization_id = org AND m.user_id = {S}.current_user_id()
+                FOR SHARE OF m) locked) $$""",
         # Trigger of NON_DECREASING_COLUMNS; the column is the trigger's argument.
         f"""CREATE OR REPLACE FUNCTION {S}.refuse_decrease() RETURNS trigger LANGUAGE plpgsql AS
             $$ BEGIN

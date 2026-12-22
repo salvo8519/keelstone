@@ -10,10 +10,36 @@ member or viewer. The frontend lets the user choose the active organization; eve
 carries it in the `X-Organization-Id` header, and the backend checks the membership before
 using it.
 
-The database separates tenants by membership: a user's requests can read the rows of every
-organization the user belongs to, whichever is active. The active organization decides where
-new organization data goes and what the screens list; it is not a second boundary inside the
-user's own organizations. API keys are the exception: a key acts for its one organization only.
+The database separates tenants by membership: a user's requests can read the rows of the
+organizations the user belongs to. The active organization decides where new organization data
+goes and what the screens list. Conversations are bounded by it too (see below). API keys act
+for their one organization only.
+
+## Organization segregation
+
+Organizations are kept apart as companies are in an ERP: nothing is shared across
+organizations, a user who belongs to two organizations is a separate member in each, and the
+organization always pays for what is done in it. Decision record 0003 of the Keelstone project
+names this principle "organization segregation". It has these consequences:
+
+- A conversation of an organization is read and written only by active members of that
+  organization, and only while the request acts in it (its active organization). Its author
+  included: a member of organizations A and B does not read a conversation of A while acting
+  in B, and a suspended or removed member reads none of A's conversations. Row level security
+  enforces it, for the conversation and for its messages, tool calls and ratings.
+- A conversation is shared only with an active member of its organization. A share with a user
+  who is not one grants nothing, and is refused when it is created. A conversation without an
+  organization is shared with nobody.
+- `GET /api/v1/conversations/shared-with-me` lists the conversations shared with the user in
+  the active organization only.
+- A public link of a conversation works only while its creator is an active member of the
+  conversation's organization: a suspension stops it, a resumption brings it back. Creating a
+  link is audited (`conversation.link.created`), with its creator, the organization and the
+  address of the request.
+- When a membership ends (a member removed or leaving), the shares with that user and the
+  public links they created in the organization are deleted. A suspension keeps them: they
+  grant again when it is lifted. The migration that introduced the rule deleted the shares and
+  links that already crossed an organization.
 
 ## Suspending a member
 
@@ -24,16 +50,22 @@ their members' sessions. They suspend a member's access to their own organizatio
 members screen offers both to whoever may use them.
 
 - The refusal is immediate: every request with that organization active answers `403` with the
-  code `MEMBERSHIP_SUSPENDED`, the next turn of an open chat in a conversation of that
-  organization is refused with the error `membership_suspended`, and row level security grants
-  a suspended membership no row of the organization. The frontend keeps the user signed in.
+  code `MEMBERSHIP_SUSPENDED`, row level security grants a suspended membership no row of the
+  organization, so the next turn of an open chat in a conversation of that organization finds
+  no conversation, and a stream of ingestion events of that organization ends within 30 seconds
+  (`STREAM_ACCESS_RECHECK_SECONDS`). The frontend keeps the user signed in.
 - The member's other organizations, personal one included, and their sessions are untouched.
 - The roles are those of removing a member: an owner suspends any member, an administrator
   members and viewers; nobody suspends themselves; a suspended owner does not count as an owner,
   so the last owner in force cannot be suspended or removed, and ownership is not transferred
   to a suspended member.
 - Every suspension and resumption is audited (`member.suspended`, `member.resumed`) with its
-  actor, the member and the organization. A suspended member may still leave the organization.
+  actor, the member, the organization and the address of the request. A suspended member may
+  still leave the organization.
+- API keys belong to the organization, not to the member who created them: they stay active
+  when their creator is suspended, so that the systems they serve keep working. The answer of a
+  suspension lists the keys the member created that still authenticate (`api_keys`), and the
+  members screen shows them, for owners and administrators, with the action that revokes each.
 
 ## Isolation in the database
 
@@ -50,13 +82,14 @@ every transaction of the application login writes it into transaction-local sett
 | Principal | Set by | Sees |
 | --- | --- | --- |
 | User | a JWT or a session | their own rows, their organizations' rows, the people they share an organization with |
-| Organization | the active organization, after the membership check | where new organization data is written; the database boundary stays the user's memberships |
+| Organization | the active organization, after the membership check | where new organization data is written, and the only organization whose conversations the request reaches; the other boundaries stay the user's memberships |
 | Service | an API key | its organization's data, not members' private conversations; it cannot manage keys |
 | None | no authentication | nothing: the policies fail closed |
 
 **Policies per table and command.** Highlights:
 
-- a conversation is private to its author unless shared; owners and administrators of an
+- a conversation is private to its author unless shared, with active members of its
+  organization only, and is reached in its organization only; owners and administrators of an
   organization see aggregates (tool usage, ratings), never members' chats;
 - roles are checked in the database too: only owners and administrators manage API keys,
   members and invitations; an administrator manages members and viewers only, the owner role

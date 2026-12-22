@@ -9,8 +9,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AlreadyExistsError, AuthorizationError, NotFoundError
 from app.repositories import conversation_repo, conversation_share_repo, user_repo
+{%- if enable_teams %}
+from app.core.audit import record_audit
+from app.repositories import member_repo
+from app.services.member import ensure_in_force
+{%- endif %}
 
 logger = logging.getLogger(__name__)
+{%- if enable_teams %}
+
+# Keelstone (block B): the audit action of a public link created for a conversation.
+SHARE_LINK_CREATED = "conversation.link.created"
+{%- endif %}
 
 
 class ConversationShareService:
@@ -27,16 +37,35 @@ class ConversationShareService:
         shared_with: UUID | None = None,
         generate_link: bool = False,
         permission: str = "view",
+        ip_address: str | None = None,
     ) -> dict:
         """Share a conversation with a user or generate a public link.
 
         Only the conversation owner can share.
+{%- if enable_teams %}
+
+        Keelstone (block B, organization segregation): the author must be an active member of the
+        conversation's organization (``MEMBERSHIP_SUSPENDED`` otherwise), a share names an active
+        member of that organization only, and a conversation without an organization is shared
+        with nobody. A public link is audited; it is valid only while its creator is an active
+        member (``get_by_token``).
+{%- endif %}
         """
         conv = await conversation_repo.get_conversation_by_id(self.db, conversation_id)
         if not conv:
             raise NotFoundError(message="Conversation not found", details={"conversation_id": str(conversation_id)})
         if conv.user_id != shared_by:
             raise AuthorizationError(message="Only the conversation owner can share it")
+{%- if enable_teams %}
+        organization_id = conv.organization_id
+        if organization_id is not None:
+            author = await member_repo.get(
+                self.db, organization_id=organization_id, user_id=shared_by, include_suspended=True
+            )
+            ensure_in_force(author, organization_id)
+            if author is None:
+                raise NotFoundError(message="Conversation not found", details={"conversation_id": str(conversation_id)})
+{%- endif %}
 
         share_token = None
 
@@ -49,6 +78,18 @@ class ConversationShareService:
                 share_token=share_token,
                 permission=permission,
             )
+{%- if enable_teams %}
+            await record_audit(
+                self.db,
+                actor_user_id=shared_by,
+                action=SHARE_LINK_CREATED,
+                organization_id=organization_id,
+                target_type="conversation",
+                target_id=str(conversation_id),
+                details={"share_id": str(share.id)},
+                ip_address=ip_address,
+            )
+{%- endif %}
             return {"share": share, "share_url": f"/shared/{share_token}"}
 
         if shared_with is None:
@@ -59,6 +100,16 @@ class ConversationShareService:
         target_user = await user_repo.get_by_id(self.db, shared_with)
         if not target_user:
             raise NotFoundError(message="User not found", details={"user_id": str(shared_with)})
+{%- if enable_teams %}
+        # Keelstone: nothing is shared across organizations (row level security refuses it too).
+        if organization_id is None or await member_repo.get(
+            self.db, organization_id=organization_id, user_id=shared_with
+        ) is None:
+            raise NotFoundError(
+                message="The user is not an active member of the conversation's organization",
+                details={"user_id": str(shared_with)},
+            )
+{%- endif %}
 
         existing = await conversation_share_repo.get_share(self.db, conversation_id, shared_with)
         if existing:
@@ -103,13 +154,15 @@ class ConversationShareService:
 {%- endif %}
 
     async def list_shared_with_me(
-        self, user_id: UUID, *, skip: int = 0, limit: int = 50
+        self, user_id: UUID, *, organization_id: UUID | None = None, skip: int = 0, limit: int = 50
     ) -> tuple[list, int]:
-        """List conversations shared with the current user."""
+        """List conversations shared with the current user (in ``organization_id``, when given)."""
         items = await conversation_share_repo.get_conversations_shared_with_user(
-            self.db, user_id, skip=skip, limit=limit
+            self.db, user_id, organization_id=organization_id, skip=skip, limit=limit
         )
-        total = await conversation_share_repo.count_conversations_shared_with_user(self.db, user_id)
+        total = await conversation_share_repo.count_conversations_shared_with_user(
+            self.db, user_id, organization_id=organization_id
+        )
         return items, total
 
     async def get_by_token(self, token: str) -> dict:
@@ -122,6 +175,17 @@ class ConversationShareService:
         )
         if not conv:
             raise NotFoundError(message="Conversation not found")
+{%- if enable_teams %}
+        # Keelstone (block B, organization segregation): a link of an organization's conversation
+        # is valid only while its creator is an active member of that organization: suspending
+        # the creator stops it, resuming brings it back, a removal deletes it
+        # (drop_shares_outside_organization).
+        if conv.organization_id is not None and (
+            share.shared_by is None
+            or await member_repo.get(self.db, organization_id=conv.organization_id, user_id=share.shared_by) is None
+        ):
+            raise NotFoundError(message="Share link not found or expired")
+{%- endif %}
         return {
             "conversation": {
                 "id": str(conv.id),

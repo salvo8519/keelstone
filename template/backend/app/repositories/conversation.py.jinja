@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy import case, func, select, text, tuple_, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 {%- if use_jwt %}
 from sqlalchemy import String, literal
 from app.db.models.chat_file import ChatFile
@@ -430,6 +431,11 @@ async def create_message(
     db.add(message)
     await db.flush()
     await db.refresh(message)
+    # Keelstone: a new message has no tool calls and no files yet. Stated, so that serializing it
+    # (MessageRead) does not load them lazily, which an async session refuses (MissingGreenlet:
+    # POST /conversations/{id}/messages answered 500).
+    set_committed_value(message, "tool_calls", [])
+    set_committed_value(message, "files", [])
 
     await db.execute(
         sql_update(Conversation)
@@ -578,4 +584,19 @@ async def drop_unread_kept_conversations(db: AsyncSession) -> int:
     """
     schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
     return int(await db.scalar(text(f'SELECT "{schema}".drop_unread_kept_conversations()')) or 0)
+
+
+async def drop_shares_outside_organization(db: AsyncSession, organization_id: UUID) -> int:
+    """Keelstone (block B, organization segregation): delete the shares of the organization's
+    conversations that grant nothing because their grantee, or the creator of a public link, holds
+    no membership in it any more; the number deleted.
+
+    Called, in the same transaction, when a member is removed or leaves, before
+    ``drop_unread_kept_conversations``. The database function does it with the owner's rights
+    (``drop_shares_outside_organization`` in ``app/db/tenancy.py``): the shares of others are not
+    the requester's to delete under row level security.
+    """
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    statement = text(f'SELECT "{schema}".drop_shares_outside_organization(:org)')
+    return int(await db.scalar(statement, {"org": organization_id}) or 0)
 {%- endif %}

@@ -12,8 +12,17 @@ security count only memberships in force (MEMBERSHIP_IN_FORCE, app/db/tenancy.py
 member reaches none of the organization's rows; the policies of organization_members are applied
 again so that owners and administrators may write the new columns.
 
-The downgrade writes the functions without the condition first, then drops the columns: every
-suspended member gets their access back.
+Organization segregation (decision record 0003): a conversation of an organization is reached only
+by its active members, in the request's active organization, and shared only with them
+(conversation_access, conversation_member). The policies of organizations, conversations and
+conversation_shares are applied again with these rules, and the shares made before them that
+cross an organization (a grantee, or the creator of a public link, without a membership in the
+conversation's organization) are deleted (drop_shares_outside_organization): they grant nothing
+any more. The conversations kept after their author's deletion that this leaves without a reader
+are deleted with them, as every change that removes a last reader does.
+
+The downgrade writes the functions without the suspension condition first, then drops the
+columns: every suspended member gets their access back. The deleted shares are not restored.
 """
 
 from unittest.mock import patch
@@ -23,7 +32,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 from app.db import tenancy
-from app.db.tenancy import segregation_statements
+from app.db.tenancy import security_schema, segregation_statements
 
 revision = "k0021_member_suspension"
 down_revision = "k0020_user_sessions"
@@ -31,6 +40,8 @@ branch_labels = None
 depends_on = None
 
 TABLE = "organization_members"
+# Tables whose policies read the rules of this migration.
+SEGREGATED = {TABLE, "organizations", "conversations", "conversation_shares"}
 
 
 def upgrade() -> None:
@@ -40,8 +51,11 @@ def upgrade() -> None:
         op.f(f"{TABLE}_suspended_by_fkey"), TABLE, "users", ["suspended_by"], ["id"], ondelete="SET NULL"
     )
     op.execute("SET LOCAL check_function_bodies = off")
-    for statement in segregation_statements({TABLE}):
+    for statement in segregation_statements(SEGREGATED):
         op.execute(statement)
+    security = security_schema("public")
+    op.execute(f'SELECT "{security}".drop_shares_outside_organization(NULL)')
+    op.execute(f'SELECT "{security}".drop_unread_kept_conversations()')
 
 
 def downgrade() -> None:

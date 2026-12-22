@@ -15,6 +15,7 @@ __all__ = [
     "ConversationShareCreate",
     "ConversationShareRead",
     "ConversationShareList",
+    "SharedConversationRead",
     "AdminConversationRead",
     "AdminConversationList",
     "AdminUserRead",
@@ -74,6 +75,35 @@ class AdminConversationList(BaseSchema):
 
     items: list[AdminConversationRead]
     total: int
+
+
+# Keelstone: what a public link shows, and nothing more (no author, organization or tool calls).
+# The route declared ConversationReadWithMessages, which this answer never matched: every link
+# answered 500.
+class SharedMessageRead(BaseSchema):
+    id: UUID
+    role: str
+    content: str
+    created_at: datetime | None = None
+
+
+class SharedConversationContent(BaseSchema):
+    id: UUID
+    title: str | None = None
+    messages: list[SharedMessageRead] = Field(default_factory=list)
+
+
+class SharedLinkRead(BaseSchema):
+    id: UUID
+    permission: str
+    share_token: str | None = None
+
+
+class SharedConversationRead(BaseSchema):
+    """A conversation opened by its public link."""
+
+    conversation: SharedConversationContent
+    share: SharedLinkRead
 
 
 {%- else %}

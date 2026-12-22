@@ -82,7 +82,7 @@ async def world():
             conv_b1 = await _insert(s, "conversations", user_id=b1, organization_id=org_b, title="b1")
             for conversation in (conv_a1, conv_a2, conv_b1):
                 await _insert(s, "messages", conversation_id=conversation, role="user", content="secret")
-            await _insert(s, "conversation_shares", conversation_id=conv_a1, shared_by=a1, shared_with=c, permission="view")
+            await _insert(s, "conversation_shares", conversation_id=conv_a1, shared_by=a1, shared_with=a2, permission="view")
 {%- if enable_rag %}
             for scope, org, owner, name in (
                 ("personal", None, a1, "kb_a1"),
@@ -206,13 +206,52 @@ async def test_conversations_are_private_to_their_author_even_in_the_same_organi
 
 
 async def test_shared_conversations_are_readable_not_writable_with_view_permission(world: World) -> None:
-    outsider = _user(world, world.c)
-    assert await _ids(world, outsider, "conversations") == {world.conv_a1}
+    reader = _user(world, world.a2, world.org_a)
+    assert await _ids(world, reader, "conversations") == {world.conv_a1, world.conv_a2}
     await _refused(
-        world, outsider,
+        world, reader,
         "INSERT INTO messages (id, conversation_id, role, content) VALUES (:id, :c, 'user', 'x')",
         id=uuid.uuid4(), c=world.conv_a1,
     )
+
+
+async def test_a_share_grants_nothing_outside_the_conversations_organization(world: World) -> None:
+    """Keelstone (block B, organization segregation): a share with a user who is not an active
+    member of the conversation's organization, made before the rule, opens nothing; none is made."""
+    await _system(world, "INSERT INTO conversation_shares (id, conversation_id, shared_by, shared_with, permission)"
+                         " VALUES (:id, :c, :by, :to, 'edit')", id=uuid.uuid4(), c=world.conv_a1, by=world.a1, to=world.c)
+    for principal in (_user(world, world.c), _user(world, world.c, world.org_b)):
+        assert await _ids(world, principal, "conversations") == set()
+        assert await _ids(world, principal, "messages", "conversation_id") == set()
+    owner = _user(world, world.a1, world.org_a)
+    for grantee in (world.b1, world.c):
+        await _refused_insert(world, owner, "conversation_shares", conversation_id=world.conv_a1, shared_by=world.a1,
+                              shared_with=grantee, permission="view")
+    # Nor is a conversation without an organization shared with anyone.
+    personal = await _seed(world, "conversations", user_id=world.a1, title="personal")
+    await _refused_insert(world, _user(world, world.a1), "conversation_shares", conversation_id=personal,
+                          shared_by=world.a1, shared_with=world.a2, permission="view")
+    assert personal in await _ids(world, _user(world, world.a1), "conversations")
+
+
+async def test_a_conversation_is_read_in_its_organization_only(world: World) -> None:
+    """Keelstone (block B): a request acts in one organization; a conversation of another one is
+    hidden from it, its author's own included, and a suspended or removed author reads none."""
+    await _system(world, "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES (:id, :o, :u, 'member')",
+                  id=uuid.uuid4(), o=world.org_b, u=world.a2)
+    assert world.conv_a2 in await _ids(world, _user(world, world.a2, world.org_a), "conversations")
+    assert await _ids(world, _user(world, world.a2, world.org_b), "conversations") == set()
+    assert await _ids(world, _user(world, world.a2, world.org_b), "messages", "conversation_id") == set()
+    await _refused(world, _user(world, world.a2, world.org_b), "UPDATE conversations SET title = 'x' WHERE id = :c",
+                   c=world.conv_a2)
+    await _system(world, "UPDATE organization_members SET suspended_at = now() WHERE user_id = :u AND organization_id = :o",
+                  u=world.a2, o=world.org_a)
+    for principal in (_user(world, world.a2), _user(world, world.a2, world.org_a)):
+        assert await _ids(world, principal, "conversations") == set()
+        assert await _ids(world, principal, "messages", "conversation_id") == set()
+    await _system(world, "DELETE FROM organization_members WHERE user_id = :u AND organization_id = :o",
+                  u=world.a2, o=world.org_a)
+    assert await _ids(world, _user(world, world.a2), "conversations") == set()
 
 
 async def test_nobody_writes_into_another_users_conversation(world: World) -> None:
@@ -474,10 +513,12 @@ async def test_a_temporary_table_does_not_stand_in_for_a_table_of_the_rules(worl
 
 async def test_a_share_cannot_be_moved_to_a_conversation_its_author_does_not_own(world: World) -> None:
     owner = _user(world, world.a1, world.org_a)
-    # a1 shared conv_a1 with c; moving the share would give c a2's conversation.
-    await _refused(world, owner, "UPDATE conversation_shares SET conversation_id = :c", c=world.conv_a2)
+    # a1 shared conv_a1 with a2; the share cannot be moved to b1's conversation, nor be made a2's.
+    await _refused(world, owner, "UPDATE conversation_shares SET conversation_id = :c", c=world.conv_b1)
     await _refused(world, owner, "UPDATE conversation_shares SET shared_by = :u", u=world.a2)
-    assert await _ids(world, _user(world, world.c), "conversations") == {world.conv_a1}
+    # Nor be given to someone outside the organization.
+    await _refused(world, owner, "UPDATE conversation_shares SET shared_with = :u", u=world.c)
+    assert await _ids(world, _user(world, world.a2, world.org_a), "conversations") == {world.conv_a1, world.conv_a2}
     await _allowed(world, owner, "UPDATE conversation_shares SET permission = 'edit'")
 
 
@@ -568,8 +609,8 @@ async def test_a_creator_becomes_owner_once_and_cannot_come_back(world: World) -
 
 async def test_tool_calls_and_documents_are_written_only_with_write_access(world: World) -> None:
     (message,) = [row[0] for row in await _system(world, "SELECT id FROM messages WHERE conversation_id = :c", c=world.conv_a1)]
-    # c can read conv_a1 (view share) but not write into it.
-    await _refused_insert(world, _user(world, world.c), "tool_calls",
+    # a2 can read conv_a1 (view share) but not write into it.
+    await _refused_insert(world, _user(world, world.a2, world.org_a), "tool_calls",
                           message_id=message, tool_call_id="t", tool_name="search")
 {%- if enable_rag %}
     (kb_app,) = [row[0] for row in await _system(world, "SELECT id FROM knowledge_bases WHERE name = 'kb_app'")]

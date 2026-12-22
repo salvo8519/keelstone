@@ -537,24 +537,80 @@ class TestMigrations:
     def test_member_suspension_migration_and_its_downgrade(self):
         """Keelstone (block B, k0021): the suspension columns come with the migration, and the
         functions of row level security count only memberships in force; the downgrade writes
-        the functions back without the condition before the columns go."""
+        the functions back without the condition before the columns go. The shares made before
+        organization segregation that cross an organization are deleted."""
+        import uuid
 
-        def state() -> tuple[int, bool]:
+        functions = (
+            "'in_organization', 'has_org_role', 'is_member', 'shares_organization', 'conversation_member'"
+        )
+
+        def state() -> tuple[int, bool, bool]:
             columns = self._sql(
                 "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public'"
                 " AND table_name = 'organization_members' AND column_name IN ('suspended_at', 'suspended_by')"
             )[0][0]
-            reads = self._sql(
-                "SELECT bool_and(prosrc LIKE '%suspended_at%') FROM pg_proc"
-                " WHERE proname IN ('in_organization', 'has_org_role', 'is_member', 'shares_organization')"
-            )[0][0]
-            return columns, reads
+            # Every function reads the condition after the upgrade (bool_and), none after the
+            # downgrade (bool_or): bool_and alone is false as soon as one of them does not.
+            every, some = self._sql(
+                "SELECT bool_and(prosrc LIKE '%suspended_at%'), bool_or(prosrc LIKE '%suspended_at%')"
+                f" FROM pg_proc WHERE proname IN ({functions})"
+            )[0]
+            return columns, every, some
 
         self._alembic("upgrade", "head")
-        assert state() == (2, True)
+        assert state() == (2, True, True)
+        user, member, org, conversation = (uuid.uuid4() for _ in range(4))
+        shares = {name: uuid.uuid4() for name in ("member", "outsider", "member_link", "outsider_link")}
         try:
             self._alembic("downgrade", "k0020_user_sessions")
-            assert state() == (0, False)
+            assert state() == (0, False, False)
+            for who in (user, member):
+                self._sql(
+                    "INSERT INTO users (id, email, is_active, role, is_app_admin) VALUES (:u, :e, true, 'user', false)",
+                    u=who,
+                    e=f"{who}@example.com",
+                )
+            self._sql(
+                "INSERT INTO organizations (id, name, slug, is_personal) VALUES (:o, 'o', :s, false)",
+                o=org,
+                s=str(org),
+            )
+            self._sql(
+                "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES (:i, :o, :u, 'member')",
+                i=uuid.uuid4(),
+                o=org,
+                u=member,
+            )
+            self._sql(
+                "INSERT INTO conversations (id, user_id, organization_id, is_archived, is_demo)"
+                " VALUES (:c, :u, :o, false, false)",
+                c=conversation,
+                u=member,
+                o=org,
+            )
+            for name, (by, to, token) in {
+                "member": (user, member, None),
+                "outsider": (member, user, None),
+                "member_link": (member, None, "member-link"),
+                "outsider_link": (user, None, "outsider-link"),
+            }.items():
+                self._sql(
+                    "INSERT INTO conversation_shares (id, conversation_id, shared_by, shared_with, share_token, permission)"
+                    " VALUES (:s, :c, :by, :to, :t, 'view')",
+                    s=shares[name],
+                    c=conversation,
+                    by=by,
+                    to=to,
+                    t=token,
+                )
+            self._alembic("upgrade", "head")
+            assert state() == (2, True, True)
+            kept = {row[0] for row in self._sql("SELECT id FROM conversation_shares WHERE conversation_id = :c", c=conversation)}
+            assert kept == {shares["member"], shares["member_link"]}
         finally:
             self._alembic("upgrade", "head")
-        assert state() == (2, True)
+            self._sql("DELETE FROM conversations WHERE id = :c", c=conversation)
+            self._sql("DELETE FROM organizations WHERE id = :o", o=org)
+            self._sql("DELETE FROM users WHERE id IN (:a, :b)", a=user, b=member)
+        assert state() == (2, True, True)

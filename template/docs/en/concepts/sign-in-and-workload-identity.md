@@ -248,8 +248,9 @@ so requests are served and endings hold when Redis does not answer or has lost i
 WebSocket handshake and the check before each agent turn use the same read. A sign-out
 everywhere, a password change and a deactivation raise the session version, read with the same
 user. An access token without a session id, or naming a session that is not in force, is
-refused, except an impersonation, which has no session and ends with its administrator's rights
-and session version; API keys and workload credentials are checked by their own rules.
+refused, except an impersonation, which has no session of its own and ends with its
+administrator's rights, session version and session; API keys and workload credentials are
+checked by their own rules.
 
 `GET /api/v1/sessions` lists the sessions of the signed-in user still in force, the most
 recently used first, with the one of the request marked `is_current`. `DELETE
@@ -299,11 +300,14 @@ they expire (60 minutes at most in staging and production), after which their us
 again once Redis answers.
 
 An access token issued by a platform administrator to act as a user (impersonation) names the
-administrator and their session version in the `act` claim. While it is used, every log record
-carries `acting_admin_id`, and every audit entry records it in its details. Every request, every
-WebSocket handshake and every turn of a chat checks the administrator as well: the token stops
-working when the administrator loses the platform role, is deactivated or signs out of every
-device.
+administrator, their session version and their session (`sid`) in the `act` claim. While it is
+used, every log record carries `acting_admin_id`, and every audit entry records it in its
+details. Every request, every WebSocket handshake and every turn of a chat checks the
+administrator as well, in the same statement that reads them with their session: the token
+stops working when the administrator loses the platform role, is deactivated, signs out of
+every device, or when the session it was issued from ends (a sign-out, that device signed out,
+a reused refresh token). A token whose `act` names no session is refused, and an
+administrator acting through an impersonation cannot start another one.
 
 Requests authenticated by a cookie are accepted from the origins in `CORS_ORIGINS` only. When
 the browser sends an `Origin` header, it decides alone: `Origin: null` (a sandboxed frame, a

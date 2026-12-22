@@ -664,3 +664,9 @@ msgstr "Un Admin non può sospendere un altro Admin"
 
 msgid "Cannot suspend the last Owner"
 msgstr "Non è possibile sospendere l'ultimo Owner"
+
+msgid "Impersonation needs the administrator's own session"
+msgstr "L'impersonificazione richiede una sessione propria dell'amministratore"
+
+msgid "The user is not an active member of the conversation's organization"
+msgstr "L'utente non è un membro attivo dell'organizzazione della conversazione"

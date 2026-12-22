@@ -112,8 +112,9 @@ def verify_idp_token(token: str) -> dict[str, Any] | None:
 # token also has an id (``jti``) and the id of its session (``sid``), shared by every refresh
 # token the session rotates through, so that signing out ends that session alone, the tokens
 # rotated before included (``app/core/revoked_tokens.py``). An access token issued for an
-# impersonation names the administrator and their session version in ``act`` (RFC 8693,
-# section 4.1): it stops working when the administrator loses the role or signs out everywhere.
+# impersonation names the administrator, their session version and their session in ``act``
+# (RFC 8693, section 4.1): it stops working when the administrator loses the role, signs out
+# everywhere, or their session ends (a sign-out, a device signed out, a reused refresh token).
 # Every token of a session also carries the time its user signed in (``auth_time``, as in
 # OpenID Connect), unchanged by rotations: a sensitive change can ask for a recent sign-in.
 # Impersonation tokens carry none, so they never count as a recent sign-in of the user.
@@ -142,14 +143,16 @@ def create_access_token(
     version: int,
     expires_delta: timedelta | None = None,
     actor: Any | None = None,
+    actor_session_id: str | None = None,
     signed_in_at: int | None = None,
     session_id: str | None = None,
 ) -> str:
     """Create a JWT access token for the session ``version`` of the user ``subject``.
 
-    ``actor`` is the administrator of an impersonation (a user): the token names them and the
-    session version they are in. ``signed_in_at`` is the time the session started and
-    ``session_id`` its id (``sid``).
+    ``actor`` is the administrator of an impersonation (a user): the token names them, the
+    session version they are in and their session (``actor_session_id``, required with
+    ``actor``). ``signed_in_at`` is the time the session started and ``session_id`` its id
+    (``sid``).
     """
     claims: dict[str, Any] = {"sub": str(subject), "type": ACCESS, "ver": version}
     if session_id is not None:
@@ -157,7 +160,9 @@ def create_access_token(
     if signed_in_at is not None:
         claims["auth_time"] = signed_in_at
     if actor is not None:
-        claims["act"] = {"sub": str(actor.id), "ver": actor.token_epoch}
+        if not actor_session_id:
+            raise ValueError("an impersonation token names the administrator's session")
+        claims["act"] = {"sub": str(actor.id), "ver": actor.token_epoch, "sid": actor_session_id}
     lifetime = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES) if expires_delta is None else expires_delta
     return _encode(claims, lifetime)
 
@@ -246,6 +251,8 @@ class SessionClaims:
     token_id: str | None
     expires_at: int
     actor_version: int | None = None
+    # The administrator's session of an impersonation (``act.sid``).
+    actor_session_id: str | None = None
     session_id: str | None = None
     signed_in_at: int | None = None
     # The token generation of a refresh token (``gen``), which the session registry checks.
@@ -321,6 +328,7 @@ def read_session_token(token: str | None, token_type: str) -> SessionClaims | No
         token_id=str(payload["jti"]) if payload.get("jti") else None,
         expires_at=int(payload.get("exp", 0)),
         actor_version=actor_version if isinstance(actor_version, int) else None,
+        actor_session_id=str(actor["sid"]) if actor.get("sid") else None,
         session_id=str(payload["sid"]) if payload.get("sid") else None,
         signed_in_at=auth_time if isinstance(auth_time, int) and not isinstance(auth_time, bool) else None,
         generation=generation if isinstance(generation, int) and not isinstance(generation, bool) else None,

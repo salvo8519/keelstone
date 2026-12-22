@@ -17,7 +17,7 @@ class TestMemberService:
     @pytest.fixture
     def mock_db(self):
         db = MagicMock()
-        db.execute = AsyncMock()
+        db.execute = AsyncMock(return_value=MagicMock())
         db.get = AsyncMock()
         db.add = MagicMock()
         db.flush = AsyncMock()
@@ -61,7 +61,8 @@ class TestMemberService:
         async def mock_get(*args, **kwargs):
             nonlocal call_count
             call_count += 1
-            return mock_requester if call_count == 1 else mock_target
+            # The requester is read, locked and read again; then the target.
+            return mock_requester if call_count <= 2 else mock_target
 
         with (
             patch("app.services.member.member_repo.get", new=mock_get),
@@ -81,7 +82,8 @@ class TestMemberService:
         async def mock_get(*args, **kwargs):
             nonlocal call_count
             call_count += 1
-            return mock_requester if call_count == 1 else mock_target
+            # The requester is read, locked and read again; then the target.
+            return mock_requester if call_count <= 2 else mock_target
 
         with (
             patch("app.services.member.member_repo.get", new=mock_get),
@@ -112,7 +114,8 @@ class TestMemberService:
         async def mock_get(*args, **kwargs):
             nonlocal call_count
             call_count += 1
-            return mock_requester if call_count == 1 else mock_target
+            # The requester is read, locked and read again; then the target.
+            return mock_requester if call_count <= 2 else mock_target
 
         with (
             patch("app.services.member.member_repo.get", new=mock_get),
