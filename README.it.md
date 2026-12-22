@@ -1,4 +1,4 @@
-<!-- i18n source: README.md source_hash: f4cdc790ba1f -->
+<!-- i18n source: README.md source_hash: 8cfd82cc8924 -->
 <div align="center">
 
 <a href="https://salvo8519.github.io/keelstone/it/">
@@ -282,7 +282,8 @@ assemblato.
 ```bash
 uv sync --all-groups
 uv run just check            # stile, YAML, strumenti, traduzioni, test di rendering
-uv run just test-generated   # genera i default ed esegue i controlli del progetto generato
+uv run just test-affected    # genera i default ed esegue i controlli toccati dal branch
+uv run just test-generated   # tutti i controlli del progetto generato (il cancello di rilascio)
 uv run just skills           # installa le skill ufficiali dei componenti per gli agenti
 uv run just docs             # costruisce il sito della documentazione con Zensical, due edizioni, strict
 ```

@@ -188,7 +188,7 @@ security-scan:
 secret-scan:
   stage: security
   image:
-    name: ghcr.io/gitleaks/gitleaks:v8.30.1
+    name: ghcr.io/gitleaks/gitleaks:v{{ gitleaks_version }}
     entrypoint: [""]
   variables:
     GIT_DEPTH: "0"

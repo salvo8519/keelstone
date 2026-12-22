@@ -1,4 +1,4 @@
-<!-- i18n source: getting-started.md source_hash: dbaafd639647 -->
+<!-- i18n source: getting-started.md source_hash: d333b1212c2b -->
 # Per iniziare
 
 ## Requisiti
@@ -85,8 +85,8 @@ La suite accede e registra utenti più spesso di quanto consenta il limite di ac
 richieste ogni 15 minuti per indirizzo): `RATE_LIMITS_DISABLED=true` disattiva i limiti per
 l'esecuzione, e un avvio in staging o produzione lo rifiuta. Al termine eseguire di nuovo
 `make dev` senza la variabile. Il job `e2e` del workflow GitHub esegue gli stessi comandi a ogni
-push sul ramo principale e a ogni pull request (circa 15 minuti) e conserva il report di
-Playwright quando un test fallisce.
+push sul ramo principale, ogni notte e su richiesta (circa 15 minuti), non sulle pull request, e
+conserva il report di Playwright quando un test fallisce.
 
 Gli interruttori di sviluppo, `RATE_LIMITS_DISABLED` e la password pubblicata
 dell'amministratore di sviluppo (rifiutata da `user create` in un ambiente di rilascio), sono

@@ -12,7 +12,7 @@ A green `uv run just check`, render tests of the affected answers, a review by t
 
 ## Steps
 1. **Gate.** `uv run just check`; fix and re-run until it passes.
-2. **Render.** `uv run just test` (render matrix). For a change to the backend or frontend of the template, `uv run just test-generated` on the default answers.
+2. **Render.** `uv run just test` (render matrix). For a change to the template, `uv run just test-affected`: the checks of the default project the branch reaches, as the pull request gate runs them. `uv run just test-generated` (every check) before a release.
 3. **Tier** (AGENTS.md): Small needs no review agent; Substantial gets the `reviewer` and the `simplifier` lens; Security adds the `security-reviewer` and waits for the maintainer.
 4. **Findings.** Fix every finding in this branch, then re-run the gate.
 5. **Description.** Summary, `Closes #<n>`, acceptance criteria covered, provenance entries, documentation and translation status, tests run, risks.

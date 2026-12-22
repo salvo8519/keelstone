@@ -82,8 +82,9 @@ make e2e
 The suite signs in and registers more often than the sign-in limit allows (5 requests every
 15 minutes per address): `RATE_LIMITS_DISABLED=true` switches the limits off for the run, and a
 staging or production start refuses it. Run `make dev` again without it afterwards. The job
-`e2e` of the GitHub workflow runs the same commands on pushes to the main branch and on pull
-requests (about 15 minutes) and keeps the Playwright report when a test fails.
+`e2e` of the GitHub workflow runs the same commands on pushes to the main branch, every night
+and on demand (about 15 minutes), not on pull requests, and keeps the Playwright report when a
+test fails.
 
 The development switches, `RATE_LIMITS_DISABLED` and the published password of the
 development administrator (refused by `user create` when deployed), are accepted with
