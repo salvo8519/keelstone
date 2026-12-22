@@ -84,6 +84,22 @@ def test_a_task_ends_with_an_error_naming_only_its_document() -> None:
     again = pickle.loads(pickle.dumps(error))
     assert (type(again), str(again)) == (FileTaskError, str(error))
 
+
+async def test_lookups_and_removals_of_the_vector_store_are_logged_without_their_message(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    text = tmp_path / "notes.txt"
+    text.write_text("Invoices are paid in 30 days.", encoding="utf-8")
+    refused = ValueError(f"1 validation error for Document: source_path '{PERSON} CV.pdf' is not valid")
+    store = _store(get_documents=AsyncMock(side_effect=refused), delete_document=AsyncMock(side_effect=refused))
+    service = _service(store)
+    with caplog.at_level(logging.DEBUG):
+        await service.ingest_file(text, "kb", tenant="app", source_path=f"/srv/{PERSON} CV.pdf")
+        await service.get_existing_hash("kb", f"/srv/{PERSON} CV.pdf")
+        assert not await service.remove_document("kb", "vectors-1")
+    logged = _logged(caplog)
+    assert "Could not check for existing document" in logged and "Failed to delete document" in logged
+    assert PERSON not in logged
 {%- if enable_google_drive_ingestion or enable_s3_ingestion %}
 
 async def test_a_command_line_source_names_a_file_by_one_reference(
@@ -341,6 +357,37 @@ def test_no_attempt_of_a_celery_task_carries_the_original_error(
         chain = "".join(traceback.format_exception(raised.value))
         assert PERSON not in chain, (retries, chain)
         assert "PermissionError" not in chain, retries
+
+
+def test_a_retried_celery_sync_keeps_its_directory_masked_and_fails_its_log_only_at_the_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retry is a new message, whose arguments Celery logs on receipt and on failure."""
+    from celery.exceptions import Retry
+
+    from app.worker.tasks import rag_tasks
+
+    async def failing(*_: object) -> None:
+        raise OSError("disk unavailable")
+
+    task = rag_tasks.sync_collection_task
+    republished: list[dict[str, object]] = []
+    monkeypatch.setattr(rag_tasks, "_run_sync", failing)
+    monkeypatch.setattr(rag_tasks, "_update_sync_log", AsyncMock())
+    monkeypatch.setattr(task, "apply_async", lambda *args, **options: republished.append(options))
+    arguments = {"sync_log_id": "log-1", "source": "local", "collection_name": "kb", "mode": "full",
+                 "path": f"/srv/{PERSON}"}
+    for retries in range(task.max_retries + 1):
+        task.push_request(retries=retries, called_directly=False, is_eager=False, args=(), kwargs=arguments)
+        try:
+            with pytest.raises((Retry, FileTaskError)):
+                task.run(**arguments)
+        finally:
+            task.pop_request()
+        last = retries == task.max_retries
+        assert rag_tasks._update_sync_log.await_count == (1 if last else 0), retries
+    (retry,) = republished
+    assert PERSON not in str(retry["kwargsrepr"]) and "log-1" in str(retry["kwargsrepr"])
 
 
 async def test_a_local_sync_on_celery_does_not_log_its_directory(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -373,15 +373,14 @@ class RAGDocumentService:
                 message="This document keeps no original file: sync its source again",
                 details={"doc_id": doc_id},
             )
-        updated = await rag_document_repo.update_status(
-            self.db,
-            doc.id,
-            status="processing",
-            error_message="",
-            completed_at=None,
-        )
+        # Keelstone: the check above and the change below are one conditional update, so two
+        # retries at once queue one ingestion; the other is refused as for a document that has
+        # not failed.
+        updated = await rag_document_repo.start_retry(self.db, doc.id)
         if updated is None:
-            raise NotFoundError(message="Document not found", details={"doc_id": doc_id})
+            raise BadRequestError(
+                message="Only failed documents can be retried", details={"doc_id": doc_id}
+            )
         await self._enqueue_ingestion(
             doc_id=str(doc.id),
             collection_name=doc.collection_name,

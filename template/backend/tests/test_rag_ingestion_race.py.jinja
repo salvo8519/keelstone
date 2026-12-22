@@ -5,6 +5,7 @@ The delete finds no vectors yet (the document is still processing) and the worke
 afterwards: the worker must remove what it wrote when the document is gone.
 """
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -13,14 +14,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.exceptions import BadRequestError
 from app.db.models.rag_document import RAGDocument
+from app.db.models.stored_object import StoredObject
 from app.db.session import _managed_session
 from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import IngestionResult, IngestionStatus
 from app.services.rag_document import RAGDocumentService
 from app.services.stored_object import StoredObjectService
 from app.worker.tasks import rag_tasks
-from tests.postgres import require_postgres, segregated_database
+from tests.postgres import insert_row, require_postgres, segregated_database
 
 pytestmark = pytest.mark.anyio
 
@@ -60,4 +63,52 @@ async def test_a_document_deleted_during_ingestion_leaves_no_vectors(monkeypatch
     store.delete_document.assert_awaited_once_with(collection_name="kb", document_id="vectors-1")
     assert result["status"] == "deleted"
     rag_tasks._notify_ws.assert_not_awaited()
+
+
+async def test_two_retries_at_once_queue_one_ingestion() -> None:
+    """The second retry waits for the first one's update and then finds the document processing."""
+    await require_postgres("ingestion")
+    async with segregated_database() as db:
+        async with db.system() as session:
+            owner = await insert_row(session, "users", email="owner@example.com")
+            original = StoredObject(user_id=owner, content_type="text/plain", backend="local", storage_key="rag/a.txt")
+            session.add(original)
+            await session.flush()
+            document = RAGDocument(
+                collection_name="kb", filename="a.txt", filesize=1, filetype="txt",
+                stored_object_id=original.id, status="error",
+            )
+            session.add(document)
+            await session.commit()
+
+        queued: list[str] = []
+
+        async def retry(session: AsyncSession, hold: asyncio.Event | None) -> str:
+            service = RAGDocumentService(session)
+
+            async def enqueue(**kwargs: object) -> None:
+                queued.append(str(kwargs["doc_id"]))
+
+            service._enqueue_ingestion = enqueue  # type: ignore[method-assign]
+            try:
+                await service.retry_ingestion(str(document.id))
+            except BadRequestError:
+                return "refused"
+            if hold is not None:
+                # Keep the first update uncommitted while the second retry runs.
+                await hold.wait()
+            await session.commit()
+            return "queued"
+
+        release = asyncio.Event()
+        async with db.system() as first, db.system() as second:
+            winner = asyncio.create_task(retry(first, release))
+            await asyncio.sleep(0.3)
+            loser = asyncio.create_task(retry(second, None))
+            await asyncio.sleep(0.3)
+            assert not loser.done(), "the second update waits for the first"
+            release.set()
+            results = sorted(await asyncio.gather(winner, loser))
+        assert results == ["queued", "refused"]
+        assert queued == [str(document.id)]
 {%- endif %}

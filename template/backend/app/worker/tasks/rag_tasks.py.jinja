@@ -81,6 +81,13 @@ def ingest_document_task(self: Any, rag_document_id: str, collection_name: str, 
     raise self.retry(exc=error, countdown=30)
 
 
+def sync_kwargsrepr(task_kwargs: dict[str, Any]) -> str:
+    """Keelstone: the arguments of a local sync as Celery logs them (``kwargsrepr``), with the
+    directory replaced by the sync log's id. Given to the first message and to every retry:
+    Celery logs the arguments of a received, retried or failed task."""
+    return repr({**task_kwargs, "path": f"sync {task_kwargs['sync_log_id']}"})
+
+
 @shared_task(bind=True, max_retries=1, soft_time_limit=600, time_limit=720)
 def sync_collection_task(self: Any, sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
     """Sync a collection from a local directory."""
@@ -89,9 +96,14 @@ def sync_collection_task(self: Any, sync_log_id: str, source: str, collection_na
         return asyncio.run(_run_sync(sync_log_id, source, collection_name, mode, path))
     except Exception:
         log_file_error(logger, "Sync %s failed", sync_log_id)
-    # Keelstone: out of the except block, as in ingest_document_task.
-    asyncio.run(_update_sync_log(sync_log_id, "error", error_message=IngestionFailure.SYNC))
-    raise self.retry(exc=FileTaskError("sync", sync_log_id), countdown=60)
+    # Keelstone: out of the except block, as in ingest_document_task; the sync log becomes an
+    # error only when no retry is left.
+    error = FileTaskError("sync", sync_log_id)
+    if self.request.retries >= self.max_retries:
+        asyncio.run(_update_sync_log(sync_log_id, "error", error_message=IngestionFailure.SYNC))
+        raise error
+    task_kwargs = {"sync_log_id": sync_log_id, "source": source, "collection_name": collection_name, "mode": mode, "path": path}
+    raise self.retry(exc=error, countdown=60, kwargsrepr=sync_kwargsrepr(task_kwargs))
 {%- elif use_taskiq %}
 
 

@@ -71,7 +71,7 @@ async def test_retry_queues_the_document_again(monkeypatch: pytest.MonkeyPatch) 
     service = RAGDocumentService(MagicMock())
     failed = MagicMock(id=uuid4(), status="error", stored_object_id=uuid4(), collection_name="kb", filename="a.txt")
     monkeypatch.setattr(service, "get_document", AsyncMock(return_value=failed))
-    monkeypatch.setattr(module.rag_document_repo, "update_status", AsyncMock(return_value=failed))
+    monkeypatch.setattr(module.rag_document_repo, "start_retry", AsyncMock(return_value=failed))
 
     await service.retry_ingestion(str(failed.id))
     _assert_enqueued_once(task)
