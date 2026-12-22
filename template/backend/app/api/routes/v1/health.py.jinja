@@ -24,6 +24,7 @@ from app.api.deps import {% if use_database %}DBSession{% endif %}{% if use_data
 from app.core.config import settings
 {%- if enable_teams and use_postgresql %}
 from app.db.models.usage_event import PARTITIONS_AHEAD
+from app.db.session import system_session
 from app.services import usage_metering
 {%- endif %}
 from app.schemas.base import HealthDetailResponse, HealthResponse
@@ -124,6 +125,15 @@ async def readiness_probe(
         }
     except Exception:
         checks["usage_partitions"] = _failed("usage_partitions")
+    # Keelstone: whether the retention task keeps up. Not critical either: usage past the retention
+    # still present, or steps of the last run that failed, need an operator, not a restart.
+    try:
+        async with system_session("readiness: retention outcome") as system_db:
+            retention = await usage_metering.retention_status(system_db)
+        kept = not retention["months_past_retention"] and not retention["failed_steps"]
+        checks["retention"] = {**(HEALTHY if kept else UNHEALTHY), **retention}
+    except Exception:
+        checks["retention"] = _failed("retention")
 {%- endif %}
 
 {%- if enable_redis %}

@@ -9,15 +9,16 @@ statements take a connection: the retention task runs each in a short transactio
 """
 
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, timedelta
 from uuid import UUID
 
-from sqlalchemy import delete, text
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.db.models.usage_event import (
     DEFAULT_PARTITION,
+    RetentionRun,
     UsageDaily,
     UsageEvent,
     month_bounds,
@@ -109,6 +110,34 @@ async def move_from_default(db: AsyncConnection, month: date) -> int:
     await db.execute(text(partition_statement(month)))
     insert_moved = f'INSERT INTO "{_EVENTS}" SELECT * FROM "{moved}"'  # noqa: S608 - constant names
     return affected_rows(await db.execute(text(insert_moved)))
+
+
+async def take_lease(db: AsyncConnection, task: str, *, lease: timedelta) -> bool:
+    """Take the lease of ``task`` for ``lease`` unless a run holds it; whether it was taken. Two
+    runs at once: the second waits for the first's insert or update, then finds the lease held."""
+    until = func.now() + lease
+    statement = insert(RetentionRun).values(task=task, lease_until=until, started_at=func.now())
+    statement = statement.on_conflict_do_update(
+        index_elements=[RetentionRun.task],
+        set_={"lease_until": until, "started_at": func.now()},
+        where=RetentionRun.lease_until <= func.now(),
+    ).returning(RetentionRun.task)
+    return (await db.execute(statement)).first() is not None
+
+
+async def end_run(db: AsyncConnection, task: str, *, failed_steps: list[str]) -> None:
+    """End the run of ``task``: the lease is released and the failed steps recorded."""
+    await db.execute(
+        update(RetentionRun)
+        .where(RetentionRun.task == task)
+        .values(lease_until=func.now(), finished_at=func.now(), failed_steps=failed_steps)
+    )
+
+
+async def last_run(db: AsyncSession | AsyncConnection, task: str) -> RetentionRun | None:
+    """The lease and outcome of the last run of ``task``; None before the first."""
+    row = (await db.execute(select(RetentionRun.__table__).where(RetentionRun.task == task))).first()
+    return RetentionRun(**row._mapping) if row is not None else None
 
 
 async def delete_daily(db: AsyncConnection, *, before: date) -> int:

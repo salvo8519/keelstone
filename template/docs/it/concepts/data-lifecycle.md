@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 7209fae4465c
+source_hash: 6cb5fc0c01e0
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -225,19 +225,38 @@ prompt, risposta o documento viene memorizzato. La tabella è partizionata per m
 crea in anticipo la partizione del mese successivo ed elimina una partizione quando tutto il suo
 mese è più vecchio di `USAGE_RETENTION_MONTHS`, quindi un evento è conservato almeno per quel
 periodo e meno di un mese in più. `usage_daily` contiene i totali per organizzazione, giorno,
-provider e modello; il task elimina i giorni più vecchi del periodo di conservazione. L'uso è conteggiato per l'azienda: l'organizzazione in cui opera la connessione della chat (indicata con `?organization_id=` sul WebSocket dell'agente, altrimenti l'organizzazione personale dell'utente), con l'utente su ogni riga. Una nuova conversazione viene creata in quell'organizzazione; una conversazione di un'altra organizzazione viene rifiutata (`conversation_in_other_organization`) finché il client non passa a quell'organizzazione. Una
-chiamata viene scritta appena termina. Una chiamata per cui il provider non ha dichiarato i
-conteggi, o che l'utente ha interrotto durante lo streaming, viene registrata con token stimati
-dai caratteri inviati e ricevuti (quattro caratteri per token) e marcata `estimated`;
-`usage_daily` conta queste chiamate in `estimated_calls`. Un turno la cui conversazione non è
-stata salvata non esegue il modello, quindi nessun uso resta non registrato. Sono misurate le
-chiamate al modello dei turni di chat dell'agente; le chiamate fuori da un turno (embedding,
-descrizione delle immagini durante l'ingestion, job in background) non sono ancora misurate. Una
-partizione predefinita conserva le righe di un mese la cui partizione manca (lo scheduler era
-fermo); il task le sposta nel loro mese e registra `usage_default_partition_rows`, e la readiness
-probe riporta i mesi di partizioni pronte in anticipo (`usage_partitions`). Ogni istruzione del
-task attende un lock al massimo due secondi e viene ritentata all'esecuzione successiva, così non
-blocca mai la registrazione dell'uso. L'uso è
+provider e modello; il task elimina i giorni più vecchi del periodo di conservazione.
+L'uso è conteggiato per l'azienda: l'organizzazione in cui opera la connessione della chat
+(indicata con `?organization_id=` sul WebSocket dell'agente, altrimenti l'organizzazione
+personale dell'utente), con l'utente su ogni riga e l'amministratore in `actor_user_id` quando un
+amministratore impersona l'utente. Le organizzazioni sono separate come le aziende di un ERP: una
+conversazione appartiene a una sola organizzazione e si prosegue solo da quella. Una nuova
+conversazione viene creata nell'organizzazione attiva, e una conversazione di prima delle
+organizzazioni viene assegnata a quella del suo primo turno. Una conversazione di un'altra
+organizzazione viene rifiutata prima che il modello giri: se l'utente può proseguirla in
+quell'organizzazione, l'errore (`conversation_in_other_organization`) la indica perché il client
+possa passarvi; altrimenti è l'errore di una conversazione che non esiste
+(`conversation_not_available`). Una conversazione condivisa in modifica con un membro di un'altra
+organizzazione non si può proseguire da quell'altra organizzazione.
+Una chiamata viene scritta appena termina. Una chiamata per cui il provider non ha dichiarato i
+conteggi, o che l'utente ha interrotto durante lo streaming, viene registrata con token stimati da
+ciò che è stato inviato e ricevuto (quattro caratteri per token, una costante per allegato secondo
+il tipo, le istruzioni e le definizioni degli strumenti) e marcata `estimated`; `usage_daily`
+conta queste chiamate in `estimated_calls`. Un turno la cui conversazione non è stata salvata non
+esegue il modello, quindi nessun uso resta non registrato. Sono misurate le chiamate al modello
+dei turni di chat dell'agente, con i loro subagenti e i riassunti della loro cronologia; le
+chiamate fuori da un turno (embedding, descrizione delle immagini durante l'ingestion, job in
+background) non sono ancora misurate. Una partizione predefinita conserva le righe di un mese la
+cui partizione manca (lo scheduler era fermo); il task le sposta nel loro mese e registra
+`usage_default_partition_rows`, e la readiness probe riporta i mesi di partizioni pronte in
+anticipo (`usage_partitions`). Ogni istruzione del task attende un lock al massimo due secondi e
+viene ritentata all'esecuzione successiva, così non blocca mai la registrazione dell'uso. Una sola
+esecuzione alla volta detiene un lease su una riga (`retention_runs`), che funziona anche dietro un
+connection pooler in modalità transaction; il lease di un'esecuzione interrotta termina dopo
+un'ora. La readiness probe riporta la conservazione (`retention`, non critica): i mesi di uso oltre
+il periodo di conservazione ancora presenti e i passi dell'ultima esecuzione falliti, ciascuno
+registrato anche come `retention_step_failed`.
+L'uso è
 scritto solo dalla piattaforma e letto dagli owner e dagli admin della sua organizzazione. Quando
 un utente, una chiave API o una conversazione vengono eliminati, il loro uso resta senza
 quell'identificativo; quando viene eliminata un'organizzazione, il suo uso viene eliminato con

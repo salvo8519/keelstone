@@ -32,11 +32,25 @@ from app.agents.model_ref import parse_model_ref
 
 from app.agents.openai_compatible import build_openai_compatible_model
 {%- endif %}
+{%- if enable_teams and use_postgresql %}
+from app.agents.usage import metered
+{%- endif %}
 from app.core.config import settings
 
 
 def build_model(model_name: str) -> Model:
     """The Pydantic AI model for ``model_name``, or ``AI_MODEL`` when it is empty.
+{%- if enable_teams and use_postgresql %}
+
+    Keelstone: metered (app/agents/usage.py): every call of every agent built on it, inside a
+    turn, is recorded as the turn's usage.
+    """
+    return metered(provider_model(model_name))
+
+
+def provider_model(model_name: str) -> Model:
+    """The model of the provider for ``model_name`` (``build_model``), not metered.
+{%- endif %}
 {%- if use_all_providers %}
 
     With every provider installed the name carries the provider, read by

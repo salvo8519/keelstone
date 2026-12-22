@@ -207,17 +207,34 @@ table is partitioned by month (UTC); the task creates the partition of the next 
 time and drops a partition once its whole month is older than `USAGE_RETENTION_MONTHS`, so an
 event is kept at least that long and less than a month longer. `usage_daily` holds the totals
 per organization, day, provider and model; the task deletes the days older than the retention.
-Usage is counted for the company: the organization the chat connection acts in (named with `?organization_id=` on the agent WebSocket, the user's personal organization otherwise), with the user on every row. A new conversation is created in that organization; a conversation of another organization is refused (`conversation_in_other_organization`) until the client switches to it. A call is written as soon as it ends. A call the provider reported no counts for, or that the
-user stopped while it streamed, is recorded with tokens estimated from the characters sent and
-received (four characters per token) and marked `estimated`; `usage_daily` counts these calls in
+Usage is counted for the company: the organization the chat connection acts in (named with
+`?organization_id=` on the agent WebSocket, the user's personal organization otherwise), with
+the user on every row, and the administrator in `actor_user_id` when an administrator
+impersonates the user. Organizations are kept apart like the companies of an ERP: a
+conversation belongs to one organization and is continued only from it. A new conversation is
+created in the active organization, and a conversation from before organizations is pinned to it
+by its first turn. A conversation of another organization is refused before the model runs: when
+the user may continue it there, the error (`conversation_in_other_organization`) names that
+organization so that the client can switch; otherwise it is the error of a conversation that does
+not exist (`conversation_not_available`). A conversation shared for editing with a member of
+another organization cannot be continued from that other organization.
+A call is written as soon as it ends. A call the provider reported no counts for, or that the
+user stopped while it streamed, is recorded with tokens estimated from what was sent and
+received (four characters per token, a constant per attachment by kind, the instructions and the
+definitions of the tools) and marked `estimated`; `usage_daily` counts these calls in
 `estimated_calls`. A turn whose conversation could not be saved does not run the model, so no
-usage goes unrecorded. Measured are the model calls of the agent's chat turns; model calls
+usage goes unrecorded. Measured are the model calls of the agent's chat turns, with their
+subagents and the summaries of their history; model calls
 outside a turn (embeddings, image descriptions during ingestion, background jobs) are not
 measured yet. A default partition keeps the rows of a month whose partition is missing (the
 scheduler was down); the task moves them to their month and logs `usage_default_partition_rows`,
 and the readiness probe reports the months of partitions ready ahead (`usage_partitions`). Each
 statement of the task waits at most two seconds for a lock and is retried at the next run, so it
-never holds up the recording of usage.
+never holds up the recording of usage. One run at a time holds a lease row (`retention_runs`),
+which works behind a connection pooler in transaction mode; the lease of a run that died ends
+after an hour. The readiness probe reports the retention (`retention`, not critical): the months
+of usage past the retention still present and the steps of the last run that failed, each also
+logged as `retention_step_failed`.
 Usage is written by the platform only and read by the owners and admins of its organization.
 When a user, an API key or a conversation is deleted, its usage stays without that identifier;
 when an organization is deleted, its usage goes with it.

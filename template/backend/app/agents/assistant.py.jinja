@@ -49,9 +49,6 @@ from pydantic_ai_harness.memory import Memory
 {%- endif %}
 from app.agents.tools.ask_user_tool import MAX_QUESTIONS, QuestionItem, format_answers
 from app.agents.utils import get_current_datetime
-{%- if enable_teams and use_postgresql %}
-from app.agents.usage import usage_capability
-{%- endif %}
 {%- if enable_rag %}
 from app.agents.tools.rag_tool import search_knowledge_base
 {%- endif %}
@@ -175,10 +172,6 @@ class AssistantAgent:
         model = _build_model(self.model_name)
 
         capabilities: list[Any] = [ReinjectSystemPrompt()]
-{%- if enable_teams and use_postgresql %}
-        # Keelstone: the tokens of every model call, for the turn's usage (app/agents/usage.py).
-        capabilities.append(usage_capability())
-{%- endif %}
         if self.thinking_effort:
             capabilities.append(Thinking(effort=self.thinking_effort))  # ty: ignore[invalid-argument-type]
 {%- if enable_web_search or enable_web_fetch %}

@@ -88,6 +88,8 @@ CLOSED_TABLES: dict[str, str] = {
     # Its rows name e-mail addresses and what to send them; written and delivered by system
     # sessions only (app/services/outbox.py), so a request cannot read or forge an event.
     "outbox_events": "transactional outbox, system sessions only",
+    # Keelstone (block B): the lease and outcome of the retention task (app/services/usage_metering.py).
+    "retention_runs": "scheduled maintenance, system sessions only",
 }
 
 # Policies name the security schema "@"; table_statements writes the real one.

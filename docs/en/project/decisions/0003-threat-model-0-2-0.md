@@ -36,6 +36,7 @@ without a test is not counted.
 | Jobs | Denial of service by one tenant | Concurrency limit per organization, separate queues for interactive and batch work, size limits per job | A test that a second batch of the same organization waits while another organization's job runs | C |
 | Session registry | Repudiation and session theft | Revocation stored in PostgreSQL; absolute and idle lifetimes; per-device revocation; sign-in and revocation audited | Revocation survives a Redis restart; a session past its absolute lifetime is refused | B |
 | Usage and logs | Information disclosure of personal data through telemetry | Identifiers only in span attributes; prompts and documents never in logs or spans by default; truncated IP addresses | A test that span attributes and log lines contain no prompt text | B |
+| Usage attribution | Tampering and elevation: a turn charged to another organization, or usage forged, lost or estimated low | The active organization is resolved and its membership checked on the server, again at every turn; a conversation of another organization is refused before the model runs (named only to a member who may continue it there); every model the project builds is metered, subagents and summaries included; usage is written in system sessions, read-only for the application login; attachments, instructions and tools count in estimates | `test_usage_postgres.py`: cross-organization refusal without an oracle, subagent and summary calls, stopped calls with an image, read-only usage | B |
 | Chat and documents screens | Cross-site scripting through model output or document content | Markdown rendered without raw HTML, links with `rel="noopener noreferrer"`, the existing Content Security Policy | A test that model output with script tags is rendered inert | D, F |
 | Error events | Information disclosure through exception text | Stable codes and translated messages only | No error event contains exception text | A |
 
@@ -43,6 +44,9 @@ without a test is not counted.
 
 - Indirect prompt injection cannot be fully prevented; the controls limit what an injected
   instruction can do, not whether the model follows it.
+- A turn already started when a member is removed from its organization, or a conversation share
+  is revoked, finishes: the checks run when a turn starts, not during it. The exposure is bounded
+  to that one turn, and its usage is counted for the organization it started in.
 - A platform administrator can still disable controls by changing the deployment; this is
   outside the application's trust boundary and is covered by the deployment's own access
   control.

@@ -46,9 +46,6 @@ from pydantic_ai_backends import StateBackend, StateWorkspace
 from pydantic_deep import DeepAgentDeps, create_deep_agent
 
 from app.agents.prompts import DEFAULT_SYSTEM_PROMPT
-{%- if enable_teams and use_postgresql %}
-from app.agents.usage import usage_capability
-{%- endif %}
 {%- if enable_rag %}
 from app.agents.prompts import get_system_prompt_with_rag
 {%- if enable_teams %}
@@ -280,10 +277,6 @@ class PydanticDeepAssistant:
             cost_tracking=True,
             # Thinking effort — "auto" lets pydantic-ai resolve per-provider
             thinking=self.thinking_effort or "auto",
-{%- if enable_teams and use_postgresql %}
-            # Keelstone: the tokens of every model call, for the turn's usage (app/agents/usage.py).
-            capabilities=[usage_capability()],
-{%- endif %}
             # Extra tools (e.g. RAG search)
             **({"tools": extra_tools} if extra_tools else {}),
         )
