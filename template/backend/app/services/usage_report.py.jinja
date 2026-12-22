@@ -30,6 +30,7 @@ from app.schemas.usage import (
     UsageUserList,
     UsageUserRead,
 )
+from app.services.usage_metering import usage_kept_from
 
 
 @dataclass(frozen=True)
@@ -42,9 +43,23 @@ class UsagePeriod:
     @classmethod
     def of(cls, start: date | None, end: date | None, *, today: date | None = None) -> "UsagePeriod":
         """The period asked for: by default the last ``USAGE_DEFAULT_DAYS`` days to ``end``
-        (today); refused when it runs backwards or is longer than ``USAGE_MAX_DAYS``."""
-        end = end or today or datetime.now(UTC).date()
-        start = start or end - timedelta(days=USAGE_DEFAULT_DAYS - 1)
+        (today). Refused when it runs backwards, is longer than ``USAGE_MAX_DAYS``, ends after
+        tomorrow (UTC: a reader ahead of it may ask for their today) or starts before the oldest
+        day the retention keeps (``usage_kept_from``)."""
+        today = today or datetime.now(UTC).date()
+        try:
+            end = end or today
+            if end > today + timedelta(days=1):
+                raise ValidationError(message="The period ends in the future", details={"end": end.isoformat()})
+            start = start or end - timedelta(days=USAGE_DEFAULT_DAYS - 1)
+        except OverflowError:
+            raise ValidationError(message="The period is out of range") from None
+        kept_from = usage_kept_from(today)
+        if start < kept_from:
+            raise ValidationError(
+                message="The period starts before the oldest usage kept",
+                details={"start": start.isoformat(), "kept_from": kept_from.isoformat()},
+            )
         if start > end:
             raise ValidationError(
                 message="The period starts after it ends",

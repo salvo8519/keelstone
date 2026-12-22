@@ -61,7 +61,7 @@ async def ingest_document_in_background(
                 ingestion=ingestion,
             )
     except Exception:
-        log_file_error(logger, "background_ingestion_failed: %s", rag_document_id, ref=rag_document_id, names=[source_path])
+        log_file_error(logger, "background_ingestion_failed: %s", rag_document_id)
         try:
             async with get_db_context() as db:
                 await RAGDocumentService(db).fail_ingestion(
@@ -105,7 +105,7 @@ async def sync_local_in_background(
                     ref=ref,
                 )
             except Exception:
-                log_file_error(logger, "sync_file_failed: %s", ref, ref=ref, names=[filepath])
+                log_file_error(logger, "sync_file_failed: %s", ref)
                 failed += 1
                 continue
             # Keelstone: a failed ingestion is a result, not an exception.
@@ -185,7 +185,7 @@ async def sync_source_in_background(source_id: str, sync_log_id: str) -> None:
                             ref=ref,
                         )
                     except Exception:
-                        log_file_error(logger, "connector_file_failed: %s", ref, ref=ref, names=[f.source_path, f.name])
+                        log_file_error(logger, "connector_file_failed: %s", ref)
                         failed += 1
                         continue
                     if result.indexed_id is not None:

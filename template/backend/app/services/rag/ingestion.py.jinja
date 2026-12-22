@@ -114,16 +114,15 @@ class IngestionService:
         replacement keeps the previous version searchable (upstream deleted it first).
         """
         ref = ref or file_ref(source_path or filepath)
-        names = (filepath, source_path)
         try:
             document: Document = await self.processor.process_file(filepath)
         except _TRANSIENT_ERRORS:
             # Keelstone: a parser service out of reach or a timeout is not a damaged file: the
             # owner is told to retry, not to replace the file.
-            log_file_error(logger, "Ingestion of %s failed: the parser could not run", ref, ref=ref, names=names)
+            log_file_error(logger, "Ingestion of %s failed: the parser could not run", ref)
             return self._failed(filepath, IngestionFailure.INTERNAL)
         except Exception:
-            log_file_error(logger, "Ingestion of %s failed: the file could not be parsed", ref, ref=ref, names=names)
+            log_file_error(logger, "Ingestion of %s failed: the file could not be parsed", ref)
             return self._failed(filepath, IngestionFailure.UNREADABLE)
         if not document.chunked_pages:
             logger.warning("Ingestion of %s failed: no text to index", ref)
@@ -158,7 +157,7 @@ class IngestionService:
                 await self.store.delete_document(collection_name, existing_id)
                 logger.info("Replaced existing document %s for %s", existing_id, ref)
         except Exception:
-            log_file_error(logger, "Ingestion of %s failed: the document could not be indexed", ref, ref=ref, names=names)
+            log_file_error(logger, "Ingestion of %s failed: the document could not be indexed", ref)
             # Keelstone: vectors of the new version may be stored (a partial insert, an insert
             # applied after a client timeout, or a failed removal of the previous version); no
             # row owns them, so they are removed here and the previous version stays alone.
@@ -167,7 +166,7 @@ class IngestionService:
                     await self.store.delete_document(collection_name, document.id)
                 except Exception:
                     log_file_error(
-                        logger, "The vectors of the failed version of %s were not removed", ref, ref=ref, names=names
+                        logger, "The vectors of the failed version of %s were not removed", ref
                     )
             return self._failed(filepath, IngestionFailure.INDEXING)
 

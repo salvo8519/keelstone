@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import get_any_usage_report, get_usage_report
 from app.schemas.usage import (
+    USAGE_MAX_SKIP,
     USAGE_PAGE,
     UsageConversationList,
     UsageDayList,
@@ -32,7 +33,7 @@ def usage_period(
 
 
 Period = Annotated[UsagePeriod, Depends(usage_period)]
-Skip = Annotated[int, Query(ge=0, description="Items to skip")]
+Skip = Annotated[int, Query(ge=0, le=USAGE_MAX_SKIP, description="Items to skip")]
 Limit = Annotated[int, Query(ge=1, le=USAGE_PAGE, description="Max items to return")]
 
 
@@ -62,7 +63,7 @@ def _usage_router(report: Callable[..., Any]) -> APIRouter:
         service: Report, period: Period, skip: Skip = 0, limit: Limit = USAGE_PAGE
     ) -> Any:
         """The totals per conversation, the largest first; the title only of a conversation the
-        reader may open."""
+        reader may open (the platform administration sees every title)."""
         return await service.by_conversation(period, skip=skip, limit=limit)
 
     return router

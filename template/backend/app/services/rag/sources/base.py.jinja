@@ -61,12 +61,13 @@ class BaseDocumentSource(ABC):
         """
 
     @abstractmethod
-    async def download_file(self, file_id: str, dest_dir: Path) -> Path:
+    async def download_file(self, file_id: str, dest_dir: Path, *, ref: str) -> Path:
         """Download a file from the source to a local directory.
 
         Args:
             file_id: Source-specific file identifier.
             dest_dir: Local directory to download to.
+            ref: The file's reference in the logs (Keelstone: the one of the sync, ``file_ref``).
 
         Returns:
             Path to the downloaded file.
@@ -106,7 +107,7 @@ class BaseDocumentSource(ABC):
                 source_uri = f"{source_file.path or source_file.id}"
                 ref = file_ref(source_uri)
                 try:
-                    local_path = await self.download_file(source_file.id, dest)
+                    local_path = await self.download_file(source_file.id, dest, ref=ref)
                     ingest_result = await ingestion_service.ingest_file(
                         filepath=local_path,
                         collection_name=collection_name,
@@ -124,7 +125,7 @@ class BaseDocumentSource(ABC):
                     # The errors are printed to the operator's terminal; the log names the reference.
                     result.errors.append(f"{source_file.name}: {e}")
                     log_file_error(
-                        logger, "Failed to sync %s", ref, ref=ref, names=[source_uri, source_file.name, source_file.id]
+                        logger, "Failed to sync %s", ref
                     )
 
         return result

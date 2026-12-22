@@ -17,6 +17,8 @@ USAGE_DEFAULT_DAYS = 30
 USAGE_MAX_DAYS = 366
 # The largest page of a breakdown, and the default.
 USAGE_PAGE = 50
+# The largest offset of a page: beyond any real breakdown, and within what PostgreSQL accepts.
+USAGE_MAX_SKIP = 1_000_000
 
 
 class UsageTotals(BaseSchema):
@@ -56,7 +58,8 @@ class UsageUserRead(UsageTotals):
 
 class UsageConversationRead(UsageTotals):
     """The usage of a conversation. ``title`` is given only when the reader may open the
-    conversation; ``conversation_id`` is empty for usage of deleted conversations."""
+    conversation (the platform administration, which reads outside row level security, sees
+    every title); ``conversation_id`` is empty for usage of deleted conversations."""
 
     conversation_id: UUID | None = None
     title: str | None = None

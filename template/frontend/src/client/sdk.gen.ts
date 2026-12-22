@@ -2153,7 +2153,7 @@ export class UsageService {
      * List Usage By Conversation
      *
      * The totals per conversation, the largest first; the title only of a conversation the
-     * reader may open.
+     * reader may open (the platform administration sees every title).
      */
     public static listUsageByConversation<ThrowOnError extends boolean = true>(options?: Options<usageListUsageByConversationData, ThrowOnError>): RequestResult<usageListUsageByConversationResponses, usageListUsageByConversationErrors, ThrowOnError> {
         return (options?.client ?? client).get<usageListUsageByConversationResponses, usageListUsageByConversationErrors, ThrowOnError>({
@@ -2213,7 +2213,7 @@ export class AdminUsageService {
      * List Usage By Conversation
      *
      * The totals per conversation, the largest first; the title only of a conversation the
-     * reader may open.
+     * reader may open (the platform administration sees every title).
      */
     public static listUsageByConversation<ThrowOnError extends boolean = true>(options: Options<adminUsageListUsageByConversationData, ThrowOnError>): RequestResult<adminUsageListUsageByConversationResponses, adminUsageListUsageByConversationErrors, ThrowOnError> {
         return (options.client ?? client).get<adminUsageListUsageByConversationResponses, adminUsageListUsageByConversationErrors, ThrowOnError>({

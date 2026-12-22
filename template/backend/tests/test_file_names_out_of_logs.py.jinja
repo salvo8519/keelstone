@@ -6,16 +6,20 @@ file by the id of its document, or by a reference to its path, in every log line
 traceback of the errors of parsers and stores included.
 """
 
+import hashlib
 import logging
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from app.services.rag.config import RAGSettings
 from app.services.rag.documents import DocumentProcessor
-from app.services.rag.file_logs import file_ref, log_file_error
+from app.core.config import settings
+from app.core.logging import JsonFormatter
+from app.services.rag.file_logs import FileTaskError, file_ref, log_file_error
 from app.services.rag.ingestion import IngestionService
 
 pytestmark = pytest.mark.anyio
@@ -41,24 +45,85 @@ def _store(**overrides: object) -> MagicMock:
     return store
 
 
-def test_a_file_reference_is_stable_and_does_not_show_the_name() -> None:
-    ref = file_ref(f"/data/{PERSON} CV.pdf")
-    assert ref == file_ref(Path(f"/data/{PERSON} CV.pdf"))
-    assert ref.startswith("file-") and "Jane" not in ref
+def test_a_file_reference_is_a_stable_keyed_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = f"/data/{PERSON} CV.pdf"
+    ref = file_ref(path)
+    assert ref == file_ref(Path(path)), "stable"
+    assert ref.startswith("file-") and len(ref) == len("file-") + 16 and "Jane" not in ref
+    # Keyed: hashing a guessed path does not confirm it.
+    assert ref.removeprefix("file-") != hashlib.sha256(path.encode()).hexdigest()[:16]
     assert file_ref("s3://bucket/a.pdf") != file_ref("s3://bucket/b.pdf")
+    monkeypatch.setattr(settings, "SECRET_KEY", settings.SECRET_KEY + "-rotated")
+    assert file_ref(path) != ref, "another SECRET_KEY, another reference"
 
 
-def test_an_error_is_logged_with_its_traceback_and_without_the_names(caplog: pytest.LogCaptureFixture) -> None:
-    path = f"/srv/sync/{PERSON} CV.pdf"
+@pytest.mark.parametrize(
+    "named",
+    [f"/srv/sync/{PERSON} CV.pdf", quote(f"{PERSON} CV.pdf"), f"{PERSON} CV", f"{PERSON} CV.pdf".upper(), "jane_doe_cv"],
+)
+def test_an_error_is_logged_with_its_frames_and_without_its_message(
+    caplog: pytest.LogCaptureFixture, named: str
+) -> None:
     logger = logging.getLogger("tests.file_logs")
     with caplog.at_level(logging.ERROR, logger="tests.file_logs"):
         try:
-            raise ValueError(f"cannot open '{path}' nor '{PERSON} CV.pdf'")
+            raise ValueError(f"cannot open {named}")
         except ValueError:
-            log_file_error(logger, "Ingestion of %s failed", "doc-1", ref="doc-1", names=[path])
+            log_file_error(logger, "Ingestion of %s failed", "doc-1")
     logged = _logged(caplog)
-    assert PERSON not in logged
+    assert named not in logged
     assert "ValueError" in logged and "doc-1" in logged and "Traceback" in logged
+
+
+def test_a_task_ends_with_an_error_naming_only_its_document() -> None:
+    error = FileTaskError("ingestion of document", "doc-1")
+    assert str(error) == "ingestion of document doc-1 failed"
+
+{%- if enable_google_drive_ingestion or enable_s3_ingestion %}
+
+async def test_a_command_line_source_names_a_file_by_one_reference(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from app.services.rag.sources.base import BaseDocumentSource, SourceFile
+
+    seen: list[str] = []
+
+    class Source(BaseDocumentSource):
+        async def list_files(self, path: str = "", extensions: list[str] | None = None) -> list[SourceFile]:
+            return [SourceFile(id="id-1", name=f"{PERSON} CV.pdf", path=f"folder/{PERSON} CV.pdf")]
+
+        async def download_file(self, file_id: str, dest_dir: Path, *, ref: str) -> Path:
+            seen.append(ref)
+            raise ConnectionError(f"download of {PERSON} CV.pdf refused")
+
+    with caplog.at_level(logging.DEBUG):
+        result = await Source().sync("kb", _service(_store()), tenant="app")
+    assert result.failed == 1
+    assert seen == [file_ref(f"folder/{PERSON} CV.pdf")], "the download and the sync share one reference"
+    assert PERSON not in _logged(caplog) and seen[0] in _logged(caplog)
+
+{%- endif %}
+
+def test_a_failed_job_span_records_the_type_and_not_the_message() -> None:
+    import asyncio
+
+    from app.core import telemetry_context
+    from tests.tracing import global_spans
+
+    spans = global_spans()
+
+    async def job() -> None:
+        telemetry_context.enter_job("ingest", None)
+        try:
+            raise ValueError(f"cannot open {PERSON} CV.pdf")
+        except ValueError as error:
+            telemetry_context.exit_job(error)
+
+    asyncio.run(job())
+    (span,) = [span for span in spans.get_finished_spans() if span.name.endswith("ingest")]
+    (event,) = span.events
+    assert event.attributes["exception.type"] == "ValueError"
+    assert PERSON not in str(dict(event.attributes))
 
 
 async def test_a_damaged_file_is_logged_by_its_reference(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -127,7 +192,7 @@ async def test_an_upload_is_logged_by_its_document_id(
     monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: _service(_store()))
     monkeypatch.setattr(StoredObjectService, "copy_to_file", copy_damaged)
     with caplog.at_level(logging.DEBUG):
-        result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), f"{PERSON} CV.pdf", False)
+        result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), False)
 
     assert result["status"] == "error"
     assert PERSON not in str(result), "the task's result is logged by the task backend"
@@ -161,5 +226,55 @@ async def test_a_local_sync_is_logged_by_file_references(
     logged = _logged(caplog)
     assert PERSON not in logged and OTHER_PERSON not in logged
     assert file_ref(str(damaged.resolve())) in logged and file_ref(str(notes.resolve())) in logged
+{%- endif %}
+{%- if use_taskiq or use_arq %}
+
+
+async def test_a_failed_ingestion_task_raises_an_error_naming_only_its_document(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.worker.tasks import rag_tasks
+
+    async def failing(*_: object) -> None:
+        raise ValueError(f"cannot open {PERSON} CV.pdf")
+
+    monkeypatch.setattr(rag_tasks, "_run_ingestion", failing)
+    monkeypatch.setattr(rag_tasks, "_update_status", AsyncMock())
+    task = getattr(rag_tasks.ingest_document_task, "original_func", rag_tasks.ingest_document_task)
+    with pytest.raises(FileTaskError) as raised:
+        await task({% if use_arq %}{}, {% endif %}"doc-1", "kb", "obj-1", False)
+    # The worker logs and records this exception: the original one is neither its message nor
+    # shown as its context.
+    assert PERSON not in str(raised.value) and raised.value.__suppress_context__
+{%- endif %}
+{%- if use_celery %}
+
+
+async def test_a_failed_celery_ingestion_logs_no_file_name(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """Celery logs a failed task with the representation of its arguments (``extra.data``),
+    which the JSON formatter writes."""
+    from billiard.einfo import ExceptionInfo
+    from celery import states
+    from celery.app.task import Context
+    from celery.app.trace import TraceInfo
+
+    from app.services.rag_document import RAGDocumentService
+    from app.worker.tasks import rag_tasks
+
+    sent: dict[str, object] = {}
+    monkeypatch.setattr(rag_tasks.ingest_document_task, "delay", lambda **kwargs: sent.update(kwargs))
+    await RAGDocumentService(MagicMock())._enqueue_ingestion(
+        doc_id="doc-1", collection_name="kb", stored_object_id="obj-1", filename=f"{PERSON} CV.pdf", replace=False
+    )
+    try:
+        raise FileTaskError("ingestion of document", "doc-1")
+    except FileTaskError as error:
+        failure = TraceInfo(states.FAILURE, error)
+        einfo = ExceptionInfo()
+    request = Context(id="t-1", args=(), kwargs=sent, hostname="worker")
+    with caplog.at_level(logging.DEBUG, logger="celery.app.trace"):
+        failure._log_error(rag_tasks.ingest_document_task, request, einfo)
+    (record,) = [record for record in caplog.records if record.name == "celery.app.trace"]
+    line = JsonFormatter().format(record)
+    assert "doc-1" in line
+    assert PERSON not in line
 {%- endif %}
 {%- endif %}

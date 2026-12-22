@@ -19,7 +19,6 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
 from app.core.config import settings
-from app.services.rag.file_logs import file_ref
 from app.services.rag.sources.base import BaseDocumentSource, SourceFile
 
 logger = logging.getLogger(__name__)
@@ -111,7 +110,7 @@ class GoogleDriveSource(BaseDocumentSource):
 
         return files
 
-    async def download_file(self, file_id: str, dest_dir: Path) -> Path:
+    async def download_file(self, file_id: str, dest_dir: Path, *, ref: str) -> Path:
         """Download a file from Google Drive.
 
         For Google Docs formats, exports as PDF/XLSX/PPTX.
@@ -144,6 +143,6 @@ class GoogleDriveSource(BaseDocumentSource):
                 _, done = downloader.next_chunk()
 
         # Keelstone: the file's reference, not its name (app/services/rag/file_logs.py).
-        logger.info("Downloaded %s from Google Drive (%d bytes)", file_ref(file_id), dest_path.stat().st_size)
+        logger.info("Downloaded %s from Google Drive (%d bytes)", ref, dest_path.stat().st_size)
         return dest_path
 {%- endif %}

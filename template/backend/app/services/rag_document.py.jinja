@@ -231,14 +231,18 @@ class RAGDocumentService:
         filename: str,
         replace: bool,
     ) -> None:
-        """Queue the ingestion of a stored document on the configured task backend."""
+        """Queue the ingestion of a stored document on the configured task backend.
+
+        Keelstone: the task backends get ids only; the worker reads the file name from the
+        document, since the backends log the arguments of tasks (``filename`` serves the
+        in-process ingestion, which logs none).
+        """
 {%- if use_celery %}
         from app.worker.tasks.rag_tasks import ingest_document_task
         ingest_document_task.delay(
             rag_document_id=doc_id,
             collection_name=collection_name,
             stored_object_id=stored_object_id,
-            source_path=filename,
             replace=replace,
         )
 {%- elif use_taskiq %}
@@ -249,7 +253,6 @@ class RAGDocumentService:
             rag_document_id=doc_id,
             collection_name=collection_name,
             stored_object_id=stored_object_id,
-            source_path=filename,
             replace=replace,
         )
 {%- elif use_arq %}
@@ -258,7 +261,6 @@ class RAGDocumentService:
             doc_id,
             collection_name,
             stored_object_id,
-            filename,
             replace,
         )
 {%- elif use_prefect %}
@@ -268,7 +270,6 @@ class RAGDocumentService:
             rag_document_id=doc_id,
             collection_name=collection_name,
             stored_object_id=stored_object_id,
-            source_path=filename,
             replace=replace,
         ))
 {%- else %}

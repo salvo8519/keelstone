@@ -694,3 +694,12 @@ msgstr "Il periodo inizia dopo la sua fine"
 
 msgid "The period is too long"
 msgstr "Il periodo è troppo lungo"
+
+msgid "The period ends in the future"
+msgstr "Il periodo termina nel futuro"
+
+msgid "The period is out of range"
+msgstr "Il periodo è fuori dall'intervallo ammesso"
+
+msgid "The period starts before the oldest usage kept"
+msgstr "Il periodo inizia prima dei consumi più vecchi conservati"

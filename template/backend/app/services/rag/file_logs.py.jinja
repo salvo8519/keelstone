@@ -4,60 +4,40 @@
 A file name is personal data more often than not (a CV, a medical report, a contract named after
 its party), and logs are kept longer and read more widely than the documents. The lines of
 ingestion and sync name a file by reference instead: the id of its document where it has one,
-otherwise ``file_ref`` of its path or URI. Failures go through ``log_file_error``, which writes the
-exception with the file's names replaced, since parsers and clients put the path in their errors.
-Output of the command line to the terminal keeps the names: it is read by the operator who
-typed them.
+otherwise ``file_ref`` of its path or URI, a keyed hash (``app/core/log_privacy.py``). Failures go
+through ``log_file_error``, which writes the type and the frames of the exception without its
+message, since parsers and clients put the path in their errors. Output of the command line to
+the terminal keeps the names: it is read by the operator who typed them.
 """
 
-import hashlib
 import logging
 import os
 import sys
-import traceback
-from collections.abc import Iterable
 
-# Hexadecimal digits of the SHA-256 kept in a reference: enough to tell the files of one sync apart.
-FILE_REF_DIGITS = 12
+from app.core.log_privacy import error_trace, keyed_ref
 
 
 def file_ref(source: str | os.PathLike[str]) -> str:
     """A stable reference to a file that does not show its name: the same path or URI always
-    gives the same reference, so the lines of one file can be followed across runs."""
-    digest = hashlib.sha256(os.fspath(source).encode()).hexdigest()
-    return f"file-{digest[:FILE_REF_DIGITS]}"
+    gives the same reference (while ``SECRET_KEY`` stays the same), so the lines of one file can
+    be followed across runs."""
+    return f"file-{keyed_ref(os.fspath(source))}"
 
 
-def _names(names: Iterable[str | os.PathLike[str] | None]) -> list[str]:
-    found: set[str] = set()
-    for name in names:
-        if name:
-            text = os.fspath(name)
-            found.update({text, os.path.basename(text.rstrip("/"))} - {""})
-    # The longest first: a path is replaced whole before its last part.
-    return sorted(found, key=len, reverse=True)
+class FileTaskError(Exception):
+    """Raised by a task of ingestion or sync in place of the error that ended it, which was
+    logged without its message (``log_file_error``): the task backend logs and records the
+    exception a task raises, its message included."""
+
+    def __init__(self, what: str, ident: str) -> None:
+        super().__init__(f"{what} {ident} failed")
 
 
-def without_names(text: str, ref: str, names: Iterable[str | os.PathLike[str] | None]) -> str:
-    for name in _names(names):
-        text = text.replace(name, ref)
-    return text
-
-
-def log_file_error(
-    log: logging.Logger,
-    message: str,
-    *args: object,
-    ref: str,
-    names: Iterable[str | os.PathLike[str] | None],
-    level: int = logging.ERROR,
-) -> None:
-    """Log ``message % args`` and the exception being handled, if any, with every name in
-    ``names`` (paths, URIs, file names) replaced by ``ref`` in its text and traceback."""
+def log_file_error(log: logging.Logger, message: str, *args: object, level: int = logging.ERROR) -> None:
+    """Log ``message % args`` and the exception being handled, if any, as its type and frames."""
     error = sys.exception()
     if error is None:
         log.log(level, message, *args)
         return
-    detail = without_names("".join(traceback.format_exception(error)), ref, names)
-    log.log(level, f"{message}\n%s", *args, detail, extra={"error_type": type(error).__name__})
+    log.log(level, f"{message}\n%s", *args, error_trace(error), extra={"error_type": type(error).__name__})
 {%- endif %}

@@ -12,7 +12,6 @@ import boto3
 from botocore.config import Config
 
 from app.core.config import settings
-from app.services.rag.file_logs import file_ref
 from app.services.rag.sources.base import BaseDocumentSource, SourceFile
 
 logger = logging.getLogger(__name__)
@@ -78,7 +77,7 @@ class S3Source(BaseDocumentSource):
 
         return files
 
-    async def download_file(self, file_id: str, dest_dir: Path) -> Path:
+    async def download_file(self, file_id: str, dest_dir: Path, *, ref: str) -> Path:
         """Download a file from S3.
 
         Args:
@@ -92,6 +91,6 @@ class S3Source(BaseDocumentSource):
         dest_path = dest_dir / name
         self.client.download_file(self.bucket, file_id, str(dest_path))
         # Keelstone: the key holds the file's name; its reference is logged instead.
-        logger.info("Downloaded %s from S3 (%d bytes)", file_ref(file_id), dest_path.stat().st_size)
+        logger.info("Downloaded %s from S3 (%d bytes)", ref, dest_path.stat().st_size)
         return dest_path
 {%- endif %}

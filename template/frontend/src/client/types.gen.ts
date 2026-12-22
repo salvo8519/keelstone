@@ -3082,7 +3082,8 @@ export type UsageConversationList = {
  * UsageConversationRead
  *
  * The usage of a conversation. ``title`` is given only when the reader may open the
- * conversation; ``conversation_id`` is empty for usage of deleted conversations.
+ * conversation (the platform administration, which reads outside row level security, sees
+ * every title); ``conversation_id`` is empty for usage of deleted conversations.
  */
 export type UsageConversationRead = {
     /**

@@ -24,7 +24,8 @@ from app.db.models.usage_event import UsageEvent, add_months, default_partition_
 from app.db.models.user import User
 from app.repositories import usage_event_repo, user_repo
 from app.schemas.organization import OrganizationCreate
-from app.schemas.usage import USAGE_MAX_DAYS, USAGE_PAGE
+from app.schemas.usage import USAGE_MAX_DAYS, USAGE_MAX_SKIP, USAGE_PAGE
+from app.services.usage_metering import usage_kept_from
 from app.services.organization import OrganizationService
 from tests.fakes import MemoryRedis
 from tests.postgres import (
@@ -204,9 +205,17 @@ async def test_a_period_and_pages_select_the_rows(client: AsyncClient, company: 
         {"start": TODAY.isoformat(), "end": (TODAY - timedelta(days=1)).isoformat()},
         {"start": (TODAY - timedelta(days=USAGE_MAX_DAYS)).isoformat(), "end": TODAY.isoformat()},
         {"limit": USAGE_PAGE + 1},
+        # Edge dates and offsets answer 422, not 500.
+        {"end": "9999-12-31"},
+        {"end": (TODAY + timedelta(days=2)).isoformat()},
+        {"end": "0001-01-01"},
+        {"start": "0001-01-01", "end": TODAY.isoformat()},
+        {"start": (usage_kept_from(TODAY) - timedelta(days=1)).isoformat()},
+        {"skip": USAGE_MAX_SKIP + 1},
+        {"skip": 10**19},
     ],
 )
-async def test_a_backwards_or_too_long_period_and_a_large_page_are_refused(
+async def test_a_backwards_too_long_or_out_of_range_period_and_a_large_page_are_refused(
     client: AsyncClient, company: Company, params: dict[str, object]
 ) -> None:
     response = await client.get(f"{API}/usage/users", params=params, headers=company.headers("owner"))

@@ -243,7 +243,8 @@ async def by_conversation(
 ) -> tuple[list[RowMapping], int]:
     """One page of the totals per conversation, the largest first, and their number. The title
     is that of a conversation of the organization the reader may open (row level security), so
-    the usage of a private conversation is shown without its title."""
+    the usage of a private conversation is shown without its title. In a system session (the
+    platform administration) every title is read."""
     conversation = and_(Conversation.id == UsageEvent.conversation_id, Conversation.organization_id == organization_id)
     grouped = (
         select(UsageEvent.conversation_id)

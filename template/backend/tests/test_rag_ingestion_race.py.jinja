@@ -55,7 +55,7 @@ async def test_a_document_deleted_during_ingestion_leaves_no_vectors(monkeypatch
         monkeypatch.setattr(rag_tasks, "_notify_ws", AsyncMock())
         monkeypatch.setattr(StoredObjectService, "copy_to_file", AsyncMock())
 
-        result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), "a.txt", False)
+        result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), False)
 
     store.delete_document.assert_awaited_once_with(collection_name="kb", document_id="vectors-1")
     assert result["status"] == "deleted"

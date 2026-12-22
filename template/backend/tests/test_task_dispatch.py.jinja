@@ -42,6 +42,8 @@ def _assert_enqueued_once(task: MagicMock) -> None:
 {%- endif %}
     # Keelstone: the worker receives the stored object, not a path on a disk it may not share.
     assert "stored_object_id" in kwargs and "filepath" not in kwargs
+    # Keelstone (block B): nor its file name, which task backends log with the arguments.
+    assert "source_path" not in kwargs and "filename" not in kwargs
 
 
 @pytest.mark.anyio
