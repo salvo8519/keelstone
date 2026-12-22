@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 
 import {
+  managesMember,
   organizationName,
   resolveActiveOrganization,
   shouldAdopt,
@@ -53,5 +54,31 @@ describe("the organization the screens show", () => {
     assert.equal(shouldAdopt(null, true, null), false, "nothing to store")
     assert.equal(shouldAdopt("t", false, null), false, "signed out meanwhile")
     assert.equal(shouldAdopt("t", true, "chosen"), false, "a choice stands")
+  })
+})
+
+describe("managesMember", () => {
+  const roles = ["owner", "admin", "member", "viewer"]
+
+  test("an owner manages every member, owners included", () => {
+    assert.deepEqual(
+      roles.map((target) => managesMember("owner", target)),
+      [true, true, true, true],
+    )
+  })
+
+  test("an administrator manages members and viewers only", () => {
+    assert.deepEqual(
+      roles.map((target) => managesMember("admin", target)),
+      [false, false, true, true],
+    )
+  })
+
+  test("members and viewers manage nobody", () => {
+    for (const actor of ["member", "viewer"])
+      assert.deepEqual(
+        roles.map((target) => managesMember(actor, target)),
+        [false, false, false, false],
+      )
   })
 })

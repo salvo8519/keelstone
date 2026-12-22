@@ -7,6 +7,7 @@ from uuid import UUID
 
 from pydantic import EmailStr, Field, field_validator
 
+from app.schemas.api_key import ApiKeyRead
 from app.schemas.base import BaseSchema, TimestampSchema
 from app.schemas.user import IdentityProof, UserRead
 
@@ -81,6 +82,25 @@ class OrganizationMemberRead(BaseSchema):
     full_name: str | None = None
     avatar_url: str | None = None
     joined_at: datetime
+    # Keelstone: when an owner or administrator suspended the member's access to the
+    # organization; None while the access is in force.
+    suspended_at: datetime | None = None
+
+
+class MemberAccessRead(OrganizationMemberRead):
+    """Keelstone (block B): a member after their access was suspended or resumed, with the API keys
+    of the organization they created that still authenticate. Keys belong to the organization and
+    stay active when their creator is suspended: the owner or administrator revokes them."""
+
+    api_keys: list[ApiKeyRead] = Field(default_factory=list)
+
+
+class MemberRemovalRead(BaseSchema):
+    """Keelstone (block B): a member removed from the organization, with the API keys of the
+    organization they created that still authenticate (they stay active, as on a suspension)."""
+
+    user_id: _ID
+    api_keys: list[ApiKeyRead] = Field(default_factory=list)
 
 
 class OrganizationMemberUpdate(BaseSchema):

@@ -54,10 +54,8 @@ from app.services.knowledge_base import KnowledgeBaseService, stored_knowledge_b
 from app.services.rag.tenancy import set_reader
 {%- endif %}
 {%- if enable_teams %}
-from app.repositories import organization_repo
-{%- endif %}
-{%- if enable_teams and use_postgresql and websocket_auth_jwt %}
-from app.repositories import member_repo
+from app.repositories import member_repo, organization_repo
+from app.services.member import MEMBERSHIP_SUSPENDED, ensure_in_force
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
 from app.core.logging import acting_admin_var
@@ -111,6 +109,7 @@ class AgentError(StrEnum):
     ORGANIZATION_NOT_AVAILABLE = "organization_not_available"
     NOTHING_TO_RESUME = "nothing_to_resume"
     DECISIONS_MISMATCH = "decisions_mismatch"
+    MEMBERSHIP_SUSPENDED = "membership_suspended"
 
 
 # The reason of a turn that ended without an answer, in its terminal ``complete`` event.
@@ -130,6 +129,7 @@ AGENT_ERROR_MESSAGES: dict[AgentError, str] = {
     AgentError.TURN_NOT_RECORDED: N_("The conversation could not be saved, so the agent did not answer. Try again."),
     AgentError.NOTHING_TO_RESUME: N_("There is no pending action to resume."),
     AgentError.DECISIONS_MISMATCH: N_("The decisions do not match the pending actions."),
+    AgentError.MEMBERSHIP_SUSPENDED: N_("Your access to the organization of this conversation is suspended."),
 }
 
 
@@ -141,6 +141,16 @@ class TurnRefused(Exception):
         super().__init__(code.value)
         self.code = code
         self.details = details
+
+
+def refused_turn_error(refusal: Exception) -> AgentError:
+    """Keelstone: the error event of a turn ``persist_user_turn`` refused: a suspended access to
+    the conversation's organization, or a conversation the user may not write to."""
+{%- if enable_teams %}
+    if getattr(refusal, "code", None) == MEMBERSHIP_SUSPENDED:
+        return AgentError.MEMBERSHIP_SUSPENDED
+{%- endif %}
+    return AgentError.CONVERSATION_NOT_AVAILABLE
 
 
 def turn_options_problem(data: dict[str, Any]) -> AgentError | None:
@@ -307,7 +317,8 @@ async def persist_user_turn(
     Raises:
         NotFoundError: The requested conversation does not exist, is neither the user's nor
             shared with them, or belongs to an organization where they may not use it.
-        AuthorizationError: It is shared with the user read-only.
+        AuthorizationError: It is shared with the user read-only, or the user's access to the
+            turn's organization is suspended (code ``MEMBERSHIP_SUSPENDED``).
         TurnRefused: The turn's usage cannot be attributed (the conversation was not saved),
             the conversation belongs to another organization where the user may continue it
             (named in ``details``), or the user is no longer a member of the active one.
@@ -318,9 +329,11 @@ async def persist_user_turn(
     active_organization = bound_organization()
     # Keelstone: a refusal is decided inside the session and raised after it, so that it ends the
     # session like any expected outcome (rolled back, no error logged).
-    refusal: TurnRefused | None = None
+    refusal: TurnRefused | AuthorizationError | None = None
     # A conversation from before organizations, continued: pinned to the active one.
     unpinned = False
+{%- elif enable_teams %}
+    active_organization: UUID | None = None
 {%- endif %}
     # Keelstone: an id that is not one names no conversation (it used to fail later in the turn,
     # which then ended without an event for the client).
@@ -330,12 +343,20 @@ async def persist_user_turn(
         async with get_db_context() as db:
             conv_service = get_conversation_service(db)
 {%- if enable_teams and use_postgresql and websocket_auth_jwt %}
-            # Keelstone: the connection's organization is checked at every turn: a member removed
+            # Keelstone: the connection's organization is checked at every turn, with the rule of
+            # every request (member_repo.get, ensure_in_force): a member removed or suspended
             # since the handshake stops running turns charged to it.
-            if active_organization is not None and not await member_repo.get(
-                db, organization_id=active_organization, user_id=user.id
-            ):
-                refusal = TurnRefused(AgentError.ORGANIZATION_NOT_AVAILABLE)
+            if active_organization is not None:
+                membership = await member_repo.get(
+                    db, organization_id=active_organization, user_id=user.id, include_suspended=True
+                )
+                try:
+                    ensure_in_force(membership, active_organization)
+                except AuthorizationError as suspended:
+                    refusal = suspended
+                else:
+                    if membership is None:
+                        refusal = TurnRefused(AgentError.ORGANIZATION_NOT_AVAILABLE)
 {%- endif %}
 
             # Keelstone: a turn that continues the connection's conversation without naming it
@@ -346,8 +367,21 @@ async def persist_user_turn(
                 current_conversation_id = requested_conversation_id or current_conversation_id
                 conv = await conv_service.get_conversation(UUID(current_conversation_id){% if websocket_auth_jwt %}, user_id=user.id{% endif %})
 {%- if enable_teams %}
-                if getattr(conv, "organization_id", None) is not None:
-                    organization_id = str(conv.organization_id)
+                conversation_org = getattr(conv, "organization_id", None)
+                if conversation_org is not None:
+                    organization_id = str(conversation_org)
+{%- if websocket_auth_jwt %}
+                    # Keelstone (block B): no turn in an organization where the user's access is
+                    # suspended. With an active organization it was checked above; without one the
+                    # turn acts in the conversation's organization, checked here.
+                    if active_organization is None:
+                        ensure_in_force(
+                            await member_repo.get(
+                                db, organization_id=conversation_org, user_id=user.id, include_suspended=True
+                            ),
+                            conversation_org,
+                        )
+{%- endif %}
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
                 # Keelstone: a conversation belongs to one organization and is continued only from

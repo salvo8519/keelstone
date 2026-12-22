@@ -278,6 +278,10 @@ export type ApiKeyCreated = {
      */
     replaced_by_id?: string | null;
     /**
+     * Created By User Id
+     */
+    created_by_user_id?: string | null;
+    /**
      * Token
      */
     token: string;
@@ -347,6 +351,10 @@ export type ApiKeyRead = {
      * Replaced By Id
      */
     replaced_by_id?: string | null;
+    /**
+     * Created By User Id
+     */
+    created_by_user_id?: string | null;
 };
 
 /**
@@ -1370,6 +1378,73 @@ export type MagicLinkVerifyRequest = {
 };
 
 /**
+ * MemberAccessRead
+ *
+ * Keelstone (block B): a member after their access was suspended or resumed, with the API keys
+ * of the organization they created that still authenticate. Keys belong to the organization and
+ * stay active when their creator is suspended: the owner or administrator revokes them.
+ */
+export type MemberAccessRead = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Organization Id
+     */
+    organization_id: string;
+    /**
+     * User Id
+     */
+    user_id: string;
+    /**
+     * Role
+     */
+    role: string;
+    /**
+     * Email
+     */
+    email: string;
+    /**
+     * Full Name
+     */
+    full_name?: string | null;
+    /**
+     * Avatar Url
+     */
+    avatar_url?: string | null;
+    /**
+     * Joined At
+     */
+    joined_at: string;
+    /**
+     * Suspended At
+     */
+    suspended_at?: string | null;
+    /**
+     * Api Keys
+     */
+    api_keys?: Array<ApiKeyRead>;
+};
+
+/**
+ * MemberRemovalRead
+ *
+ * Keelstone (block B): a member removed from the organization, with the API keys of the
+ * organization they created that still authenticate (they stay active, as on a suspension).
+ */
+export type MemberRemovalRead = {
+    /**
+     * User Id
+     */
+    user_id: string;
+    /**
+     * Api Keys
+     */
+    api_keys?: Array<ApiKeyRead>;
+};
+
+/**
  * MessageCreate
  *
  * Schema for creating a message.
@@ -1756,6 +1831,53 @@ export type OrganizationDeletion = {
 };
 
 /**
+ * OrganizationLinkList
+ */
+export type OrganizationLinkList = {
+    /**
+     * Items
+     */
+    items: Array<OrganizationLinkRead>;
+    /**
+     * Total
+     */
+    total: number;
+};
+
+/**
+ * OrganizationLinkRead
+ *
+ * Keelstone (block B): a public link of a conversation of the organization, for its owners
+ * and administrators: the conversation's title and the link's creator, not its messages.
+ */
+export type OrganizationLinkRead = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Conversation Id
+     */
+    conversation_id: string;
+    /**
+     * Conversation Title
+     */
+    conversation_title?: string | null;
+    /**
+     * Shared By
+     */
+    shared_by?: string | null;
+    /**
+     * Shared By Email
+     */
+    shared_by_email?: string | null;
+    /**
+     * Created At
+     */
+    created_at: string;
+};
+
+/**
  * OrganizationList
  */
 export type OrganizationList = {
@@ -1819,6 +1941,10 @@ export type OrganizationMemberRead = {
      * Joined At
      */
     joined_at: string;
+    /**
+     * Suspended At
+     */
+    suspended_at?: string | null;
 };
 
 /**
@@ -2537,6 +2663,74 @@ export type SessionRead = {
      * Idle Expires At
      */
     idle_expires_at: string;
+};
+
+/**
+ * SharedConversationContent
+ */
+export type SharedConversationContent = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Title
+     */
+    title?: string | null;
+    /**
+     * Messages
+     */
+    messages?: Array<SharedMessageRead>;
+};
+
+/**
+ * SharedConversationRead
+ *
+ * A conversation opened by its public link.
+ */
+export type SharedConversationRead = {
+    conversation: SharedConversationContent;
+    share: SharedLinkRead;
+};
+
+/**
+ * SharedLinkRead
+ */
+export type SharedLinkRead = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Permission
+     */
+    permission: string;
+    /**
+     * Share Token
+     */
+    share_token?: string | null;
+};
+
+/**
+ * SharedMessageRead
+ */
+export type SharedMessageRead = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Role
+     */
+    role: string;
+    /**
+     * Content
+     */
+    content: string;
+    /**
+     * Created At
+     */
+    created_at?: string | null;
 };
 
 /**
@@ -4256,6 +4450,12 @@ export type conversationsListConversationsAdminResponse = conversationsListConve
 
 export type conversationsListSharedWithMeData = {
     body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path?: never;
     query?: {
         /**
@@ -4313,7 +4513,7 @@ export type conversationsGetSharedConversationResponses = {
     /**
      * Successful Response
      */
-    200: ConversationReadWithMessages;
+    200: SharedConversationRead;
 };
 
 export type conversationsGetSharedConversationResponse = conversationsGetSharedConversationResponses[keyof conversationsGetSharedConversationResponses];
@@ -4448,6 +4648,12 @@ export type conversationsGetToolStatsResponse = conversationsGetToolStatsRespons
 
 export type conversationsDeleteConversationData = {
     body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Conversation Id
@@ -4478,6 +4684,12 @@ export type conversationsDeleteConversationResponse = conversationsDeleteConvers
 
 export type conversationsGetConversationData = {
     body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Conversation Id
@@ -4508,6 +4720,12 @@ export type conversationsGetConversationResponse = conversationsGetConversationR
 
 export type conversationsUpdateConversationData = {
     body: ConversationUpdate;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Conversation Id
@@ -4538,6 +4756,12 @@ export type conversationsUpdateConversationResponse = conversationsUpdateConvers
 
 export type conversationsUpdateKbSettingsData = {
     body: ConversationKBSettings;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Conversation Id
@@ -4568,6 +4792,12 @@ export type conversationsUpdateKbSettingsResponse = conversationsUpdateKbSetting
 
 export type conversationsArchiveConversationData = {
     body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Conversation Id
@@ -4598,6 +4828,12 @@ export type conversationsArchiveConversationResponse = conversationsArchiveConve
 
 export type conversationsListMessagesData = {
     body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Conversation Id
@@ -4637,6 +4873,12 @@ export type conversationsListMessagesResponse = conversationsListMessagesRespons
 
 export type conversationsAddMessageData = {
     body: MessageCreate;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Conversation Id
@@ -4667,6 +4909,12 @@ export type conversationsAddMessageResponse = conversationsAddMessageResponses[k
 
 export type conversationsRemoveRatingData = {
     body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Conversation Id
@@ -4701,6 +4949,12 @@ export type conversationsRemoveRatingResponse = conversationsRemoveRatingRespons
 
 export type conversationsRateMessageData = {
     body: MessageRatingCreate;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Conversation Id
@@ -4735,6 +4989,12 @@ export type conversationsRateMessageResponse = conversationsRateMessageResponses
 
 export type conversationsListSharesData = {
     body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Conversation Id
@@ -4765,6 +5025,12 @@ export type conversationsListSharesResponse = conversationsListSharesResponses[k
 
 export type conversationsShareConversationData = {
     body: ConversationShareCreate;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Conversation Id
@@ -4795,6 +5061,12 @@ export type conversationsShareConversationResponse = conversationsShareConversat
 
 export type conversationsRevokeShareData = {
     body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * Conversation Id
@@ -6349,7 +6621,7 @@ export type membersRemoveMemberResponses = {
     /**
      * Successful Response
      */
-    204: void;
+    200: MemberRemovalRead;
 };
 
 export type membersRemoveMemberResponse = membersRemoveMemberResponses[keyof membersRemoveMemberResponses];
@@ -6387,6 +6659,151 @@ export type membersUpdateMemberRoleResponses = {
 };
 
 export type membersUpdateMemberRoleResponse = membersUpdateMemberRoleResponses[keyof membersUpdateMemberRoleResponses];
+
+export type membersSuspendMemberData = {
+    body?: never;
+    path: {
+        /**
+         * Org Id
+         */
+        org_id: string;
+        /**
+         * Target User Id
+         */
+        target_user_id: string;
+    };
+    query?: never;
+    url: '/api/v1/orgs/{org_id}/members/{target_user_id}/suspend';
+};
+
+export type membersSuspendMemberErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type membersSuspendMemberError = membersSuspendMemberErrors[keyof membersSuspendMemberErrors];
+
+export type membersSuspendMemberResponses = {
+    /**
+     * Successful Response
+     */
+    200: MemberAccessRead;
+};
+
+export type membersSuspendMemberResponse = membersSuspendMemberResponses[keyof membersSuspendMemberResponses];
+
+export type membersResumeMemberData = {
+    body?: never;
+    path: {
+        /**
+         * Org Id
+         */
+        org_id: string;
+        /**
+         * Target User Id
+         */
+        target_user_id: string;
+    };
+    query?: never;
+    url: '/api/v1/orgs/{org_id}/members/{target_user_id}/resume';
+};
+
+export type membersResumeMemberErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type membersResumeMemberError = membersResumeMemberErrors[keyof membersResumeMemberErrors];
+
+export type membersResumeMemberResponses = {
+    /**
+     * Successful Response
+     */
+    200: MemberAccessRead;
+};
+
+export type membersResumeMemberResponse = membersResumeMemberResponses[keyof membersResumeMemberResponses];
+
+export type membersListOrganizationLinksData = {
+    body?: never;
+    path: {
+        /**
+         * Org Id
+         */
+        org_id: string;
+    };
+    query?: {
+        /**
+         * Skip
+         *
+         * Items to skip
+         */
+        skip?: number;
+        /**
+         * Limit
+         *
+         * Max items to return
+         */
+        limit?: number;
+    };
+    url: '/api/v1/orgs/{org_id}/links';
+};
+
+export type membersListOrganizationLinksErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type membersListOrganizationLinksError = membersListOrganizationLinksErrors[keyof membersListOrganizationLinksErrors];
+
+export type membersListOrganizationLinksResponses = {
+    /**
+     * Successful Response
+     */
+    200: OrganizationLinkList;
+};
+
+export type membersListOrganizationLinksResponse = membersListOrganizationLinksResponses[keyof membersListOrganizationLinksResponses];
+
+export type membersRevokeOrganizationLinkData = {
+    body?: never;
+    path: {
+        /**
+         * Org Id
+         */
+        org_id: string;
+        /**
+         * Share Id
+         */
+        share_id: string;
+    };
+    query?: never;
+    url: '/api/v1/orgs/{org_id}/links/{share_id}';
+};
+
+export type membersRevokeOrganizationLinkErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type membersRevokeOrganizationLinkError = membersRevokeOrganizationLinkErrors[keyof membersRevokeOrganizationLinkErrors];
+
+export type membersRevokeOrganizationLinkResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type membersRevokeOrganizationLinkResponse = membersRevokeOrganizationLinkResponses[keyof membersRevokeOrganizationLinkResponses];
 
 export type membersLeaveOrganizationData = {
     body?: never;

@@ -27,6 +27,7 @@ from app.core.exceptions import (
 )
 from app.core.security import (
     DUMMY_HASH,
+    SessionClaims,
 {%- if enable_email %}
     create_magic_link_token,
     create_password_reset_token,
@@ -51,6 +52,9 @@ from app.db.models.user import User, UserRole
 from app.db.session import system_session
 from app.repositories import user_repo
 from app.schemas.user import UserCreate, UserMe, UserRead, UserRegister, UserUpdate, UserUpdateMe
+{%- if enable_session_management %}
+from app.services.session import uuid_or_none
+{%- endif %}
 from app.services.file_storage import AVATAR_MAX_BYTES, AVATAR_TYPES, avatar_folder, avatar_path, replace_avatar
 {%- if enable_memory %}
 from app.services.user_memory import forget_user_memory
@@ -148,6 +152,34 @@ class UserService:
                 message="User not found",
                 details={"user_id": user_id},
             )
+        return user
+
+    async def get_signed_in(self, claims: SessionClaims) -> User:
+        """Keelstone: the user of a verified access token, or ``NotFoundError``.
+{%- if enable_session_management %}
+
+        A token of the user's own sign-in names its session (``sid``) and is accepted only while
+        that session is in force: the user and the session are read in one statement
+        (``user_repo.get_in_session``), so a sign-out, a device signed out or a reused refresh
+        token stops the session's access tokens at once, without Redis and without a round trip
+        of its own. An impersonation has no session: it lasts as long as its administrator's
+        rights and session version (``actor_still_current``). A token naming no session, or a
+        session that is not a valid id, finds no user.
+{%- endif %}
+        """
+{%- if enable_session_management %}
+        session_id = uuid_or_none(claims.session_id)
+        if claims.actor_id:
+            user = await user_repo.get_by_id(self.db, claims.user_id)
+        elif session_id is not None:
+            user = await user_repo.get_in_session(self.db, claims.user_id, session_id)
+        else:
+            user = None
+{%- else %}
+        user = await user_repo.get_by_id(self.db, claims.user_id)
+{%- endif %}
+        if user is None:
+            raise NotFoundError(message="User not found", details={"user_id": str(claims.user_id)})
         return user
 
     async def impersonation_target(self, user_id: UUID) -> User:

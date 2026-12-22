@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy import case, func, select, text, tuple_, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 {%- if use_jwt %}
 from sqlalchemy import String, literal
 from app.db.models.chat_file import ChatFile
@@ -19,6 +20,7 @@ from app.db.models.conversation_share import ConversationShare
 from app.db.models.organization import OrganizationMember
 from app.db.results import affected_rows
 from app.db.tenancy import security_schema
+from app.repositories import member as member_repo
 {%- endif %}
 
 
@@ -433,6 +435,11 @@ async def create_message(
     db.add(message)
     await db.flush()
     await db.refresh(message)
+    # Keelstone: a new message has no tool calls and no files yet. Stated, so that serializing it
+    # (MessageRead) does not load them lazily, which an async session refuses (MissingGreenlet:
+    # POST /conversations/{id}/messages answered 500).
+    set_committed_value(message, "tool_calls", [])
+    set_committed_value(message, "files", [])
 
     await db.execute(
         sql_update(Conversation)
@@ -585,13 +592,16 @@ async def drop_unread_kept_conversations(db: AsyncSession) -> int:
 
 async def organization_open_to(db: AsyncSession, conversation_id: UUID, user_id: UUID) -> UUID | None:
     """Keelstone: the organization of a conversation that ``user_id`` could use from it (its author,
-    or a share to them, and a member of that organization); None otherwise. A system read: it
-    tells a member which organization to switch to, and tells anyone else nothing."""
+    or a share to them, and a member in force of that organization, ``member_repo.in_force``); None
+    otherwise. A system read: it tells a member which organization to switch to, and tells anyone
+    else nothing."""
     shared = select(ConversationShare.id).where(
         ConversationShare.conversation_id == Conversation.id, ConversationShare.shared_with == user_id
     )
     member = select(OrganizationMember.user_id).where(
-        OrganizationMember.organization_id == Conversation.organization_id, OrganizationMember.user_id == user_id
+        OrganizationMember.organization_id == Conversation.organization_id,
+        OrganizationMember.user_id == user_id,
+        member_repo.in_force(),
     )
     return await db.scalar(
         select(Conversation.organization_id).where(

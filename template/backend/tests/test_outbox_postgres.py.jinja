@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_redis
 from app.core.config import settings
-from app.core.security import create_email_change_token, get_password_hash, issue_session_tokens
+from app.core.security import create_email_change_token, get_password_hash
 from app.db.models.user import User
 from app.db.tenancy import Principal
 from app.main import app
@@ -39,7 +39,7 @@ from app.services.email.providers.base import SendResult
 from app.services.organization import OrganizationService
 from app.services.user import UserService
 from tests.fakes import MemoryRedis
-from tests.postgres import SegregatedDatabase, acting_as, require_postgres, segregated_database, serving
+from tests.postgres import SegregatedDatabase, acting_as, require_postgres, segregated_database, serving, started_session
 
 pytestmark = pytest.mark.anyio
 
@@ -104,8 +104,10 @@ async def _user(database: SegregatedDatabase, email: str, **fields: Any) -> User
         return user
 
 
-def _bearer(user: User) -> dict[str, str]:
-    return {"Authorization": f"Bearer {issue_session_tokens(user)[0]}"}
+async def _bearer(database: SegregatedDatabase, user: User) -> dict[str, str]:
+    """The access token of a new session of ``user``, registered as a sign-in registers it."""
+    access, _ = await started_session(database, user)
+    return {"Authorization": f"Bearer {access}"}
 
 
 def _sent_to(mailbox: MagicMock, address: str) -> list[str]:
@@ -169,7 +171,7 @@ async def test_a_confirmed_change_is_announced_even_if_the_process_stops_after_t
     requested = await client.post(
         f"{API}/users/me/email",
         json={"current_password": PASSWORD, "email": "ada@new.example"},
-        headers=_bearer(ada),
+        headers=await _bearer(database, ada),
     )
     assert requested.status_code == 202, requested.text
     assert mailbox.mock_calls == [], "the request for delivery was lost: nothing was sent"
@@ -443,7 +445,7 @@ async def test_rows_carry_no_link_or_token_and_links_are_made_when_sent(
     await client.post(
         f"{API}/users/me/email",
         json={"current_password": PASSWORD, "email": "ada@new.example"},
-        headers=_bearer(ada),
+        headers=await _bearer(database, ada),
     )
 
     rows = await _rows(database)
@@ -534,9 +536,9 @@ async def test_a_sign_out_everywhere_voids_the_pending_link_but_not_the_notice(
     await client.post(
         f"{API}/users/me/email",
         json={"current_password": PASSWORD, "email": "ada@new.example"},
-        headers=_bearer(ada),
+        headers=await _bearer(database, ada),
     )
-    assert (await client.post(f"{API}/auth/logout-all", headers=_bearer(ada))).status_code == 204
+    assert (await client.post(f"{API}/auth/logout-all", headers=await _bearer(database, ada))).status_code == 204
 
     await outbox.drain(database.system)
 

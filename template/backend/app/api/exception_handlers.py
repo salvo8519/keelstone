@@ -17,7 +17,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from sqlalchemy.exc import DBAPIError
 
-from app.core.exceptions import AppException, DatabaseBusyError
+from app.core.exceptions import AppException, DatabaseBusyError, DatabaseConflictError
 from app.core.i18n import N_
 from app.core.problems import problem_response
 
@@ -132,10 +132,18 @@ async def http_exception_handler(
 DATABASE_BUSY_STATES = frozenset({"55P03", "57014"})
 
 
+# Keelstone (block B): SQLSTATE of a transaction the database ended to break a deadlock.
+DEADLOCK_STATE = "40P01"
+
+
+def _sqlstate(exc: BaseException) -> str | None:
+    orig = getattr(exc, "orig", None)  # the driver's error, as SQLAlchemy's asyncpg adapter wraps it
+    return getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+
+
 def database_busy(exc: BaseException) -> bool:
     """Whether a database error is a statement stopped by the API's lock or statement timeout."""
-    orig = getattr(exc, "orig", None)  # the driver's error, as SQLAlchemy's asyncpg adapter wraps it
-    return (getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)) in DATABASE_BUSY_STATES
+    return _sqlstate(exc) in DATABASE_BUSY_STATES
 
 
 async def database_exception_handler(request: HTTPConnection, exc: DBAPIError) -> JSONResponse | None:
@@ -143,6 +151,10 @@ async def database_exception_handler(request: HTTPConnection, exc: DBAPIError) -
     any other database error is unexpected (500)."""
     if database_busy(exc):
         return await app_exception_handler(request, DatabaseBusyError())
+    # Keelstone (block B): a deadlock is a safety net, not an expected answer (the locks are taken
+    # in one order): 409 with a static message, the transaction rolled back.
+    if _sqlstate(exc) == DEADLOCK_STATE:
+        return await app_exception_handler(request, DatabaseConflictError())
     return await unhandled_exception_handler(request, exc)
 
 

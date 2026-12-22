@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 4ee4a12118c9 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 79ee92c69cef -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -12,10 +12,89 @@ richiesta la porta nell'header `X-Organization-Id`, e il backend verifica l'appa
 di usarla.
 
 Il database separa i tenant in base all'appartenenza: le richieste di un utente possono leggere
-le righe di tutte le organizzazioni a cui appartiene, qualunque sia quella attiva.
-L'organizzazione attiva decide dove vanno i nuovi dati dell'organizzazione e cosa elencano le
-schermate; non è un secondo confine tra le organizzazioni dell'utente. Fanno eccezione le API
-key: una chiave agisce solo per la sua organizzazione.
+le righe delle organizzazioni a cui appartiene. L'organizzazione attiva decide dove vanno i
+nuovi dati dell'organizzazione e cosa elencano le schermate. Anche le conversazioni sono
+delimitate da essa (vedi sotto). Le API key agiscono solo per la loro organizzazione.
+
+## Segregazione delle organizzazioni
+
+Le organizzazioni restano separate come le società in un ERP: nulla è condiviso tra
+organizzazioni, un utente che appartiene a due organizzazioni è un membro distinto in ciascuna,
+e paga sempre l'organizzazione per ciò che vi si fa. Il decision record 0003 del progetto
+Keelstone chiama questo principio "organization segregation". Ne discende che:
+
+- Una conversazione di un'organizzazione è letta e scritta solo da membri attivi di
+  quell'organizzazione, e solo mentre la richiesta agisce in essa (la sua organizzazione
+  attiva). Il suo autore compreso: un membro delle organizzazioni A e B non legge una
+  conversazione di A mentre agisce in B, e un membro sospeso o rimosso non legge alcuna
+  conversazione di A. Lo impone la sicurezza a livello di riga, per la conversazione e per i
+  suoi messaggi, chiamate ai tool e valutazioni.
+- Una conversazione si condivide solo con un membro attivo della sua organizzazione. Una
+  condivisione con un utente che non lo è non concede nulla, ed è rifiutata quando viene
+  creata. Una conversazione senza organizzazione non si condivide con nessuno.
+- `GET /api/v1/conversations/shared-with-me` elenca solo le conversazioni condivise con
+  l'utente nell'organizzazione attiva. Il WebSocket della chat agisce nell'organizzazione
+  indicata quando viene aperto (`organization_id` nell'handshake), e vi crea le sue
+  conversazioni. Un handshake che indica un'organizzazione di cui l'utente non è membro viene
+  chiuso con il codice 4004, uno in cui l'accesso dell'utente è sospeso con il codice 4003; un
+  membro rimosso o sospeso dopo l'handshake non esegue altri turni in essa.
+- Un file allegato a un messaggio appartiene dove sta il messaggio: si legge solo attraverso il
+  messaggio, quindi un membro sospeso o rimosso dall'organizzazione, compreso chi lo ha
+  caricato, non lo legge più.
+- Un link pubblico di una conversazione funziona solo finché il suo autore è membro attivo
+  dell'organizzazione della conversazione: una sospensione lo ferma, un ripristino lo riattiva.
+  Creazione e revoca di un link sono registrate nell'audit (`conversation.link.created`,
+  `conversation.link.revoked`), con chi agisce, l'organizzazione e l'indirizzo della richiesta.
+  Owner e admin elencano i link dell'organizzazione, una pagina alla volta (`GET /api/v1/orgs/{org_id}/links`, con il
+  titolo della conversazione e l'autore, mai i messaggi) e revocano qualsiasi link
+  (`DELETE /api/v1/orgs/{org_id}/links/{id}`), anche dalla schermata delle organizzazioni.
+- Quando un'appartenenza finisce, per qualunque via (una rimozione, l'uscita, l'eliminazione di
+  un account), le condivisioni con quell'utente e i link pubblici che ha creato
+  nell'organizzazione vengono eliminati dal database nella stessa transazione; una
+  condivisione in creazione in quel momento blocca l'organizzazione e poi l'appartenenza che
+  indica, nell'ordine in cui le bloccano una rimozione e un'eliminazione, quindi la fine la
+  attende e la elimina. Se due modifiche dovessero comunque attendersi a vicenda, il database ne
+  ferma una e l'API risponde `409` con il codice `DATABASE_CONFLICT`, da ritentare. Una sospensione li conserva: tornano a valere quando viene revocata.
+- Un'organizzazione non viene eliminata, né lasciata senza membri, come effetto collaterale: il
+  suo ultimo membro non può uscire (`400`, codice `ORGANIZATION_LAST_MEMBER`) e trasferisce la
+  proprietà o elimina esplicitamente l'organizzazione. Chi la crea la vede e ne diventa il primo
+  owner solo finché non ha mai avuto membri: un creatore rimosso in seguito non può né leggerla
+  né aggiungersi di nuovo.
+
+**L'aggiornamento a questa regola è irreversibile per alcune righe.** La migrazione che l'ha
+introdotta (`k0021`) elimina le condivisioni e i link pubblici che già attraversavano
+un'organizzazione, e poi le conversazioni conservate dopo l'eliminazione del loro autore rimaste
+senza alcun lettore (`drop_unread_kept_conversations`). Un downgrade non le ripristina: fai un
+backup del database prima di aggiornare.
+
+## Sospendere un membro
+
+Una sessione dà accesso a tutte le organizzazioni del suo utente, ed è il client a scegliere
+l'organizzazione in cui la sessione nasce: per questo owner e admin di un'organizzazione non
+chiudono le sessioni dei membri. Sospendono invece l'accesso di un membro alla propria
+organizzazione: `POST /api/v1/orgs/{org_id}/members/{user_id}/suspend`, e `.../resume` per
+restituirlo. La schermata dei membri offre entrambe le azioni a chi può usarle.
+
+- Il rifiuto è immediato: ogni richiesta con quell'organizzazione attiva risponde `403` con il
+  codice `MEMBERSHIP_SUSPENDED`, la sicurezza a livello di riga non concede a un'appartenenza
+  sospesa alcuna riga dell'organizzazione, quindi il turno successivo di una chat aperta in una
+  conversazione di quell'organizzazione non trova la conversazione, e un flusso di eventi di
+  indicizzazione di quell'organizzazione si chiude entro 30 secondi
+  (`STREAM_ACCESS_RECHECK_SECONDS`). Il frontend mantiene l'utente collegato.
+- Le altre organizzazioni del membro, compresa quella personale, e le sue sessioni restano
+  invariate.
+- I ruoli sono quelli della rimozione di un membro: un owner sospende qualsiasi membro, un admin
+  membri e viewer; nessuno sospende sé stesso; un owner sospeso non conta come owner, quindi
+  l'ultimo owner in vigore non può essere sospeso né rimosso, e la proprietà non si trasferisce
+  a un membro sospeso.
+- Ogni sospensione e ogni ripristino sono registrati nell'audit (`member.suspended`,
+  `member.resumed`) con l'autore, il membro, l'organizzazione e l'indirizzo della richiesta. Un
+  membro sospeso può comunque lasciare l'organizzazione.
+- Le API key appartengono all'organizzazione, non al membro che le ha create: restano attive
+  quando il loro autore viene sospeso o rimosso, così i sistemi che servono continuano a
+  funzionare. Le risposte di una sospensione e di una rimozione elencano le chiavi create dal
+  membro che ancora autenticano (`api_keys`), e la schermata dei membri le mostra, a owner e
+  admin, con l'azione che revoca ciascuna.
 
 ## Isolamento nel database
 
@@ -32,17 +111,18 @@ e ogni transazione del login applicativo lo scrive in impostazioni locali alla t
 | Principal | Impostato da | Vede |
 | --- | --- | --- |
 | Utente | un JWT o una sessione | le proprie righe, quelle delle sue organizzazioni, le persone con cui condivide un'organizzazione |
-| Organizzazione | l'organizzazione attiva, dopo la verifica dell'appartenenza | dove vengono scritti i nuovi dati dell'organizzazione; il confine nel database resta l'appartenenza dell'utente |
+| Organizzazione | l'organizzazione attiva, dopo la verifica dell'appartenenza | dove vengono scritti i nuovi dati dell'organizzazione, e l'unica organizzazione le cui conversazioni la richiesta raggiunge; gli altri confini restano le appartenenze dell'utente |
 | Servizio | una API key | i dati della sua organizzazione, non le conversazioni private dei membri; non può gestire le chiavi |
 | Nessuno | nessuna autenticazione | niente: le policy falliscono in modo chiuso |
 
 **Policy per tabella e comando.** I punti principali:
 
-- una conversazione è privata del suo autore, salvo condivisione; owner e admin di
+- una conversazione è privata del suo autore, salvo condivisione, solo con membri attivi della
+  sua organizzazione, e si raggiunge solo nella sua organizzazione; owner e admin di
   un'organizzazione vedono gli aggregati (uso dei tool, valutazioni), mai le chat dei membri;
 - i ruoli sono verificati anche nel database: solo owner e admin gestiscono API key, membri e
   inviti; un admin gestisce solo membri e viewer, il ruolo owner lo assegna un owner, e chi
-  crea un'organizzazione ne diventa owner una sola volta;
+  crea un'organizzazione ne diventa owner una sola volta; un'appartenenza sospesa non conta;
 - i viewer leggono le knowledge base, i documenti e le sorgenti di sincronizzazione di
   un'organizzazione; owner, admin e membri li modificano. Un documento si scrive solo con una
   knowledge base che l'utente può modificare, nella collezione di quella knowledge base,

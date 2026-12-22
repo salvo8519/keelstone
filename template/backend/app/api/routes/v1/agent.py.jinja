@@ -44,7 +44,7 @@ from app.api.deps import get_conversation_service, get_project_service
 from app.core.exceptions import AuthorizationError, NotFoundError
 from app.db.session import get_db_context
 from app.schemas.conversation import ConversationCreate
-from app.services.agent import in_turn, persist_assistant_turn, persist_user_turn
+from app.services.agent import in_turn, persist_assistant_turn, persist_user_turn, refused_turn_error
 {%- if enable_teams and use_postgresql %}
 from app.services.agent import TurnRefused, send_refusal
 {%- endif %}
@@ -278,8 +278,8 @@ async def project_chat_websocket(
                     requested_conversation_id=str(conversation_id),
                     current_conversation_id=None,
                 )
-            except (NotFoundError, AuthorizationError):
-                await send_error(websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
+            except (NotFoundError, AuthorizationError) as refusal:
+                await send_error(websocket, refused_turn_error(refusal))
                 return
 {%- if enable_teams and use_postgresql %}
             except TurnRefused as refused:

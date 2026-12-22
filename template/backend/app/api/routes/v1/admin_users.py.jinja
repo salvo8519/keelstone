@@ -9,6 +9,7 @@ from app.api.deps import AdminDBSession, AdminUserSvc, CurrentAdmin
 {%- if enable_teams %}
 from app.core.audit import record_audit
 {%- endif %}
+from app.core.exceptions import AuthorizationError
 from app.core.security import create_access_token
 from app.schemas.user import (
     DELETION_CONFLICTS,
@@ -155,14 +156,20 @@ async def impersonate_user(
     An account scheduled for deletion is refused (409): nobody acts as it any more.
     """
     target = await service.impersonation_target(user_id)
-    # Keelstone: the token names the administrator and their session version (``act``): what is
-    # done with it is attributed to them in the logs and the audit log (app/core/audit.py), and
-    # it stops working when they lose the role or sign out everywhere (get_current_user).
+    # Keelstone: the token names the administrator, their session version and their session
+    # (``act``): what is done with it is attributed to them in the logs and the audit log
+    # (app/core/audit.py), and it stops working when they lose the role, sign out everywhere or
+    # their session ends (actor_still_current). An administrator acting through an impersonation
+    # has no session of their own to name here: refused.
+    claims = getattr(request.state, "session_claims", None)
+    if claims is None or claims.actor_id or not claims.session_id:
+        raise AuthorizationError(message="Impersonation needs the administrator's own session")
     token = create_access_token(
         target.id,
         version=target.token_epoch,
         expires_delta=timedelta(hours=1),
         actor=admin,
+        actor_session_id=claims.session_id,
     )
 {%- if enable_teams %}
     await record_audit(

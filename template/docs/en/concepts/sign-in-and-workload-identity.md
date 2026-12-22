@@ -237,15 +237,27 @@ with the refresh token for programs) ends that session only, with every refresh 
 rotated through: the end is written to the session's row, and a refresh in that session is
 refused. A token copied before a rotation therefore ends with the session. Redis keeps the
 ended sessions as a cache, refilled from the table whenever the table refuses a session the
-cache had forgotten: a session ended before a restart of Redis stays ended. The access tokens of
-the session are not checked against the list: they expire on their own, which is why
-`ACCESS_TOKEN_EXPIRE_MINUTES` may not exceed 60 in staging and production.
+cache had forgotten: a session ended before a restart of Redis stays ended.
+
+Every authenticated request checks the session of its access token too, so a sign-out, a device
+signed out and a reused refresh token stop the session's access tokens at once, not when they
+expire. The check is part of the statement that reads the request's user from PostgreSQL (the
+user is returned only while the session named by the token is neither ended nor past its
+absolute or idle end, by the clock of the database): it adds no query and does not use Redis,
+so requests are served and endings hold when Redis does not answer or has lost its keys. The
+WebSocket handshake and the check before each agent turn use the same read. A sign-out
+everywhere, a password change and a deactivation raise the session version, read with the same
+user. An access token without a session id, or naming a session that is not in force, is
+refused, except an impersonation, which has no session of its own and ends with its
+administrator's rights, session version and session; API keys and workload credentials are
+checked by their own rules.
 
 `GET /api/v1/sessions` lists the sessions of the signed-in user still in force, the most
 recently used first, with the one of the request marked `is_current`. `DELETE
 /api/v1/sessions/{id}` signs one device out (`404` for a session that is not the user's or is
 already ended). Row level security lets a user read and end only their own sessions; an
-organization's owners and administrators do not see the sessions of its members. An
+organization's owners and administrators do not see the sessions of its members, and suspend a
+member's access to their organization instead ([Tenancy and API keys](tenancy-and-api-keys.md#suspending-a-member)). An
 administrator acting as the user (impersonation) may list the sessions but not sign a device
 out (`403`): the end would be recorded as the user's.
 
@@ -283,15 +295,19 @@ The records of exchanged refresh tokens and the one-time codes of single sign-on
 too, so during the outage sessions are not renewed and single sign-on does not complete: a
 refresh and the exchange of a sign-on code answer `503` with the code
 `SESSION_STORE_UNAVAILABLE` and a `Retry-After` header. Sign-outs are still recorded, in
-PostgreSQL. Access tokens keep working until they expire (60 minutes at most in staging and
-production), after which their users sign in again once Redis answers.
+PostgreSQL, and stop the session's access tokens at once. Other access tokens keep working until
+they expire (60 minutes at most in staging and production), after which their users sign in
+again once Redis answers.
 
 An access token issued by a platform administrator to act as a user (impersonation) names the
-administrator and their session version in the `act` claim. While it is used, every log record
-carries `acting_admin_id`, and every audit entry records it in its details. Every request, every
-WebSocket handshake and every turn of a chat checks the administrator as well: the token stops
-working when the administrator loses the platform role, is deactivated or signs out of every
-device.
+administrator, their session version and their session (`sid`) in the `act` claim. While it is
+used, every log record carries `acting_admin_id`, and every audit entry records it in its
+details. Every request, every WebSocket handshake and every turn of a chat checks the
+administrator as well, in the same statement that reads them with their session: the token
+stops working when the administrator loses the platform role, is deactivated, signs out of
+every device, or when the session it was issued from ends (a sign-out, that device signed out,
+a reused refresh token). A token whose `act` names no session is refused, and an
+administrator acting through an impersonation cannot start another one.
 
 Requests authenticated by a cookie are accepted from the origins in `CORS_ORIGINS` only. When
 the browser sends an `Origin` header, it decides alone: `Origin: null` (a sandboxed frame, a

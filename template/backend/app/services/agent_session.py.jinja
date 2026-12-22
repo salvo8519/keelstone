@@ -36,6 +36,7 @@ from app.core.exceptions import AuthorizationError, NotFoundError
 from app.services.agent import (
     ASK_USER_TIMEOUT,
     AgentError,
+    refused_turn_error,
     send_error,
     build_message_history,
 {%- if use_database %}
@@ -226,10 +227,11 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError):
-            # A conversation this user may not write to: refuse the turn, so
-            # nothing - the prompt or the agent's reply - lands in it.
-            await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
+        except (NotFoundError, AuthorizationError) as refusal:
+            # A conversation this user may not write to, or in an organization where the user's
+            # access is suspended: refuse the turn, so nothing - the prompt or the agent's reply -
+            # lands in it.
+            await send_error(self.websocket, refused_turn_error(refusal))
             return
 {%- if enable_teams and use_postgresql %}
         except TurnRefused as refused:
@@ -931,6 +933,7 @@ from app.core.exceptions import AuthorizationError, NotFoundError
 {%- endif %}
 from app.services.agent import (
     AgentError,
+    refused_turn_error,
     send_error,
     build_message_history,
 {%- if use_database %}
@@ -1085,10 +1088,11 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError):
-            # A conversation this user may not write to: refuse the turn, so
-            # nothing - the prompt or the agent's reply - lands in it.
-            await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
+        except (NotFoundError, AuthorizationError) as refusal:
+            # A conversation this user may not write to, or in an organization where the user's
+            # access is suspended: refuse the turn, so nothing - the prompt or the agent's reply -
+            # lands in it.
+            await send_error(self.websocket, refused_turn_error(refusal))
             return
 {%- if enable_teams and use_postgresql %}
         except TurnRefused as refused:
@@ -1437,6 +1441,7 @@ from app.core.exceptions import AuthorizationError, NotFoundError
 {%- endif %}
 from app.services.agent import (
     AgentError,
+    refused_turn_error,
     send_error,
 {%- if use_database %}
     persist_assistant_turn,
@@ -1590,10 +1595,11 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError):
-            # A conversation this user may not write to: refuse the turn, so
-            # nothing - the prompt or the agent's reply - lands in it.
-            await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
+        except (NotFoundError, AuthorizationError) as refusal:
+            # A conversation this user may not write to, or in an organization where the user's
+            # access is suspended: refuse the turn, so nothing - the prompt or the agent's reply -
+            # lands in it.
+            await send_error(self.websocket, refused_turn_error(refusal))
             return
 {%- if enable_teams and use_postgresql %}
         except TurnRefused as refused:
@@ -1943,6 +1949,7 @@ from app.core.exceptions import AuthorizationError, NotFoundError
 {%- endif %}
 from app.services.agent import (
     AgentError,
+    refused_turn_error,
     send_error,
 {%- if use_database %}
     persist_assistant_turn,
@@ -2183,10 +2190,11 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError):
-            # A conversation this user may not write to: refuse the turn, so
-            # nothing - the prompt or the agent's reply - lands in it.
-            await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
+        except (NotFoundError, AuthorizationError) as refusal:
+            # A conversation this user may not write to, or in an organization where the user's
+            # access is suspended: refuse the turn, so nothing - the prompt or the agent's reply -
+            # lands in it.
+            await send_error(self.websocket, refused_turn_error(refusal))
             return
 {%- if enable_teams and use_postgresql %}
         except TurnRefused as refused:
@@ -2597,6 +2605,7 @@ from app.core.exceptions import AuthorizationError, NotFoundError
 {%- endif %}
 from app.services.agent import (
     AgentError,
+    refused_turn_error,
     send_error,
 {%- if use_database %}
     load_conversation_history,
@@ -2746,10 +2755,11 @@ class AgentSession:
                 requested_conversation_id=data.get("conversation_id"),
                 current_conversation_id=self.current_conversation_id,
             )
-        except (NotFoundError, AuthorizationError):
-            # A conversation this user may not write to: refuse the turn, so
-            # nothing - the prompt or the agent's reply - lands in it.
-            await send_error(self.websocket, AgentError.CONVERSATION_NOT_AVAILABLE)
+        except (NotFoundError, AuthorizationError) as refusal:
+            # A conversation this user may not write to, or in an organization where the user's
+            # access is suspended: refuse the turn, so nothing - the prompt or the agent's reply -
+            # lands in it.
+            await send_error(self.websocket, refused_turn_error(refusal))
             return
 {%- if enable_teams and use_postgresql %}
         except TurnRefused as refused:

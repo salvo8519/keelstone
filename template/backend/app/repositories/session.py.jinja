@@ -11,8 +11,9 @@ from datetime import datetime, timedelta
 from ipaddress import IPv4Network, IPv6Network
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, and_, case, delete, func, or_, select, update
+from sqlalchemy import ColumnElement, Exists, and_, case, delete, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.orm import QueryableAttribute
 
 from app.db.models.session import Session
 from app.db.results import affected_rows
@@ -94,12 +95,11 @@ async def end_reused(db: AsyncSession, session_id: UUID, *, user_id: UUID) -> Se
     return result.first()
 
 
-async def in_force(db: AsyncSession, session_id: UUID, *, user_id: UUID, now: datetime) -> bool:
-    """Whether the session of ``user_id`` is neither ended nor expired."""
-    found = await db.scalar(
-        select(Session.id).where(Session.id == session_id, Session.user_id == user_id, *_in_force(now))
-    )
-    return found is not None
+def in_force_for(session_id: UUID, user_id: QueryableAttribute[UUID]) -> Exists:
+    """A condition: the session ``session_id`` of ``user_id`` is neither ended nor expired, by the
+    clock of the database. Part of the statement that reads the user of an access token
+    (``user_repo.get_in_session``), so the check costs no round trip of its own."""
+    return exists().where(Session.id == session_id, Session.user_id == user_id, *_in_force(func.now()))
 
 
 async def revoke(

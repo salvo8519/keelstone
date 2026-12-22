@@ -84,6 +84,7 @@ def _key(**fields):
     key.last_used_at = None
     key.revoked_at = None
     key.replaced_by_id = None
+    key.created_by_user_id = uuid4()
     for name, value in fields.items():
         setattr(key, name, value)
     return key

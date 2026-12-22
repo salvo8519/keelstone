@@ -13,7 +13,7 @@ from collections.abc import AsyncIterable
 {%- endif %}
 from typing import Any
 
-from fastapi import APIRouter, File, Query, UploadFile, status
+from fastapi import APIRouter, File, Query, Request, UploadFile, status
 {%- if enable_redis %}
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 {%- endif %}
@@ -31,6 +31,9 @@ from app.api.deps import AdminKnowledgeBaseSvc, AdminRAGDocumentSvc, AdminRAGSyn
 {%- endif %}
 {%- if enable_redis %}
 from app.api.deps import RAGStatusSvc
+{%- if enable_teams and use_jwt %}
+from app.api.deps import STREAM_ACCESS_RECHECK_SECONDS, access_still_current
+{%- endif %}
 {%- endif %}
 from app.core.config import settings
 from app.core.exceptions import NotFoundError
@@ -622,6 +625,11 @@ async def list_connectors(
 @router.get("/status/stream", response_class=EventSourceResponse)
 async def rag_status_stream(
     rag_status_svc: RAGStatusSvc,
+{%- if enable_teams and use_jwt %}
+    request: Request,
+    user: CurrentUser,
+    active_org: ActiveOrg,
+{%- endif %}
 ) -> AsyncIterable[ServerSentEvent]:
     """SSE endpoint for real-time RAG ingestion status updates.
 
@@ -634,9 +642,26 @@ async def rag_status_stream(
     The endpoint is itself an async generator: FastAPI's native SSE producer
     streams what it yields. Returning the generator object instead (with
     ``response_class``) makes the producer mis-iterate it → HTTP 500.
+{%- if enable_teams and use_jwt %}
+
+    Keelstone (block B): the stream ends within ``STREAM_ACCESS_RECHECK_SECONDS`` of the end of
+    the caller's session or of their membership of the organization (access_still_current).
+{%- endif %}
     """
+{%- if enable_teams and use_jwt %}
+    claims = getattr(request.state, "session_claims", None)
+    version = user.token_epoch
+    organization_id = active_org.id
+
+    async def still_allowed() -> bool:
+        return await access_still_current(user, version, claims, organization_id)
+
+    async for event in rag_status_svc.stream_events(still_allowed, STREAM_ACCESS_RECHECK_SECONDS):
+        yield event
+{%- else %}
     async for event in rag_status_svc.stream_events():
         yield event
+{%- endif %}
 {%- endif %}
 {%- else %}
 """RAG routes — not enabled."""

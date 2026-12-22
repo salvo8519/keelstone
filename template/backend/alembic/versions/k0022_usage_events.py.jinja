@@ -2,7 +2,7 @@
 """token usage events (Keelstone, block B)
 
 Revision ID: k0022_usage_events
-Revises: k0020_user_sessions
+Revises: k0021_member_suspension
 Create Date: 2026-12-22T00:00:00+00:00
 
 Creates usage_events (decision record 0001), upstream's usage_event detached from credits: one
@@ -38,7 +38,7 @@ from app.db.models.usage_event import (
 from app.db.tenancy import segregation_statements
 
 revision = "k0022_usage_events"
-down_revision = "k0020_user_sessions"
+down_revision = "k0021_member_suspension"
 branch_labels = None
 depends_on = None
 

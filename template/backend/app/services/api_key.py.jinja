@@ -107,6 +107,14 @@ class ApiKeyService:
     async def list_for_organization(self, organization_id: UUID) -> list[ApiKey]:
         return await api_key_repo.list_for_org(self.db, organization_id)
 
+    async def usable_created_by(self, organization_id: UUID, user_id: UUID) -> list[ApiKey]:
+        """Keelstone (block B): the keys of the organization created by ``user_id`` that still
+        authenticate. Keys belong to the organization and outlive a suspension of their creator;
+        the suspension lists them so that an owner or administrator decides on each."""
+        now = _now()
+        keys = await api_key_repo.list_created_by(self.db, organization_id, user_id)
+        return [key for key in keys if key.usable_at(now)]
+
     async def _get(self, organization_id: UUID, key_id: UUID) -> ApiKey:
         key = await api_key_repo.get_for_org(
             self.db, organization_id=organization_id, key_id=key_id

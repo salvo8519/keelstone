@@ -3,10 +3,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { createFileRoute } from "@tanstack/react-router"
 import { useEffect, useState, useSyncExternalStore } from "react"
 
-import { type ApiKeyRead, ApiKeysService } from "@/client"
+import { ApiKeysService } from "@/client"
 import CreateApiKey, {
   apiKeysQueryKey,
 } from "@/components/ApiKeys/CreateApiKey"
+import RevokeApiKey from "@/components/ApiKeys/RevokeApiKey"
 import ShowToken from "@/components/ApiKeys/ShowToken"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -23,6 +24,7 @@ import useOrganizations, {
   useActiveOrganizationId,
 } from "@/hooks/useOrganizations"
 import { N_, t } from "@/i18n"
+import { type ApiKeyState, apiKeyState } from "@/lib/apiKeys"
 import { formatDateTime } from "@/lib/dates"
 import { organizationName } from "@/lib/organizations"
 import { onOrganization, session, tenantQueryOptions } from "@/lib/session"
@@ -33,14 +35,12 @@ export const Route = createFileRoute("/_layout/api-keys")({
   head: () => ({ meta: [{ title: t("API keys") }] }),
 })
 
-function status(key: ApiKeyRead) {
-  const now = Date.now()
-  if (key.revoked_at && new Date(key.revoked_at).getTime() <= now)
-    return N_("Revoked")
-  if (key.expires_at && new Date(key.expires_at).getTime() <= now)
-    return N_("Expired")
-  if (key.revoked_at) return N_("Rotating")
-  return N_("Active")
+// The label of each state of a key (src/lib/apiKeys.ts).
+const STATE_LABELS: Record<ApiKeyState, string> = {
+  active: N_("Active"),
+  rotating: N_("Rotating"),
+  expired: N_("Expired"),
+  revoked: N_("Revoked"),
 }
 
 // Keelstone: the page belongs to one organization. A switch mounts it again (key), which closes
@@ -87,7 +87,7 @@ function OrganizationApiKeys({
   onToken: (token: string) => void
 }) {
   const queryClient = useQueryClient()
-  const { showErrorToast, showSuccessToast } = useCustomToast()
+  const { showErrorToast } = useCustomToast()
   const { data: keys, error } = useQuery(
     tenantQueryOptions(
       apiKeysQueryKey,
@@ -109,17 +109,6 @@ function OrganizationApiKeys({
     onError: handleError.bind(showErrorToast),
     onSettled: refresh,
   })
-  const revoke = useMutation({
-    mutationFn: (keyId: string) =>
-      ApiKeysService.revokeApiKey({
-        ...onOrganization(organizationId),
-        path: { key_id: keyId },
-      }),
-    onSuccess: () => showSuccessToast(t("API key revoked")),
-    onError: handleError.bind(showErrorToast),
-    onSettled: refresh,
-  })
-
   return (
     <div className="flex flex-col gap-6">
       <div className="flex items-center justify-between">
@@ -152,7 +141,7 @@ function OrganizationApiKeys({
           </TableHeader>
           <TableBody>
             {(keys ?? []).map((key) => {
-              const state = status(key)
+              const state = apiKeyState(key)
               return (
                 <TableRow key={key.id}>
                   <TableCell className="font-medium">{key.name}</TableCell>
@@ -163,15 +152,15 @@ function OrganizationApiKeys({
                   <TableCell>{formatDateTime(key.expires_at)}</TableCell>
                   <TableCell>
                     <Badge
-                      variant={state === "Active" ? "default" : "secondary"}
+                      variant={state === "active" ? "default" : "secondary"}
                     >
-                      {t(state)}
+                      {t(STATE_LABELS[state])}
                     </Badge>
                   </TableCell>
                   <TableCell>
                     {/* Keelstone: the flex box is inside the cell; a flex cell lost its
                         vertical alignment with the rest of the row. */}
-                    {state === "Active" && (
+                    {state === "active" && (
                       <div className="flex gap-2">
                         <Button
                           size="sm"
@@ -180,13 +169,10 @@ function OrganizationApiKeys({
                         >
                           {t("Rotate")}
                         </Button>
-                        <Button
-                          size="sm"
-                          variant="destructive"
-                          onClick={() => revoke.mutate(key.id)}
-                        >
-                          {t("Revoke")}
-                        </Button>
+                        <RevokeApiKey
+                          organizationId={organizationId}
+                          keyId={key.id}
+                        />
                       </div>
                     )}
                   </TableCell>

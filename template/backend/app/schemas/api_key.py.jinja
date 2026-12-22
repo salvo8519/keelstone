@@ -59,6 +59,8 @@ class ApiKeyRead(BaseSchema):
     last_used_at: datetime | None = None
     revoked_at: datetime | None = None
     replaced_by_id: UUID | None = None
+    # Keelstone (block B): who created the key (None once that account is deleted).
+    created_by_user_id: UUID | None = None
 
 
 class ApiKeyCreated(ApiKeyRead):

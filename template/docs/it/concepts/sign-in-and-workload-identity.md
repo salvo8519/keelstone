@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: f695bdd276a5 -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 5adbdafcecc9 -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -255,16 +255,29 @@ cui è passata con le rotazioni: la chiusura viene scritta nella riga della sess
 refresh in quella sessione viene rifiutato. Un token copiato prima di una rotazione si chiude
 quindi con la sessione. Redis conserva le sessioni chiuse come cache, riempita di nuovo dalla
 tabella ogni volta che la tabella rifiuta una sessione che la cache aveva dimenticato: una
-sessione chiusa prima di un riavvio di Redis resta chiusa. I token di accesso della sessione non
-sono confrontati con l'elenco: scadono da soli, ed è per questo che
-`ACCESS_TOKEN_EXPIRE_MINUTES` non può superare 60 in staging e in produzione.
+sessione chiusa prima di un riavvio di Redis resta chiusa.
+
+Ogni richiesta autenticata controlla anche la sessione del suo token di accesso, quindi
+un'uscita, un dispositivo disconnesso e un token di refresh riusato fermano subito i token di
+accesso della sessione, non quando scadono. Il controllo fa parte dell'istruzione che legge da
+PostgreSQL l'utente della richiesta (l'utente viene restituito solo finché la sessione indicata
+dal token non è chiusa né oltre la sua scadenza assoluta o per inattività, secondo l'orologio
+del database): non aggiunge query e non usa Redis, quindi le richieste sono servite e le
+chiusure restano valide anche quando Redis non risponde o ha perso le sue chiavi. L'handshake
+WebSocket e il controllo prima di ogni turno dell'agente usano la stessa lettura. L'uscita da
+tutti i dispositivi, il cambio di password e la disattivazione alzano la versione della
+sessione, letta insieme allo stesso utente. Un token di accesso senza id di sessione, o che
+indica una sessione non più in vigore, è rifiutato, tranne un'impersonificazione, che non ha
+una sessione propria e finisce con i diritti, la versione di sessione e la sessione del suo
+amministratore; API key e credenziali dei workload seguono regole proprie.
 
 `GET /api/v1/sessions` elenca le sessioni ancora valide dell'utente collegato, dalla più
 recentemente usata, con quella della richiesta marcata `is_current`. `DELETE
 /api/v1/sessions/{id}` fa uscire un dispositivo (`404` per una sessione che non è dell'utente o
 è già chiusa). La sicurezza a livello di riga permette a un utente di leggere e chiudere solo le
 proprie sessioni; i proprietari e gli amministratori di un'organizzazione non vedono le sessioni
-dei suoi membri. Un amministratore che agisce come l'utente (impersonificazione) può elencare le
+dei suoi membri, e sospendono invece l'accesso di un membro alla loro organizzazione ([Tenancy e
+API key](tenancy-and-api-keys.md#sospendere-un-membro)). Un amministratore che agisce come l'utente (impersonificazione) può elencare le
 sessioni ma non far uscire un dispositivo (`403`): la chiusura risulterebbe fatta dall'utente.
 
 L'apertura e la chiusura di una sessione sono registrate nell'audit (`session.started`,
@@ -305,16 +318,20 @@ Anche i registri dei token di refresh già scambiati e i codici monouso del sing
 in Redis, quindi durante il guasto le sessioni non si rinnovano e il single sign-on non si
 completa: un refresh e lo scambio di un codice di single sign-on rispondono `503` con il codice
 `SESSION_STORE_UNAVAILABLE` e un'intestazione `Retry-After`. Le uscite vengono comunque
-registrate, in PostgreSQL. I token di accesso continuano a funzionare fino alla scadenza (al
-massimo 60 minuti in staging e in produzione), dopo di che i loro utenti accedono di nuovo
-quando Redis risponde.
+registrate, in PostgreSQL, e fermano subito i token di accesso della sessione. Gli altri token di
+accesso continuano a funzionare fino alla scadenza (al massimo 60 minuti in staging e in
+produzione), dopo di che i loro utenti accedono di nuovo quando Redis risponde.
 
 Un token di accesso emesso da un amministratore della piattaforma per agire come un utente
-(impersonazione) indica l'amministratore e la sua versione di sessione nel claim `act`. Mentre
-viene usato, ogni record di log riporta `acting_admin_id` e ogni voce del registro di audit lo
-registra nei dettagli. Ogni richiesta, ogni apertura di WebSocket e ogni turno di una chat
-verificano anche l'amministratore: il token smette di funzionare quando l'amministratore perde
-il ruolo di piattaforma, viene disattivato o esce da tutti i dispositivi.
+(impersonazione) indica l'amministratore, la sua versione di sessione e la sua sessione (`sid`)
+nel claim `act`. Mentre viene usato, ogni record di log riporta `acting_admin_id` e ogni voce
+del registro di audit lo registra nei dettagli. Ogni richiesta, ogni apertura di WebSocket e
+ogni turno di una chat verificano anche l'amministratore, nella stessa istruzione che lo legge
+insieme alla sua sessione: il token smette di funzionare quando l'amministratore perde il ruolo
+di piattaforma, viene disattivato, esce da tutti i dispositivi, o quando finisce la sessione da
+cui è stato emesso (un'uscita, quel dispositivo disconnesso, un token di refresh riusato). Un
+token il cui `act` non indica una sessione è rifiutato, e un amministratore che agisce tramite
+un'impersonazione non può avviarne un'altra.
 
 Le richieste autenticate da un cookie sono accettate solo dalle origini in `CORS_ORIGINS`.
 Quando il browser invia l'intestazione `Origin`, decide da sola: `Origin: null` (un frame in
