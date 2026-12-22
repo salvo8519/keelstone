@@ -108,7 +108,15 @@ async def test_an_answer_in_time_is_returned(monkeypatch: pytest.MonkeyPatch) ->
         sent.append(event_type)
         return True
 
+{%- if enable_teams %}
+    # The membership of the turn's organization still in force (continuation_refusal).
+    with (
+        patch("app.services.agent_session.send_event", send),
+        patch("app.services.agent_session.continuation_refusal", AsyncMock(return_value=None)),
+    ):
+{%- else %}
     with patch("app.services.agent_session.send_event", send):
+{%- endif %}
         asking = asyncio.create_task(session.deps.ask_user([{"question": "Which year?"}]))
         while session._ask_user_future is None:
             await asyncio.sleep(0)

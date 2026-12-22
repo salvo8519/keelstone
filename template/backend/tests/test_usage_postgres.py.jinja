@@ -818,6 +818,47 @@ async def test_a_conversation_from_before_organizations_is_pinned_to_the_organiz
     assert {row["organization_id"] for row in rows} == {turns.company}
 
 
+async def test_a_conversation_pinned_meanwhile_from_another_organization_is_refused_not_charged(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone: two connections, in A (the personal organization) and B (the company), continue
+    the same conversation from before organizations: both read it without organization, and A
+    pins it first. B's pin finds it taken: B's turn is refused, its prompt not stored and no
+    usage charged to B."""
+    from app.repositories import conversation_repo
+
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        async with database.system() as db:
+            legacy = await insert_row(db, "conversations", user_id=turns.user.id, title="old")
+            await db.commit()
+        pin = conversation_repo.pin_organization
+
+        async def pinned_first_by_a(db: AsyncSession, conversation_id: uuid.UUID, organization_id: uuid.UUID) -> bool:
+            # Connection A, between B's read and B's pin.
+            async with database.system() as other:
+                await pin(other, conversation_id, turns.organization.id)
+                await other.commit()
+            return await pin(db, conversation_id, organization_id)
+
+        monkeypatch.setattr(conversation_repo, "pin_organization", pinned_first_by_a)
+        await turns.turn({"message": "and now?", "conversation_id": str(legacy)})
+        rows = await turns.rows()
+    async with database.system() as db:
+        owner = (await db.execute(
+            text("SELECT organization_id FROM conversations WHERE id = :c"), {"c": legacy}
+        )).scalar_one()
+        prompts = (await db.execute(
+            text("SELECT count(*) FROM messages WHERE conversation_id = :c"), {"c": legacy}
+        )).scalar_one()
+    assert [(event["code"], event.get("organization_id")) for event in turns.error_events()] == [
+        ("conversation_in_other_organization", str(turns.organization.id))
+    ]
+    assert owner == turns.organization.id
+    assert prompts == 0
+    assert calls == [] and rows == []
+
+
 async def test_a_turn_of_an_impersonation_names_the_administrator_on_its_usage(
     database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -880,6 +921,45 @@ async def test_a_member_suspended_in_the_active_organization_runs_no_more_turns_
     assert [record.message for record in caplog.records if record.levelno >= logging.ERROR] == []
 
 
+{%- if use_pydantic_ai %}
+
+
+async def test_an_answer_after_a_suspension_ends_the_paused_turn_without_more_model_calls(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (block B): the answer to the agent's questions lets the turn make more model
+    calls, so the membership is checked again (continuation_refusal): a member suspended while
+    the turn waited gets ``membership_suspended``, the turn ends and the model is not called."""
+    _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await turns.session.handle_frame({"message": "ask me"})
+        task = turns.session._turn_task
+        assert task is not None
+        for _ in range(200):
+            if any(event_type == "ask_user" for event_type, _, _ in turns.events):
+                break
+            await asyncio.sleep(0.02)
+        async with database.system() as db:
+            await db.execute(
+                text(
+                    "UPDATE organization_members SET suspended_at = now()"
+                    " WHERE organization_id = :o AND user_id = :u"
+                ),
+                {"o": turns.company, "u": turns.user.id},
+            )
+            await db.commit()
+        await turns.session.handle_frame({"type": "ask_user_response", "answers": ["the first"]})
+        await asyncio.gather(task, return_exceptions=True)
+        await usage_metering.finish_writes()
+        rows = await turns.rows()
+    assert turns.errors() == ["membership_suspended"]
+    # The call that asked the question, and no other.
+    assert len(rows) == 1
+    assert [data.get("stopped") for event_type, data, _ in turns.events if event_type == "complete"] == [True]
+    assert not [data for event_type, data, _ in turns.events if event_type == "final_result"]
+{%- endif %}
+
+
 async def test_the_connection_acts_in_the_organization_it_names_if_the_user_is_a_member(
     database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -928,11 +1008,11 @@ async def test_the_connection_acts_in_the_organization_it_names_if_the_user_is_a
     for refused in (str(other), "not-a-uuid"):
         with pytest.raises(WebSocketException) as error:
             await resolve({deps.ORGANIZATION_QUERY: refused})
-        assert error.value.code == 4004
+        assert (error.value.code, error.value.reason) == deps.ORGANIZATION_NOT_AVAILABLE_CLOSE
     # A suspended membership is refused on the handshake, as a request is (MEMBERSHIP_SUSPENDED).
     with pytest.raises(WebSocketException) as error:
         await resolve({deps.ORGANIZATION_QUERY: str(suspended)})
-    assert error.value.code == 4003
+    assert (error.value.code, error.value.reason) == deps.MEMBERSHIP_SUSPENDED_CLOSE
 
 
 def _fake_model(monkeypatch: pytest.MonkeyPatch, *, slow: bool = False) -> list[str]:
@@ -951,12 +1031,14 @@ def _fake_model(monkeypatch: pytest.MonkeyPatch, *, slow: bool = False) -> list[
             received.append(str(last.content))
         if getattr(last, "content", None) == "what time is it?":
             return ModelResponse(parts=[ToolCallPart("current_datetime", {})])
+        if getattr(last, "content", None) == "ask me":
+            return ModelResponse(parts=[ToolCallPart("ask_user", {"questions": [{"question": "Which one?"}]})])
         return ModelResponse(parts=[TextPart("it is late")])
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> Any:
         part = respond(messages, info).parts[0]
         if isinstance(part, ToolCallPart):
-            yield {0: DeltaToolCall(name=part.tool_name, json_args="{}")}
+            yield {0: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
             return
         for _ in range(200 if slow else 1):
             yield "it is late "

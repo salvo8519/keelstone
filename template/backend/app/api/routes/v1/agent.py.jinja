@@ -20,6 +20,7 @@ from app.schemas.base import AgentModelsResponse
 from app.services.agent import (
     AgentConnectionManager,
     AgentError,
+    continues_turn,
     send_error,
     send_event,
     starts_turn,
@@ -44,9 +45,9 @@ from app.api.deps import get_conversation_service, get_project_service
 from app.core.exceptions import AuthorizationError, NotFoundError
 from app.db.session import get_db_context
 from app.schemas.conversation import ConversationCreate
-from app.services.agent import in_turn, persist_assistant_turn, persist_user_turn, refused_turn_error
+from app.services.agent import TurnRefused, in_turn, persist_assistant_turn, persist_user_turn, send_refusal
 {%- if enable_teams and use_postgresql %}
-from app.services.agent import TurnRefused, organization_to_continue, send_refusal
+from app.services.agent import organization_to_continue
 {%- endif %}
 from pydantic_ai import (
     AgentRunResultEvent,
@@ -138,16 +139,22 @@ async def agent_websocket(
             # that starts a turn (text or files, app/services/agent.py) also needs a current
             # session and a turn of the quota.
             problem = turn_options_problem(data)
-            if problem is None and starts_turn(data):
+            turn = starts_turn(data)
 {%- if websocket_auth_jwt and not use_delegated_auth %}
-                # Keelstone: a session ended since the handshake (password change, deactivation,
-                # sign out everywhere, an impersonating administrator demoted) ends the
-                # connection before the next turn.
-                if refusal := await turn_refusal(user, session_version, session_claims):
-                    await websocket.close(code=refusal[0], reason=refusal[1])
-                    break
+            # Keelstone: a session ended since the handshake (password change, deactivation,
+            # sign out everywhere, an impersonating administrator demoted) ends the connection
+            # before the next turn, and before a paused one goes on (an answer to the agent's
+            # questions, a resume): the session's shutdown then ends that turn.
+            if (
+                problem is None
+                and (turn or continues_turn(data))
+                and (refusal := await turn_refusal(user, session_version, session_claims))
+            ):
+                await websocket.close(code=refusal[0], reason=refusal[1])
+                break
 {%- endif %}
 {%- if enable_rate_limiting and websocket_auth_jwt %}
+            if problem is None and turn:
                 try:
                     await check_rate_limit(
                         category=RateLimitCategory.AGENT_INVOCATION,
@@ -285,14 +292,9 @@ async def project_chat_websocket(
                     requested_conversation_id=str(conversation_id),
                     current_conversation_id=None,
                 )
-            except (NotFoundError, AuthorizationError) as refusal:
-                await send_error(websocket, refused_turn_error(refusal))
-                return
-{%- if enable_teams and use_postgresql %}
             except TurnRefused as refused:
                 await send_refusal(websocket, refused)
                 return
-{%- endif %}
             await send_event(websocket, "user_prompt", {"content": user_message})
             await send_event(websocket, "model_request_start", {})
 

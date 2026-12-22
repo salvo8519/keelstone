@@ -20,6 +20,11 @@ def in_force() -> ColumnElement[bool]:
     return OrganizationMember.suspended_at.is_(None)
 
 
+def is_in_force(membership: OrganizationMember) -> bool:
+    """Keelstone (block B): ``in_force`` for a membership already read, the same rule in Python."""
+    return membership.suspended_at is None
+
+
 async def get(
     db: AsyncSession,
     *,
