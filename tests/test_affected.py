@@ -45,6 +45,7 @@ def test_the_generated_client_runs_the_contract() -> None:
         "template/backend/alembic/env.py.jinja",
         "template/backend/tests/conftest.py.jinja",
         "copier.yml",
+        "justfile",
         "tests/test_generated.py",
         ".github/workflows/ci.yml",
     ],
@@ -70,9 +71,9 @@ def test_a_module_runs_the_tests_that_reach_it() -> None:
     assert "tests/test_ssrf.py" not in result.backend_tests
 
 
-def test_a_route_runs_the_contract() -> None:
+def test_a_route_runs_the_contract_and_the_documentation() -> None:
     result = plan(["template/backend/app/api/routes/v1/health.py.jinja"])
-    assert {"backend", "contract"} <= result.checks
+    assert {"backend", "contract", "docs"} <= result.checks
     assert result.backend_tests is not None
     assert "tests/api/test_health.py" in result.backend_tests
 
@@ -120,3 +121,59 @@ def test_the_type_checked_answers_are_choices_of_copier() -> None:
     for answers in TYPE_CHECKED_ANSWERS:
         for name, value in answers.items():
             assert value in axes[name], (name, value)
+
+
+@pytest.mark.parametrize(
+    ("path", "test"),
+    [
+        ("template/backend/app/api/routes/v1/rag.py.jinja", "tests/test_rag_status.py"),
+        ("template/backend/app/api/routes/v1/health.py.jinja", "tests/api/test_metrics.py"),
+    ],
+)
+def test_a_test_that_requests_the_client_fixture_reaches_every_route(path: str, test: str) -> None:
+    """The `client` fixture of the conftest is built on app.main: a test that requests it
+    reaches the routes without importing them."""
+    result = plan([path])
+    assert result.backend_tests is not None
+    assert test in result.backend_tests
+
+
+def test_a_module_imported_by_the_conftest_runs_everything() -> None:
+    result = plan(["template/backend/app/services/rate_limit/storage.py.jinja"])
+    assert result.backend_tests is None
+    assert any("conftest" in reason for reason in result.reasons), result.reasons
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "template/backend/pyproject.toml.jinja",
+        "template/backend/app/core/config.py.jinja",
+        "template/backend/app/main.py.jinja",
+    ],
+)
+def test_conditional_shared_infrastructure_runs_the_other_answers(path: str) -> None:
+    result = plan([path])
+    assert result.backend_tests is None
+    assert "answers" in result.checks
+
+
+def test_a_plain_module_imported_by_conditional_code_runs_the_other_answers() -> None:
+    assert "answers" in plan(["template/backend/app/worker/tasks/anomaly_tasks.py"]).checks
+
+
+@pytest.mark.parametrize("path", ["template/frontend/package.json", "template/frontend/bun.lock"])
+def test_the_frontend_packages_run_the_contract(path: str) -> None:
+    assert {"frontend", "contract"} <= plan([path]).checks
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "template/backend/app/agents/memory.py.jinja",
+        "template/backend/app/services/rag/models.py.jinja",
+    ],
+)
+def test_a_module_the_api_loads_runs_the_contract(path: str) -> None:
+    """Outside routes/ and schemas/, but loaded by the router or a schema."""
+    assert {"contract", "docs"} <= plan([path]).checks

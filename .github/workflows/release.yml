@@ -127,8 +127,9 @@ jobs:
           retention-days: 14
 
   report:
-    # One issue for a failing release gate: opened on the first failure, commented on the next
-    # ones, closed by the first green run.
+    # One issue for a failing release gate of main: opened on the first failure, commented on
+    # the next ones, closed by the first green run of main. A tag or a manual run of another
+    # branch at most comments on the open issue.
     needs: [checks, compose, e2e]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
@@ -142,6 +143,7 @@ jobs:
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       EVENT: ${{ github.event_name }}
       REF: ${{ github.ref_name }}
+      ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
     steps:
       - name: Open, update or close the ci-nightly issue
         run: |
@@ -151,7 +153,7 @@ jobs:
               body="The release gate failed: $RUN_URL ($EVENT, $REF; results: $RESULTS)."
               if [ -n "$open" ]; then
                 gh issue comment "$open" --body "$body"
-              else
+              elif [ "$ON_MAIN" = "true" ]; then
                 gh label create ci-nightly --color B60205 --force \
                   --description "The release gate (nightly, tag or manual run) is failing"
                 gh issue create --title "Release gate failing" --label ci-nightly --body "$body"
@@ -159,7 +161,7 @@ jobs:
               exit 1
               ;;
             *)
-              if [ -n "$open" ]; then
+              if [ -n "$open" ] && [ "$ON_MAIN" = "true" ]; then
                 gh issue close "$open" --comment "The release gate passed again: $RUN_URL ($EVENT, $REF)."
               fi
               ;;

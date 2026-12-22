@@ -88,6 +88,7 @@ SHARED = (
     GENERATED_TESTS,
     "scripts/affected.py",
     "scripts/_git.py",
+    "justfile",
     ".github/workflows/*",
     "template/_post_gen.py.jinja",
     "template/_includes/*",
@@ -115,6 +116,8 @@ SHARED = (
 TEMPLATE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("template/frontend/src/client/*", ("frontend", "contract")),
     ("template/frontend/openapi-ts.config.ts", ("frontend", "contract")),
+    ("template/frontend/package.json", ("frontend", "contract")),
+    ("template/frontend/bun.lock", ("frontend", "contract")),
     ("template/frontend/*", ("frontend",)),
     ("template/scripts/openapi*", ("contract",)),
     ("template/scripts/generate-client.sh", ("contract",)),
@@ -156,6 +159,17 @@ IMPORT = re.compile(r"^[ \t]*import[ \t]+([\w.]+(?:[ \t]*,[ \t]*[\w.]+)*)", re.M
 DOTTED_STRING = re.compile(r"""["']((?:app|cli|tests)\.[\w.]+)["']""")
 JINJA_BLOCK = re.compile(r"\{%-?\s*(?:if|elif|for)\b")
 JINJA_IN_PATH = re.compile(r"\{%.*?%\}")
+# A fixture of a conftest: its name, its parameters and its body (up to the next top-level
+# statement; Jinja tags at the start of a line are inside the body).
+FIXTURE = re.compile(
+    r"^@pytest\.fixture[^\n]*\n(?:async[ \t]+)?def[ \t]+(\w+)\(([^)]*)\)[^\n]*\n"
+    r"(.*?)(?=^(?!\{)\S|\Z)",
+    re.M | re.S,
+)
+PARAMETERS = re.compile(r"\bdef[ \t]+\w+\(([^)]*)\)")
+USEFIXTURES = re.compile(r"usefixtures\(([^)]*)\)")
+CONFTEST = "tests.conftest"
+API_ROOTS = ("app.api.router",)  # with every app.schemas module: what the API contract shows
 
 
 class SelectionError(ValueError):
@@ -239,10 +253,60 @@ class BackendGraph:
             module = module_of(relative)
             if module is not None and path.is_file():
                 self.files[module] = relative
-        self.imports = {
-            module: self._imports(module, (root / relative).read_text(encoding="utf-8"))
+        texts = {
+            module: (root / relative).read_text(encoding="utf-8")
             for module, relative in self.files.items()
         }
+        self.imports = {module: self._imports(module, text) for module, text in texts.items()}
+        self._closures: dict[str, set[str]] = {}
+        if CONFTEST in texts:
+            self._add_fixture_edges(texts)
+
+    def _bindings(self, text: str) -> dict[str, set[str]]:
+        """The names a module imports, with the modules each one loads."""
+        bindings: dict[str, set[str]] = {}
+        for dots, name, members in FROM_IMPORT.findall(text):
+            if dots:
+                continue  # the conftest of the template imports absolutely
+            for item in re.sub(r"\{[{%].*?[%}]\}|[()]", " ", members).split(","):
+                words = item.split()
+                if words:
+                    bindings.setdefault(words[-1], set()).update(self._resolve(name, words[:1]))
+        return bindings
+
+    def _add_fixture_edges(self, texts: dict[str, str]) -> None:
+        """A test that requests a fixture of the conftest reaches the modules the fixture uses
+        (the `client` fixture: app.main, so every route). Autouse fixtures reach every test."""
+        conftest = texts[CONFTEST]
+        bindings = self._bindings(conftest)
+        uses: dict[str, set[str]] = {}
+        requests: dict[str, set[str]] = {}
+        autouse: set[str] = set()
+        for match in FIXTURE.finditer(conftest):
+            name, parameters, body = match.groups()
+            words = set(re.findall(r"[A-Za-z_]\w*", body))
+            uses[name] = {module for word in words & bindings.keys() for module in bindings[word]}
+            requests[name] = set(re.findall(r"[A-Za-z_]\w*", parameters))
+            if "autouse=True" in conftest[match.start() : conftest.index("\n", match.start())]:
+                autouse.add(name)
+        changed = True
+        while changed:  # a fixture reaches what the fixtures it requests reach
+            changed = False
+            for name, wanted in requests.items():
+                extra = set().union(*(uses.get(other, set()) for other in wanted)) - uses[name]
+                if extra:
+                    uses[name] |= extra
+                    changed = True
+        for module, text in texts.items():
+            if rendered_test(self.files[module]) is None:
+                continue
+            words = {
+                word
+                for group in PARAMETERS.findall(text) + USEFIXTURES.findall(text)
+                for word in re.findall(r"[A-Za-z_]\w*", group)
+            }
+            for name in (words & uses.keys()) | autouse:
+                self.imports[module] |= uses[name]
 
     def _resolve(self, name: str, members: Iterable[str] = ()) -> set[str]:
         """The known modules that `from name import members` (or `import name`) loads: the
@@ -277,12 +341,23 @@ class BackendGraph:
 
     def closure(self, module: str) -> set[str]:
         """Every module that importing `module` loads."""
-        seen, stack = {module}, [module]
-        while stack:
-            for target in self.imports.get(stack.pop(), set()) - seen:
-                seen.add(target)
-                stack.append(target)
-        return seen
+        if module not in self._closures:
+            seen, stack = {module}, [module]
+            while stack:
+                for target in self.imports.get(stack.pop(), set()) - seen:
+                    seen.add(target)
+                    stack.append(target)
+            self._closures[module] = seen
+        return self._closures[module]
+
+    def importers(self, module: str) -> set[str]:
+        """Every module whose imports reach `module`, itself included."""
+        return {other for other in self.files if module in self.closure(other)}
+
+    def reaches_the_api(self, module: str) -> bool:
+        """Whether `module` is loaded by the router or by a schema: it can change the API."""
+        roots = [*API_ROOTS, *(name for name in self.files if name.startswith("app.schemas."))]
+        return any(module in self.closure(root) for root in roots)
 
     def tests_reaching(self, module: str) -> set[str]:
         """The test files of the backend whose imports reach `module`."""
@@ -320,6 +395,8 @@ def plan(changed: Iterable[str], root: Path = ROOT) -> Plan:
     result = Plan()
     graph: BackendGraph | None = None
     for path in sorted(set(changed)):
+        if (reason := answers_reason(path, root)) is not None:
+            result.add(["answers"], reason)
         if any(fnmatch(path, pattern) for pattern in SHARED):
             result.run_everything(f"{path} is shared infrastructure: every check")
             if path.startswith(("copier", "template/_")):
@@ -329,8 +406,6 @@ def plan(changed: Iterable[str], root: Path = ROOT) -> Plan:
             if path == DOCS_HELPERS:
                 result.add(["docs"], path)
             continue
-        if (reason := answers_reason(path, root)) is not None:
-            result.add(["answers"], reason)
         if path.startswith(BACKEND):
             result.add(["backend"], f"{path} is in the backend")
             _backend(path, root, result, graph := graph or BackendGraph(root))
@@ -353,8 +428,18 @@ def _backend(path: str, root: Path, result: Plan, graph: BackendGraph) -> None:
     if module is None or not (root / path).is_file():
         result.run_everything(f"{path} is not a module of the backend, or was removed")
         return
-    if module.startswith(("app.api.routes", "app.schemas")):
-        result.add(["contract"], f"{path} can change the API")
+    if module in graph.imports.get(CONFTEST, set()):
+        result.run_everything(f"the conftest of the backend imports {module}: every check")
+        return
+    if graph.reaches_the_api(module):
+        result.add(["contract", "docs"], f"{module} is loaded by the router or a schema")
+    conditional = sorted(
+        reason
+        for importer in graph.importers(module) - {module}
+        if (reason := answers_reason(graph.files[importer], root)) is not None
+    )
+    if conditional:
+        result.add(["answers"], f"{module} is imported by conditional code ({conditional[0]})")
     tests = graph.tests_reaching(module)
     if not tests:
         result.run_everything(f"no test imports {module}: every check")

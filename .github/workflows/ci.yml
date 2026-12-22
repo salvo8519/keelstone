@@ -20,10 +20,10 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels the run it supersedes; runs of main and of the release
-# gate finish.
+# A new push to a pull request cancels the run it supersedes. Other runs are grouped by commit,
+# so a run of main or of the release gate is never cancelled by a later one.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:

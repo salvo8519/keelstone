@@ -1,6 +1,6 @@
 ---
 source: project/ci.md
-source_hash: dcf48c4d7a97
+source_hash: 216e744ee2b0
 ---
 # Integrazione continua
 
@@ -34,20 +34,21 @@ documentazione o il frontend, in circa 15 minuti quando tocca l'infrastruttura c
 | La modifica tocca | Cosa gira |
 | --- | --- |
 | Documentazione, frammenti delle note, ruoli degli agenti, script di processo, test di render | Nulla del progetto generato |
-| Un modulo del backend | I test del backend che lo importano, direttamente o attraverso altri moduli |
+| Un modulo del backend | I test del backend che lo importano, direttamente o attraverso altri moduli, e i test che richiedono una fixture del conftest costruita su un modulo che lo importa (la fixture `client` raggiunge ogni route) |
 | Un test del backend, o un helper dei test | Quel test, e i test che importano l'helper |
-| Una route o uno schema dell'API, il client generato | Anche il controllo del contratto dell'API |
+| Un modulo caricato dal router o da uno schema, il client generato, i pacchetti del frontend | Il controllo del contratto dell'API, e la build della documentazione che pubblica il contratto |
 | Il frontend | Biome, traduzioni, test unitari e build del frontend |
 | File Compose, manifest Kubernetes, il Makefile | I controlli di deployment (configurazioni Compose, segreti di deployment) |
 | Documentazione del template | La build della documentazione del progetto generato |
-| Codice del backend che si genera diversamente con altre risposte | Il controllo dei tipi delle altre risposte (`TYPE_CHECKED_ANSWERS`) |
+| Codice del backend che si genera diversamente con altre risposte, o un modulo importato da quel codice | Il controllo dei tipi delle altre risposte (`TYPE_CHECKED_ANSWERS`) |
 | Infrastruttura condivisa | Ogni controllo del progetto predefinito, l'intera suite del backend con la copertura |
 | Un percorso che nessuna regola conosce, un modulo rimosso, un modulo che nessun test importa | Ogni controllo del progetto predefinito |
 
 L'infrastruttura condivisa è la tenancy, la configurazione e i moduli core, lo strato del
 database, le migrazioni, le dipendenze delle richieste, il punto d'ingresso dell'applicazione,
-i suoi messaggi, la configurazione dei test, l'hook di post-generazione, le domande di Copier, e
-i workflow e gli strumenti che eseguono i controlli stessi. L'elenco è `SHARED` in
+i suoi messaggi, la configurazione dei test e ogni modulo che importa, l'hook di
+post-generazione, le domande di Copier, e i workflow e gli strumenti che eseguono i controlli
+stessi (compreso il `justfile`). L'elenco è `SHARED` in
 `scripts/affected.py`; un test fallisce quando uno dei suoi pattern non corrisponde più a un
 file.
 
@@ -64,14 +65,14 @@ I test del backend hanno bisogno di un PostgreSQL: `POSTGRES_HOST`, `POSTGRES_PA
 ## Cancello di rilascio
 
 Workflow `.github/workflows/release.yml`, su un tag `v*`, su esecuzione manuale e ogni notte
-alle 02:37 UTC. Gira senza cache.
+(l'orario è nel workflow). Gira senza cache.
 
 | Job | Cosa controlla |
 | --- | --- |
 | `checks` | Il cancello delle pull request con `full: true`: ogni controllo del progetto predefinito (l'intera suite del backend su PostgreSQL con la copertura, frontend, contratto dell'API, documentazione, deployment), il controllo dei tipi delle altre risposte, gli audit online dei workflow e le skill degli agenti scaricate dalle loro fonti |
 | `compose` | Lo stack di produzione del progetto predefinito si costruisce e si avvia (`make prod-local`) |
 | `e2e` | La suite Playwright del progetto predefinito contro il suo stack di sviluppo |
-| `report` | Un fallimento apre una issue con l'etichetta `ci-nightly`, o commenta quella aperta; la prima esecuzione verde la chiude |
+| `report` | Un fallimento su `main` apre una issue con l'etichetta `ci-nightly`, o commenta quella aperta; la prima esecuzione verde di `main` la chiude. Un tag o un'esecuzione manuale di un altro branch commenta solo una issue già aperta |
 
 Il job di report è l'unico con accesso in scrittura, e solo alle issue.
 
@@ -97,6 +98,13 @@ sulle pull request; un loro fallimento è una issue da risolvere prima del tag s
 
 Il workflow GitHub di un progetto generato segue lo stesso principio. Una pull request esegue
 lint, tipi, le suite di test del backend e del frontend, il contratto dell'API, la
-documentazione e le scansioni di sicurezza. I push sul branch predefinito, un'esecuzione
-notturna e un'esecuzione manuale aggiungono i job che costruiscono immagini e avviano stack:
-`compose`, `e2e` e `docker` (con la scansione dell'immagine).
+documentazione e le scansioni di sicurezza; le skill degli agenti si scaricano solo quando
+cambiano il loro lock o l'installatore. La build dell'immagine con la sua scansione (`docker`) e
+lo stack di produzione (`compose`) girano su una pull request solo quando cambia ciò da cui le
+immagini sono costruite: Dockerfile, `pyproject.toml`, `uv.lock`, `package.json`, `bun.lock`, i
+file Compose o il Makefile. I push sul branch predefinito, un'esecuzione notturna e
+un'esecuzione manuale eseguono ogni job, compresa la suite end-to-end (`e2e`).
+
+La pipeline GitLab applica la stessa regola a `compose` sulle merge request. Non ha un job
+end-to-end, costruisce l'immagine solo sul branch predefinito e gira di notte solo con una
+pianificazione della pipeline creata nelle impostazioni del progetto.
