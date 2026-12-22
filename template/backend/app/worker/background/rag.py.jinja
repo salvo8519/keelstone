@@ -115,7 +115,7 @@ async def sync_local_in_background(
                 failed += 1
     except Exception:
         # Keelstone: a sync that could not run is an error, not "done" with no file.
-        logger.exception("local_sync_failed")
+        log_file_error(logger, "local_sync_failed: %s", sync_log_id)
         failed = max(failed, 1)
 
     try:
@@ -130,7 +130,7 @@ async def sync_local_in_background(
                 error_message=IngestionFailure.SYNC if failed else None,
             )
     except Exception:
-        logger.exception("sync_log_update_failed", extra={"sync_log_id": sync_log_id})
+        log_file_error(logger, "sync_log_update_failed: %s", sync_log_id)
 
 
 async def sync_source_in_background(source_id: str, sync_log_id: str) -> None:
@@ -201,7 +201,7 @@ async def sync_source_in_background(source_id: str, sync_log_id: str) -> None:
                 error_message=IngestionFailure.SYNC if failed else None,
             )
         except Exception:
-            logger.exception("source_sync_failed")
+            log_file_error(logger, "source_sync_failed: %s", source_id)
             await _fail_sync_log(sync_log_id)
 
 
@@ -213,7 +213,7 @@ async def _fail_sync_log(sync_log_id: str) -> None:
         async with get_db_context() as db:
             await RAGSyncService(db).complete_sync(sync_log_id, status="error", error_message=IngestionFailure.SYNC)
     except Exception:
-        logger.exception("sync_log_update_failed", extra={"sync_log_id": sync_log_id})
+        log_file_error(logger, "sync_log_update_failed: %s", sync_log_id)
 {%- else %}
 """RAG background tasks — not configured."""
 {%- endif %}

@@ -168,12 +168,17 @@ class RAGSyncService:
             mode=mode,
         )
 {%- if use_celery %}
-        sync_collection_task.delay(
-            sync_log_id=str(sync_log.id),
-            source="local",
-            collection_name=collection_name,
-            mode=mode,
-            path=path,
+        task_kwargs = {
+            "sync_log_id": str(sync_log.id),
+            "source": "local",
+            "collection_name": collection_name,
+            "mode": mode,
+            "path": path,
+        }
+        # Keelstone: Celery logs the arguments of a failed task; the directory is shown by the
+        # sync log's id instead (kwargsrepr).
+        sync_collection_task.apply_async(
+            kwargs=task_kwargs, kwargsrepr=repr({**task_kwargs, "path": f"sync {sync_log.id}"})
         )
 {%- elif use_taskiq %}
         await sync_collection_task.kiq(

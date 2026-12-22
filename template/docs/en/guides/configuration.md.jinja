@@ -584,6 +584,10 @@ Production validation: `CORS_ORIGINS` cannot contain `"*"` in
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SENTRY_DSN` | (none) | Sentry DSN for error tracking |
+
+The API sends its errors without the local variables of their stack frames
+(`include_local_variables=False`): those hold file names, prompts and documents. The task
+workers do not report to Sentry.
 {%- endif %}
 
 {%- if enable_prometheus %}

@@ -30,7 +30,13 @@ class FileTaskError(Exception):
     exception a task raises, its message included."""
 
     def __init__(self, what: str, ident: str) -> None:
-        super().__init__(f"{what} {ident} failed")
+        # The arguments as given, so that the error pickles (result backends, worker processes).
+        super().__init__(what, ident)
+        self.what = what
+        self.ident = ident
+
+    def __str__(self) -> str:
+        return f"{self.what} {self.ident} failed"
 
 
 def log_file_error(log: logging.Logger, message: str, *args: object, level: int = logging.ERROR) -> None:
