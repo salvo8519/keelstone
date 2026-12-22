@@ -1819,6 +1819,10 @@ export type OrganizationMemberRead = {
      * Joined At
      */
     joined_at: string;
+    /**
+     * Suspended At
+     */
+    suspended_at?: string | null;
 };
 
 /**
@@ -6387,6 +6391,74 @@ export type membersUpdateMemberRoleResponses = {
 };
 
 export type membersUpdateMemberRoleResponse = membersUpdateMemberRoleResponses[keyof membersUpdateMemberRoleResponses];
+
+export type membersSuspendMemberData = {
+    body?: never;
+    path: {
+        /**
+         * Org Id
+         */
+        org_id: string;
+        /**
+         * Target User Id
+         */
+        target_user_id: string;
+    };
+    query?: never;
+    url: '/api/v1/orgs/{org_id}/members/{target_user_id}/suspend';
+};
+
+export type membersSuspendMemberErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type membersSuspendMemberError = membersSuspendMemberErrors[keyof membersSuspendMemberErrors];
+
+export type membersSuspendMemberResponses = {
+    /**
+     * Successful Response
+     */
+    200: OrganizationMemberRead;
+};
+
+export type membersSuspendMemberResponse = membersSuspendMemberResponses[keyof membersSuspendMemberResponses];
+
+export type membersResumeMemberData = {
+    body?: never;
+    path: {
+        /**
+         * Org Id
+         */
+        org_id: string;
+        /**
+         * Target User Id
+         */
+        target_user_id: string;
+    };
+    query?: never;
+    url: '/api/v1/orgs/{org_id}/members/{target_user_id}/resume';
+};
+
+export type membersResumeMemberErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type membersResumeMemberError = membersResumeMemberErrors[keyof membersResumeMemberErrors];
+
+export type membersResumeMemberResponses = {
+    /**
+     * Successful Response
+     */
+    200: OrganizationMemberRead;
+};
+
+export type membersResumeMemberResponse = membersResumeMemberResponses[keyof membersResumeMemberResponses];
 
 export type membersLeaveOrganizationData = {
     body?: never;

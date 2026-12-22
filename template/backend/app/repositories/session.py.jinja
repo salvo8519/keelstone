@@ -101,6 +101,18 @@ async def in_force(db: AsyncSession, session_id: UUID, *, user_id: UUID, now: da
     return found is not None
 
 
+async def is_ended(db: AsyncSession, session_id: UUID) -> bool:
+    """Whether the session was ended. A session without a row is not: the cache of ended sessions
+    could not tell it either, and the answer must not depend on what the cache holds."""
+    found = await db.scalar(select(Session.id).where(Session.id == session_id, Session.revoked_at.is_not(None)))
+    return found is not None
+
+
+async def ended_since(db: AsyncSession, since: datetime) -> list[UUID]:
+    """The sessions ended at ``since`` or later."""
+    return list(await db.scalars(select(Session.id).where(Session.revoked_at >= since)))
+
+
 async def revoke(
     db: AsyncSession, session_id: UUID, *, user_id: UUID, by: UUID | None, now: datetime
 ) -> Session | None:

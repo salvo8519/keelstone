@@ -1,0 +1,55 @@
+{%- if enable_teams and use_postgresql %}
+"""suspension of a member's access to one organization (Keelstone, block B)
+
+Revision ID: k0021_member_suspension
+Revises: k0020_user_sessions
+Create Date: 2026-12-22T00:00:00+00:00
+
+Adds organization_members.suspended_at and suspended_by (decision record 0001): an owner or
+administrator suspends a member's access to their organization instead of ending sessions, which
+span every organization of the user (app/services/member.py). The functions of row level
+security count only memberships in force (MEMBERSHIP_IN_FORCE, app/db/tenancy.py), so a suspended
+member reaches none of the organization's rows; the policies of organization_members are applied
+again so that owners and administrators may write the new columns.
+
+The downgrade writes the functions without the condition first, then drops the columns: every
+suspended member gets their access back.
+"""
+
+from unittest.mock import patch
+
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects import postgresql
+
+from app.db import tenancy
+from app.db.tenancy import segregation_statements
+
+revision = "k0021_member_suspension"
+down_revision = "k0020_user_sessions"
+branch_labels = None
+depends_on = None
+
+TABLE = "organization_members"
+
+
+def upgrade() -> None:
+    op.add_column(TABLE, sa.Column("suspended_at", sa.DateTime(timezone=True), nullable=True))
+    op.add_column(TABLE, sa.Column("suspended_by", postgresql.UUID(as_uuid=True), nullable=True))
+    op.create_foreign_key(
+        op.f(f"{TABLE}_suspended_by_fkey"), TABLE, "users", ["suspended_by"], ["id"], ondelete="SET NULL"
+    )
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({TABLE}):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    # The functions as k0020 left them, before the column they read goes.
+    with patch.object(tenancy, "MEMBERSHIP_IN_FORCE", "true"):
+        for statement in segregation_statements(set()):
+            op.execute(statement)
+    op.drop_constraint(op.f(f"{TABLE}_suspended_by_fkey"), TABLE, type_="foreignkey")
+    op.drop_column(TABLE, "suspended_by")
+    op.drop_column(TABLE, "suspended_at")
+{%- endif %}

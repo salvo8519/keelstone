@@ -12,9 +12,8 @@ refresh cookie and may renew at the same moment: a rotated token is accepted aga
 token of the session too, which the user's sign-out still ends.
 
 Ending every session of a user is done by raising the user's session version instead
-(``app/core/security.py``), which needs no list. Access tokens are not listed: they are
-short-lived (``MAX_DEPLOYED_ACCESS_TOKEN_MINUTES``) and browsers lose their cookie when
-signing out.
+(``app/core/security.py``), which needs no list. Access tokens carry the id of their session
+too, and every authenticated request checks it against the ended sessions (below).
 
 Keelstone (block B): PostgreSQL holds the sessions (``user_sessions``, app/services/session.py)
 and is the source of truth: a session ended there stays ended when Redis loses its keys. The
@@ -34,15 +33,23 @@ behind cannot accept a token after its keys have expired.
 When Redis cannot answer, a refresh fails with ``StoreUnavailableError`` (503,
 ``SESSION_STORE_UNAVAILABLE``): a session that may have been ended is never renewed. A sign-out
 is recorded in PostgreSQL and does not need Redis (app/services/session.py).
+
+Every authenticated request checks the session of its access token against the same cache
+(``session_ended``), in one round trip that also reads ``LOADED_KEY``: the mark that the cache
+holds every session the table ended within an access token's lifetime. A Redis that lost its
+keys (a flush, a restart without persistence) has no mark: the table then decides for the
+request, and one request refills the cache and sets the mark again. A request whose session
+cannot be checked is refused with the same 503, so a browser keeps its session.
 """
 
 import logging
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import timedelta
 from typing import Protocol, TypeVar
 
 from app.core.config import settings
 from app.core.exceptions import StoreUnavailableError
+from app.core.i18n import N_
 from app.core.security import SessionClaims
 
 logger = logging.getLogger(__name__)
@@ -51,6 +58,13 @@ T = TypeVar("T")
 KEY_PREFIX = "auth:revoked:"
 SESSION_PREFIX = "auth:revoked-session:"
 ROTATED_PREFIX = "auth:rotated:"
+# Set once the cache holds every session the table ended within an access token's lifetime;
+# LOADING_KEY lets one request at a time refill it.
+LOADED_KEY = "auth:revoked-sessions-loaded"
+LOADING_KEY = "auth:revoked-sessions-loading"
+LOADING_LOCK = timedelta(seconds=30)
+SESSIONS_UNAVAILABLE = N_("Sessions cannot be renewed or ended right now. Try again in a few minutes.")
+SESSION_UNCHECKED = N_("Your session cannot be checked right now. Try again in a few minutes.")
 REUSE_GRACE = timedelta(seconds=10)
 # How far the clock of a replica may be from the clock of Redis: added to every key's lifetime.
 MAX_CLOCK_SKEW = timedelta(minutes=5)
@@ -61,21 +75,24 @@ class TokenStore(Protocol):
 
     async def get(self, key: str) -> str | None: ...
 
+    async def get_many(self, *keys: str) -> list[str | None]: ...
+
     async def exists(self, key: str) -> bool: ...
 
     async def time(self) -> float: ...
 
 
-async def ask_store(answer: Awaitable[T]) -> T:
+async def ask_store(answer: Awaitable[T], message: str = SESSIONS_UNAVAILABLE) -> T:
     """One call to the session store (Redis); an error of the store becomes a 503
-    (``SESSION_STORE_UNAVAILABLE``), not an unhandled 500. Every route that keeps sign-in state
-    in Redis (refresh tokens here, the one-time codes of single sign-on) calls it through this."""
+    (``SESSION_STORE_UNAVAILABLE``, with ``message``), not an unhandled 500. Every route that
+    keeps sign-in state in Redis (refresh tokens here, the one-time codes of single sign-on, the
+    check of every authenticated request) calls it through this."""
     try:
         return await answer
     except Exception as exc:
         logger.exception("session_store_unavailable")
         raise StoreUnavailableError(
-            message="Sessions cannot be renewed or ended right now. Try again in a few minutes.",
+            message=message,
             code="SESSION_STORE_UNAVAILABLE",
             details={"reason": "session_store_unavailable"},
         ) from exc
@@ -96,9 +113,43 @@ def _key_lifetime(claims: SessionClaims, now: float) -> int:
 
 
 async def remember_ended(store: TokenStore, session_id: str) -> None:
-    """Cache that the session ``session_id`` ended: its refresh tokens are refused without a
-    database read until every one of them has expired."""
+    """Cache that the session ``session_id`` ended: its access and refresh tokens are refused
+    without a database read until every one of them has expired."""
     await ask_store(store.set(SESSION_PREFIX + session_id, "1", ttl=_session_lifetime()))
+
+
+def refill_window() -> timedelta:
+    """How far back the table's ends are copied into an empty cache: an access token issued
+    before that has expired (plus the clock skew). Refresh tokens are checked in the table."""
+    return timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES) + MAX_CLOCK_SKEW
+
+
+async def session_ended(
+    store: TokenStore,
+    session_id: str,
+    *,
+    ended_in_table: Callable[[], Awaitable[bool]],
+    recent_ends: Callable[[], Awaitable[Iterable[str]]],
+) -> bool:
+    """Whether the session of an access token ended, in one round trip to Redis.
+
+    Without ``LOADED_KEY`` the cache may have lost ends: ``ended_in_table`` decides for this
+    request, and the request that takes ``LOADING_KEY`` copies ``recent_ends`` (the sessions the
+    table ended within ``refill_window``) into the cache before setting the mark. Ends written
+    meanwhile reach the cache on their own. A store that does not answer is a 503.
+    """
+    ended, loaded = await ask_store(store.get_many(SESSION_PREFIX + session_id, LOADED_KEY), SESSION_UNCHECKED)
+    if ended is not None:
+        return True
+    if loaded is not None:
+        return False
+    lock = int(LOADING_LOCK.total_seconds())
+    if await ask_store(store.set(LOADING_KEY, "1", ttl=lock, only_if_absent=True), SESSION_UNCHECKED):
+        for ended_id in await recent_ends():
+            await ask_store(store.set(SESSION_PREFIX + ended_id, "1", ttl=_session_lifetime()), SESSION_UNCHECKED)
+        await ask_store(store.set(LOADED_KEY, "1"), SESSION_UNCHECKED)
+        logger.warning("ended_sessions_cache_refilled")
+    return await ended_in_table()
 
 
 async def revoke(store: TokenStore, claims: SessionClaims) -> None:

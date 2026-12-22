@@ -17,6 +17,20 @@ from app.schemas.organization import (
 router = APIRouter()
 
 
+def _read(member: Any, email: str, full_name: str | None, avatar_url: str | None) -> OrganizationMemberRead:
+    return OrganizationMemberRead(
+        id=member.id,
+        organization_id=member.organization_id,
+        user_id=member.user_id,
+        role=member.role,
+        email=email,
+        full_name=full_name,
+        avatar_url=avatar_url,
+        joined_at=member.joined_at,
+        suspended_at=member.suspended_at,
+    )
+
+
 @router.get("/{org_id}/members", response_model=OrganizationMemberList)
 async def list_members(
     org_id: UUID,
@@ -27,19 +41,7 @@ async def list_members(
 ) -> Any:
     """List members of an organization. Any member may call this."""
     rows, total = await service.list_for_org(org_id, user.id, skip=skip, limit=limit)
-    items = [
-        OrganizationMemberRead(
-            id=m.id,
-            organization_id=m.organization_id,
-            user_id=m.user_id,
-            role=m.role,
-            email=email,
-            full_name=full_name,
-            avatar_url=avatar_url,
-            joined_at=m.joined_at,
-        )
-        for m, email, full_name, avatar_url in rows
-    ]
+    items = [_read(*row) for row in rows]
     return OrganizationMemberList(items=items, total=total)
 
 
@@ -52,17 +54,20 @@ async def update_member_role(
     user: CurrentUser,
 ) -> Any:
     """Change a member's role. Requires Owner or Admin."""
-    member, email, full_name, avatar_url = await service.change_role(org_id, target_user_id, data.role, requester_id=user.id)
-    return OrganizationMemberRead(
-        id=member.id,
-        organization_id=member.organization_id,
-        user_id=member.user_id,
-        role=member.role,
-        email=email,
-        full_name=full_name,
-        avatar_url=avatar_url,
-        joined_at=member.joined_at,
-    )
+    return _read(*await service.change_role(org_id, target_user_id, data.role, requester_id=user.id))
+
+
+@router.post("/{org_id}/members/{target_user_id}/suspend", response_model=OrganizationMemberRead)
+async def suspend_member(org_id: UUID, target_user_id: UUID, service: MemberSvc, user: CurrentUser) -> Any:
+    """Suspend a member's access to this organization at once; their other organizations and
+    their sessions are untouched. Requires Owner, or Admin for members and viewers."""
+    return _read(*await service.suspend(org_id, target_user_id, requester_id=user.id))
+
+
+@router.post("/{org_id}/members/{target_user_id}/resume", response_model=OrganizationMemberRead)
+async def resume_member(org_id: UUID, target_user_id: UUID, service: MemberSvc, user: CurrentUser) -> Any:
+    """Give a suspended member their access to this organization back. Same roles as suspending."""
+    return _read(*await service.suspend(org_id, target_user_id, requester_id=user.id, suspended=False))
 
 
 @router.delete(

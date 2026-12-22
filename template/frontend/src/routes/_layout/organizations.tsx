@@ -5,10 +5,14 @@ import { useState } from "react"
 
 import { DataTable } from "@/components/Common/DataTable"
 import AddOrganization from "@/components/Organizations/AddOrganization"
-import { memberColumns } from "@/components/Organizations/columns"
+import {
+  type MemberViewer,
+  memberColumns,
+} from "@/components/Organizations/columns"
 import { membersQueryOptions } from "@/components/Organizations/membersQuery"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import useAuth from "@/hooks/useAuth"
 import useOrganizations from "@/hooks/useOrganizations"
 import { t } from "@/i18n"
 import { firstPage, offsetQuery } from "@/lib/pagination"
@@ -23,7 +27,13 @@ export const Route = createFileRoute("/_layout/organizations")({
 
 // Keelstone: one page of members at a time, paged by the API (skip and limit). The list read
 // the first 50 members, the default limit of the API, so the others were never listed.
-function Members({ organizationId }: { organizationId: string }) {
+function Members({
+  organizationId,
+  viewer,
+}: {
+  organizationId: string
+  viewer: MemberViewer
+}) {
   const [pagination, setPagination] = useState(firstPage)
   const { data, isPlaceholderData } = useQuery({
     // Tenant data: the organization is in the path and in the key.
@@ -35,7 +45,7 @@ function Members({ organizationId }: { organizationId: string }) {
   })
   return (
     <DataTable
-      columns={memberColumns}
+      columns={memberColumns(viewer)}
       data={data?.items ?? []}
       serverPagination={{
         pagination,
@@ -50,6 +60,7 @@ function Members({ organizationId }: { organizationId: string }) {
 
 function Organizations() {
   const { organizations, active, switchTo } = useOrganizations()
+  const { user } = useAuth()
 
   return (
     <div className="flex flex-col gap-6">
@@ -99,7 +110,11 @@ function Organizations() {
             {t("Members of {{name}}", { name: active.name })}
           </h2>
           {/* A new organization starts from its first page of members. */}
-          <Members key={active.id} organizationId={active.id} />
+          <Members
+            key={active.id}
+            organizationId={active.id}
+            viewer={{ id: user?.id, role: active.role }}
+          />
         </section>
       )}
     </div>

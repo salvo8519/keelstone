@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: f695bdd276a5 -->
+<!-- i18n source: concepts/sign-in-and-workload-identity.md source_hash: 59f8ca4186e5 -->
 # Accesso e identità dei workload
 
 Le persone accedono con una password o tramite il provider di identità della propria azienda.
@@ -255,16 +255,35 @@ cui è passata con le rotazioni: la chiusura viene scritta nella riga della sess
 refresh in quella sessione viene rifiutato. Un token copiato prima di una rotazione si chiude
 quindi con la sessione. Redis conserva le sessioni chiuse come cache, riempita di nuovo dalla
 tabella ogni volta che la tabella rifiuta una sessione che la cache aveva dimenticato: una
-sessione chiusa prima di un riavvio di Redis resta chiusa. I token di accesso della sessione non
-sono confrontati con l'elenco: scadono da soli, ed è per questo che
-`ACCESS_TOKEN_EXPIRE_MINUTES` non può superare 60 in staging e in produzione.
+sessione chiusa prima di un riavvio di Redis resta chiusa.
+
+Ogni richiesta autenticata controlla anche la sessione del suo token di accesso, quindi
+un'uscita, un dispositivo disconnesso e un token di refresh riusato fermano subito i token di
+accesso della sessione, non quando scadono. Il controllo è un solo giro verso Redis (`MGET`
+della chiave della sessione e di un segno che la cache è completa). Quando Redis ha perso le sue
+chiavi (un flush, un riavvio senza persistenza) il segno manca: per quella richiesta decide la
+tabella, e una richiesta ricopia nella cache le sessioni chiuse entro la durata di un token di
+accesso. Quando Redis non risponde la richiesta è rifiutata con `503` e il codice
+`SESSION_STORE_UNAVAILABLE`, non `401`, così il browser mantiene la sessione e riprova.
+L'uscita da tutti i dispositivi, il cambio di password e la disattivazione alzano la versione
+della sessione, che ogni richiesta legge da PostgreSQL insieme all'utente. Un token di accesso
+senza id di sessione è rifiutato, tranne un'impersonificazione, che non ha sessione e finisce
+con i diritti e la versione di sessione del suo amministratore; API key e credenziali dei
+workload seguono regole proprie.
+
+Restano due limiti, ciascuno limitato da `ACCESS_TOKEN_EXPIRE_MINUTES` (al massimo 60 in
+staging e in produzione): una sessione chiusa mentre Redis non rispondeva è registrata in
+PostgreSQL ma non nella cache, e un Redis ripristinato da uno snapshot precedente a una chiusura
+la dimentica. Usare Redis con la persistenza append-only riduce il secondo a un secondo di
+scritture.
 
 `GET /api/v1/sessions` elenca le sessioni ancora valide dell'utente collegato, dalla più
 recentemente usata, con quella della richiesta marcata `is_current`. `DELETE
 /api/v1/sessions/{id}` fa uscire un dispositivo (`404` per una sessione che non è dell'utente o
 è già chiusa). La sicurezza a livello di riga permette a un utente di leggere e chiudere solo le
 proprie sessioni; i proprietari e gli amministratori di un'organizzazione non vedono le sessioni
-dei suoi membri. Un amministratore che agisce come l'utente (impersonificazione) può elencare le
+dei suoi membri, e sospendono invece l'accesso di un membro alla loro organizzazione ([Tenancy e
+API key](tenancy-and-api-keys.md#sospendere-un-membro)). Un amministratore che agisce come l'utente (impersonificazione) può elencare le
 sessioni ma non far uscire un dispositivo (`403`): la chiusura risulterebbe fatta dall'utente.
 
 L'apertura e la chiusura di una sessione sono registrate nell'audit (`session.started`,

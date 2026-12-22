@@ -501,13 +501,13 @@ async def test_an_administrator_proves_their_identity_again_to_delete_an_account
 
 
 async def test_an_administrator_without_a_password_needs_a_recent_sign_in(client, database) -> None:
-    from app.core.security import create_access_token
+    from app.core.security import create_access_token, new_session_id
     from app.services.user import REAUTHENTICATION_WINDOW
 
     root = await _user(database, "root@example.com", role="admin", is_app_admin=True, hashed_password=None)
     ada = await _user(database, "ada@example.com")
     stale = int(datetime.now(UTC).timestamp() - REAUTHENTICATION_WINDOW.total_seconds() - 5)
-    token = create_access_token(root.id, version=root.token_epoch, signed_in_at=stale)
+    token = create_access_token(root.id, version=root.token_epoch, signed_in_at=stale, session_id=new_session_id())
 
     refused = await client.delete(f"{API}/admin/users/{ada.id}", headers={"Authorization": f"Bearer {token}"})
 

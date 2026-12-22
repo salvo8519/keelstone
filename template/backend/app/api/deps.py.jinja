@@ -62,7 +62,7 @@ Redis = Annotated[RedisClient, Depends(get_redis)]
 
 from app.services.user import UserService
 {%- if enable_session_management %}
-from app.services.session import SessionRegistry, SessionService
+from app.services.session import SessionRegistry, SessionService, access_session_ended
 {%- endif %}
 {%- endif %}
 {%- if enable_webhooks and use_database %}
@@ -254,7 +254,7 @@ FileUploadSvc = Annotated[FileUploadService, Depends(get_file_upload_service)]
 {%- if enable_teams %}
 from app.repositories import member_repo, organization_repo
 from app.services.organization import OrganizationService
-from app.services.member import MemberService
+from app.services.member import MemberService, ensure_in_force
 from app.services.invitation import InvitationService
 
 
@@ -346,20 +346,12 @@ async def get_current_user(
 
     return user
 {%- else %}
-async def get_current_user(
-    request: Request,
-    bearer: Annotated[str | None, Depends(oauth2_scheme)],
-    user_service: UserSvc,
-) -> User:
-    """Get current authenticated user from JWT token.
+async def get_access_claims(request: Request, bearer: Annotated[str | None, Depends(oauth2_scheme)]) -> SessionClaims:
+    """Keelstone: the verified claims of the request's access token, before any store is used.
 
-    Returns the full User object including role information.
-
-    Keelstone: the token comes from the ``Authorization`` header (programs) or from the HttpOnly
-    session cookie (browsers); a cookie on an unsafe method must come from a trusted origin.
-
-    Raises:
-        AuthenticationError: If token is invalid or user not found.
+    The token comes from the ``Authorization`` header (programs) or from the HttpOnly session
+    cookie (browsers); a cookie on an unsafe method must come from a trusted origin. A request
+    without a valid token is refused here, so it never reaches the database or Redis.
     """
     token = bearer
     if token is None:
@@ -371,6 +363,34 @@ async def get_current_user(
     claims = read_session_token(token, ACCESS)
     if claims is None:
         raise AuthenticationError(message="Invalid or expired token")
+    return claims
+
+
+async def get_current_user(
+    request: Request,
+    # Keelstone: first, so that FastAPI refuses a request without a valid token before it opens
+    # the stores below.
+    claims: Annotated[SessionClaims, Depends(get_access_claims)],
+    user_service: UserSvc,
+{%- if enable_session_management and enable_redis %}
+    redis: Redis,
+{%- endif %}
+) -> User:
+    """Get current authenticated user from JWT token.
+
+    Returns the full User object including role information.
+
+    Raises:
+        AuthenticationError: If token is invalid or user not found.
+    """
+{%- if enable_session_management and enable_redis %}
+    # Keelstone: the session of the token must not have ended (a sign-out, a device signed out,
+    # a reused refresh token): one round trip to the cache of ended sessions, a 503 when Redis
+    # does not answer. An impersonation has no session: it lasts as long as its administrator's
+    # rights and session version (below). Any other token without a session cannot be checked.
+    if not claims.actor_id and (claims.session_id is None or await access_session_ended(redis, claims.session_id)):
+        raise AuthenticationError(message="Invalid or expired token")
+{%- endif %}
     # Keelstone: the claims of the request, for routes that ask for a recent sign-in.
     request.state.session_claims = claims
 {%- if enable_teams and use_postgresql %}
@@ -496,7 +516,10 @@ async def get_active_organization(
         bind_telemetry(organization_id=org.id)
         return org
 
-    membership = await member_repo.get(db, organization_id=x_organization_id, user_id=user.id)
+    membership = await member_repo.get(db, organization_id=x_organization_id, user_id=user.id, include_suspended=True)
+    # Keelstone (block B): a member whose access an owner or administrator suspended is refused
+    # in this organization at once (403, MEMBERSHIP_SUSPENDED), and only in it.
+    ensure_in_force(membership, x_organization_id)
     if not membership:
         raise NotFoundError(
             message="Organization not found or access denied",

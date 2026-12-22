@@ -35,6 +35,8 @@ without a test is not counted.
 | Connector credentials | Information disclosure across tenants, including by a platform administrator | Encrypted with rotating keys, readable only through the owning organization; cloning references, never copies; administrator routes never return secrets | Attack test: an administrator cannot copy a credential between organizations | A, C |
 | Jobs | Denial of service by one tenant | Concurrency limit per organization, separate queues for interactive and batch work, size limits per job | A test that a second batch of the same organization waits while another organization's job runs | C |
 | Session registry | Repudiation and session theft | Revocation stored in PostgreSQL; absolute and idle lifetimes; per-device revocation; sign-in and revocation audited | Revocation survives a Redis restart; a session past its absolute lifetime is refused | B |
+| Session registry | Elevation after a revocation: an access token keeps working after its session ended | Every authenticated request checks the session of its access token against the Redis cache of ended sessions in one round trip; a cache that lost its keys is refilled from the table, which decides meanwhile; when Redis does not answer the request is refused with 503, not 401, so the browser keeps its session. A sign-out everywhere, a password change and a deactivation raise the session version, read with the user on every request. Tokens without a session are refused, except impersonations, which end with their administrator's rights | An access token is refused at once after a sign-out, a device sign-out, a reuse, a sign-out everywhere and a password change; 503 with Redis down; still refused after Redis lost its keys | B |
+| Organization memberships | Elevation: an administrator of one organization ends sessions that also reach the member's other organizations, or a removed or suspended member keeps acting in the organization | Owners and administrators suspend a member's access to their own organization, with the roles of removing a member; the refusal applies to every request with the organization active, to the next agent turn and to row-level security; audited with actor, member and organization | A suspended member is refused at once over HTTP and at the next turn, keeps another organization, and is hidden from the organization's rows; role rules; concurrent owners; audit entries | B |
 | Usage and logs | Information disclosure of personal data through telemetry | Identifiers only in span attributes; prompts and documents never in logs or spans by default; truncated IP addresses | A test that span attributes and log lines contain no prompt text | B |
 | Chat and documents screens | Cross-site scripting through model output or document content | Markdown rendered without raw HTML, links with `rel="noopener noreferrer"`, the existing Content Security Policy | A test that model output with script tags is rendered inert | D, F |
 | Error events | Information disclosure through exception text | Stable codes and translated messages only | No error event contains exception text | A |
@@ -46,6 +48,10 @@ without a test is not counted.
 - A platform administrator can still disable controls by changing the deployment; this is
   outside the application's trust boundary and is covered by the deployment's own access
   control.
+- An access token of a session ended while Redis did not answer, or ended after the snapshot a
+  restored Redis was loaded from, works until it expires (at most `ACCESS_TOKEN_EXPIRE_MINUTES`):
+  the end is in PostgreSQL but not in the cache. Append-only persistence of Redis narrows the
+  second case to about one second of writes.
 
 ## Consequences
 

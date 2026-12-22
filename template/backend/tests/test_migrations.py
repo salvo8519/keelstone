@@ -380,7 +380,9 @@ class TestMigrations:
         from app.db.tenancy import TENANT_ROLE, security_schema
 
         def functions() -> int:
-            return self._sql("SELECT count(*) FROM pg_proc WHERE proname = 'lock_organization'")[0][0]
+            return self._sql("SELECT count(*) FROM pg_proc WHERE proname = 'lock_organization'")[0][
+                0
+            ]
 
         self._alembic("upgrade", "head")
         assert functions() == 1
@@ -393,7 +395,9 @@ class TestMigrations:
             tenant=TENANT_ROLE,
             security=security_schema("public"),
         )
-        assert executable and all(not public and tenant for _, public, tenant in executable), executable
+        assert executable and all(not public and tenant for _, public, tenant in executable), (
+            executable
+        )
         try:
             self._alembic("downgrade", "k0012_account_deletion")
             assert functions() == 0
@@ -419,7 +423,10 @@ class TestMigrations:
                 id=org,
                 slug=str(org),
             )
-            for invitation, token, status in ((pending, sent, "pending"), (accepted, uuid.uuid4().hex, "accepted")):
+            for invitation, token, status in (
+                (pending, sent, "pending"),
+                (accepted, uuid.uuid4().hex, "accepted"),
+            ):
                 self._sql(
                     "INSERT INTO invitations (id, organization_id, email, role, token, status, expires_at)"
                     " VALUES (:i, :o, 'x@example.com', 'member', :t, :s, now() + interval '1 day')",
@@ -431,9 +438,9 @@ class TestMigrations:
 
             self._alembic("upgrade", "head")
 
-            assert self._sql("SELECT token_hash, status FROM invitations WHERE id = :i", i=pending) == [
-                (token_hash(sent), "pending")
-            ]
+            assert self._sql(
+                "SELECT token_hash, status FROM invitations WHERE id = :i", i=pending
+            ) == [(token_hash(sent), "pending")]
             assert self._sql(
                 "SELECT count(*) FROM information_schema.columns WHERE table_name = 'invitations'"
                 " AND column_name = 'token' AND table_schema = 'public'"
@@ -441,12 +448,23 @@ class TestMigrations:
 
             self._alembic("downgrade", "k0013_organization_lock")
 
-            rows = dict(self._sql("SELECT id, status FROM invitations WHERE organization_id = :o", o=org))
+            rows = dict(
+                self._sql("SELECT id, status FROM invitations WHERE organization_id = :o", o=org)
+            )
             assert rows == {pending: "revoked", accepted: "accepted"}
-            tokens = [token for (token,) in self._sql("SELECT token FROM invitations WHERE organization_id = :o", o=org)]
+            tokens = [
+                token
+                for (token,) in self._sql(
+                    "SELECT token FROM invitations WHERE organization_id = :o", o=org
+                )
+            ]
             assert len(tokens) == 2 and sent not in tokens and all(tokens)
             # Not derivable from the row.
-            assert all(token.removeprefix("void-") not in (str(pending).replace("-", ""), str(accepted).replace("-", "")) for token in tokens)
+            assert all(
+                token.removeprefix("void-")
+                not in (str(pending).replace("-", ""), str(accepted).replace("-", ""))
+                for token in tokens
+            )
         finally:
             self._alembic("upgrade", "head")
             self._sql("DELETE FROM organizations WHERE id = :o", o=org)
@@ -475,7 +493,11 @@ class TestMigrations:
     def test_audit_search_indexes_migration_and_its_downgrade(self):
         """Keelstone (issue #28, k0015): the indexes of the search of the entries about an
         account, and the function the details index uses, come and go with the migration."""
-        from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION, DETAIL_STRINGS_INDEX, TARGET_INDEX
+        from app.db.models.audit_log import (
+            DETAIL_STRINGS_FUNCTION,
+            DETAIL_STRINGS_INDEX,
+            TARGET_INDEX,
+        )
 
         def state() -> tuple[set[str], int]:
             indexes = {
@@ -487,7 +509,9 @@ class TestMigrations:
                     b=TARGET_INDEX,
                 )
             }
-            functions = self._sql("SELECT count(*) FROM pg_proc WHERE proname = :f", f=DETAIL_STRINGS_FUNCTION)[0][0]
+            functions = self._sql(
+                "SELECT count(*) FROM pg_proc WHERE proname = :f", f=DETAIL_STRINGS_FUNCTION
+            )[0][0]
             return indexes, functions
 
         self._alembic("upgrade", "head")
@@ -497,7 +521,10 @@ class TestMigrations:
             assert state() == (set(), 0)
             # An index an interrupted CONCURRENTLY build left INVALID is built again.
             self._sql(f'CREATE INDEX "{TARGET_INDEX}" ON app_admin_audit_logs (target_id)')
-            self._sql("UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(:i)", i=TARGET_INDEX)
+            self._sql(
+                "UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(:i)",
+                i=TARGET_INDEX,
+            )
         finally:
             self._alembic("upgrade", "head")
         assert state() == ({DETAIL_STRINGS_INDEX, TARGET_INDEX}, 1)
@@ -506,3 +533,28 @@ class TestMigrations:
             a=DETAIL_STRINGS_INDEX,
             b=TARGET_INDEX,
         ) == [(True,)]
+
+    def test_member_suspension_migration_and_its_downgrade(self):
+        """Keelstone (block B, k0021): the suspension columns come with the migration, and the
+        functions of row level security count only memberships in force; the downgrade writes
+        the functions back without the condition before the columns go."""
+
+        def state() -> tuple[int, bool]:
+            columns = self._sql(
+                "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public'"
+                " AND table_name = 'organization_members' AND column_name IN ('suspended_at', 'suspended_by')"
+            )[0][0]
+            reads = self._sql(
+                "SELECT bool_and(prosrc LIKE '%suspended_at%') FROM pg_proc"
+                " WHERE proname IN ('in_organization', 'has_org_role', 'is_member', 'shares_organization')"
+            )[0][0]
+            return columns, reads
+
+        self._alembic("upgrade", "head")
+        assert state() == (2, True)
+        try:
+            self._alembic("downgrade", "k0020_user_sessions")
+            assert state() == (0, False)
+        finally:
+            self._alembic("upgrade", "head")
+        assert state() == (2, True)

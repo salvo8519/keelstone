@@ -25,7 +25,7 @@ from sqlalchemy import text
 from app.api.deps import get_redis
 from app.core.config import settings
 from app.core.exceptions import AuthenticationError, AuthorizationError, NotFoundError
-from app.core.security import create_access_token, get_password_hash, issue_session_tokens
+from app.core.security import create_access_token, get_password_hash, issue_session_tokens, new_session_id
 from app.db.base import Base
 from app.db.models.user import User
 from app.db.tenancy import Principal
@@ -312,7 +312,9 @@ async def test_the_owner_proves_their_identity_again(client, database, world, pr
 
 
 def _access_token(user: User, *, signed_in_at: int | None, actor: User | None = None) -> dict[str, str]:
-    token = create_access_token(user.id, version=user.token_epoch, signed_in_at=signed_in_at, actor=actor)
+    token = create_access_token(
+        user.id, version=user.token_epoch, signed_in_at=signed_in_at, actor=actor, session_id=new_session_id()
+    )
     return {"Authorization": f"Bearer {token}"}
 
 

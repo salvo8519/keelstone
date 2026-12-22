@@ -119,8 +119,9 @@ def verify_idp_token(token: str) -> dict[str, Any] | None:
 # Impersonation tokens carry none, so they never count as a recent sign-in of the user.
 # The session id is the id of the session's row in the registry (``user_sessions``,
 # app/services/session.py), which starts sessions. Access tokens carry it too, so that a request
-# knows its session (``is_current`` in the list of sessions) and its logs and spans name it
-# (``app/core/telemetry_context.py``); a ``sid`` is an identifier, not a credential.
+# stops when its session ends (``get_current_user``), knows its session (``is_current`` in the
+# list of sessions) and its logs and spans name it (``app/core/telemetry_context.py``); a ``sid``
+# is an identifier, not a credential.
 ACCESS = "access"
 REFRESH = "refresh"
 

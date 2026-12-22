@@ -68,7 +68,7 @@ class InvitationService:
         existing_user = await user_repo.get_by_email(self.db, normalized_email)
         if existing_user:
             existing_membership = await member_repo.get(
-                self.db, organization_id=organization_id, user_id=existing_user.id
+                self.db, organization_id=organization_id, user_id=existing_user.id, include_suspended=True
             )
             if existing_membership:
                 raise AlreadyExistsError(
@@ -189,7 +189,7 @@ class InvitationService:
         invite = await self._for_invitee(token, accepting_user_id)
 
         existing = await member_repo.get(
-            self.db, organization_id=invite.organization_id, user_id=accepting_user_id
+            self.db, organization_id=invite.organization_id, user_id=accepting_user_id, include_suspended=True
         )
         if existing:
             raise AlreadyExistsError(

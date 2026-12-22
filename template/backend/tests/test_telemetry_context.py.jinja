@@ -24,6 +24,7 @@ from app.core.logging import setup_logging
 from app.core.security import ACCESS, REFRESH, issue_session_tokens, read_session_token
 from app.core.telemetry_context import CARRIER_KEY, SPAN_ATTRIBUTES, PrincipalType
 from app.services.agent import in_turn, send_event
+from tests.fakes import MemoryRedis
 from tests.tracing import current_spans, global_spans
 
 T = TypeVar("T")
@@ -101,7 +102,8 @@ async def test_authentication_binds_the_user_and_the_session() -> None:
     request = Request({"type": "http", "headers": [], "method": "GET", "path": "/"})
 
     async def work() -> telemetry_context.TelemetryContext:
-        await deps.get_current_user(request, access, service)
+        claims = await deps.get_access_claims(request, access)
+        await deps.get_current_user(request, claims, service, MemoryRedis(loaded=True))
         return telemetry_context.current()
 
     bound = await _isolated(work)

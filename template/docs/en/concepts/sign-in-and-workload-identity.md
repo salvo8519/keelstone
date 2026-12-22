@@ -237,15 +237,32 @@ with the refresh token for programs) ends that session only, with every refresh 
 rotated through: the end is written to the session's row, and a refresh in that session is
 refused. A token copied before a rotation therefore ends with the session. Redis keeps the
 ended sessions as a cache, refilled from the table whenever the table refuses a session the
-cache had forgotten: a session ended before a restart of Redis stays ended. The access tokens of
-the session are not checked against the list: they expire on their own, which is why
-`ACCESS_TOKEN_EXPIRE_MINUTES` may not exceed 60 in staging and production.
+cache had forgotten: a session ended before a restart of Redis stays ended.
+
+Every authenticated request checks the session of its access token too, so a sign-out, a device
+signed out and a reused refresh token stop the session's access tokens at once, not when they
+expire. The check is one round trip to Redis (`MGET` of the session's key and of a mark that the
+cache is complete). When Redis has lost its keys (a flush, a restart without persistence) the
+mark is missing: the table decides for the request, and one request copies the sessions ended
+within an access token's lifetime back into the cache. When Redis does not answer the request is
+refused with `503` and the code `SESSION_STORE_UNAVAILABLE`, not `401`, so the browser keeps its
+session and retries. A sign-out everywhere, a password change and a deactivation raise the
+session version, which every request reads with its user from PostgreSQL. An access token
+without a session id is refused, except an impersonation, which has no session and ends with
+its administrator's rights and session version; API keys and workload credentials are checked
+by their own rules.
+
+Two limits remain, each bounded by `ACCESS_TOKEN_EXPIRE_MINUTES` (at most 60 in staging and
+production): a session ended while Redis did not answer is recorded in PostgreSQL but not in the
+cache, and a Redis restored from a snapshot older than an ending forgets it. Run Redis with
+append-only persistence to keep the second one to a second of writes.
 
 `GET /api/v1/sessions` lists the sessions of the signed-in user still in force, the most
 recently used first, with the one of the request marked `is_current`. `DELETE
 /api/v1/sessions/{id}` signs one device out (`404` for a session that is not the user's or is
 already ended). Row level security lets a user read and end only their own sessions; an
-organization's owners and administrators do not see the sessions of its members. An
+organization's owners and administrators do not see the sessions of its members, and suspend a
+member's access to their organization instead ([Tenancy and API keys](tenancy-and-api-keys.md#suspending-a-member)). An
 administrator acting as the user (impersonation) may list the sessions but not sign a device
 out (`403`): the end would be recorded as the user's.
 

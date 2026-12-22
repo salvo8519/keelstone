@@ -1,6 +1,7 @@
 {%- if enable_teams %}
 """OrganizationMember repository (PostgreSQL async)."""
 
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import func, select
@@ -17,11 +18,16 @@ async def get(
     organization_id: UUID,
     user_id: UUID,
     lock: bool = False,
+    include_suspended: bool = False,
 ) -> OrganizationMember | None:
+    """The membership of ``user_id`` in force in the organization; a suspended one only with
+    ``include_suspended`` (Keelstone: a suspended member has no access to the organization)."""
     query = select(OrganizationMember).where(
         OrganizationMember.organization_id == organization_id,
         OrganizationMember.user_id == user_id,
     )
+    if not include_suspended:
+        query = query.where(OrganizationMember.suspended_at.is_(None))
     if lock:
         # Keelstone: read for a decision (FOR SHARE): a change of the role in progress is waited
         # for and seen, and none starts until the transaction ends.
@@ -117,6 +123,31 @@ async def update_role(
     role: str,
 ) -> OrganizationMember:
     member.role = role
+    await db.flush()
+    await db.refresh(member)
+    return member
+
+
+async def lock_owners(db: AsyncSession, organization_id: UUID) -> list[OrganizationMember]:
+    """Keelstone: the owners of the organization, locked (FOR UPDATE, in id order) and read
+    again, so that two changes that could each leave it without an owner in force wait for each
+    other and the second sees the first."""
+    result = await db.execute(
+        select(OrganizationMember)
+        .where(OrganizationMember.organization_id == organization_id, OrganizationMember.role == OrgRole.OWNER.value)
+        .order_by(OrganizationMember.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return list(result.scalars().all())
+
+
+async def set_suspended(
+    db: AsyncSession, member: OrganizationMember, *, at: datetime | None, by: UUID | None
+) -> OrganizationMember:
+    """Suspend the membership at ``at`` by ``by``, or resume it (``at`` None)."""
+    member.suspended_at = at
+    member.suspended_by = by
     await db.flush()
     await db.refresh(member)
     return member

@@ -186,5 +186,12 @@
   "Confirm your e-mail address first: follow a sign-in link sent to it, then open this link again from its e-mail.": "Prima conferma il tuo indirizzo e-mail: segui un link di accesso inviato a quell'indirizzo, poi apri di nuovo questo link dalla sua e-mail.",
   "A sign-in link has been sent to {{email}}.": "Un link di accesso è stato inviato a {{email}}.",
   "Send a sign-in link to {{email}}": "Invia un link di accesso a {{email}}",
-  "The link could not be sent. Try again in a few minutes.": "Non è stato possibile inviare il link. Riprova tra qualche minuto."
+  "The link could not be sent. Try again in a few minutes.": "Non è stato possibile inviare il link. Riprova tra qualche minuto.",
+  "Access": "Accesso",
+  "Access resumed": "Accesso ripristinato",
+  "Access suspended": "Accesso sospeso",
+  "Granted": "Concesso",
+  "Resume access": "Ripristina accesso",
+  "Suspend access": "Sospendi accesso",
+  "Suspended": "Sospeso"
 }

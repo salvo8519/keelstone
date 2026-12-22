@@ -32,6 +32,7 @@ The rules (``POLICIES``) mirror the application's access model:
   organization, unless its author's account was deleted (``author_deleted``: kept only for the
   members it was shared with, app/services/account_deletion.py);
 * managing API keys, members and invitations needs the owner or admin role, in the database too;
+* a suspended membership (``MEMBERSHIP_IN_FORCE``) grants nothing in its organization;
 * an organization's knowledge bases, documents and sync sources are changed by its owners,
   admins and members (``ORG_WRITER_ROLES``); viewers read them. The application's knowledge
   bases are changed by the platform administration only, through the system session;
@@ -427,6 +428,15 @@ NON_DECREASING_COLUMNS: dict[str, tuple[str, ...]] = {
 # in the session registry, whichever path raised it, so the list of sessions shows none of them
 # in force. ``revoked_by`` is the acting user of the transaction (NULL in system sessions).
 SESSION_VERSION = ("users", "token_epoch", "user_sessions")
+
+# Keelstone (block B, k0021): a suspended membership grants nothing in its organization: the
+# functions below that read memberships for the acting user count only those in force. The
+# downgrade of k0021 writes them without it ("true").
+MEMBERSHIP_IN_FORCE = "{alias}.suspended_at IS NULL"
+
+
+def _in_force(alias: str) -> str:
+    return MEMBERSHIP_IN_FORCE.format(alias=alias)
 SESSION_VERSION_TRIGGER = f"{POLICY_PREFIX}token_epoch_ends_sessions"
 
 
@@ -444,7 +454,7 @@ def _functions(schema: str) -> list[str]:
     membership and share tables without recursing into those tables' own policies."""
     member = (
         "SELECT EXISTS (SELECT 1 FROM organization_members m"
-        f" WHERE m.organization_id = org AND m.user_id = {S}.current_user_id())"
+        f" WHERE m.organization_id = org AND m.user_id = {S}.current_user_id() AND {_in_force('m')})"
     )
     definer = definer_clause(schema)
     statements = [
@@ -462,15 +472,17 @@ def _functions(schema: str) -> list[str]:
             $$ SELECT org IS NOT NULL AND (
                 ({S}.is_service() AND org = {S}.current_organization_id())
                 OR (NOT {S}.is_service() AND EXISTS (SELECT 1 FROM organization_members m
-                    WHERE m.organization_id = org AND m.user_id = {S}.current_user_id()))) $$""",
+                    WHERE m.organization_id = org AND m.user_id = {S}.current_user_id()
+                    AND {_in_force('m')}))) $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.has_org_role(org uuid, roles text[]) RETURNS boolean {definer} AS
             $$ SELECT NOT {S}.is_service() AND EXISTS (SELECT 1 FROM organization_members m
                 WHERE m.organization_id = org AND m.user_id = {S}.current_user_id()
-                AND m.role::text = ANY (roles)) $$""",
+                AND m.role::text = ANY (roles) AND {_in_force('m')}) $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.shares_organization(other uuid) RETURNS boolean {definer} AS
             $$ SELECT EXISTS (SELECT 1 FROM organization_members mine
                 JOIN organization_members theirs ON theirs.organization_id = mine.organization_id
-                WHERE mine.user_id = {S}.current_user_id() AND theirs.user_id = other) $$""",
+                WHERE mine.user_id = {S}.current_user_id() AND theirs.user_id = other
+                AND {_in_force('mine')}) $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.has_members(org uuid) RETURNS boolean {definer} AS
             $$ SELECT EXISTS (SELECT 1 FROM organization_members m WHERE m.organization_id = org) $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.created_organization(org uuid) RETURNS boolean {definer} AS

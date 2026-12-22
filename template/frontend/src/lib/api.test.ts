@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 
-import { API_PREFIX, apiRoute, presentsCredential } from "./api.ts"
+import { API_PREFIX, apiRoute, endsSession, presentsCredential } from "./api.ts"
 
 const ORIGIN = "http://localhost:5173"
 
@@ -74,5 +74,29 @@ describe("presentsCredential", () => {
     for (const route of ["/users/me", "/orgs", "/auth/session/refresh"]) {
       assert.ok(!presentsCredential(at(route), api, ORIGIN), route)
     }
+  })
+})
+
+describe("endsSession", () => {
+  const failure = (status: number, route: string) => ({
+    response: { status },
+    config: { url: `${API_PREFIX}${route}` },
+  })
+
+  test("a 401 of a request without a credential of its own ends the session", () => {
+    assert.equal(endsSession(failure(401, "/users/me"), "", ORIGIN), true)
+  })
+
+  test("a 401 refusing a password does not", () => {
+    assert.equal(endsSession(failure(401, "/auth/login"), "", ORIGIN), false)
+  })
+
+  test("a session that cannot be checked (503) or a suspended access (403) does not", () => {
+    assert.equal(endsSession(failure(503, "/users/me"), "", ORIGIN), false)
+    assert.equal(endsSession(failure(403, "/conversations"), "", ORIGIN), false)
+  })
+
+  test("a request that never got an answer does not", () => {
+    assert.equal(endsSession(new Error("network"), "", ORIGIN), false)
   })
 })

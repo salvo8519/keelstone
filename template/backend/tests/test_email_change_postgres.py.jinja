@@ -404,9 +404,11 @@ def _access_signed_in(user: User, seconds_ago: int) -> dict[str, str]:
     """A bearer token of a session that started ``seconds_ago`` seconds ago."""
     import time
 
-    from app.core.security import create_access_token
+    from app.core.security import create_access_token, new_session_id
 
-    token = create_access_token(user.id, version=user.token_epoch, signed_in_at=int(time.time()) - seconds_ago)
+    token = create_access_token(
+        user.id, version=user.token_epoch, signed_in_at=int(time.time()) - seconds_ago, session_id=new_session_id()
+    )
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -427,10 +429,10 @@ async def test_an_account_without_a_password_needs_a_recent_sign_in(client, data
 
 async def test_a_token_without_a_sign_in_time_is_not_a_recent_sign_in(client, database, mailbox) -> None:
     """Impersonation tokens and tokens issued before the upgrade carry no ``auth_time``."""
-    from app.core.security import create_access_token
+    from app.core.security import create_access_token, new_session_id
 
     sso = await _user(database, "sso@example.com", hashed_password=None)
-    token = create_access_token(sso.id, version=sso.token_epoch)
+    token = create_access_token(sso.id, version=sso.token_epoch, session_id=new_session_id())
 
     refused = await client.post(
         f"{API}/users/me/email", json={"email": "sso@new.example"}, headers={"Authorization": f"Bearer {token}"}
@@ -582,8 +584,9 @@ async def test_password_routes_fail_closed_while_the_limiter_is_down(
 
 async def test_during_a_redis_outage_sessions_neither_renew_nor_end(client, database, limiter_down) -> None:
     """The whole Redis is down: the limiter and the records of refresh tokens. A refresh passes
-    the limiter (category ``refresh`` fails open) and is refused by the token store; an access
-    token keeps working until it expires."""
+    the limiter (category ``refresh`` fails open) and is refused by the token store; a request
+    with an access token is refused too, since its session cannot be checked, with 503 and not
+    401, so the browser keeps its session (Keelstone, block B)."""
     from app.core.security import create_refresh_token
     from tests.fakes import DownRedis
 
@@ -597,7 +600,8 @@ async def test_during_a_redis_outage_sessions_neither_renew_nor_end(client, data
     assert renewed.status_code == 503, renewed.text
     assert renewed.json()["code"] == "SESSION_STORE_UNAVAILABLE"
     assert int(renewed.headers["Retry-After"]) > 0
-    assert me.status_code == 200, me.text
+    assert me.status_code == 503, me.text
+    assert me.json()["code"] == "SESSION_STORE_UNAVAILABLE"
 {%- endif %}
 
 

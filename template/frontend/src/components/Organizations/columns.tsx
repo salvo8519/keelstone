@@ -4,12 +4,21 @@ import type { OrganizationMemberRead } from "@/client"
 import type { DataTableFeatures } from "@/components/Common/DataTable"
 import { Badge } from "@/components/ui/badge"
 import { t } from "@/i18n"
+import { managesMember } from "@/lib/organizations"
 import { roleLabel } from "@/lib/roles"
+import { MemberAccessAction, MemberAccessStatus } from "./MemberAccess"
 
-export const memberColumns: ColumnDef<
-  DataTableFeatures,
-  OrganizationMemberRead
->[] = [
+/** Who looks at the list: their id and their role in the organization. */
+export interface MemberViewer {
+  id: string | undefined
+  role: string | undefined
+}
+
+// Keelstone: the access of each member and, for those the viewer manages, the action that
+// suspends or resumes it.
+export const memberColumns = (
+  viewer: MemberViewer,
+): ColumnDef<DataTableFeatures, OrganizationMemberRead>[] => [
   {
     accessorKey: "full_name",
     header: t("Name"),
@@ -32,5 +41,20 @@ export const memberColumns: ColumnDef<
         {roleLabel(row.original.role)}
       </Badge>
     ),
+  },
+  {
+    id: "access",
+    header: t("Access"),
+    cell: ({ row }) => <MemberAccessStatus member={row.original} />,
+  },
+  {
+    id: "actions",
+    header: t("Actions"),
+    cell: ({ row }) =>
+      viewer.role !== undefined &&
+      row.original.user_id !== viewer.id &&
+      managesMember(viewer.role, row.original.role) ? (
+        <MemberAccessAction member={row.original} />
+      ) : null,
   },
 ]

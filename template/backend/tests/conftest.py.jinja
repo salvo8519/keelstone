@@ -28,6 +28,7 @@ from app.core.config import settings
 {%- if enable_redis %}
 from app.api.deps import get_redis
 from app.clients.redis import RedisClient
+from app.core.revoked_tokens import LOADED_KEY
 {%- endif %}
 {%- if use_database %}
 from app.api.deps import get_db_session
@@ -75,6 +76,8 @@ def mock_redis() -> MagicMock:
     mock.time = AsyncMock(side_effect=time.time)  # Keelstone: the clock of Redis
     mock.delete = AsyncMock(return_value=1)
     mock.exists = AsyncMock(return_value=0)
+    # Keelstone: the check of every authenticated request: no session ended, the cache loaded.
+    mock.get_many = AsyncMock(side_effect=lambda *keys: ["1" if key == LOADED_KEY else None for key in keys])
     mock.incr = AsyncMock(return_value=1)
     mock.expire = AsyncMock(return_value=True)
     return mock

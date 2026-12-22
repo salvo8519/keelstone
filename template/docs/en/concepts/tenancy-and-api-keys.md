@@ -15,6 +15,26 @@ organization the user belongs to, whichever is active. The active organization d
 new organization data goes and what the screens list; it is not a second boundary inside the
 user's own organizations. API keys are the exception: a key acts for its one organization only.
 
+## Suspending a member
+
+A session gives access to every organization of its user, and the client chooses the
+organization a session starts in, so an organization's owners and administrators do not end
+their members' sessions. They suspend a member's access to their own organization instead:
+`POST /api/v1/orgs/{org_id}/members/{user_id}/suspend`, and `.../resume` to give it back. The
+members screen offers both to whoever may use them.
+
+- The refusal is immediate: every request with that organization active answers `403` with the
+  code `MEMBERSHIP_SUSPENDED`, the next turn of an open chat in a conversation of that
+  organization is refused with the error `membership_suspended`, and row level security grants
+  a suspended membership no row of the organization. The frontend keeps the user signed in.
+- The member's other organizations, personal one included, and their sessions are untouched.
+- The roles are those of removing a member: an owner suspends any member, an administrator
+  members and viewers; nobody suspends themselves; a suspended owner does not count as an owner,
+  so the last owner in force cannot be suspended or removed, and ownership is not transferred
+  to a suspended member.
+- Every suspension and resumption is audited (`member.suspended`, `member.resumed`) with its
+  actor, the member and the organization. A suspended member may still leave the organization.
+
 ## Isolation in the database
 
 The database enforces the separation itself, so a forgotten filter in the code cannot leak
@@ -40,7 +60,8 @@ every transaction of the application login writes it into transaction-local sett
   organization see aggregates (tool usage, ratings), never members' chats;
 - roles are checked in the database too: only owners and administrators manage API keys,
   members and invitations; an administrator manages members and viewers only, the owner role
-  is granted by an owner, and an organization's creator becomes its owner once;
+  is granted by an owner, and an organization's creator becomes its owner once; a suspended
+  membership counts for nothing;
 - viewers read an organization's knowledge bases, documents and sync sources; owners,
   administrators and members change them. A document is written only with a knowledge base
   the user may write, in that knowledge base's collection, whatever organization the row

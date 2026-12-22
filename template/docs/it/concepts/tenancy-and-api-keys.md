@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 4ee4a12118c9 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: e7a0d04a57c2 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -16,6 +16,29 @@ le righe di tutte le organizzazioni a cui appartiene, qualunque sia quella attiv
 L'organizzazione attiva decide dove vanno i nuovi dati dell'organizzazione e cosa elencano le
 schermate; non è un secondo confine tra le organizzazioni dell'utente. Fanno eccezione le API
 key: una chiave agisce solo per la sua organizzazione.
+
+## Sospendere un membro
+
+Una sessione dà accesso a tutte le organizzazioni del suo utente, ed è il client a scegliere
+l'organizzazione in cui la sessione nasce: per questo owner e admin di un'organizzazione non
+chiudono le sessioni dei membri. Sospendono invece l'accesso di un membro alla propria
+organizzazione: `POST /api/v1/orgs/{org_id}/members/{user_id}/suspend`, e `.../resume` per
+restituirlo. La schermata dei membri offre entrambe le azioni a chi può usarle.
+
+- Il rifiuto è immediato: ogni richiesta con quell'organizzazione attiva risponde `403` con il
+  codice `MEMBERSHIP_SUSPENDED`, il turno successivo di una chat aperta in una conversazione di
+  quell'organizzazione è rifiutato con l'errore `membership_suspended`, e la sicurezza a livello
+  di riga non concede a un'appartenenza sospesa alcuna riga dell'organizzazione. Il frontend
+  mantiene l'utente collegato.
+- Le altre organizzazioni del membro, compresa quella personale, e le sue sessioni restano
+  invariate.
+- I ruoli sono quelli della rimozione di un membro: un owner sospende qualsiasi membro, un admin
+  membri e viewer; nessuno sospende sé stesso; un owner sospeso non conta come owner, quindi
+  l'ultimo owner in vigore non può essere sospeso né rimosso, e la proprietà non si trasferisce
+  a un membro sospeso.
+- Ogni sospensione e ogni ripristino sono registrati nell'audit (`member.suspended`,
+  `member.resumed`) con l'autore, il membro e l'organizzazione. Un membro sospeso può comunque
+  lasciare l'organizzazione.
 
 ## Isolamento nel database
 
@@ -42,7 +65,7 @@ e ogni transazione del login applicativo lo scrive in impostazioni locali alla t
   un'organizzazione vedono gli aggregati (uso dei tool, valutazioni), mai le chat dei membri;
 - i ruoli sono verificati anche nel database: solo owner e admin gestiscono API key, membri e
   inviti; un admin gestisce solo membri e viewer, il ruolo owner lo assegna un owner, e chi
-  crea un'organizzazione ne diventa owner una sola volta;
+  crea un'organizzazione ne diventa owner una sola volta; un'appartenenza sospesa non conta;
 - i viewer leggono le knowledge base, i documenti e le sorgenti di sincronizzazione di
   un'organizzazione; owner, admin e membri li modificano. Un documento si scrive solo con una
   knowledge base che l'utente può modificare, nella collezione di quella knowledge base,

@@ -40,7 +40,7 @@ class TestMemberService:
 
     @pytest.mark.anyio
     async def test_change_role_raises_if_requester_not_admin_or_owner(self, service):
-        mock_member = MagicMock()
+        mock_member = MagicMock(suspended_at=None)
         mock_member.role = "member"
 
         with (
@@ -51,9 +51,9 @@ class TestMemberService:
 
     @pytest.mark.anyio
     async def test_change_role_raises_if_target_is_owner(self, service):
-        mock_requester = MagicMock()
+        mock_requester = MagicMock(suspended_at=None)
         mock_requester.role = "owner"
-        mock_target = MagicMock()
+        mock_target = MagicMock(suspended_at=None)
         mock_target.role = "owner"
 
         call_count = 0
@@ -71,9 +71,9 @@ class TestMemberService:
 
     @pytest.mark.anyio
     async def test_change_role_admin_cannot_assign_admin_role(self, service):
-        mock_requester = MagicMock()
+        mock_requester = MagicMock(suspended_at=None)
         mock_requester.role = "admin"
-        mock_target = MagicMock()
+        mock_target = MagicMock(suspended_at=None)
         mock_target.role = "member"
 
         call_count = 0
@@ -91,7 +91,7 @@ class TestMemberService:
 
     @pytest.mark.anyio
     async def test_remove_raises_if_not_authorized(self, service):
-        mock_member = MagicMock()
+        mock_member = MagicMock(suspended_at=None)
         mock_member.role = "viewer"
 
         with (
@@ -102,9 +102,9 @@ class TestMemberService:
 
     @pytest.mark.anyio
     async def test_remove_admin_cannot_remove_admin(self, service):
-        mock_requester = MagicMock()
+        mock_requester = MagicMock(suspended_at=None)
         mock_requester.role = "admin"
-        mock_target = MagicMock()
+        mock_target = MagicMock(suspended_at=None)
         mock_target.role = "admin"
 
         call_count = 0
@@ -122,7 +122,7 @@ class TestMemberService:
 
     @pytest.mark.anyio
     async def test_leave_owner_blocked_if_others_exist(self, service):
-        mock_membership = MagicMock()
+        mock_membership = MagicMock(suspended_at=None)
         mock_membership.role = "owner"
 
         with (
@@ -134,7 +134,7 @@ class TestMemberService:
 
     @pytest.mark.anyio
     async def test_transfer_ownership_only_owner_can_call(self, service):
-        mock_requester = MagicMock()
+        mock_requester = MagicMock(suspended_at=None)
         mock_requester.role = "admin"
 
         with (
@@ -146,7 +146,7 @@ class TestMemberService:
     @pytest.mark.anyio
     async def test_transfer_ownership_to_self_raises(self, service):
         uid = uuid.uuid4()
-        mock_requester = MagicMock()
+        mock_requester = MagicMock(suspended_at=None)
         mock_requester.role = "owner"
 
         with (

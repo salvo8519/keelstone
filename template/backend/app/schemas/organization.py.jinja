@@ -81,6 +81,9 @@ class OrganizationMemberRead(BaseSchema):
     full_name: str | None = None
     avatar_url: str | None = None
     joined_at: datetime
+    # Keelstone: when an owner or administrator suspended the member's access to the
+    # organization; None while the access is in force.
+    suspended_at: datetime | None = None
 
 
 class OrganizationMemberUpdate(BaseSchema):

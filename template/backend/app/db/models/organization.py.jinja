@@ -311,6 +311,13 @@ class OrganizationMember(Base):
     joined_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+    # Keelstone (block B, k0021): an owner or administrator suspended the member's access to this
+    # organization (app/services/member.py); row level security grants a suspended membership
+    # nothing in it (app/db/tenancy.py). The member's other organizations are untouched.
+    suspended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    suspended_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
 
     organization: Mapped["Organization"] = relationship("Organization", back_populates="members")
 
