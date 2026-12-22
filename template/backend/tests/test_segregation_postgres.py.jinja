@@ -630,6 +630,7 @@ async def _kb_id(world: World, name: str) -> uuid.UUID:
 def _document(name: str, kb: uuid.UUID | None, org: uuid.UUID | None) -> dict:
     return {"collection_name": name, "filename": "x.txt", "filetype": "txt", "organization_id": org,
             "knowledge_base_id": kb}
+{%- endif %}
 
 
 async def _allowed_insert(world: World, principal: Principal, table: str, **values: object) -> uuid.UUID:
@@ -682,6 +683,9 @@ async def test_sessions_are_read_and_ended_by_their_user_only(world: World) -> N
     await _allowed(world, owner, end, by=world.a1, s=rows[world.a1])
     await _refused(world, owner, "UPDATE user_sessions SET revoked_at = NULL, revoked_by = NULL WHERE id = :s", s=rows[world.a1])
     await _refused(world, owner, "DELETE FROM user_sessions WHERE id = :s", s=rows[world.a1])
+
+
+{%- if enable_rag %}
 
 
 async def test_a_document_cannot_be_planted_in_another_tenants_knowledge_base(world: World) -> None:
