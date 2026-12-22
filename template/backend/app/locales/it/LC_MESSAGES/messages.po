@@ -676,3 +676,6 @@ msgstr "Sei l'ultimo membro: trasferisci la proprietà o elimina l'organizzazion
 
 msgid "Only Owner or Admin can manage the public links"
 msgstr "Solo un Owner o un Admin può gestire i link pubblici"
+
+msgid "The change conflicted with another one in progress. Try again."
+msgstr "La modifica è entrata in conflitto con un'altra in corso. Riprova."

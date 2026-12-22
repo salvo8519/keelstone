@@ -264,7 +264,9 @@ POLICIES: dict[str, list[Policy]] = {
             using=f"{S}.in_organization(id) OR (created_by_user_id = {ME} AND {_never_populated()})",
             requires=("populated",),
         ),
-        Policy("INSERT", check=f"created_by_user_id = {ME}"),
+        # Keelstone (block B): a new organization is created unpopulated (the column is frozen for
+        # updates; this keeps an insert from setting it either).
+        Policy("INSERT", check=f"created_by_user_id = {ME} AND {_never_populated()}", requires=("populated",)),
         Policy(
             "UPDATE",
             using=f"{S}.has_org_role(id, ARRAY['owner', 'admin'])",
@@ -647,10 +649,12 @@ def _functions(schema: str) -> list[str]:
                 FOR SHARE OF m) locked) $$""",
         # Keelstone (block B): trigger of MEMBERSHIP_END_TRIGGER. Whichever path ends a
         # membership (a removal, leaving, a purge, a future one), the shares and links that it
-        # leaves granting nothing go with it.
+        # leaves granting nothing go with it: once per statement and organization (``ended`` is
+        # the statement's deleted rows).
         f"""CREATE OR REPLACE FUNCTION {S}.membership_end_drops_shares() RETURNS trigger LANGUAGE plpgsql AS
             $$ BEGIN
-                PERFORM {S}.drop_shares_outside_organization(OLD.organization_id);
+                PERFORM {S}.drop_shares_outside_organization(org)
+                    FROM (SELECT DISTINCT organization_id AS org FROM ended) orgs;
                 RETURN NULL;
             END $$""",
         # Keelstone (block B): trigger of POPULATED_TRIGGER: an organization is populated at its
@@ -860,7 +864,8 @@ def _membership_triggers_statement(schema: str) -> str:
             IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = '{schema}'
                        AND table_name = 'organizations' AND column_name = 'populated') THEN
                 CREATE TRIGGER {MEMBERSHIP_END_TRIGGER} AFTER DELETE ON "organization_members"
-                    FOR EACH ROW EXECUTE FUNCTION {S}.membership_end_drops_shares();
+                    REFERENCING OLD TABLE AS ended
+                    FOR EACH STATEMENT EXECUTE FUNCTION {S}.membership_end_drops_shares();
                 CREATE TRIGGER {POPULATED_TRIGGER} AFTER INSERT ON "organization_members"
                     FOR EACH ROW EXECUTE FUNCTION {S}.mark_populated();
             END IF;

@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: cc0ebd356db4 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 75bcd5b0c3a3 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -43,14 +43,16 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   dell'organizzazione della conversazione: una sospensione lo ferma, un ripristino lo riattiva.
   Creazione e revoca di un link sono registrate nell'audit (`conversation.link.created`,
   `conversation.link.revoked`), con chi agisce, l'organizzazione e l'indirizzo della richiesta.
-  Owner e admin elencano i link dell'organizzazione (`GET /api/v1/orgs/{org_id}/links`, con il
+  Owner e admin elencano i link dell'organizzazione, una pagina alla volta (`GET /api/v1/orgs/{org_id}/links`, con il
   titolo della conversazione e l'autore, mai i messaggi) e revocano qualsiasi link
   (`DELETE /api/v1/orgs/{org_id}/links/{id}`), anche dalla schermata delle organizzazioni.
 - Quando un'appartenenza finisce, per qualunque via (una rimozione, l'uscita, l'eliminazione di
   un account), le condivisioni con quell'utente e i link pubblici che ha creato
   nell'organizzazione vengono eliminati dal database nella stessa transazione; una
-  condivisione in creazione in quel momento blocca l'appartenenza che indica, quindi la fine
-  la attende e la elimina. Una sospensione li conserva: tornano a valere quando viene revocata.
+  condivisione in creazione in quel momento blocca l'organizzazione e poi l'appartenenza che
+  indica, nell'ordine in cui le bloccano una rimozione e un'eliminazione, quindi la fine la
+  attende e la elimina. Se due modifiche dovessero comunque attendersi a vicenda, il database ne
+  ferma una e l'API risponde `409` con il codice `DATABASE_CONFLICT`, da ritentare. Una sospensione li conserva: tornano a valere quando viene revocata.
 - Un'organizzazione non viene eliminata, né lasciata senza membri, come effetto collaterale: il
   suo ultimo membro non può uscire (`400`, codice `ORGANIZATION_LAST_MEMBER`) e trasferisce la
   proprietà o elimina esplicitamente l'organizzazione. Chi la crea la vede e ne diventa il primo

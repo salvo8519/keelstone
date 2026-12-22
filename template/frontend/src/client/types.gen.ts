@@ -6736,7 +6736,20 @@ export type membersListOrganizationLinksData = {
          */
         org_id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * Skip
+         *
+         * Items to skip
+         */
+        skip?: number;
+        /**
+         * Limit
+         *
+         * Max items to return
+         */
+        limit?: number;
+    };
     url: '/api/v1/orgs/{org_id}/links';
 };
 

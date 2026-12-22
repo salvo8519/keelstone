@@ -11,7 +11,7 @@ from app.core.exceptions import AlreadyExistsError, AuthorizationError, NotFound
 from app.repositories import conversation_repo, conversation_share_repo, user_repo
 {%- if enable_teams %}
 from app.core.audit import record_audit
-from app.repositories import member_repo
+from app.repositories import member_repo, organization_repo
 from app.db.models.conversation_share import ConversationShare
 from app.db.models.organization import OrgRole
 from app.services.member import ensure_in_force
@@ -92,9 +92,7 @@ class ConversationShareService:
 {%- if enable_teams and use_postgresql %}
             # Keelstone: the creator's membership is held until the link is committed, so that
             # their removal meanwhile waits and deletes it (MEMBERSHIP_END_TRIGGER).
-            if organization_id is not None and not await conversation_share_repo.lock_member(
-                self.db, conversation_id, shared_by
-            ):
+            if organization_id is not None and not await self._lock_member(organization_id, conversation_id, shared_by):
                 raise NotFoundError(message="Conversation not found", details={"conversation_id": str(conversation_id)})
 {%- endif %}
             share_token = secrets.token_urlsafe(32)
@@ -131,9 +129,7 @@ class ConversationShareService:
         # Keelstone: nothing is shared across organizations (row level security refuses it too).
         # The grantee's membership is held until the share is committed, so that their removal
         # meanwhile waits and deletes it (MEMBERSHIP_END_TRIGGER).
-        if organization_id is None or not await conversation_share_repo.lock_member(
-            self.db, conversation_id, shared_with
-        ):
+        if organization_id is None or not await self._lock_member(organization_id, conversation_id, shared_with):
             raise NotFoundError(
                 message="The user is not an active member of the conversation's organization",
                 details={"user_id": str(shared_with)},
@@ -155,6 +151,17 @@ class ConversationShareService:
             permission=permission,
         )
         return {"share": share}
+
+{%- if enable_teams and use_postgresql %}
+
+    async def _lock_member(self, organization_id: UUID, conversation_id: UUID, user_id: UUID) -> bool:
+        """Hold the membership a share names until it is committed, with the locks in the order
+        of the removal of a member and of the deletion of the organization or of an account: the
+        organization first (FOR SHARE, ``lock_organization``), then the membership. Taken the
+        other way round, a share and a deletion each waited for the other (a deadlock)."""
+        await organization_repo.lock_for_membership_change(self.db, organization_id)
+        return await conversation_share_repo.lock_member(self.db, conversation_id, user_id)
+{%- endif %}
 
     async def list_shares(self, conversation_id: UUID, user_id: UUID) -> list:
         """List all shares for a conversation. Owner only."""
@@ -269,10 +276,12 @@ class OrganizationLinkService:
             raise AuthorizationError(message="Only Owner or Admin can manage the public links")
 
     async def list_links(
-        self, organization_id: UUID, requester_id: UUID
-    ) -> list[tuple[ConversationShare, str | None, str | None]]:
+        self, organization_id: UUID, requester_id: UUID, *, skip: int, limit: int
+    ) -> tuple[list[tuple[ConversationShare, str | None, str | None]], int]:
         await self._require_manager(organization_id, requester_id)
-        return await conversation_share_repo.list_links_of_organization(self.db, organization_id)
+        return await conversation_share_repo.list_links_of_organization(
+            self.db, organization_id, skip=skip, limit=limit
+        )
 
     async def revoke(
         self, organization_id: UUID, share_id: UUID, requester_id: UUID, *, ip_address: str | None = None

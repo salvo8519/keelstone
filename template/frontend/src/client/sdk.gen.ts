@@ -1875,7 +1875,7 @@ export class MembersService {
     /**
      * List Organization Links
      *
-     * The public links of the organization's conversations. Requires Owner or Admin.
+     * One page of the public links of the organization's conversations. Requires Owner or Admin.
      */
     public static listOrganizationLinks<ThrowOnError extends boolean = true>(options: Options<membersListOrganizationLinksData, ThrowOnError>): RequestResult<membersListOrganizationLinksResponses, membersListOrganizationLinksErrors, ThrowOnError> {
         return (options.client ?? client).get<membersListOrganizationLinksResponses, membersListOrganizationLinksErrors, ThrowOnError>({

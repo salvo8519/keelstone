@@ -5,14 +5,17 @@ A request waits for a lock, and runs, for a bounded time (``DB_LOCK_TIMEOUT_MS``
 client retries instead of taking it for the end of its session. System work is not bounded.
 """
 
+import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from starlette.requests import Request
 
-from app.api.exception_handlers import database_busy
+from app.api.exception_handlers import database_busy, database_exception_handler
 from app.core.config import settings
 from app.core.exceptions import DatabaseBusyError
 from app.core.i18n import gettext
@@ -42,6 +45,20 @@ def test_only_the_timeouts_are_a_busy_database() -> None:
 
     assert database_busy(error("55P03")) and database_busy(error("57014"))
     assert not database_busy(error("23505")) and not database_busy(ValueError())
+
+
+async def test_a_deadlock_answers_a_conflict_to_retry() -> None:
+    """Keelstone (block B): a deadlock is a safety net (locks are taken in one order): 409 with a
+    stable code and a static, translated message, never the database's text."""
+    deadlock = DBAPIError("DELETE ...", {}, SimpleNamespace(sqlstate="40P01", args=("deadlock detected",)))
+    request = Request({"type": "http", "method": "DELETE", "path": "/", "headers": [], "query_string": b""})
+
+    answer = await database_exception_handler(request, deadlock)
+
+    assert answer is not None and answer.status_code == 409
+    body = json.loads(bytes(answer.body))
+    assert body["code"] == "DATABASE_CONFLICT"
+    assert "deadlock" not in body["detail"]
 
 
 @pytest.fixture

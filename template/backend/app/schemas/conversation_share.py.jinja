@@ -113,6 +113,10 @@ class OrganizationLinkRead(BaseSchema):
     created_at: datetime
 
 
+# Keelstone (block B): the largest page of the public links of an organization, and the default.
+ORGANIZATION_LINKS_PAGE = 50
+
+
 class OrganizationLinkList(BaseSchema):
     items: list[OrganizationLinkRead]
     total: int

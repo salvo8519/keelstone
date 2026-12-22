@@ -30,6 +30,7 @@ from app.db.session import _managed_session
 from app.db.tenancy import Principal
 from app.main import app
 from app.repositories import user_repo
+from app.schemas.conversation_share import ORGANIZATION_LINKS_PAGE
 from app.schemas.organization import OrganizationCreate
 from app.services.agent import persist_user_turn
 from app.services.conversation_share import SHARE_LINK_CREATED, SHARE_LINK_REVOKED, ConversationShareService
@@ -787,3 +788,105 @@ async def test_the_author_revoking_a_link_is_audited(client, team, database) -> 
             await db.scalars(text("SELECT actor_user_id FROM app_admin_audit_logs WHERE action = :a"), {"a": SHARE_LINK_REVOKED})
         ).all()
     assert actions == [team.users["member"].id]
+
+
+# --- Third review ----------------------------------------------------------------------------
+
+
+async def test_a_share_takes_the_organization_before_the_membership(client, team, database) -> None:
+    """A share locks the organization first (FOR SHARE), as a removal does, so the deletion of the
+    organization (FOR UPDATE on it, then the memberships) waits instead of deadlocking with it."""
+    conversation = await _conversation(database, team, "member", team.id)
+    async with database.app() as sharing, database.system() as deleting:
+        with acting_as(Principal(user_id=team.users["member"].id, organization_id=team.id)):
+            await ConversationShareService(sharing).share_conversation(
+                conversation, team.users["member"].id, generate_link=True
+            )
+        await deleting.execute(text("SET LOCAL lock_timeout = '200ms'"))
+        with pytest.raises(DBAPIError, match="lock"):
+            await deleting.execute(text("SELECT id FROM organizations WHERE id = :o FOR UPDATE"), {"o": team.id})
+        await sharing.rollback()
+
+
+async def test_a_link_created_while_the_organization_is_deleted_neither_deadlocks_nor_survives(
+    client, team, database
+) -> None:
+    conversation = await _conversation(database, team, "member", team.id)
+
+    deleted, linked = await asyncio.gather(
+        client.request(
+            "DELETE",
+            f"{API}/orgs/{team.id}",
+            json={"current_password": PASSWORD},
+            headers=team.headers("owner", team.id),
+        ),
+        client.post(
+            f"{API}/conversations/{conversation}/shares",
+            json={"generate_link": True},
+            headers=team.headers("member", team.id),
+        ),
+    )
+
+    assert deleted.status_code == 204, deleted.text
+    assert linked.status_code in (201, 403, 404, 409), linked.text
+    assert await _count_shares(database) == 0
+
+
+async def test_a_request_cannot_create_an_organization_as_populated(client, team, database) -> None:
+    async with database.app() as db:
+        with acting_as(Principal(user_id=team.users["outsider"].id)), pytest.raises(DBAPIError, match="row-level security"):
+            await insert_row(
+                db, "organizations", name="Planted", slug="planted", created_by_user_id=team.users["outsider"].id,
+                populated=True,
+            )
+
+
+async def test_an_administrator_cannot_revoke_a_link_of_another_organization(client, team, database) -> None:
+    """The organization in the path is the boundary: the owner of another organization gets 404
+    for a link of this one, and the link keeps working."""
+    conversation = await _conversation(database, team, "member", team.id)
+    created = await client.post(
+        f"{API}/conversations/{conversation}/shares", json={"generate_link": True}, headers=team.headers("member", team.id)
+    )
+
+    refused = await client.delete(
+        f"{API}/orgs/{team.other}/links/{created.json()['id']}", headers=team.headers("outsider", team.other)
+    )
+
+    assert refused.status_code == 404
+    assert (await client.get(f"{API}/conversations/shared/{created.json()['share_token']}")).status_code == 200
+
+
+async def test_the_links_are_listed_one_page_at_a_time(client, team, database) -> None:
+    for _ in range(3):
+        conversation = await _conversation(database, team, "member", team.id)
+        await client.post(
+            f"{API}/conversations/{conversation}/shares", json={"generate_link": True}, headers=team.headers("member", team.id)
+        )
+    links = f"{API}/orgs/{team.id}/links"
+
+    page = await client.get(links, params={"skip": 1, "limit": 1}, headers=team.headers("owner", team.id))
+    too_large = await client.get(links, params={"limit": ORGANIZATION_LINKS_PAGE + 1}, headers=team.headers("owner", team.id))
+
+    assert page.status_code == 200 and len(page.json()["items"]) == 1 and page.json()["total"] == 3
+    assert too_large.status_code == 422
+
+
+async def test_one_statement_ending_several_memberships_drops_all_their_shares(client, team, database) -> None:
+    conversation = await _conversation(database, team, "owner", team.id)
+    for who in ("member", "viewer"):
+        await client.post(
+            f"{API}/conversations/{conversation}/shares",
+            json={"shared_with": str(team.users[who].id)},
+            headers=team.headers("owner", team.id),
+        )
+    assert await _count_shares(database) == 2
+
+    async with database.system() as db:
+        await db.execute(
+            text("DELETE FROM organization_members WHERE organization_id = :o AND user_id IN (:a, :b)"),
+            {"o": team.id, "a": team.users["member"].id, "b": team.users["viewer"].id},
+        )
+        await db.commit()
+
+    assert await _count_shares(database) == 0

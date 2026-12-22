@@ -158,13 +158,19 @@ def _links_of(organization_id: UUID) -> Select[ConversationShare, str | None, st
 
 
 async def list_links_of_organization(
-    db: AsyncSession, organization_id: UUID
-) -> list[tuple[ConversationShare, str | None, str | None]]:
-    """Keelstone (block B): the public links of the organization's conversations, newest first,
-    with the conversation's title and the creator's address. System read: the caller checked the
-    role."""
-    result = await db.execute(_links_of(organization_id).order_by(ConversationShare.created_at.desc()))
-    return [(share, title, email) for share, title, email in result.all()]
+    db: AsyncSession, organization_id: UUID, *, skip: int, limit: int
+) -> tuple[list[tuple[ConversationShare, str | None, str | None]], int]:
+    """Keelstone (block B): one page of the public links of the organization's conversations,
+    newest first, with the conversation's title and the creator's address, and their number.
+    System read: the caller checked the role."""
+    result = await db.execute(
+        _links_of(organization_id)
+        .order_by(ConversationShare.created_at.desc(), ConversationShare.id)
+        .offset(skip)
+        .limit(limit)
+    )
+    total = await db.scalar(select(func.count()).select_from(_links_of(organization_id).subquery()))
+    return [(share, title, email) for share, title, email in result.all()], total or 0
 
 
 async def get_link_of_organization(

@@ -611,6 +611,14 @@ class TestMigrations:
             assert self._sql(
                 "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'organization_members'::regclass AND NOT tgisinternal"
             ) == [(0,)]
+            # The functions only this migration uses are gone, and chat_files reads its files as
+            # k0020 did (the uploader, or the message).
+            assert self._sql(
+                "SELECT count(*) FROM pg_proc WHERE proname IN ('lock_conversation_member', 'lock_own_membership',"
+                " 'membership_end_drops_shares', 'mark_populated')"
+            ) == [(0,)]
+            (chat_files,) = self._sql("SELECT qual FROM pg_policies WHERE tablename = 'chat_files' AND cmd = 'SELECT'")
+            assert "CASE" not in chat_files[0] and "user_id" in chat_files[0]
             self._alembic("upgrade", "head")
             assert state() == (2, True, True)
             kept = {row[0] for row in self._sql("SELECT id FROM conversation_shares WHERE conversation_id = :c", c=conversation)}
@@ -620,6 +628,8 @@ class TestMigrations:
             assert self._sql(
                 "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'organization_members'::regclass AND NOT tgisinternal"
             ) == [(2,)]
+            (chat_files,) = self._sql("SELECT qual FROM pg_policies WHERE tablename = 'chat_files' AND cmd = 'SELECT'")
+            assert "CASE" in chat_files[0]
         finally:
             self._alembic("upgrade", "head")
             self._sql("DELETE FROM conversations WHERE id = :c", c=conversation)

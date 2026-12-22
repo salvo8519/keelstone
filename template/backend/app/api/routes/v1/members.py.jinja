@@ -8,7 +8,7 @@ from fastapi import APIRouter, Query, Request, status
 
 from app.api.deps import ApiKeySvc, CurrentUser, MemberSvc, OrganizationLinkSvc
 from app.schemas.api_key import ApiKeyRead
-from app.schemas.conversation_share import OrganizationLinkList, OrganizationLinkRead
+from app.schemas.conversation_share import ORGANIZATION_LINKS_PAGE, OrganizationLinkList, OrganizationLinkRead
 from app.schemas.organization import (
     MemberAccessRead,
     MemberRemovalRead,
@@ -124,9 +124,15 @@ async def remove_member(
 
 
 @router.get("/{org_id}/links", response_model=OrganizationLinkList)
-async def list_organization_links(org_id: UUID, service: OrganizationLinkSvc, user: CurrentUser) -> Any:
-    """The public links of the organization's conversations. Requires Owner or Admin."""
-    rows = await service.list_links(org_id, user.id)
+async def list_organization_links(
+    org_id: UUID,
+    service: OrganizationLinkSvc,
+    user: CurrentUser,
+    skip: int = Query(0, ge=0, description="Items to skip"),
+    limit: int = Query(ORGANIZATION_LINKS_PAGE, ge=1, le=ORGANIZATION_LINKS_PAGE, description="Max items to return"),
+) -> Any:
+    """One page of the public links of the organization's conversations. Requires Owner or Admin."""
+    rows, total = await service.list_links(org_id, user.id, skip=skip, limit=limit)
     items = [
         OrganizationLinkRead(
             id=share.id,
@@ -138,7 +144,7 @@ async def list_organization_links(org_id: UUID, service: OrganizationLinkSvc, us
         )
         for share, title, email in rows
     ]
-    return OrganizationLinkList(items=items, total=len(items))
+    return OrganizationLinkList(items=items, total=total)
 
 
 @router.delete("/{org_id}/links/{share_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)

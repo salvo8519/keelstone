@@ -1,8 +1,14 @@
 // Keelstone (block B): the public links of the active organization's conversations, for its owners
 // and administrators, who revoke any of them (audited by the API). Only the conversation's title
 // and the link's creator are shown, never the messages.
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query"
 import type { ColumnDef } from "@tanstack/react-table"
+import { useState } from "react"
 
 import { MembersService, type OrganizationLinkRead } from "@/client"
 import {
@@ -13,6 +19,7 @@ import { LoadingButton } from "@/components/ui/loading-button"
 import useCustomToast from "@/hooks/useCustomToast"
 import { t } from "@/i18n"
 import { formatDateTime } from "@/lib/dates"
+import { firstPage, offsetQuery } from "@/lib/pagination"
 import { handleError } from "@/utils"
 
 const linksKey = (organizationId: string) =>
@@ -76,22 +83,36 @@ const linkColumns = (
   },
 ]
 
-/** The public links of the organization, with the action that revokes each. */
+/** The public links of the organization, one page at a time, with the action that revokes each. */
 export const OrganizationLinks = ({
   organizationId,
 }: {
   organizationId: string
 }) => {
-  const { data } = useQuery({
-    queryKey: linksKey(organizationId),
+  const [pagination, setPagination] = useState(firstPage)
+  const query = offsetQuery(pagination)
+  const { data, isPlaceholderData } = useQuery({
+    queryKey: [...linksKey(organizationId), query],
     queryFn: async () =>
       (
         await MembersService.listOrganizationLinks({
           path: { org_id: organizationId },
+          query,
         })
       ).data,
+    placeholderData: keepPreviousData,
   })
   return (
-    <DataTable columns={linkColumns(organizationId)} data={data?.items ?? []} />
+    <DataTable
+      columns={linkColumns(organizationId)}
+      data={data?.items ?? []}
+      serverPagination={{
+        pagination,
+        onPaginationChange: setPagination,
+        rowCount: data?.total ?? 0,
+        loading: isPlaceholderData,
+        pending: data === undefined,
+      }}
+    />
   )
 }

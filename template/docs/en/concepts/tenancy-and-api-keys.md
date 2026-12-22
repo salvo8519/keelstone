@@ -40,13 +40,15 @@ names this principle "organization segregation". It has these consequences:
   conversation's organization: a suspension stops it, a resumption brings it back. Creating and
   revoking a link are audited (`conversation.link.created`, `conversation.link.revoked`), with
   the actor, the organization and the address of the request. Owners and administrators list
-  the organization's links (`GET /api/v1/orgs/{org_id}/links`, with the conversation's title
+  the organization's links, a page at a time (`GET /api/v1/orgs/{org_id}/links`, with the conversation's title
   and the creator, never the messages) and revoke any of them
   (`DELETE /api/v1/orgs/{org_id}/links/{id}`), also from the organizations screen.
 - When a membership ends, by any path (a removal, leaving, the deletion of an account), the
   shares with that user and the public links they created in the organization are deleted by
   the database in the same transaction; a share being created at that moment holds the
-  membership it names, so the end waits for it and deletes it too. A suspension keeps them:
+  organization and then the membership it names, in the order a removal and a deletion take
+  them, so the end waits for it and deletes it too. Should two changes still wait for each other,
+  the database stops one and the API answers `409` with the code `DATABASE_CONFLICT`, to retry. A suspension keeps them:
   they grant again when it is lifted.
 - An organization is not deleted, nor left without members, as a side effect: its last member
   cannot leave (`400`, code `ORGANIZATION_LAST_MEMBER`) and transfers ownership or deletes the

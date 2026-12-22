@@ -54,8 +54,24 @@ TABLE = "organization_members"
 ORGANIZATIONS = "organizations"
 # Tables whose policies read the rules of this migration.
 SEGREGATED = {TABLE, ORGANIZATIONS, "conversations", "conversation_shares", "chat_files"}
+CHAT_FILES = "chat_files"
 # The rule of an organization without members, as k0020 had it (no column).
 WITHOUT_MEMBERS = "NOT @.has_members({alias}id)"
+# The policies of chat_files as k0020 left them: a file read by its uploader or with its message.
+_ME = tenancy.ME
+PREVIOUS_CHAT_FILES = [
+    tenancy.Policy("SELECT", using=f"user_id = {_ME} OR (message_id IS NOT NULL AND {tenancy._MESSAGE_VISIBLE})"),
+    tenancy.Policy("INSERT", check=f"user_id = {_ME}"),
+    tenancy.Policy("UPDATE", using=f"user_id = {_ME}", check=f"user_id = {_ME}"),
+    tenancy.Policy("DELETE", using=f"user_id = {_ME}"),
+]
+# Functions this migration adds that nothing reads once it is undone.
+ADDED_FUNCTIONS = (
+    "lock_conversation_member(uuid, uuid)",
+    "lock_own_membership(uuid)",
+    "membership_end_drops_shares()",
+    "mark_populated()",
+)
 
 
 def _segregated() -> set[str]:
@@ -81,22 +97,31 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # The functions and the policies of organizations without the columns, before they go.
-    previous = [
-        replace(policy, using=policy.using.replace(tenancy._never_populated(), WITHOUT_MEMBERS.format(alias="")), requires=())
-        if policy.using and "populated" in policy.requires
+    # The functions and the policies of organizations and chat_files without the columns and the
+    # rules of this migration, before the columns go.
+    without = WITHOUT_MEMBERS.format(alias="")
+
+    def previous(rule: str | None) -> str | None:
+        return rule.replace(tenancy._never_populated(), without) if rule else rule
+
+    organizations = [
+        replace(policy, using=previous(policy.using), check=previous(policy.check), requires=())
+        if "populated" in policy.requires
         else policy
         for policy in tenancy.POLICIES[ORGANIZATIONS]
     ]
     with (
         patch.object(tenancy, "MEMBERSHIP_IN_FORCE", "true"),
         patch.object(tenancy, "ORGANIZATION_NEVER_POPULATED", WITHOUT_MEMBERS),
-        patch.dict(tenancy.POLICIES, {ORGANIZATIONS: previous}),
+        patch.dict(tenancy.POLICIES, {ORGANIZATIONS: organizations, CHAT_FILES: PREVIOUS_CHAT_FILES}),
     ):
-        for statement in segregation_statements({TABLE, ORGANIZATIONS}):
+        for statement in segregation_statements({TABLE, ORGANIZATIONS} | (_segregated() & {CHAT_FILES})):
             op.execute(statement)
     for trigger in (tenancy.MEMBERSHIP_END_TRIGGER, tenancy.POPULATED_TRIGGER):
         op.execute(f'DROP TRIGGER IF EXISTS {trigger} ON "{TABLE}"')
+    security = security_schema("public")
+    for function in ADDED_FUNCTIONS:
+        op.execute(f'DROP FUNCTION IF EXISTS "{security}".{function}')
     op.drop_column(ORGANIZATIONS, "populated")
     op.drop_constraint(op.f(f"{TABLE}_suspended_by_fkey"), TABLE, type_="foreignkey")
     op.drop_column(TABLE, "suspended_by")

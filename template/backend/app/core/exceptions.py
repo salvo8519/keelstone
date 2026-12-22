@@ -154,6 +154,17 @@ class DatabaseBusyError(ExternalServiceError):
         )
 
 
+class DatabaseConflictError(ConflictError):
+    """Keelstone: the database stopped the request because it waited for a change that waited for
+    it (a deadlock, SQLSTATE 40P01): 409, nothing was changed, and the client may try again."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            message="The change conflicted with another one in progress. Try again.",
+            code="DATABASE_CONFLICT",
+        )
+
+
 class DatabaseError(AppException):
     """Database error (500)."""
 
