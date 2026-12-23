@@ -1362,6 +1362,27 @@ def test_a_pseudonym_is_one_per_person_and_depends_on_the_key(monkeypatch: pytes
     monkeypatch.setattr(settings, "AUDIT_PSEUDONYM_KEY", secrets.token_hex(32))
     assert account_deletion.pseudonym(first) != alias
 
+
+async def test_a_viewer_of_the_organization_reads_its_conversations_and_writes_none(client, database) -> None:
+    """Keelstone (#88, maintainer decision): an organization viewer is read only everywhere: it
+    starts no conversation and adds no message, also to a conversation it wrote before its
+    demotion (403, from the service and from the database rule), and still reads it."""
+    ada, bob = await _user(database, "ada@example.com"), await _user(database, "bob@example.com")
+    team = await _team(database, "Team", owner=ada.id, members={bob.id: "viewer"})
+    async with database.system() as s:
+        earlier = await insert_row(s, "conversations", user_id=bob.id, organization_id=team, title="before")
+        await s.commit()
+    headers = {**await _bearer(database, bob), "X-Organization-Id": str(team)}
+    message = {"role": "user", "content": "hello"}
+
+    assert (await client.post(f"{API}/conversations", json={}, headers=headers)).status_code == 403
+    assert (await client.post(f"{API}/conversations/{earlier}/messages", json=message, headers=headers)).status_code == 403
+    assert (await client.get(f"{API}/conversations/{earlier}/messages", headers=headers)).status_code == 200
+    assert await _rows(database, "SELECT id FROM messages WHERE conversation_id = :c", c=earlier) == []
+    await _execute(database, "UPDATE organization_members SET role = 'member' WHERE organization_id = :o AND user_id = :u",
+                   o=team, u=bob.id)
+    assert (await client.post(f"{API}/conversations", json={}, headers=headers)).status_code == 201
+    assert (await client.post(f"{API}/conversations/{earlier}/messages", json=message, headers=headers)).status_code == 201
 {%- if use_pydantic_deep and use_jwt %}
 
 
@@ -1418,6 +1439,33 @@ async def test_clearing_the_users_hands_their_projects_over_too(client, database
         await db.commit()
     assert await _rows(database, "SELECT owner_id FROM projects WHERE id = :p", p=shared) == [(root.id,)]
     assert await _rows(database, "SELECT id FROM projects WHERE id = :p", p=alone) == []
+
+
+async def test_a_conversation_is_created_only_in_a_project_the_caller_may_write(client, database) -> None:
+    """Keelstone (#88): POST /conversations names a project: 404 for an unknown project, one of
+    another organization or one without a role, 403 for a viewer, 201 for a writer; never a 500."""
+    ada, bob = await _user(database, "ada@example.com"), await _user(database, "bob@example.com")
+    team = await _team(database, "Team", owner=ada.id, members={bob.id: "member"})
+    other = await _team(database, "Other", owner=bob.id)
+    mine, theirs, elsewhere = (
+        await _project_in(database, team, ada.id),
+        await _project_in(database, team, ada.id),
+        await _project_in(database, other, bob.id),
+    )
+    await _execute(database, "INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'viewer')",
+                   p=mine, u=bob.id)
+    headers = {**await _bearer(database, bob), "X-Organization-Id": str(team)}
+
+    async def create(project: uuid.UUID) -> int:
+        return (await client.post(f"{API}/conversations", json={"project_id": str(project)}, headers=headers)).status_code
+
+    assert await create(uuid.uuid4()) == 404
+    assert await create(elsewhere) == 404
+    assert await create(theirs) == 404
+    assert await create(mine) == 403
+    await _execute(database, "UPDATE project_members SET role = 'editor' WHERE project_id = :p AND user_id = :u",
+                   p=mine, u=bob.id)
+    assert await create(mine) == 201
 
 
 async def test_a_purged_owner_alone_in_a_project_takes_it_and_its_chats(client, database) -> None:

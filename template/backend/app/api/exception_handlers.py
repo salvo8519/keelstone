@@ -17,9 +17,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from sqlalchemy.exc import DBAPIError
 
-from app.core.exceptions import AppException, DatabaseBusyError, DatabaseConflictError
+from app.core.exceptions import AppException, AuthorizationError, DatabaseBusyError, DatabaseConflictError
 from app.core.i18n import N_
 from app.core.problems import problem_response
+from app.db.results import refused_by_database, sqlstate
 
 # Keelstone: messages of the framework's own errors, so that they are translated too.
 FRAMEWORK_MESSAGES = (
@@ -137,8 +138,7 @@ DEADLOCK_STATE = "40P01"
 
 
 def _sqlstate(exc: BaseException) -> str | None:
-    orig = getattr(exc, "orig", None)  # the driver's error, as SQLAlchemy's asyncpg adapter wraps it
-    return getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    return sqlstate(exc)
 
 
 def database_busy(exc: BaseException) -> bool:
@@ -155,6 +155,10 @@ async def database_exception_handler(request: HTTPConnection, exc: DBAPIError) -
     # in one order): 409 with a static message, the transaction rolled back.
     if _sqlstate(exc) == DEADLOCK_STATE:
         return await app_exception_handler(request, DatabaseConflictError())
+    # Keelstone (#88): row level security or a privilege refused the statement: the caller may not
+    # do it (403), not a failure of the server; a service check should have answered first.
+    if refused_by_database(exc):
+        return await app_exception_handler(request, AuthorizationError(message="Your role does not allow this action"))
     return await unhandled_exception_handler(request, exc)
 
 

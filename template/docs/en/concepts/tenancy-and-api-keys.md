@@ -11,6 +11,13 @@ carries it in the `X-Organization-Id` header, and the backend checks the members
 using it. A request that names none acts in the user's personal organization: every request acts
 in exactly one organization.
 
+| Role | In the organization |
+| --- | --- |
+| Owner | Everything an administrator does, and grants or transfers the owner role. |
+| Admin | Manages members and viewers, invitations and API keys, and works as a member. |
+| Member | Starts conversations and chats with the agent, creates projects, and changes the organization's knowledge bases. |
+| Viewer | Read only everywhere: reads what is shared with them and the organization's knowledge bases, and writes nothing. The agent chat refuses a viewer on the handshake (close code `4003`) and at every turn; creating a conversation or a message answers `403`, also in a conversation they wrote before; the database refuses the same writes. |
+
 The database separates tenants by membership and by the active organization: a user's
 requests read the rows of the active organization, as a member in force, and their personal
 resources only while the active organization is their personal one (see below). A transaction
@@ -74,7 +81,10 @@ names this principle "organization segregation". It has these consequences:
   chat, which acts in the organization named on its handshake, continues only a conversation of
   that project and checks the role at every turn, so a member made viewer or removed while the
   chat is open gets the next turn refused before the agent runs and nothing is charged. The API
-  answers `403` to a viewer's change and `404` to someone without a role. A
+  answers `403` to a viewer's change and `404` to someone without a role, an unknown project or
+  a project of another organization, also when a conversation is created in a project. A share
+  or a public link of a project conversation works only while its creator has a role in the
+  project: leaving the project, or handing it over, deletes those they created. A
   project's container and volume are named after its id (`pd-<id>`, `pd-vol-<id>`), never
   chosen by a client.
 - A personal organization is created by the system, one per user; nobody makes an organization
@@ -163,7 +173,8 @@ every transaction of the application login writes it into transaction-local sett
 
 - a conversation is private to its author unless shared, with active members of its
   organization only, and is reached in its organization only; owners and administrators of an
-  organization see aggregates (tool usage, ratings), never members' chats;
+  organization see aggregates (tool usage, ratings), never members' chats; a viewer writes in
+  no conversation, whatever a share grants;
 - roles are checked in the database too: only owners and administrators manage API keys,
   members and invitations; an administrator manages members and viewers only, the owner role
   is granted by an owner, and an organization's creator becomes its owner once; a suspended

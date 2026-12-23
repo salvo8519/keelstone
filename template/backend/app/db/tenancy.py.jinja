@@ -122,7 +122,13 @@ SYSTEM_FUNCTIONS = (
     "queue_workspace_removal(uuid)",
     "drop_project_members_outside_organization(uuid)",
     "organization_successor(uuid, uuid)",
+    "drop_project_shares_of(uuid, uuid)",
+{%- if use_pydantic_deep and use_jwt %}
+    "project_role_of(uuid, uuid)",
+{%- endif %}
 )
+# Keelstone (#88): the trigger on project_members that ends what a member leaves behind there.
+PROJECT_MEMBER_END_TRIGGER = f"{POLICY_PREFIX}project_member_end_drops_shares"
 
 # Policies name the security schema "@"; table_statements writes the real one.
 S = "@"
@@ -417,7 +423,8 @@ POLICIES: dict[str, list[Policy]] = {
             "INSERT",
             check=f"NOT is_demo AND NOT author_deleted AND ("
             # Keelstone (#88): in the active organization (every conversation has one, k0023).
-            f"(user_id = {ME} AND {_in_active('organization_id')})"
+            # Keelstone (#88): and only by a writer of the organization (a viewer reads only).
+            f"(user_id = {ME} AND {_org_writer('organization_id')})"
             f" OR (user_id IS NULL AND {S}.is_service() AND {_in_active('organization_id')}))"
 {%- if use_pydantic_deep and use_jwt %}
             f" AND {PROJECT_CONVERSATION}",
@@ -753,6 +760,26 @@ def _functions(schema: str) -> list[str]:
                           WHERE m.project_id = p.id AND m.user_id = {S}.current_user_id())
                    END AS role
                    FROM projects p WHERE p.id = project) r $$""",
+        # Keelstone (#88): the role of ``member`` (not the acting principal) in a project, by the rule
+        # of project_role without the active organization: for the system only (SYSTEM_FUNCTIONS),
+        # which checks that the creator of a public link of a project conversation still has one.
+        f"""CREATE OR REPLACE FUNCTION {S}.project_role_of(member uuid, project uuid) RETURNS text {definer} AS
+            $$ SELECT CASE
+                WHEN r.role IS NULL THEN NULL
+                WHEN EXISTS (SELECT 1 FROM {_t('organization_members')} m WHERE m.organization_id = r.organization_id
+                             AND m.user_id = member AND m.role::text = '{OrgRole.VIEWER.value}' AND {_in_force('m')})
+                    THEN '{PROJECT_MEMBER_ROLES[0]}'
+                ELSE r.role
+               END
+               FROM (SELECT p.organization_id, CASE
+                    WHEN NOT EXISTS (SELECT 1 FROM {_t('organization_members')} m
+                                     WHERE m.organization_id = p.organization_id AND m.user_id = member
+                                       AND {_in_force('m')}) THEN NULL
+                    WHEN p.owner_id = member THEN 'owner'
+                    ELSE (SELECT pm.role::text FROM {_t('project_members')} pm
+                          WHERE pm.project_id = p.id AND pm.user_id = member)
+                   END AS role
+                   FROM {_t('projects')} p WHERE p.id = project) r $$""",
         # Keelstone (#88): whether ``member`` holds a membership in force in the project's
         # organization (who a project member may be); answered to its owner and admins only.
         f"""CREATE OR REPLACE FUNCTION {S}.project_organization_member(project uuid, member uuid)
@@ -770,15 +797,20 @@ def _functions(schema: str) -> list[str]:
         # grants nothing to anyone else. Every conversation has an organization (#88, k0023).
         conversation_project_role_statement(schema),
         # Keelstone (#88): a conversation of a project is used within the project role: nothing
-        # without one, read only for a viewer (conversation_project_role).
+        # without one, read only for a viewer (conversation_project_role). Keelstone (#88,
+        # maintainer decision): a viewer of the organization reads its conversations, their own and
+        # those shared with them, and writes in none.
         f"""CREATE OR REPLACE FUNCTION {S}.conversation_access(conv uuid) RETURNS text {definer} AS
             $$ SELECT CASE
                 WHEN access IS NULL THEN NULL
                 WHEN project_role IS NULL THEN NULL
-                WHEN project_role = '{OrgRole.VIEWER.value}' THEN 'view'
+                WHEN project_role = '{OrgRole.VIEWER.value}' OR reader THEN 'view'
                 ELSE access
                END
-               FROM (SELECT {S}.conversation_project_role(conv) AS project_role, {S}.conversation_base_access(conv) AS access) a $$""",
+               FROM (SELECT {S}.conversation_project_role(conv) AS project_role,
+                            {S}.conversation_base_access(conv) AS access,
+                            EXISTS (SELECT 1 FROM {_t('conversations')} c
+                                    WHERE c.id = conv AND {S}.has_org_role(c.organization_id, ARRAY['{OrgRole.VIEWER.value}'])) AS reader) a $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.conversation_base_access(conv uuid) RETURNS text {definer} AS
             $$ SELECT CASE
                 WHEN NOT ({_in_active('c.organization_id')}) THEN NULL
@@ -917,6 +949,29 @@ def _functions(schema: str) -> list[str]:
                     array_position(ARRAY[{", ".join(f"'{role}'" for role in SUCCESSOR_ROLES)}], m.role::text),
                     m.joined_at, m.user_id
                 LIMIT 1 $$""",
+        # Keelstone (#88): deletes the shares and public links ``member`` made on the conversations of
+        # ``project``, once they have no role in it (removed from it, or no longer its owner): a
+        # link must not keep showing a project chat its creator can no longer read. Nothing without
+        # the project tables.
+        f"""CREATE OR REPLACE FUNCTION {S}.drop_project_shares_of(project uuid, member uuid) RETURNS void
+            LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                IF {project_tables_missing} THEN
+                    RETURN;
+                END IF;
+                DELETE FROM {_t('conversation_shares')} s USING {_t('conversations')} c
+                 WHERE c.id = s.conversation_id AND c.project_id = project AND s.shared_by = member;
+            END $$""",
+        # Keelstone (#88): trigger of PROJECT_MEMBER_END_TRIGGER: whichever path ends a project
+        # membership (a removal from the project, the end of the organization membership), the
+        # shares and links the member made in the project go with it.
+        f"""CREATE OR REPLACE FUNCTION {S}.project_member_end_drops_shares() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                PERFORM {S}.drop_project_shares_of(project_id, user_id)
+                    FROM (SELECT DISTINCT project_id, user_id FROM gone) members;
+                RETURN NULL;
+            END $$""",
         # Keelstone (#88): writes the outbox event that removes the workspace (container and volume)
         # of a project about to be deleted, in the transaction that deletes it; the worker removes
         # it after the commit (app/services/project.py). The one source of that event: used by
@@ -978,6 +1033,7 @@ def _functions(schema: str) -> list[str]:
                     IF successor IS NOT NULL THEN
                         DELETE FROM {_t('project_members')} WHERE project_id = project.id AND user_id = successor;
                         UPDATE {_t('projects')} SET owner_id = successor WHERE id = project.id;
+                        PERFORM {S}.drop_project_shares_of(project.id, departed);
                         INSERT INTO {_t('app_admin_audit_logs')}
                             (id, actor_user_id, action, organization_id, target_type, target_id, details)
                         VALUES (gen_random_uuid(), {S}.current_user_id(), '{PROJECT_OWNERSHIP_TRANSFERRED}', org,
@@ -1216,6 +1272,8 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
         statements.append(_session_version_statement(schema))
     if table == "organization_members":
         statements.append(_membership_triggers_statement(schema))
+    if table == "project_members":
+        statements.append(_project_member_trigger_statement(schema))
     return statements
 
 
@@ -1235,6 +1293,21 @@ def _membership_triggers_statement(schema: str) -> str:
                 CREATE TRIGGER {POPULATED_TRIGGER} AFTER INSERT ON "organization_members"
                     FOR EACH ROW EXECUTE FUNCTION {S}.mark_populated();
             END IF;
+        END $$
+        """,
+        schema,
+    )
+
+
+def _project_member_trigger_statement(schema: str) -> str:
+    """The trigger of ``PROJECT_MEMBER_END_TRIGGER`` (Keelstone, #88)."""
+    return _resolve(
+        f"""
+        DO $$ BEGIN
+            DROP TRIGGER IF EXISTS {PROJECT_MEMBER_END_TRIGGER} ON "project_members";
+            CREATE TRIGGER {PROJECT_MEMBER_END_TRIGGER} AFTER DELETE ON "project_members"
+                REFERENCING OLD TABLE AS gone
+                FOR EACH STATEMENT EXECUTE FUNCTION {S}.project_member_end_drops_shares();
         END $$
         """,
         schema,

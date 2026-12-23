@@ -5,11 +5,26 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db.models.project import Project, ProjectMember
+{%- if enable_teams and use_postgresql %}
+from app.db.tenancy import security_schema
+{%- endif %}
+
+
+{%- if enable_teams and use_postgresql %}
+
+
+async def acting_role(db: AsyncSession, project_id: UUID) -> str | None:
+    """Keelstone (#88): the acting principal's role in the project, from the database's one rule
+    (``project_role`` in app/db/tenancy.py: in the active organization, capped by the
+    organization role); None without one, or for a project that is not reached."""
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    return await db.scalar(text(f'SELECT "{schema}".project_role(:p)'), {"p": project_id})
+{%- endif %}
 
 
 async def get_project_by_id(

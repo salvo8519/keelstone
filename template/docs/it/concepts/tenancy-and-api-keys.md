@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 57a6a706b7b3 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 6b61757d379d -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -11,6 +11,13 @@ admin, member o viewer. Il frontend permette di scegliere l'organizzazione attiv
 richiesta la porta nell'header `X-Organization-Id`, e il backend verifica l'appartenenza prima
 di usarla. Una richiesta che non ne indica nessuna agisce nell'organizzazione personale
 dell'utente: ogni richiesta agisce in una sola organizzazione.
+
+| Ruolo | Nell'organizzazione |
+| --- | --- |
+| Owner | Tutto ciò che fa un admin, e assegna o trasferisce il ruolo owner. |
+| Admin | Gestisce membri e viewer, inviti e API key, e lavora come un member. |
+| Member | Apre conversazioni e usa la chat con l'agente, crea progetti e modifica le knowledge base dell'organizzazione. |
+| Viewer | Solo lettura ovunque: legge ciò che gli è condiviso e le knowledge base dell'organizzazione, e non scrive nulla. La chat con l'agente rifiuta un viewer all'apertura (codice di chiusura `4003`) e a ogni turno; creare una conversazione o un messaggio risponde `403`, anche in una conversazione scritta prima; il database rifiuta le stesse scritture. |
 
 Il database separa i tenant in base all'appartenenza e all'organizzazione attiva: le richieste
 di un utente leggono le righe dell'organizzazione attiva, come membro attivo, e le sue risorse
@@ -79,7 +86,10 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   una conversazione di quel progetto e controlla il ruolo a ogni turno, quindi a un membro reso
   viewer o tolto mentre la chat è aperta il turno successivo viene rifiutato prima che l'agente
   parta e nulla viene addebitato. L'API risponde `403` alla modifica di un viewer e `404` a chi non
-  ha un ruolo. Il container e il volume di un progetto prendono il nome dal suo id
+  ha un ruolo, a un progetto sconosciuto o di un'altra organizzazione, anche quando si crea una
+  conversazione in un progetto. Una condivisione o un link pubblico di una conversazione di
+  progetto funziona solo finché il suo autore ha un ruolo nel progetto: uscire dal progetto, o
+  cederlo, elimina quelli che ha creato. Il container e il volume di un progetto prendono il nome dal suo id
   (`pd-<id>`, `pd-vol-<id>`), mai scelto da un client.
 - Un'organizzazione personale la crea il sistema, una per utente; nessuno rende personale
   un'organizzazione né cambia di chi è.
@@ -170,7 +180,8 @@ e ogni transazione del login applicativo lo scrive in impostazioni locali alla t
 
 - una conversazione è privata del suo autore, salvo condivisione, solo con membri attivi della
   sua organizzazione, e si raggiunge solo nella sua organizzazione; owner e admin di
-  un'organizzazione vedono gli aggregati (uso dei tool, valutazioni), mai le chat dei membri;
+  un'organizzazione vedono gli aggregati (uso dei tool, valutazioni), mai le chat dei membri; un
+  viewer non scrive in nessuna conversazione, qualunque cosa conceda una condivisione;
 - i ruoli sono verificati anche nel database: solo owner e admin gestiscono API key, membri e
   inviti; un admin gestisce solo membri e viewer, il ruolo owner lo assegna un owner, e chi
   crea un'organizzazione ne diventa owner una sola volta; un'appartenenza sospesa non conta;

@@ -100,3 +100,28 @@ async def test_a_request_that_waits_too_long_for_a_lock_answers_busy(database) -
     assert busy.json()["detail"] == gettext(
         "The service is busy right now. Try again in a few seconds.", "it"
     )
+
+
+async def test_a_refusal_of_the_database_answers_forbidden_not_a_server_error() -> None:
+    """Keelstone (#88): row level security or a privilege refusing a statement is a 403 the service
+    should have answered, never a 500."""
+    refusal = DBAPIError(
+        "INSERT ...", {}, SimpleNamespace(sqlstate="42501", args=("new row violates row-level security policy",))
+    )
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": [], "query_string": b""})
+
+    answer = await database_exception_handler(request, refusal)
+
+    assert answer is not None and answer.status_code == 403
+    assert "row-level" not in json.loads(bytes(answer.body))["detail"]
+
+
+def test_stored_text_refuses_a_nul_character() -> None:
+    """Keelstone (#88): PostgreSQL text cannot hold NUL; a message or a title with one is a 422."""
+    from pydantic import ValidationError
+
+    from app.schemas.conversation import MessageCreate
+
+    with pytest.raises(ValidationError):
+        MessageCreate(role="user", content="a\x00b")
+    assert MessageCreate(role="user", content="ab").content == "ab"

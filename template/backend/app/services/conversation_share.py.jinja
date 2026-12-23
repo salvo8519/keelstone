@@ -229,6 +229,16 @@ class ConversationShareService:
         ):
             raise NotFoundError(message="Share link not found or expired")
 {%- endif %}
+{%- if use_pydantic_deep and use_jwt %}
+        # Keelstone (#88): a link of a project conversation is valid only while its creator has a
+        # role in the project (the end of a project membership also deletes it).
+        project_id = getattr(conv, "project_id", None)
+        if project_id is not None and (
+            share.shared_by is None
+            or await conversation_share_repo.member_project_role(self.db, share.shared_by, project_id) is None
+        ):
+            raise NotFoundError(message="Share link not found or expired")
+{%- endif %}
         return {
             "conversation": {
                 "id": str(conv.id),

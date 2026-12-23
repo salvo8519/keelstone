@@ -816,6 +816,9 @@ ORGANIZATION_QUERY = "organization_id"
 # when the user's access to it is suspended (block B): static reasons, one code each.
 ORGANIZATION_NOT_AVAILABLE_CLOSE = (4004, "Organization not available")
 MEMBERSHIP_SUSPENDED_CLOSE = (4005, "Membership suspended")
+# Keelstone (#88, maintainer decision): a viewer of the organization reads its conversations and
+# opens no chat with the agent (the project chat closes with the same code).
+READ_ONLY_CLOSE = (4003, "Read only")
 
 
 async def get_active_organization_ws(websocket: WebSocket, user: CurrentUserWS) -> UUID:
@@ -827,8 +830,9 @@ async def get_active_organization_ws(websocket: WebSocket, user: CurrentUserWS) 
 
     Raises:
         WebSocketException: The named organization is not one of the user's
-            (``ORGANIZATION_NOT_AVAILABLE_CLOSE``), or the user's access to it is suspended
-            (``MEMBERSHIP_SUSPENDED_CLOSE``).
+            (``ORGANIZATION_NOT_AVAILABLE_CLOSE``), the user's access to it is suspended
+            (``MEMBERSHIP_SUSPENDED_CLOSE``), or the user is a viewer of it (``READ_ONLY_CLOSE``:
+            the connections that use it are chats with the agent).
     """
     requested = websocket.query_params.get(ORGANIZATION_QUERY)
     not_available = WebSocketException(*ORGANIZATION_NOT_AVAILABLE_CLOSE)
@@ -839,10 +843,13 @@ async def get_active_organization_ws(websocket: WebSocket, user: CurrentUserWS) 
     try:
         async with get_db_context() as db:
             organization = await resolve_active_organization(db, user.id, organization_id)
+            membership = await _member_repo.get(db, organization_id=organization.id, user_id=user.id)
     except NotFoundError:
         raise not_available from None
     except AuthorizationError:
         raise WebSocketException(*MEMBERSHIP_SUSPENDED_CLOSE) from None
+    if membership is None or membership.role == OrgRole.VIEWER.value:
+        raise WebSocketException(*READ_ONLY_CLOSE)
     await bind_organization(None, organization.id)
     bind_telemetry(organization_id=organization.id)
     return organization.id

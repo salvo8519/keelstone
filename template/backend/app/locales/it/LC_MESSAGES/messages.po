@@ -356,6 +356,9 @@ msgstr "Organizzazione personale non trovata: registrati di nuovo"
 msgid "Viewers cannot create projects"
 msgstr "I viewer non possono creare progetti"
 
+msgid "Viewers read the organization's conversations and do not write in them"
+msgstr "I viewer leggono le conversazioni dell'organizzazione e non vi scrivono"
+
 msgid "Your project role does not allow this action"
 msgstr "Il tuo ruolo nel progetto non consente questa azione"
 
@@ -613,6 +616,9 @@ msgstr "Non sei più membro di questa organizzazione."
 
 msgid "The conversation could not be saved, so the agent did not answer. Try again."
 msgstr "Non è stato possibile salvare la conversazione, quindi l'agente non ha risposto. Riprova."
+
+msgid "Viewers read the organization's conversations and do not chat with the agent."
+msgstr "I viewer leggono le conversazioni dell'organizzazione e non usano la chat con l'agente."
 
 msgid "There is no pending action to resume."
 msgstr "Non ci sono azioni in sospeso da riprendere."

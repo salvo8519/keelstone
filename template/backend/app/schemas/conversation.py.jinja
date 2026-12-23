@@ -10,7 +10,7 @@ from uuid import UUID
 
 from pydantic import Field
 
-from app.schemas.base import BaseSchema, TimestampSchema
+from app.schemas.base import BaseSchema, StoredText, TimestampSchema
 
 
 
@@ -71,7 +71,7 @@ class MessageBase(BaseSchema):
     """Base message schema."""
 
     role: Literal["user", "assistant", "system"] = Field(..., description="Message role")
-    content: str = Field(..., description="Message content")
+    content: StoredText = Field(..., description="Message content")
     thinking: str | None = Field(default=None, description="Reasoning trace (assistant turns)")
 
 
@@ -126,7 +126,7 @@ class MessageReadSimple(MessageBase, TimestampSchema):
 class ConversationBase(BaseSchema):
     """Base conversation schema."""
 
-    title: str | None = Field(default=None, max_length=255, description="Conversation title")
+    title: StoredText | None = Field(default=None, max_length=255, description="Conversation title")
 
 
 class ConversationCreate(ConversationBase):
@@ -153,7 +153,7 @@ class ConversationCreate(ConversationBase):
 class ConversationUpdate(BaseSchema):
     """Schema for updating a conversation."""
 
-    title: str | None = Field(default=None, max_length=255)
+    title: StoredText | None = Field(default=None, max_length=255)
     is_archived: bool | None = None
 {%- if enable_teams and enable_rag and use_jwt %}
     active_knowledge_base_ids: list[UUID] | None = Field(

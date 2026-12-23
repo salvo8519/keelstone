@@ -200,7 +200,11 @@ async def test_only_the_application_login_executes_the_security_functions(world:
     # system (the membership-end trigger): a request cannot hand over, delete or queue anything.
     system_only = {
         "hand_over_projects", "queue_workspace_removal", "drop_project_members_outside_organization",
-        "organization_successor",
+        "organization_successor", "drop_project_shares_of",
+{%- if use_pydantic_deep and use_jwt %}
+        # The project role of someone else, which a public link of a project chat needs.
+        "project_role_of",
+{%- endif %}
     }
     assert {name for name, _, tenant in rows if not tenant} == system_only
     security = f'"{security_schema(world.db.schema)}"'
@@ -208,6 +212,10 @@ async def test_only_the_application_login_executes_the_security_functions(world:
         f"SELECT {security}.hand_over_projects(:o, :u)",
         f"SELECT {security}.organization_successor(:o, :u)",
         f"SELECT {security}.drop_project_members_outside_organization(:o)",
+        f"SELECT {security}.drop_project_shares_of(:o, :u)",
+{%- if use_pydantic_deep and use_jwt %}
+        f"SELECT {security}.project_role_of(:u, :o)",
+{%- endif %}
     ):
         await _refused(world, _user(world, world.c), call, o=world.org_a, u=world.c)
     await _refused(world, _user(world, world.c), f"SELECT {security}.queue_workspace_removal(:o)", o=world.org_a)
@@ -1345,6 +1353,37 @@ async def test_two_exits_that_wait_on_each_other_do_not_deadlock(world: World) -
         await exit_a1
         await second.commit()
     assert await _owner_of(world, project) == world.c
+
+
+async def test_a_link_of_a_project_chat_ends_with_its_creator_project_role(world: World) -> None:
+    """Keelstone (#88): an editor removed from the project takes the links and shares they made in it
+    with them; a link whose creator has no role in the project is not served either."""
+    from app.core.exceptions import NotFoundError
+    from app.services.conversation_share import ConversationShareService
+
+    project = await _project(world, world.a1)
+    await _system(world, "INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'editor')",
+                  p=project, u=world.a2)
+    chat = await _seed(world, "conversations", user_id=world.a2, organization_id=world.org_a, project_id=project, title="t")
+    link = await _seed(world, "conversation_shares", conversation_id=chat, shared_by=world.a2, shared_with=None,
+                       share_token=f"t{uuid.uuid4().hex}", permission="view")
+    share = await _seed(world, "conversation_shares", conversation_id=chat, shared_by=world.a2, shared_with=world.a1,
+                        permission="view")
+    token = (await _system(world, "SELECT share_token FROM conversation_shares WHERE id = :s", s=link))[0][0]
+    async with world.db.system() as session:
+        assert (await ConversationShareService(session).get_by_token(token))["conversation"]["id"] == str(chat)
+    await _system(world, "DELETE FROM project_members WHERE project_id = :p AND user_id = :u", p=project, u=world.a2)
+    assert await _system(world, "SELECT id FROM conversation_shares WHERE id IN (:a, :b)", a=link, b=share) == []
+    # A link whose creator never had a role in the project (written by the system) is refused too.
+    await _system(world, "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES (:id, :o, :u, 'member')",
+                  id=uuid.uuid4(), o=world.org_a, u=world.c)
+    stray = f"t{uuid.uuid4().hex}"
+    await _seed(world, "conversation_shares", conversation_id=chat, shared_by=world.c, shared_with=None,
+                share_token=stray, permission="view")
+    async with world.db.system() as session:
+        for value in (token, stray):
+            with pytest.raises(NotFoundError):
+                await ConversationShareService(session).get_by_token(value)
 
 
 async def test_project_members_hold_a_member_role_and_are_checked_by_managers_only(world: World) -> None:
