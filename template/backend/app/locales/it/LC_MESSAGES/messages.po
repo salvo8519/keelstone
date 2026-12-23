@@ -353,6 +353,9 @@ msgstr "L'organizzazione personale non può essere eliminata"
 msgid "Personal organization not found — please re-register"
 msgstr "Organizzazione personale non trovata: registrati di nuovo"
 
+msgid "Viewers cannot create projects"
+msgstr "I viewer non possono creare progetti"
+
 msgid "Your project role does not allow this action"
 msgstr "Il tuo ruolo nel progetto non consente questa azione"
 

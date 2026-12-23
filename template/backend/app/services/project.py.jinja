@@ -15,6 +15,7 @@ from app.core.exceptions import AlreadyExistsError, AuthorizationError, BadReque
 from app.db.models.project import Project, ProjectMember
 from app.repositories import project_repo
 {%- if enable_teams and use_postgresql %}
+from app.db.models.organization import ORG_WRITER_ROLES
 from app.repositories import member_repo
 {%- endif %}
 from app.schemas.project import ProjectCreate, ProjectMemberCreate, ProjectMemberUpdate, ProjectUpdate
@@ -94,7 +95,20 @@ class ProjectService:
             logger.warning("Could not remove Docker resources for %s: %s", container_name, exc)
 
     async def create(self, data: ProjectCreate, *, owner_id: UUID, organization_id: UUID | None = None) -> Project:
-        """Create a project, in the active organization, and provision its Docker volume."""
+        """Create a project, in the active organization, and provision its Docker volume.
+
+        Raises:
+            AuthorizationError: The user is a viewer of the organization (Keelstone, #88).
+        """
+{%- if enable_teams and use_postgresql %}
+        # Keelstone (#88): viewers read an organization's content and create none of it; the same
+        # rule holds in row level security.
+        membership = await member_repo.get(self.db, organization_id=_required(organization_id), user_id=owner_id)
+        if membership is None or membership.role not in ORG_WRITER_ROLES:
+            raise AuthorizationError(
+                message="Viewers cannot create projects", details={"required": list(ORG_WRITER_ROLES)}
+            )
+{%- endif %}
         project_id = _uuid4()
         container_name, volume_name = self._make_names(str(project_id))
         project = await project_repo.create_project(

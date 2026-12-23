@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 65c635e82541 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 8a7b00c95eb5 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -9,11 +9,13 @@ i loro dati restano separati e come gli altri sistemi ottengono l'accesso.
 Ogni utente ha un'organizzazione personale e può appartenere ad altre, con un ruolo: owner,
 admin, member o viewer. Il frontend permette di scegliere l'organizzazione attiva; ogni
 richiesta la porta nell'header `X-Organization-Id`, e il backend verifica l'appartenenza prima
-di usarla.
+di usarla. Una richiesta che non ne indica nessuna agisce nell'organizzazione personale
+dell'utente: ogni richiesta agisce in una sola organizzazione.
 
 Il database separa i tenant in base all'appartenenza e all'organizzazione attiva: le richieste
 di un utente leggono le righe dell'organizzazione attiva, come membro attivo, e le sue risorse
-personali solo quando l'organizzazione attiva è quella personale (vedi sotto). L'organizzazione
+personali solo quando l'organizzazione attiva è quella personale (vedi sotto). Una transazione
+che non lega alcuna organizzazione non legge né le une né le altre. L'organizzazione
 attiva decide anche dove vanno i nuovi dati e cosa elencano le schermate. Le API key agiscono
 solo per la loro organizzazione.
 
@@ -32,7 +34,7 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   suoi messaggi, chiamate ai tool e valutazioni.
 - Una conversazione si condivide solo con un membro attivo della sua organizzazione. Una
   condivisione con un utente che non lo è non concede nulla, ed è rifiutata quando viene
-  creata. Una conversazione senza organizzazione non si condivide con nessuno.
+  creata. Ogni conversazione appartiene a un'organizzazione.
 - `GET /api/v1/conversations/shared-with-me` elenca solo le conversazioni condivise con
   l'utente nell'organizzazione attiva. Il WebSocket della chat agisce nell'organizzazione
   indicata quando viene aperto (`organization_id` nell'handshake), e vi crea le sue
@@ -61,7 +63,10 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
 - Un progetto della risposta `pydantic_deep` appartiene all'organizzazione in cui è creato. Il
   proprietario e i membri del progetto lo raggiungono solo lì, come membri attivi di
   quell'organizzazione, e solo i membri di quell'organizzazione diventano membri del progetto
-  (altrimenti `400`). La chat del progetto agisce nell'organizzazione indicata all'apertura.
+  (altrimenti `400`). I viewer non creano progetti (`403`). Un membro rimosso
+  dall'organizzazione esce anche dai suoi progetti, quindi se viene aggiunto di nuovo non li
+  ritrova; una sospensione li conserva. La chat del progetto agisce nell'organizzazione indicata
+  all'apertura.
 - Un link pubblico di una conversazione funziona solo finché il suo autore è membro attivo
   dell'organizzazione della conversazione: una sospensione lo ferma, un ripristino lo riattiva.
   Creazione e revoca di un link sono registrate nell'audit (`conversation.link.created`,
@@ -85,8 +90,11 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
 **L'aggiornamento alla regola delle risorse personali non sposta dati tra organizzazioni.** La
 migrazione che l'ha introdotta (`k0023`) assegna ogni knowledge base personale esistente, con i
 suoi documenti e le sorgenti di sincronizzazione che la alimentano, all'organizzazione personale
-del proprietario, ovunque fosse stata creata; non elimina nulla. I file di chat caricati prima
-restano personali.
+del proprietario, ovunque fosse stata creata, e ogni conversazione senza organizzazione
+all'organizzazione personale del suo autore: ora ogni conversazione ne ha una. Le conversazioni
+conservate di autori eliminati e senza organizzazione non hanno lettori e seguono la regola qui
+sotto; se resta un'altra conversazione senza organizzazione, l'aggiornamento si ferma e ne indica
+il numero. I file di chat caricati prima restano personali.
 
 **L'aggiornamento a questa regola è irreversibile per alcune righe.** La migrazione che l'ha
 introdotta (`k0021`) elimina le condivisioni e i link pubblici che già attraversavano

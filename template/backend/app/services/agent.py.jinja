@@ -316,8 +316,9 @@ async def persist_user_turn(
     usage name it. With teams and PostgreSQL it is the connection's active organization
     (decision record 0001, usage attribution: usage is counted for the company, with the user on
     each row); a new conversation is created in it, a conversation of another organization is
-    refused rather than charged to the active one, and a conversation from before organizations
-    is pinned to it before its first prompt is stored. Without an active organization, the
+    refused rather than charged to the active one (every conversation has an organization since
+    k0023; those from before organizations were assigned to their author's personal one). Without
+    an active organization, the
     conversation's own (the user's personal one for new conversations). None when teams are
     disabled or no org context is available.
 
@@ -404,15 +405,6 @@ async def _persist_user_turn(
                 # organization only to a user who may continue it there.
                 if active_organization is not None and organization_id not in (None, str(active_organization)):
                     raise NotFoundError(message="Conversation not found")
-{%- if websocket_auth_jwt %}
-                if active_organization is not None and organization_id is None:
-                    # Keelstone: a conversation from before organizations is pinned before its
-                    # prompt is stored. When another connection pinned it first, to another
-                    # organization, the turn is refused like any conversation of another one.
-                    pinned = await _pin_organization(current_conversation_id, active_organization, user.id)
-                    if pinned != active_organization:
-                        raise NotFoundError(message="Conversation not found")
-{%- endif %}
                 if active_organization is not None:
                     organization_id = str(active_organization)
 {%- endif %}
@@ -585,22 +577,6 @@ async def organization_to_continue(conversation_id: str | None, user_id: Any) ->
         # The refusal stands; it only does not name the organization.
         logger.warning("conversation_organization_unknown", exc_info=True)
         return None
-
-
-async def _pin_organization(conversation_id: str | None, organization_id: UUID, user_id: Any) -> UUID | None:
-    """Pin a conversation from before organizations to ``organization_id``, the organization of its
-    first metered turn (the user's access was checked by the turn), and return the organization
-    it has afterwards for ``user_id``: ``organization_id``, the one another connection pinned it to
-    first (``organization_to_continue``), or None when it cannot be known."""
-    if conversation_id is None:
-        return None
-    try:
-        async with system_session("agent turn: organization of a conversation from before organizations") as db:
-            if await conversation_repo.pin_organization(db, UUID(conversation_id), organization_id):
-                return organization_id
-    except Exception:
-        logger.warning("conversation_organization_not_pinned", exc_info=True)
-    return await organization_to_continue(conversation_id, user_id)
 {%- endif %}
 
 

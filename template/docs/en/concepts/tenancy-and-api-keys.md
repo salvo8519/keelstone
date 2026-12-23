@@ -8,11 +8,13 @@ their data is kept apart and how other systems get access.
 Each user has a personal organization and can belong to others, with a role: owner, admin,
 member or viewer. The frontend lets the user choose the active organization; every request
 carries it in the `X-Organization-Id` header, and the backend checks the membership before
-using it.
+using it. A request that names none acts in the user's personal organization: every request acts
+in exactly one organization.
 
 The database separates tenants by membership and by the active organization: a user's
 requests read the rows of the active organization, as a member in force, and their personal
-resources only while the active organization is their personal one (see below). The active
+resources only while the active organization is their personal one (see below). A transaction
+that binds no organization reads neither. The active
 organization also decides where new data goes and what the screens list. API keys act for their
 one organization only.
 
@@ -29,8 +31,8 @@ names this principle "organization segregation". It has these consequences:
   in B, and a suspended or removed member reads none of A's conversations. Row level security
   enforces it, for the conversation and for its messages, tool calls and ratings.
 - A conversation is shared only with an active member of its organization. A share with a user
-  who is not one grants nothing, and is refused when it is created. A conversation without an
-  organization is shared with nobody.
+  who is not one grants nothing, and is refused when it is created. Every conversation belongs
+  to an organization.
 - `GET /api/v1/conversations/shared-with-me` lists the conversations shared with the user in
   the active organization only. The chat WebSocket acts in the organization named when it is
   opened (`organization_id` on the handshake), and creates its conversations there. A handshake
@@ -56,8 +58,10 @@ names this principle "organization segregation". It has these consequences:
   with the message.
 - A project of the `pydantic_deep` answer belongs to the organization it is created in. Its
   owner and its project members reach it there only, as members in force of that organization,
-  and only members of that organization become project members (`400` otherwise). The project
-  chat acts in the organization named on its handshake.
+  and only members of that organization become project members (`400` otherwise). Viewers
+  create no project (`403`). A member removed from the organization leaves its projects too, so
+  being added back does not bring them back; a suspension keeps them. The project chat acts in
+  the organization named on its handshake.
 - A public link of a conversation works only while its creator is an active member of the
   conversation's organization: a suspension stops it, a resumption brings it back. Creating and
   revoking a link are audited (`conversation.link.created`, `conversation.link.revoked`), with
@@ -80,7 +84,11 @@ names this principle "organization segregation". It has these consequences:
 **Upgrading to the rule of personal resources moves no data between organizations.** The
 migration that introduced it (`k0023`) assigns each existing personal knowledge base, with its
 documents and the sync sources that feed it, to its owner's personal organization, where they
-were created or not; nothing is deleted. Chat files uploaded before it stay personal.
+were created or not, and each conversation without an organization to its author's personal
+organization: every conversation now belongs to one. Kept conversations of deleted authors
+without an organization have no reader and go by the rule below; should another conversation
+without an organization remain, the upgrade stops and names their number. Chat files uploaded
+before it stay personal.
 
 **Upgrading to this rule is irreversible for some rows.** The migration that introduced it
 (`k0021`) deletes the shares and public links that already crossed an organization, and then the

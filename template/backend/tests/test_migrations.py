@@ -319,13 +319,17 @@ class TestMigrations:
                 t=uuid.uuid4().hex,
             )
             self._sql(
-                "INSERT INTO conversations (id, user_id, is_archived, is_demo) VALUES (:c, :u, false, false)",
+                "INSERT INTO conversations (id, user_id, organization_id, is_archived, is_demo)"
+                " VALUES (:c, :u, :o, false, false)",
                 c=conversation,
                 u=users[0],
+                o=kept_org,
             )
             self._sql(
-                "INSERT INTO conversations (id, is_archived, is_demo, author_deleted) VALUES (:c, false, false, true)",
+                "INSERT INTO conversations (id, organization_id, is_archived, is_demo, author_deleted)"
+                " VALUES (:c, :o, false, false, true)",
                 c=kept,
+                o=kept_org,
             )
             self._sql(
                 "INSERT INTO conversation_shares (id, conversation_id, shared_with, permission) VALUES (:s, :c, :u, 'view')",
