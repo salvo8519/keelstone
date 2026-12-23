@@ -1,35 +1,213 @@
-{%- if enable_rag %}
-"""Retrieval settings reach the code that uses them (Keelstone).
+"""Every setting has an effect with the answers that rendered it (Keelstone, issues 68 and 84).
 
 What this test guarantees, by reading the source (it cannot prove behaviour):
 
-- every retrieval setting is read in app/ outside the settings module, or is forwarded by
-  ``Settings.rag`` to fields of ``RAGSettings`` that are read outside the two configuration
-  modules on the retrieval configuration (``settings.chunk_size``, ``self.settings.chunk_size``,
-  ``settings.rag.chunk_size``, or ``rag.chunk_size`` after ``rag = settings.rag``);
-- a read only to show a value (inside an f-string, or an argument of print, echo or a logging
-  call) does not count, since it changes no behaviour;
-- ``RAGSettings`` is built only by ``Settings.rag``, so no caller runs with its defaults instead
-  of the configured values;
-- the command line builds its services from the configured values;
-- ``.env.example`` assigns each variable once, and each retrieval variable in it is a setting.
+- every field of ``Settings`` is read in app/ outside the settings module, or by a member of
+  ``Settings`` (a property or a method) that is itself read there: a variable an operator
+  changes changes something. A read only to show a value (an argument of print, echo or a
+  logging call) does not count;
+- every variable that ``.env.example``, ``ENV_VARS.md`` or the configuration guide names is a
+  setting, a variable of the Compose files, or read by another program (``READ_ELSEWHERE``);
+- ``.env.example`` assigns each variable once.
+{%- if enable_rag %}
+
+Retrieval settings are held to a stricter rule: a read inside an f-string does not count, and a
+setting forwarded by ``Settings.rag`` to fields of ``RAGSettings`` counts only when those fields
+are read on the retrieval configuration (``settings.chunk_size``, ``self.settings.chunk_size``,
+``settings.rag.chunk_size``, or ``rag.chunk_size`` after ``rag = settings.rag``).
+``RAGSettings`` is built only by ``Settings.rag``, and the command line builds its services from
+the configured values.
+{%- endif %}
 """
 
 import ast
 import re
 from pathlib import Path
+{%- if enable_rag %}
 from types import SimpleNamespace
+{%- endif %}
 
 import pytest
-
+{% if enable_rag %}
 from app.commands import rag as rag_commands
 from app.core.config import Settings, settings
+{%- else %}
+from app.core.config import Settings
+{%- endif %}
 
 BACKEND = Path(__file__).resolve().parents[1]
+PROJECT = BACKEND.parent
 APP = BACKEND / "app"
 SETTINGS_MODULE = APP / "core" / "config.py"
-RAG_CONFIG_MODULE = APP / "services" / "rag" / "config.py"
 ENV_EXAMPLE = BACKEND / ".env.example"
+# The documents that tell an operator which variables to set.
+DOCUMENTS = (ENV_EXAMPLE, PROJECT / "ENV_VARS.md", PROJECT / "docs" / "en" / "guides" / "configuration.md")
+# Variables that are not settings of the application, with the program that reads them.
+READ_ELSEWHERE = {
+    "FORWARDED_ALLOW_IPS": "Uvicorn: the addresses whose X-Forwarded-* headers it trusts",
+    "VITE_API_URL": "the frontend build",
+    "MAILPIT_HOST": "the end-to-end tests of the frontend",
+}
+
+
+def _modules(excluded: tuple[Path, ...]) -> list[ast.Module]:
+    return [
+        ast.parse(path.read_text(encoding="utf-8"))
+        for path in sorted(APP.rglob("*.py"))
+        if path not in excluded
+    ]
+
+
+# Calls that only show a value: print, click.echo, the helpers of app/commands, logging.
+DISPLAY_CALLS = frozenset(
+    {"print", "echo", "secho", "info", "success", "warning", "error", "debug", "exception", "critical", "log"}
+)
+
+
+def _effective_nodes(tree: ast.AST, *, fstrings: bool) -> list[ast.AST]:
+    """The nodes of ``tree`` without the inside of display calls, and of f-strings unless
+    ``fstrings``."""
+    nodes: list[ast.AST] = []
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.JoinedStr) and not fstrings:
+            continue
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+            if name in DISPLAY_CALLS:
+                continue
+        nodes.append(node)
+        pending.extend(ast.iter_child_nodes(node))
+    return nodes
+
+
+def _names_read(trees: list[ast.AST], *, fstrings: bool) -> set[str]:
+    """Attributes read, and names read with getattr and a literal, outside display calls."""
+    read: set[str] = set()
+    for tree in trees:
+        for node in _effective_nodes(tree, fstrings=fstrings):
+            if isinstance(node, ast.Attribute):
+                read.add(node.attr)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                read.add(node.args[1].value)
+    return read
+
+
+def _settings_class(source: str) -> ast.ClassDef:
+    return next(
+        node for node in ast.parse(source).body if isinstance(node, ast.ClassDef) and node.name == "Settings"
+    )
+
+
+def _with_effect(settings_class: ast.ClassDef, read_outside: set[str]) -> set[str]:
+    """The names read outside, with what the members of ``Settings`` read outside read, in turn."""
+    members = {
+        node.name: node
+        for node in settings_class.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    effective = set(read_outside)
+    pending = [name for name in members if name in effective]
+    while pending:
+        member = members[pending.pop()]
+        for name in _names_read([member], fstrings=True) - effective:
+            effective.add(name)
+            if name in members:
+                pending.append(name)
+    return effective
+
+
+def test_every_setting_has_an_effect() -> None:
+    read_outside = _names_read(_modules((SETTINGS_MODULE,)), fstrings=True)
+    settings_class = _settings_class(SETTINGS_MODULE.read_text(encoding="utf-8"))
+    effective = _with_effect(settings_class, read_outside)
+    without_effect = sorted(name for name in Settings.model_fields if name not in effective)
+    assert without_effect == [], (
+        "settings that nothing in app/ reads (outside display calls), directly or through a "
+        f"member of Settings: wire them or do not render them: {without_effect}"
+    )
+
+
+SETTINGS_SOURCE = """
+class Settings:
+    HOST: str = "localhost"
+    PORT: int = 5432
+    UNUSED: int = 1
+
+    @property
+    def URL(self) -> str:
+        return f"{self.HOST}:{self.PORT}"
+
+    @property
+    def LABEL(self) -> str:
+        return str(self.UNUSED)
+"""
+
+
+def test_a_setting_read_by_a_member_that_is_read_has_an_effect() -> None:
+    effective = _with_effect(_settings_class(SETTINGS_SOURCE), {"URL"})
+    assert {"HOST", "PORT"} <= effective
+    assert "UNUSED" not in effective, "LABEL is read by nothing, so neither is UNUSED"
+
+
+@pytest.mark.parametrize(
+    ("source", "counts"),
+    [
+        ('url = f"{settings.PUBLIC_URL}/callback"', True),
+        ("timeout = settings.PUBLIC_URL", True),
+        ('logger.info("url %s", settings.PUBLIC_URL)', False),
+        ('click.echo(f"URL: {settings.PUBLIC_URL}")', False),
+    ],
+)
+def test_only_reads_that_are_used_count(source: str, counts: bool) -> None:
+    assert ("PUBLIC_URL" in _names_read([ast.parse(source)], fstrings=True)) is counts
+
+
+def _assigned_names(path: Path, *, commented: bool) -> list[str]:
+    pattern = re.compile(r"^# ?([A-Z][A-Z0-9_]*)=" if commented else r"^([A-Z][A-Z0-9_]*)=")
+    return [match.group(1) for line in path.read_text(encoding="utf-8").splitlines() if (match := pattern.match(line))]
+
+
+def _documented_names(path: Path) -> set[str]:
+    if path.suffix == ".md":
+        return set(re.findall(r"^\| `([A-Z][A-Z0-9_]*)`", path.read_text(encoding="utf-8"), re.MULTILINE))
+    return {*_assigned_names(path, commented=False), *_assigned_names(path, commented=True)}
+
+
+def _compose_variables() -> set[str]:
+    return {
+        name
+        for path in PROJECT.glob("docker-compose*.yml")
+        for name in re.findall(r"\$\{([A-Z][A-Z0-9_]*)", path.read_text(encoding="utf-8"))
+    }
+
+
+@pytest.mark.parametrize("document", DOCUMENTS, ids=lambda path: path.name)
+def test_every_documented_variable_is_read(document: Path) -> None:
+    known = set(Settings.model_fields) | _compose_variables() | set(READ_ELSEWHERE)
+    unknown = sorted(_documented_names(document) - known)
+    assert unknown == [], f"variables in {document.relative_to(PROJECT)} that nothing reads: {unknown}"
+
+
+def test_env_example_assigns_each_variable_once() -> None:
+    names = _assigned_names(ENV_EXAMPLE, commented=False)
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    assert repeated == [], f"assigned more than once in .env.example: {repeated}"
+{%- if enable_rag %}
+
+
+# Retrieval -------------------------------------------------------------------------------------
+
+RAG_CONFIG_MODULE = APP / "services" / "rag" / "config.py"
 
 # The settings of retrieval: ingestion, parsing, embeddings and the vector store.
 RAG_PREFIXES = (
@@ -51,58 +229,6 @@ RAG_PREFIXES = (
 
 def _is_rag(name: str) -> bool:
     return name.startswith(RAG_PREFIXES)
-
-
-def _modules(excluded: tuple[Path, ...]) -> list[ast.Module]:
-    return [
-        ast.parse(path.read_text(encoding="utf-8"))
-        for path in sorted(APP.rglob("*.py"))
-        if path not in excluded
-    ]
-
-
-# Calls that only show a value: print, click.echo, the helpers of app/commands, logging.
-DISPLAY_CALLS = frozenset(
-    {"print", "echo", "secho", "info", "success", "warning", "error", "debug", "exception", "critical", "log"}
-)
-
-
-def _effective_nodes(tree: ast.AST) -> list[ast.AST]:
-    """The nodes of ``tree``, without the inside of f-strings and of display calls."""
-    nodes: list[ast.AST] = []
-    pending = [tree]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, ast.JoinedStr):
-            continue
-        if isinstance(node, ast.Call):
-            func = node.func
-            name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-            if name in DISPLAY_CALLS:
-                continue
-        nodes.append(node)
-        pending.extend(ast.iter_child_nodes(node))
-    return nodes
-
-
-def _names_read(trees: list[ast.Module]) -> set[str]:
-    """Attributes read, and names read with getattr and a literal, outside f-strings and
-    display calls."""
-    read: set[str] = set()
-    for tree in trees:
-        for node in _effective_nodes(tree):
-            if isinstance(node, ast.Attribute):
-                read.add(node.attr)
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "getattr"
-                and len(node.args) >= 2
-                and isinstance(node.args[1], ast.Constant)
-                and isinstance(node.args[1].value, str)
-            ):
-                read.add(node.args[1].value)
-    return read
 
 
 def _root_name(node: ast.AST) -> str:
@@ -131,7 +257,7 @@ def _fields_read_on_settings(trees: list[ast.Module]) -> set[str]:
     """
     read: set[str] = set()
     for tree in trees:
-        nodes = _effective_nodes(tree)
+        nodes = _effective_nodes(tree, fstrings=False)
         rag_names = {
             target.id
             for node in nodes
@@ -203,7 +329,7 @@ def _forwarded_settings() -> dict[str, set[str]]:
 def test_every_rag_setting_reaches_the_code_that_uses_it() -> None:
     rag_settings = sorted(name for name in Settings.model_fields if _is_rag(name))
     assert rag_settings, "no retrieval setting found: the prefixes no longer match the settings"
-    read_outside_settings = _names_read(_modules((SETTINGS_MODULE,)))
+    read_outside_settings = _names_read(_modules((SETTINGS_MODULE,)), fstrings=False)
     fields_read = _fields_read_on_settings(_modules((SETTINGS_MODULE, RAG_CONFIG_MODULE)))
     forwarded = _forwarded_settings()
     without_effect = {
@@ -277,23 +403,4 @@ def test_the_command_line_uses_the_configured_values(monkeypatch: pytest.MonkeyP
 
     assert rag_settings.chunk_size == 321
     assert rag_settings.embeddings_config.model == "configured-embedding-model"
-
-
-def _env_example_names() -> list[str]:
-    pattern = re.compile(r"^([A-Z][A-Z0-9_]*)=")
-    lines = ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
-    return [match.group(1) for line in lines if (match := pattern.match(line))]
-
-
-def test_env_example_assigns_each_variable_once() -> None:
-    names = _env_example_names()
-    repeated = sorted({name for name in names if names.count(name) > 1})
-    assert repeated == [], f"assigned more than once in .env.example: {repeated}"
-
-
-def test_every_rag_variable_of_env_example_is_a_setting() -> None:
-    unknown = [
-        name for name in _env_example_names() if _is_rag(name) and name not in Settings.model_fields
-    ]
-    assert unknown == [], f"retrieval variables in .env.example that no setting reads: {unknown}"
 {%- endif %}

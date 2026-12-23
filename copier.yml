@@ -87,7 +87,7 @@ security_contact:
 
 timezone:
   type: str
-  help: IANA timezone used by schedulers and logs
+  help: IANA time zone of the hours of the scheduled jobs (default of TIMEZONE)
   default: UTC
 
 # --- Brand (white label) ---------------------------------------------------

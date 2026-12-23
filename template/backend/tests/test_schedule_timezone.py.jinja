@@ -1,0 +1,52 @@
+{%- if use_celery or use_taskiq or use_arq %}
+"""The hours of the scheduled jobs are in TIMEZONE, on every task queue (Keelstone, issue 84).
+
+The setting existed upstream and nothing read it: Celery took the Copier answer written into
+its configuration, Taskiq and ARQ ran their hours in UTC and in the server's zone.
+"""
+
+import pytest
+from pydantic import ValidationError
+
+from app.core.config import Settings, settings
+
+pytestmark = pytest.mark.anyio
+
+
+def test_an_unknown_time_zone_is_refused_at_start() -> None:
+    with pytest.raises(ValidationError, match="TIMEZONE"):
+        Settings(_env_file=None, TIMEZONE="Mars/Olympus_Mons")
+
+
+def test_an_iana_time_zone_is_accepted() -> None:
+    assert Settings(_env_file=None, TIMEZONE="Europe/Rome").TIMEZONE == "Europe/Rome"
+{%- if use_taskiq %}
+
+
+async def test_every_taskiq_schedule_is_in_the_time_zone() -> None:
+    from taskiq.schedule_sources import LabelScheduleSource
+
+    from app.worker.taskiq_worker import broker
+
+    source = LabelScheduleSource(broker)
+    await source.startup()
+    schedules = await source.get_schedules()
+
+    assert schedules, "no schedule found"
+    assert {schedule.cron_offset for schedule in schedules} == {settings.TIMEZONE}
+{%- elif use_celery %}
+
+
+def test_celery_beat_is_in_the_time_zone() -> None:
+    from app.worker.celery_app import celery_app
+
+    assert celery_app.conf.timezone == settings.TIMEZONE
+{%- elif use_arq %}
+
+
+def test_the_arq_cron_jobs_are_in_the_time_zone() -> None:
+    from app.worker.arq_app import WorkerSettings
+
+    assert WorkerSettings.timezone.key == settings.TIMEZONE
+{%- endif %}
+{%- endif %}

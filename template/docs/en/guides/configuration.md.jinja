@@ -118,8 +118,10 @@ docker compose --env-file backend/.env -f docker-compose.prod.yml exec db sh -c 
 | `API_V1_STR` | `/api/v1` | API version prefix |
 | `DEBUG` | `false` | Enable debug mode (verbose errors, auto-reload) |
 | `ENVIRONMENT` | `local` | One of: `development`, `local`, `staging`, `production` |
-| `TIMEZONE` | `{{ timezone }}` | IANA timezone (e.g. `UTC`, `Europe/Warsaw`, `America/New_York`) |
+| `TIMEZONE` | `{{ timezone }}` | IANA time zone of the hours of the scheduled jobs (e.g. `UTC`, `Europe/Rome`, `America/New_York`); an unknown zone stops the start |
+{%- if enable_rag and (use_sentence_transformers or use_cross_encoder_reranker) %}
 | `MODELS_CACHE_DIR` | `./models_cache` | Directory for cached ML models |
+{%- endif %}
 | `MEDIA_DIR` | `./media` | Directory for uploaded files |
 | `MAX_UPLOAD_SIZE_MB` | `50` | Maximum file upload size in megabytes |
 
@@ -160,7 +162,7 @@ must also satisfy the rule of [Secrets in staging and production](#secrets-in-st
 |----------|---------|-------------|
 | `GOOGLE_CLIENT_ID` | (empty) | Google OAuth2 client ID |
 | `GOOGLE_CLIENT_SECRET` | (empty) | Google OAuth2 client secret |
-| `GOOGLE_REDIRECT_URI` | `http://localhost:{{ backend_port }}/api/v1/oauth/google/callback` | OAuth2 callback URL |
+| `PUBLIC_API_URL` | `http://localhost:{{ backend_port }}` | Public URL of this API; providers send users back to `<PUBLIC_API_URL>/api/v1/oauth/<name>/callback` |
 | `FRONTEND_URL` | `http://localhost:{{ frontend_port }}` | Frontend URL for OAuth2 redirects |
 {%- endif %}
 
@@ -239,14 +241,15 @@ Computed properties:
 {%- elif use_openrouter %}
 | `AI_MODEL` | `anthropic/claude-opus-4-7` | Default LLM model for chat |
 {%- endif %}
+{%- if use_langchain or use_langgraph or use_deepagents %}
 | `AI_TEMPERATURE` | `0.7` | LLM temperature (0.0 = deterministic, 1.0 = creative) |
-| `AI_THINKING_ENABLED` | `false` | Ask the model to reason before it answers |
+{%- endif %}
+| `AI_THINKING_ENABLED` | `false` | Ask the model to reason before it answers{% if use_pydantic_deep %}; `false` turns thinking off, or to the lowest effort where a model cannot turn it off{% endif %} |
 | `AI_THINKING_EFFORT` | `medium` | Reasoning effort: `low`, `medium` or `high` |
 {%- if use_pydantic_ai %}
 | `AGENT_ASK_USER_TIMEOUT_SECONDS` | `600` | How long a chat turn waits for the answers to the agent's questions; then it ends with a `complete` event whose `reason` is `ask_user_timeout` |
 {%- endif %}
 | `AI_AVAILABLE_MODELS` | (auto-configured) | JSON list of models shown in the UI model selector |
-| `AI_FRAMEWORK` | `{{ ai_framework }}` | AI framework (informational) |
 | `LLM_PROVIDER` | `{{ llm_provider }}` | LLM provider (informational) |
 
 {%- if (use_langchain or use_langgraph or use_deepagents) and (use_google or use_all_providers) %}
@@ -316,13 +319,8 @@ AI_AVAILABLE_MODELS=[{% if use_anthropic %}"claude-opus-4-7","claude-sonnet-4-6"
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DEEPAGENTS_BACKEND_TYPE` | `state` | Backend: `state` (in-memory, ephemeral) |
 | `DEEPAGENTS_MEMORY_PATHS` | (none) | Comma-separated AGENTS.md memory file paths loaded at agent startup |
 | `DEEPAGENTS_SKILLS_PATHS` | (none) | Comma-separated paths to skill directories |
-| `DEEPAGENTS_ENABLE_FILESYSTEM` | `true` | Enable filesystem tools (ls, read, write, edit, glob, grep) |
-| `DEEPAGENTS_ENABLE_EXECUTE` | `false` | Enable shell execution (disabled by default for security) |
-| `DEEPAGENTS_ENABLE_TODOS` | `true` | Enable write_todos tool |
-| `DEEPAGENTS_ENABLE_SUBAGENTS` | `true` | Enable task tool for spawning subagents |
 | `DEEPAGENTS_INTERRUPT_TOOLS` | (none) | Tools requiring human approval (comma-separated, or `"all"`) |
 | `DEEPAGENTS_ALLOWED_DECISIONS` | `approve,edit,reject` | Allowed decisions for interrupted tools |
 {%- endif %}
@@ -571,10 +569,14 @@ Production validation: `CORS_ORIGINS` cannot contain `"*"` in
 
 ## Rate Limiting
 
+Limits are rules per category of route (sign-in, session refresh, agent turns, uploads, API
+keys and others), each counted per user, per organization or per client address in Redis.
+They are defined in code, in `DEFAULT_RATE_LIMITS` (`backend/app/services/rate_limit/rules.py`):
+change a limit there. No environment variable sets them.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RATE_LIMIT_REQUESTS` | `{{ rate_limit_requests }}` | Maximum requests per period |
-| `RATE_LIMIT_PERIOD` | `{{ rate_limit_period }}` | Period in seconds |
+| `RATE_LIMITS_DISABLED` | `false` | `true` switches every limit off, for an end-to-end test run only; refused in staging and production |
 {%- endif %}
 
 {%- if enable_sentry %}

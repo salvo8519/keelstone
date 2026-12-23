@@ -41,7 +41,8 @@ def test_default_project_backend_passes_its_checks(render: Render) -> None:
 
 # With the default render, these cover every value of the task queue, agent framework, LLM
 # provider and vector database answers, and Logfire: code rendered only with one of them is
-# type checked before a release, not first in a generated project's CI.
+# type checked, and its settings checked for an effect, before a release, not first in a
+# generated project's CI.
 TYPE_CHECKED_ANSWERS = [
     {
         "task_backend": "celery",
@@ -74,6 +75,8 @@ def test_other_answers_pass_lint_and_type_checks(
     _run(["uv", "sync", "--quiet"], backend)
     _run(["uv", "run", "ruff", "check", "app", "tests", "cli"], backend)
     _run(["uv", "run", "ty", "check"], backend)
+    # Every setting rendered with these answers has an effect (issue 84): seconds, no database.
+    _run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_settings.py"], backend)
 
 
 # Run in the generated backend: each secret of the Kubernetes manifest, alone on top of real

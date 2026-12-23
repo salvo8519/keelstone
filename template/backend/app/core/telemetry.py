@@ -22,12 +22,12 @@ from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
-from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
 
 from app.core.config import settings
 from app.core.telemetry_context import (
     ContextSpanProcessor,
     configure_propagation,
+    trace_sampler,
     truncate_client_address,
 )
 from app.db.session import engine, system_engine
@@ -50,12 +50,7 @@ def build_provider(processor: SpanProcessor) -> TracerProvider:
             "deployment.environment": settings.ENVIRONMENT,
         }
     )
-    # Keelstone: the sampling decision of a remote caller is not trusted (a client could ask for
-    # every request to be recorded); the ratio decides from the trace id, so the jobs of a sampled
-    # request, whose parent is remote too, are sampled with it.
-    ratio = TraceIdRatioBased(settings.OTEL_TRACES_SAMPLE_RATIO)
-    sampler = ParentBased(ratio, remote_parent_sampled=ratio, remote_parent_not_sampled=ratio)
-    provider = TracerProvider(resource=resource, sampler=sampler)
+    provider = TracerProvider(resource=resource, sampler=trace_sampler(settings.OTEL_TRACES_SAMPLE_RATIO))
     provider.add_span_processor(ContextSpanProcessor())
     provider.add_span_processor(processor)
     return provider

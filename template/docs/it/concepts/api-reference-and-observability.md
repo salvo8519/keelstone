@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/api-reference-and-observability.md source_hash: c2a27cd4cf48 -->
+<!-- i18n source: concepts/api-reference-and-observability.md source_hash: e8ee2c6407b8 -->
 # Riferimento API e osservabilità
 
 ## Riferimento API
@@ -65,6 +65,12 @@ modello, uso dei token), senza il prompt né la risposta; gli altri framework no
 span del modello.
 `OTEL_TRACES_SAMPLE_RATIO` campiona una quota delle tracce, decisa dal trace id; i job di una
 richiesta campionata sono campionati con essa. Senza endpoint non viene strumentato nulla.
+
+In un progetto generato con Pydantic Logfire è Logfire a configurare OpenTelemetry. Valgono le
+stesse due impostazioni: con `OTEL_EXPORTER_OTLP_ENDPOINT` impostato, Logfire invia anche a quel
+collector le sue tracce, metriche e log (con o senza un token Logfire), e
+`OTEL_TRACES_SAMPLE_RATIO` campiona le sue tracce con la stessa regola. Il servizio prende il
+nome da `LOGFIRE_SERVICE_NAME`, perciò `OTEL_SERVICE_NAME` non viene generato.
 
 Il contesto di traccia in arrivo non viene letto per impostazione predefinita: ogni richiesta
 avvia una traccia propria, quindi un client non può scegliere il suo trace id (e con esso la

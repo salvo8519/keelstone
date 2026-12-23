@@ -720,25 +720,60 @@ async def test_the_log_lines_of_a_turn_hold_no_prompt_or_answer_text(
     assert PROMPT not in logged and ANSWER not in logged
 {%- endif %}
 
-{%- if not enable_logfire %}
 
 
 # Sampling --------------------------------------------------------------------------------------
 
 
 def test_a_remote_sampling_decision_is_not_trusted(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A client asking for its request to be recorded does not bypass the configured ratio."""
+    """A client asking for its request to be recorded does not bypass the configured ratio{% if enable_logfire %}:
+    Logfire samples with OTEL_TRACES_SAMPLE_RATIO too{% endif %}."""
+{%- if enable_logfire %}
+    from opentelemetry import trace
+{%- else %}
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+{%- endif %}
     from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
     from app.core.config import settings
+{%- if not enable_logfire %}
     from app.core.telemetry import build_provider
+{%- endif %}
 
     monkeypatch.setattr(settings, "OTEL_TRACES_SAMPLE_RATIO", 0.0)
+{%- if enable_logfire %}
+    global_spans()  # Logfire configured again, with the ratio of the settings
+    tracer = trace.get_tracer(__name__)
+{%- else %}
     tracer = build_provider(SimpleSpanProcessor(InMemorySpanExporter())).get_tracer(__name__)
+{%- endif %}
     sampled_by_client = TraceContextTextMapPropagator().extract(
         {"traceparent": f"00-{'ab' * 16}-{'cd' * 8}-01"}
     )
     assert not tracer.start_span("GET /", context=sampled_by_client).is_recording()
+{%- if enable_logfire %}
+    monkeypatch.undo()
+    global_spans()  # the other tests record every span
+
+
+def test_the_collector_endpoint_reaches_logfire(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Logfire reads OTEL_EXPORTER_OTLP_ENDPOINT from the process environment only: a value set
+    in .env reaches it through the settings."""
+    import os
+
+    import logfire
+
+    from app.core import logfire_setup
+    from app.core.config import settings
+
+    # Restored at the end whether or not setup_logfire sets it.
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "unset")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    monkeypatch.setattr(settings, "OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.internal:4318")
+    monkeypatch.setattr(logfire, "configure", lambda **options: None)
+
+    logfire_setup.setup_logfire()
+
+    assert os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://collector.internal:4318"
 {%- endif %}
