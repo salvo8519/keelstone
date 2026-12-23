@@ -36,6 +36,21 @@ from app.services.rag.vectorstore import build_vector_store
 {%- if use_arq %}
 from app.worker.telemetry import enqueue
 {%- endif %}
+{%- if use_celery %}
+from app.worker.limits import (
+    INGESTION_MAX_RETRIES,
+    INGESTION_RETRY_DELAY,
+    INGESTION_SOFT_TIME_LIMIT,
+    INGESTION_TIME_LIMIT,
+    SOURCE_SYNC_MAX_RETRIES,
+    SYNC_MAX_RETRIES,
+    SYNC_RETRY_DELAY,
+    SYNC_SOFT_TIME_LIMIT,
+    SYNC_TIME_LIMIT,
+)
+{%- elif use_taskiq %}
+from app.worker.limits import INGESTION_TIME_LIMIT, SYNC_TIME_LIMIT
+{%- endif %}
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +76,14 @@ async def _with_ingestion_service(
 {%- if use_celery %}
 
 
-@shared_task(bind=True, max_retries=2, soft_time_limit=300, time_limit=360)
+# Keelstone: limits and retries from app/worker/limits.py, which the sweeper of unfinished jobs
+# reads.
+@shared_task(
+    bind=True,
+    max_retries=INGESTION_MAX_RETRIES,
+    soft_time_limit=INGESTION_SOFT_TIME_LIMIT,
+    time_limit=INGESTION_TIME_LIMIT,
+)
 def ingest_document_task(self: Any, rag_document_id: str, collection_name: str, stored_object_id: str, replace: bool = False) -> dict[str, Any]:
     """Process a document: parse, chunk, embed, store in vector DB."""
     logger.info("Starting ingestion: %s -> %s", rag_document_id, collection_name)
@@ -78,7 +100,7 @@ def ingest_document_task(self: Any, rag_document_id: str, collection_name: str, 
     if self.request.retries >= self.max_retries:
         asyncio.run(_update_status(rag_document_id, "error", error_message=IngestionFailure.INTERNAL))
         raise error
-    raise self.retry(exc=error, countdown=30)
+    raise self.retry(exc=error, countdown=INGESTION_RETRY_DELAY)
 
 
 def sync_kwargsrepr(task_kwargs: dict[str, Any]) -> str:
@@ -88,7 +110,9 @@ def sync_kwargsrepr(task_kwargs: dict[str, Any]) -> str:
     return repr({**task_kwargs, "path": f"sync {task_kwargs['sync_log_id']}"})
 
 
-@shared_task(bind=True, max_retries=1, soft_time_limit=600, time_limit=720)
+@shared_task(
+    bind=True, max_retries=SYNC_MAX_RETRIES, soft_time_limit=SYNC_SOFT_TIME_LIMIT, time_limit=SYNC_TIME_LIMIT
+)
 def sync_collection_task(self: Any, sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
     """Sync a collection from a local directory."""
     logger.info("Starting sync: %s -> %s (mode=%s)", source, collection_name, mode)
@@ -103,11 +127,13 @@ def sync_collection_task(self: Any, sync_log_id: str, source: str, collection_na
         asyncio.run(_update_sync_log(sync_log_id, "error", error_message=IngestionFailure.SYNC))
         raise error
     task_kwargs = {"sync_log_id": sync_log_id, "source": source, "collection_name": collection_name, "mode": mode, "path": path}
-    raise self.retry(exc=error, countdown=60, kwargsrepr=sync_kwargsrepr(task_kwargs))
+    raise self.retry(exc=error, countdown=SYNC_RETRY_DELAY, kwargsrepr=sync_kwargsrepr(task_kwargs))
 {%- elif use_taskiq %}
 
 
-@broker.task
+# Keelstone: a task without a time limit could run for ever; the sweeper of unfinished jobs reads
+# the limit (app/worker/limits.py).
+@broker.task(timeout=INGESTION_TIME_LIMIT)
 async def ingest_document_task(rag_document_id: str, collection_name: str, stored_object_id: str, replace: bool = False) -> dict[str, Any]:
     """Process a document: parse, chunk, embed, store in vector DB."""
     logger.info("Starting ingestion: %s -> %s", rag_document_id, collection_name)
@@ -121,7 +147,7 @@ async def ingest_document_task(rag_document_id: str, collection_name: str, store
         raise FileTaskError("ingestion of document", rag_document_id) from None
 
 
-@broker.task
+@broker.task(timeout=SYNC_TIME_LIMIT)
 async def sync_collection_task(sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
     """Sync a collection from a local directory."""
     logger.info("Starting sync: %s -> %s (mode=%s)", source, collection_name, mode)
@@ -163,7 +189,12 @@ async def sync_collection_task(ctx: dict, sync_log_id: str, source: str, collect
 {%- if use_celery %}
 
 
-@shared_task(bind=True, max_retries=2, soft_time_limit=600, time_limit=720)
+@shared_task(
+    bind=True,
+    max_retries=SOURCE_SYNC_MAX_RETRIES,
+    soft_time_limit=SYNC_SOFT_TIME_LIMIT,
+    time_limit=SYNC_TIME_LIMIT,
+)
 def sync_single_source_task(self: Any, source_id: str, sync_log_id: str | None = None) -> dict[str, Any]:
     """Sync a single connector source. If sync_log_id provided, use existing log."""
     logger.info("Starting source sync: %s", source_id)
@@ -172,7 +203,7 @@ def sync_single_source_task(self: Any, source_id: str, sync_log_id: str | None =
     except Exception:
         log_file_error(logger, "Source sync %s failed", source_id)
     # Keelstone: out of the except block, as in ingest_document_task.
-    raise self.retry(exc=FileTaskError("sync of source", source_id), countdown=60)
+    raise self.retry(exc=FileTaskError("sync of source", source_id), countdown=SYNC_RETRY_DELAY)
 
 
 @shared_task
@@ -189,7 +220,7 @@ def check_scheduled_syncs() -> None:
 {%- elif use_taskiq %}
 
 
-@broker.task
+@broker.task(timeout=SYNC_TIME_LIMIT)
 async def sync_single_source_task(source_id: str, sync_log_id: str | None = None) -> dict[str, Any]:
     """Sync a single connector source. If sync_log_id provided, use existing log."""
     logger.info("Starting source sync: %s", source_id)
@@ -290,10 +321,17 @@ async def _ingest(ingestion_service: IngestionService, rag_document_id: str, col
         # Keelstone: the file name is read from the document, not passed with the task: task
         # backends log the arguments of a task (Celery writes them with a failure).
         try:
-            source_path = (await RAGDocumentService(db).get_document(rag_document_id)).filename
+            document = await RAGDocumentService(db).get_document(rag_document_id)
         except NotFoundError:
             logger.info("Document %s deleted before its ingestion", rag_document_id)
             return {"status": "deleted", "document_id": None}
+        # Keelstone: a second run of an ingested document writes no second copy of its vectors:
+        # a task the sweeper took for lost (app/services/rag/stale_jobs.py) and its owner's
+        # retry both run, one after the other.
+        if document.status == "done":
+            logger.info("Document %s already ingested", rag_document_id)
+            return {"status": "done", "document_id": document.vector_document_id}
+        source_path = document.filename
     # Keelstone: the worker reads the stored original (local disk or S3) into a private
     # temporary directory, removed when the ingestion ends; it needs no disk shared with
     # the API.

@@ -107,6 +107,9 @@ class IngestionFailure(StrEnum):
     INTERNAL = "internal"
     SYNC = "sync"
     SOURCE_MISCONFIGURED = "source_misconfigured"
+    # Set by the sweeper (app/services/rag/stale_jobs.py): the worker stopped before the end.
+    INTERRUPTED = "interrupted"
+    SYNC_INTERRUPTED = "sync_interrupted"
 
 
 INGESTION_FAILURE_MESSAGES: dict[IngestionFailure, str] = {
@@ -121,6 +124,12 @@ INGESTION_FAILURE_MESSAGES: dict[IngestionFailure, str] = {
     IngestionFailure.SYNC: N_("The sync could not be completed. Retry later."),
     IngestionFailure.SOURCE_MISCONFIGURED: N_(
         "The source is not configured correctly: check its connector, its path and its knowledge base."
+    ),
+    IngestionFailure.INTERRUPTED: N_(
+        "The processing of the document stopped before it finished, for example because the worker restarted. Retry it."
+    ),
+    IngestionFailure.SYNC_INTERRUPTED: N_(
+        "The sync stopped before it finished, for example because the worker restarted. Start it again."
     ),
 }
 

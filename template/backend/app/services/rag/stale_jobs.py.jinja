@@ -1,0 +1,74 @@
+{%- if enable_rag and (use_celery or use_taskiq or use_arq) %}
+"""The sweeper of ingestions and syncs a killed worker left unfinished (Keelstone).
+
+A worker stopped by a hard time limit, a lack of memory or a restart, or a retry the broker did
+not take, leaves its document processing or its sync log running for ever, and a document is
+retried only once it has failed. A scheduled task (``app/worker/tasks/rag_sweep_tasks.py``)
+marks them failed with a reason of their own, ``IngestionFailure.INTERRUPTED`` or
+``SYNC_INTERRUPTED``, so that their owner can retry them.
+
+Only rows unfinished for longer than the longest run their task backend allows
+(``app/worker/limits.py``) plus ``RAG_STALE_JOB_MARGIN_MINUTES`` are changed: a job that may
+still run is never ended. The time is measured from the moment the row entered its state, so a
+job that waited in the queue longer than that counts as lost; if it runs later, it records its
+result as usual. The run is one conditional update per table in a system session (the worker's
+owner login), safe with two sweepers at once; it logs counts and identifiers only.
+"""
+
+import logging
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+from app.core.config import settings
+from app.db.session import SessionFactory
+from app.repositories import rag_document_repo, sync_log_repo
+from app.services.rag.models import IngestionFailure
+from app.worker.limits import DOCUMENT_LONGEST_RUN, SYNC_LONGEST_RUN
+
+logger = logging.getLogger(__name__)
+
+# Identifiers named in the log line of a run; the counts are always complete.
+LOGGED_IDS = 50
+
+
+def stale_after(longest_run: timedelta) -> timedelta:
+    """How long a job stays unfinished before the sweeper ends it."""
+    return longest_run + timedelta(minutes=settings.RAG_STALE_JOB_MARGIN_MINUTES)
+
+
+@dataclass
+class SweepReport:
+    """The documents and sync logs a run marked failed."""
+
+    documents: list[UUID] = field(default_factory=list)
+    syncs: list[UUID] = field(default_factory=list)
+
+
+async def sweep(sessions: SessionFactory, *, now: datetime | None = None) -> SweepReport:
+    """Mark failed the documents processing and the syncs running for too long."""
+    now = now or datetime.now(UTC)
+    report = SweepReport()
+    async with sessions() as db:
+        report.documents = await rag_document_repo.fail_stale(
+            db,
+            before=now - stale_after(DOCUMENT_LONGEST_RUN),
+            error_message=IngestionFailure.INTERRUPTED,
+        )
+        report.syncs = await sync_log_repo.fail_stale(
+            db,
+            before=now - stale_after(SYNC_LONGEST_RUN),
+            error_message=IngestionFailure.SYNC_INTERRUPTED,
+        )
+    if report.documents or report.syncs:
+        logger.warning(
+            "stale_rag_jobs_failed",
+            extra={
+                "documents": len(report.documents),
+                "syncs": len(report.syncs),
+                "document_ids": [str(doc_id) for doc_id in report.documents[:LOGGED_IDS]],
+                "sync_ids": [str(sync_id) for sync_id in report.syncs[:LOGGED_IDS]],
+            },
+        )
+    return report
+{%- endif %}

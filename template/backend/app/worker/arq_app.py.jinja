@@ -7,6 +7,7 @@ from typing import Any
 from arq import cron
 
 from app.worker.arq_pool import REDIS_SETTINGS
+from app.worker.limits import ARQ_JOB_TIMEOUT, ARQ_MAX_TRIES{% if enable_rag %}, STALE_SWEEP_EVERY_MINUTES{% endif %}
 from app.worker.telemetry import setup_worker, shutdown_worker, traced
 {%- if enable_rag %}
 from app.worker.tasks.rag_tasks import (
@@ -15,6 +16,7 @@ from app.worker.tasks.rag_tasks import (
     sync_collection_task,
     sync_single_source_task,
 )
+from app.worker.tasks.rag_sweep_tasks import sweep_stale_rag_jobs_task
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
 from app.worker.tasks.account_deletion_tasks import purge_deleted_accounts_task
@@ -61,6 +63,7 @@ class WorkerSettings:
         traced(ingest_document_task),
         traced(sync_collection_task),
         traced(sync_single_source_task),
+        traced(sweep_stale_rag_jobs_task),
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
         traced(migrate_object_task),
@@ -84,6 +87,7 @@ class WorkerSettings:
     cron_jobs = [
 {%- if enable_rag %}
         cron(traced(check_scheduled_syncs)),
+        cron(traced(sweep_stale_rag_jobs_task), minute=set(range(0, 60, STALE_SWEEP_EVERY_MINUTES))),
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
         cron(traced(cleanup_storage_task), hour=4, minute=30),
@@ -108,7 +112,9 @@ class WorkerSettings:
     on_shutdown = shutdown
 
     max_jobs = 10
-    job_timeout = 300
+    # Keelstone: from app/worker/limits.py, which the sweeper of unfinished jobs reads.
+    job_timeout = ARQ_JOB_TIMEOUT
+    max_tries = ARQ_MAX_TRIES
     keep_result = 3600
     poll_delay = 0.5
     queue_read_limit = 100

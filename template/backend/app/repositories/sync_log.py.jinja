@@ -4,10 +4,11 @@
 Contains database operations for SyncLog entities.
 """
 
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.sync_log import SyncLog
@@ -55,6 +56,25 @@ async def create(
     db.add(log)
     await db.flush()
     return log
+
+
+async def fail_stale(db: AsyncSession, *, before: datetime, error_message: str) -> list[UUID]:
+    """Keelstone: mark failed the syncs running since before ``before``; their ids.
+
+    One conditional update, so a concurrent sweep changes each row once (as
+    ``rag_document.fail_stale``).
+    """
+    result = await db.execute(
+        sql_update(SyncLog)
+        .where(
+            SyncLog.status == "running",
+            func.coalesce(SyncLog.updated_at, SyncLog.started_at) < before,
+        )
+        .values(status="error", error_message=error_message, completed_at=func.now())
+        .returning(SyncLog.id)
+        .execution_options(synchronize_session=False)
+    )
+    return list(result.scalars())
 
 
 async def update_status(

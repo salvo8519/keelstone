@@ -125,6 +125,32 @@ offering the source code to the users of the service, apply to whoever modifies 
 lets others use the modified version over a network. Any other S3-compatible service can
 take its place without a change to the code.
 
+## Documents and syncs a worker left unfinished
+
+A worker stopped by a hard time limit, a lack of memory or a restart, or a retry the broker did
+not take, leaves its document `processing` or its sync `running`, and only a failed document can
+be retried. A scheduled job of the worker (every 10 minutes, on Taskiq, Celery and ARQ alike)
+marks them failed, with a reason of their own: "The processing of the document stopped before it
+finished" for a document, which its owner can then retry, and "The sync stopped before it
+finished" for a sync, which can be started again.
+
+A job is ended only when it is older than the longest run its task backend allows, plus
+`RAG_STALE_JOB_MARGIN_MINUTES` (15 by default). The longest run is computed from the limits the
+backend enforces, defined once in `app/worker/limits.py`:
+
+| Task backend | Longest run of an ingestion | Longest run of a sync | Why |
+| --- | --- | --- | --- |
+| Taskiq | 6 minutes | 12 minutes | The `timeout` of the task; a task is not retried. |
+| Celery | 85 minutes | 110 minutes | Every attempt at its hard limit with its retry delay, and the hour after which the broker gives the task of a dead worker to another one (`visibility_timeout`), which runs its current attempt again. |
+| ARQ | 26 minutes | 26 minutes | Up to five runs of the job timeout (5 minutes) and the 10 seconds before ARQ runs again a job whose worker died. |
+
+The age of a document is counted from its upload or its last retry, the age of a sync from its
+start. A job still waiting in the queue past that time counts as lost: if it runs later, it
+records its result as usual, and a document already ingested by its owner's retry is not
+ingested twice. Raise the margin when the queue can hold uploads for longer. The sweep is one
+conditional update per table, so two sweeps at once change each row once; it logs the number
+and the identifiers of the rows it changed (`stale_rag_jobs_failed`), never a file name.
+
 ## Limits
 
 - An interrupted copy is not resumed: the partial multipart upload is aborted and the next run

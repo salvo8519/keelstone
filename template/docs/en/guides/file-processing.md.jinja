@@ -274,6 +274,13 @@ Ingested documents are tracked in the SQL database via the `RAGDocument` model:
 | `completed_at` | Ingestion completion time |
 
 Failed ingestions can be retried via `POST /rag/documents/{id}/retry`.
+{%- if use_celery or use_taskiq or use_arq %}
+
+A document a killed worker left `processing`, and a sync left `running`, is marked failed by a
+scheduled sweep once it is older than the longest run of the task backend plus
+`RAG_STALE_JOB_MARGIN_MINUTES`, so that it can be retried; see
+`docs/en/concepts/document-storage.md`.
+{%- endif %}
 
 
 ### Sync Operations

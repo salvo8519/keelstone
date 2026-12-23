@@ -816,6 +816,13 @@ class Settings(BaseSettings):
     # knowledge bases. Unset: local sync is refused in staging and production, and reads any
     # path in local and development.
     RAG_LOCAL_SYNC_ROOT: Path | None = None
+{%- if use_celery or use_taskiq or use_arq %}
+    # Keelstone: minutes a document stays processing, or a sync running, beyond the longest
+    # run its task backend allows (app/worker/limits.py) before the sweeper marks it failed, so
+    # that it can be retried. A worker killed by a time limit, a lack of memory or a restart
+    # leaves it unfinished otherwise. Raise it when the queue can hold uploads longer than this.
+    RAG_STALE_JOB_MARGIN_MINUTES: int = Field(default=15, ge=5, le=1440)
+{%- endif %}
 
     {%- if enable_reranker and use_cohere_reranker %}
     COHERE_API_KEY: str = ""

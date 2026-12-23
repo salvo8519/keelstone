@@ -6,6 +6,7 @@ from celery.schedules import crontab
 
 from app.core.config import settings
 from app.worker import telemetry
+from app.worker.limits import {% if enable_rag %}STALE_SWEEP_EVERY_MINUTES, {% endif %}VISIBILITY_TIMEOUT
 {%- if enable_logfire and logfire_celery %}
 from app.core.logfire_setup import instrument_celery
 {%- endif %}
@@ -26,6 +27,9 @@ celery_app.conf.update(
     result_expires=3600,
     worker_prefetch_multiplier=1,
     worker_concurrency=4,
+    # Keelstone: explicit, because the sweeper of unfinished jobs waits for it
+    # (app/worker/limits.py).
+    broker_transport_options={"visibility_timeout": VISIBILITY_TIMEOUT},
 )
 
 celery_app.autodiscover_tasks(["app.worker.tasks"])
@@ -68,6 +72,10 @@ celery_app.conf.beat_schedule = {
     "rag-sync-check": {
         "task": "app.worker.tasks.rag_tasks.check_scheduled_syncs",
         "schedule": 60.0,
+    },
+    "rag-stale-sweep": {
+        "task": "app.worker.tasks.rag_sweep_tasks.sweep_stale_rag_jobs_task",
+        "schedule": crontab(minute=f"*/{STALE_SWEEP_EVERY_MINUTES}"),
     },
 {%- endif %}
 {%- if enable_email and enable_billing %}

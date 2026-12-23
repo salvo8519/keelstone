@@ -402,6 +402,9 @@ removed). OpenRouter serves the embeddings, with `OPENROUTER_API_KEY`, under the
 {%- endif %}
 | `RAG_HYBRID_SEARCH` | `false` | Enable BM25 + vector hybrid search |
 | `RAG_LOCAL_SYNC_ROOT` | (unset) | The only directory `POST /api/v1/rag/sync/local` may read; unset, local sync is refused in staging and production |
+{%- if use_celery or use_taskiq or use_arq %}
+| `RAG_STALE_JOB_MARGIN_MINUTES` | `15` | Minutes beyond the longest run of the task backend before a document left processing, or a sync left running, is marked failed (5 to 1440) |
+{%- endif %}
 {%- if rag_ocr %}
 | `RAG_ENABLE_OCR` | `false` | OCR fallback for scanned PDF pages |
 {%- endif %}

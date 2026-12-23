@@ -1,6 +1,6 @@
 ---
 source: concepts/document-storage.md
-source_hash: b15aa27ac638
+source_hash: f176ad3c9dec
 ---
 # Archiviazione dei documenti
 
@@ -135,6 +135,36 @@ non collega né include il codice di Garage, quindi la licenza del progetto non 
 Gli obblighi dell'AGPL, cioè offrire il codice sorgente agli utenti del servizio, valgono per
 chi modifica Garage e ne fa usare la versione modificata ad altri attraverso una rete.
 Qualsiasi altro servizio compatibile S3 può prenderne il posto senza modifiche al codice.
+
+## Documenti e sincronizzazioni lasciati a metà da un worker
+
+Un worker fermato da un limite di tempo rigido, dalla mancanza di memoria o da un riavvio, o un
+nuovo tentativo che il broker non ha accettato, lascia il suo documento `processing` o la sua
+sincronizzazione `running`, e si può riprovare solo un documento fallito. Un job pianificato del
+worker (ogni 10 minuti, allo stesso modo su Taskiq, Celery e ARQ) li segna come falliti, con un
+motivo proprio: "L'elaborazione del documento si è interrotta prima della fine" per un
+documento, che il proprietario può poi riprovare, e "La sincronizzazione si è interrotta prima
+della fine" per una sincronizzazione, che si può avviare di nuovo.
+
+Un job viene chiuso solo quando è più vecchio dell'esecuzione più lunga consentita dal suo
+backend dei task, più `RAG_STALE_JOB_MARGIN_MINUTES` (15 per impostazione predefinita).
+L'esecuzione più lunga si calcola dai limiti che il backend applica, definiti una sola volta in
+`app/worker/limits.py`:
+
+| Backend dei task | Esecuzione più lunga di un'ingestione | Esecuzione più lunga di una sincronizzazione | Perché |
+| --- | --- | --- | --- |
+| Taskiq | 6 minuti | 12 minuti | Il `timeout` del task; un task non viene ripetuto. |
+| Celery | 85 minuti | 110 minuti | Ogni tentativo al suo limite rigido con la sua attesa prima del nuovo tentativo, e l'ora dopo la quale il broker passa il task di un worker morto a un altro (`visibility_timeout`), che esegue di nuovo il tentativo in corso. |
+| ARQ | 26 minuti | 26 minuti | Fino a cinque esecuzioni del timeout del job (5 minuti) e i 10 secondi prima che ARQ esegua di nuovo un job il cui worker è morto. |
+
+L'età di un documento si conta dal caricamento o dall'ultimo nuovo tentativo, quella di una
+sincronizzazione dal suo avvio. Un job ancora in coda oltre quel tempo conta come perso: se
+viene eseguito più tardi registra il suo risultato come di consueto, e un documento già
+ingerito dal nuovo tentativo del proprietario non viene ingerito due volte. Aumentare il margine
+quando la coda può trattenere i caricamenti più a lungo. Lo sweep è un solo aggiornamento
+condizionale per tabella, quindi due sweep contemporanei cambiano ogni riga una volta sola;
+registra nei log il numero e gli identificativi delle righe cambiate (`stale_rag_jobs_failed`),
+mai un nome di file.
 
 ## Limiti
 
