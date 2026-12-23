@@ -304,7 +304,7 @@ async def test_a_failed_celery_ingestion_logs_no_file_name(monkeypatch: pytest.M
 
     sent: dict[str, object] = {}
     monkeypatch.setattr(rag_tasks.ingest_document_task, "delay", lambda **kwargs: sent.update(kwargs))
-    await RAGDocumentService(MagicMock())._enqueue_ingestion(
+    await RAGDocumentService(MagicMock(commit=AsyncMock()))._enqueue_ingestion(
         doc_id="doc-1", collection_name="kb", stored_object_id="obj-1", filename=f"{PERSON} CV.pdf", replace=False
     )
     try:
@@ -405,7 +405,7 @@ async def test_a_local_sync_on_celery_does_not_log_its_directory(monkeypatch: py
     )
 {%- endif %}
     monkeypatch.setattr(rag_sync.sync_collection_task, "apply_async", lambda **options: sent.update(options))
-    service = rag_sync.RAGSyncService(MagicMock())
+    service = rag_sync.RAGSyncService(MagicMock(commit=AsyncMock()))
     monkeypatch.setattr(service, "create_sync_log", AsyncMock(return_value=MagicMock(id="log-1")))
     await service.start_local_sync(collection_name="kb", mode="full", path=PERSON)
     assert sent["kwargs"]["path"] == f"/srv/{PERSON}", "the worker still gets the directory"

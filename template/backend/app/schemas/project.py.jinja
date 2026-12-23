@@ -8,14 +8,14 @@ from uuid import UUID
 
 from pydantic import Field
 
-from app.schemas.base import BaseSchema, TimestampSchema
+from app.schemas.base import BaseSchema, StoredText, TimestampSchema
 
 
 class ProjectCreate(BaseSchema):
     """Schema for creating a project."""
 
-    name: str = Field(..., max_length=255, description="Project name")
-    description: str | None = Field(default=None, description="Optional project description")
+    name: StoredText = Field(..., max_length=255, description="Project name")
+    description: StoredText | None = Field(default=None, description="Optional project description")
     image: str = Field(
         default="python:3.12-slim",
         max_length=255,
@@ -26,8 +26,8 @@ class ProjectCreate(BaseSchema):
 class ProjectUpdate(BaseSchema):
     """Schema for updating a project."""
 
-    name: str | None = Field(default=None, max_length=255)
-    description: str | None = None
+    name: StoredText | None = Field(default=None, max_length=255)
+    description: StoredText | None = None
     image: str | None = Field(default=None, max_length=255)
 
 

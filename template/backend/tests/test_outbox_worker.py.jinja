@@ -26,7 +26,9 @@ def test_the_arq_worker_runs_and_schedules_the_outbox_tasks() -> None:
     from app.worker.arq_app import WorkerSettings
 
     # Registered wrapped in their telemetry (app/worker/telemetry.py).
-    registered = {getattr(function, "__wrapped__", function) for function in WorkerSettings.functions}
+    # Plain coroutines, or arq Functions with limits of their own (the ingestion and sync jobs).
+    coroutines = (getattr(function, "coroutine", function) for function in WorkerSettings.functions)
+    registered = {getattr(coroutine, "__wrapped__", coroutine) for coroutine in coroutines}
     assert {drain_outbox_task, prune_outbox_task} <= registered
     jobs = {getattr(job.coroutine, "__wrapped__", job.coroutine): job for job in WorkerSettings.cron_jobs}
     drain = jobs[drain_outbox_task]

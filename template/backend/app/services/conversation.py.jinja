@@ -12,8 +12,17 @@ from app.db.models.conversation import Conversation, Message, ToolCall
 {%- if use_jwt %}
 from app.db.models.message_rating import MessageRating
 from app.db.models.user import User
+{%- if use_pydantic_deep and use_jwt and enable_teams and use_postgresql %}
+from app.db.models.project import PROJECT_WRITER, PROJECT_WRITER_ROLES
+{%- endif %}
+{%- if enable_teams and use_postgresql %}
+from app.db.session import REQUEST_SESSION
+{%- endif %}
 {%- endif %}
 from app.repositories import conversation_repo
+{%- if use_pydantic_deep and use_jwt and enable_teams and use_postgresql %}
+from app.repositories import project_repo
+{%- endif %}
 {%- if use_jwt %}
 from app.repositories import chat_file_repo, conversation_share_repo, message_rating_repo
 {%- endif %}
@@ -31,6 +40,9 @@ from app.schemas.conversation import (
 )
 {%- if use_jwt %}
 from app.schemas.conversation_share import AdminConversationList, AdminConversationRead
+{%- endif %}
+{%- if enable_teams and use_postgresql and use_jwt %}
+from app.services.member import require_writer
 {%- endif %}
 
 
@@ -203,7 +215,15 @@ class ConversationService:
         the request's active organization) is the database's: a conversation outside it is not
         read at all.
         """
-        if user_id is None or (conversation.user_id is not None and str(conversation.user_id) == str(user_id)):
+        if user_id is None:
+            return "owner"
+{%- if enable_teams and use_postgresql %}
+        # Keelstone (#88): a request reads the rule from the database, which also limits a project
+        # conversation to the project role; re-deriving it here answered "owner" to a viewer.
+        if self.db.info.get(REQUEST_SESSION) is True:
+            return await conversation_repo.access(self.db, conversation.id)
+{%- endif %}
+        if conversation.user_id is not None and str(conversation.user_id) == str(user_id):
             return "owner"
         if conversation.user_id is None and not getattr(conversation, "author_deleted", False):
             return "owner"
@@ -363,7 +383,36 @@ class ConversationService:
         self,
         data: ConversationCreate,
     ) -> Conversation:
-        """Create a new conversation."""
+        """Create a new conversation.
+
+{%- if use_pydantic_deep and use_jwt and enable_teams and use_postgresql %}
+
+        Keelstone (#88): in a project, only by who may write in its chats.
+
+        Raises:
+            NotFoundError: The project is unknown, of another organization, or the caller has no
+                role in it.
+            AuthorizationError: The caller only reads the project (a viewer).
+{%- endif %}
+        """
+{%- if enable_teams and use_postgresql and use_jwt %}
+        # Keelstone (#88, maintainer decision): a viewer of the organization reads its conversations
+        # and starts none (the database refuses it too).
+        organization_id = getattr(data, "organization_id", None)
+        if self.db.info.get(REQUEST_SESSION) is True and organization_id is not None and data.user_id is not None:
+            await require_writer(self.db, organization_id=organization_id, user_id=data.user_id)
+{%- endif %}
+{%- if use_pydantic_deep and use_jwt and enable_teams and use_postgresql %}
+        if data.project_id is not None and self.db.info.get(REQUEST_SESSION) is True:
+            role = await project_repo.acting_role(self.db, data.project_id)
+            if role is None:
+                raise NotFoundError(message="Project not found", details={"project_id": str(data.project_id)})
+            if role not in PROJECT_WRITER_ROLES:
+                raise AuthorizationError(
+                    message="Your project role does not allow this action",
+                    details={"project_id": str(data.project_id), "required_role": PROJECT_WRITER},
+                )
+{%- endif %}
         return await conversation_repo.create_conversation(
             self.db,
 {%- if use_jwt %}

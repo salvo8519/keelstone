@@ -1,0 +1,352 @@
+{%- if enable_teams and use_postgresql %}
+"""personal resources stay in the personal organization (Keelstone, #88)
+
+Revision ID: k0023_personal_resources
+Revises: k0022_usage_events
+Create Date: 2026-12-22T00:00:00+00:00
+
+Organization segregation (decision record 0003): personal resources are no bridge between the
+organizations of their user, and every request acts in one organization (the one it names or its
+user's personal one): a transaction that binds none reaches no organization's rows and no personal
+resource (ACTIVE_ORGANIZATION no longer falls back to any organization). A personal knowledge base, a personal stored object and a chat file
+uploaded in the personal organization are reached only while the request acts in its user's own
+personal organization (ACTING_PERSONALLY, app/db/tenancy.py); an organization's knowledge bases,
+documents, sync sources and objects only while it is the active organization (ACTIVE_ORGANIZATION).
+
+Adds chat_files.organization_id: the organization a chat file was uploaded in, whose object holds
+its content (NULL: the personal organization). Existing chat files keep NULL: they were stored as
+personal objects. A file attached to a message still follows its conversation, and its uploader
+still reads the content of a personal file attached before this revision.
+
+Existing personal knowledge bases are assigned to their owner's personal organization, with their
+documents and the sync sources that feed them; nothing moves into another organization and
+nothing is deleted. A personal knowledge base whose owner has no personal organization keeps its
+row and is reached by nobody.
+{%- if use_pydantic_deep and use_jwt %}
+
+Creates projects and project_members, which no earlier revision created, and conversations.project_id:
+a project belongs to the organization it is created in and is reached there only, by its owner
+and by project members who are members in force of that organization (project_role).
+{%- endif %}
+
+Every conversation belongs to an organization: conversations.organization_id becomes NOT NULL, and
+goes with its organization (ON DELETE CASCADE; the deletion of an organization already deleted its
+conversations first). A conversation without one was its author's in every organization; it is
+assigned to its author's personal organization. A conversation kept after its author's deletion
+without an organization has no reader under the rules of k0021 and is deleted by them
+(drop_unread_kept_conversations), as every change that leaves such a conversation without a
+reader does. Should a conversation without an organization remain (an author without a personal
+organization), the upgrade stops and names their number instead of guessing an organization.
+
+The end of a membership, by any path (a removal, leaving, the purge of an account), takes the
+member out of the organization's projects and hands the projects they owned over: to the
+organization's oldest owner in force, else to its successor (organization_successor), when someone
+else is in the project, audited; otherwise the project is deleted with its conversations (those of
+people removed from the project who are still in the organization included) and its workspace
+removed by the worker. Exits of one organization decide one after the other (an advisory lock).
+A project's container and volume are named after its id (a CHECK constraint). Being added back brings nothing back; a
+suspension keeps everything. projects.owner_id is RESTRICT, so the deletion of an account never
+takes a project, or the other members' conversations in it, with it.
+
+Organizations: a personal organization is created by the system only (the insert rule refuses
+is_personal), is_personal and created_by_user_id are frozen, and a user has at most one (a unique
+partial index; the upgrade stops and names their number if a user has several).
+
+The downgrade keeps the rules of organizations, the functions the membership-end trigger calls
+(they do nothing without the project tables) and the assignments; it writes the earlier rules back and drops the column{% if use_pydantic_deep and use_jwt %} and the project tables, with
+the projects they hold{% endif %}. The knowledge bases, documents and sources it assigned to a personal
+organization stay there: the earlier rules do not read that column for personal knowledge bases.
+"""
+
+import re
+from unittest.mock import patch
+
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects import postgresql
+
+from app.db import tenancy
+from app.db.models.organization import PERSONAL_ORGANIZATION_INDEX
+{%- if use_pydantic_deep and use_jwt %}
+from app.db.models.project import PROJECT_MEMBER_ROLES, WORKSPACE_CHECK
+{%- endif %}
+from app.db.tenancy import security_schema, segregation_statements
+
+revision = "k0023_personal_resources"
+down_revision = "k0022_usage_events"
+branch_labels = None
+depends_on = None
+
+UUID = postgresql.UUID(as_uuid=True)
+CONVERSATIONS_FKEY = "conversations_organization_id_fkey"
+CONVERSATIONS_WITH_ORGANIZATION = "conversations_organization_id_not_null"
+CHAT_FILES = "chat_files"
+OBJECTS = "stored_objects"
+# Ratings: written only where the rater may write (viewers are read only everywhere).
+RATINGS = "message_ratings"
+{%- if use_pydantic_deep and use_jwt %}
+PROJECTS = "projects"
+PROJECT_MEMBERS = "project_members"
+{%- endif %}
+# Tables whose policies read the rules of this revision.
+SEGREGATED = {
+    CHAT_FILES,
+    OBJECTS,
+    RATINGS,
+    "knowledge_bases",
+    "rag_documents",
+    "sync_sources",
+    "sync_logs",
+{%- if use_pydantic_deep and use_jwt %}
+    PROJECTS,
+    PROJECT_MEMBERS,
+{%- endif %}
+}
+# The policies of chat_files as k0021 left them: a file not yet attached is its uploader's.
+_ME = tenancy.ME
+_PREVIOUS_OWN_FILE = f"user_id = {_ME} AND (message_id IS NULL OR {tenancy._MESSAGE_VISIBLE})"
+PREVIOUS_CHAT_FILES = [
+    tenancy.Policy("SELECT", using=f"CASE WHEN message_id IS NULL THEN user_id = {_ME} ELSE {tenancy._MESSAGE_VISIBLE} END"),
+    tenancy.Policy("INSERT", check=f"user_id = {_ME}"),
+    tenancy.Policy("UPDATE", using=_PREVIOUS_OWN_FILE, check=_PREVIOUS_OWN_FILE),
+    tenancy.Policy("DELETE", using=_PREVIOUS_OWN_FILE),
+]
+# Tables whose rules this revision made require the active organization; the downgrade writes the
+# earlier rule (ACTIVE_ORGANIZATION_K0022) in them.
+CONVERSATIONS = "conversations"
+# Organizations: a personal one is created by the system only, and what makes it personal is frozen.
+ORGANIZATIONS = "organizations"
+_ACTIVE = re.escape(tenancy.ACTIVE_ORGANIZATION).replace(re.escape("{column}"), r"([\w.]+)")
+# The conditions this revision added to the rules of the other tables; the downgrade writes
+# "true" in their place.
+ADDED_CONDITIONS = re.compile(
+    "|".join(
+        [
+            re.escape(tenancy.ACTIVE_ORGANIZATION).replace(re.escape("{column}"), r"[\w.]+"),
+            re.escape(tenancy.ACTING_PERSONALLY),
+            re.escape("@.own_personal_organization(") + r"[\w.]+\)",
+        ]
+    )
+)
+ADDED_FUNCTIONS = (
+    "acting_personally()",
+    "own_personal_organization(uuid)",
+    "attached_object(uuid)",
+{%- if use_pydantic_deep and use_jwt %}
+    "project_role(uuid)",
+    "project_organization_member(uuid, uuid)",
+{%- endif %}
+)
+
+
+def _existing(tables: set[str]) -> set[str]:
+    return tables & set(sa.inspect(op.get_bind()).get_table_names())
+
+
+def upgrade() -> None:
+    # Every conversation belongs to an organization: those without one go to their author's
+    # personal organization; the kept ones without a reader go by the rules of k0021.
+    op.execute(
+        """
+        UPDATE conversations c SET organization_id = o.id FROM organizations o
+         WHERE c.organization_id IS NULL AND c.user_id IS NOT NULL
+           AND o.is_personal AND o.created_by_user_id = c.user_id
+        """
+    )
+    op.execute(f'SELECT "{security_schema("public")}".drop_unread_kept_conversations()')
+    remaining = op.get_bind().execute(sa.text("SELECT count(*) FROM conversations WHERE organization_id IS NULL")).scalar()
+    if remaining:
+        raise RuntimeError(
+            f"{remaining} conversation(s) have no organization and no author with a personal organization:"
+            " assign them an organization, then upgrade again"
+        )
+    # The foreign key and the NOT NULL are added NOT VALID, then validated: the validation scans the
+    # table under a lock that lets reads and writes go on, and SET NOT NULL uses the validated
+    # check instead of a scan of its own. Inside the one transaction of the upgrade the lock of
+    # each ALTER is still held until the commit: plan the upgrade of a large table accordingly.
+    op.drop_constraint(CONVERSATIONS_FKEY, CONVERSATIONS, type_="foreignkey")
+    op.execute(
+        f"ALTER TABLE {CONVERSATIONS} ADD CONSTRAINT {CONVERSATIONS_FKEY} FOREIGN KEY (organization_id)"
+        " REFERENCES organizations (id) ON DELETE CASCADE NOT VALID"
+    )
+    op.execute(f"ALTER TABLE {CONVERSATIONS} VALIDATE CONSTRAINT {CONVERSATIONS_FKEY}")
+    op.execute(
+        f"ALTER TABLE {CONVERSATIONS} ADD CONSTRAINT {CONVERSATIONS_WITH_ORGANIZATION}"
+        " CHECK (organization_id IS NOT NULL) NOT VALID"
+    )
+    op.execute(f"ALTER TABLE {CONVERSATIONS} VALIDATE CONSTRAINT {CONVERSATIONS_WITH_ORGANIZATION}")
+    op.alter_column(CONVERSATIONS, "organization_id", nullable=False)
+    op.execute(f"ALTER TABLE {CONVERSATIONS} DROP CONSTRAINT {CONVERSATIONS_WITH_ORGANIZATION}")
+    # One personal organization per user; duplicates are not merged here.
+    duplicates = op.get_bind().execute(
+        sa.text(
+            "SELECT count(*) FROM (SELECT created_by_user_id FROM organizations WHERE is_personal"
+            " AND created_by_user_id IS NOT NULL GROUP BY created_by_user_id HAVING count(*) > 1) d"
+        )
+    ).scalar()
+    if duplicates:
+        raise RuntimeError(
+            f"{duplicates} user(s) have more than one personal organization: keep one each, then upgrade again"
+        )
+    op.create_index(
+        PERSONAL_ORGANIZATION_INDEX, "organizations", ["created_by_user_id"], unique=True,
+        postgresql_where=sa.text("is_personal"),
+    )
+    op.add_column(CHAT_FILES, sa.Column("organization_id", UUID, nullable=True))
+    op.create_foreign_key(
+        op.f(f"{CHAT_FILES}_organization_id_fkey"), CHAT_FILES, "organizations", ["organization_id"], ["id"],
+        ondelete="CASCADE",
+    )
+    op.create_index(f"{CHAT_FILES}_organization_id_idx", CHAT_FILES, ["organization_id"])
+{%- if enable_rag %}
+    # Personal knowledge bases, their documents and the sources that feed them go to their owner's
+    # personal organization (they recorded the organization they were created in).
+    op.execute(
+        """
+        UPDATE knowledge_bases k SET organization_id = o.id FROM organizations o
+         WHERE k.scope = 'personal' AND o.is_personal AND o.created_by_user_id = k.owner_user_id
+           AND k.organization_id IS DISTINCT FROM o.id
+        """
+    )
+    op.execute(
+        """
+        UPDATE rag_documents d SET organization_id = k.organization_id FROM knowledge_bases k
+         WHERE d.knowledge_base_id = k.id AND k.scope = 'personal' AND k.organization_id IS NOT NULL
+           AND d.organization_id IS DISTINCT FROM k.organization_id
+        """
+    )
+    op.execute(
+        """
+        UPDATE sync_sources s SET organization_id = k.organization_id FROM knowledge_bases k
+         WHERE s.collection_name = k.collection_name AND k.scope = 'personal' AND k.organization_id IS NOT NULL
+           AND s.organization_id IS DISTINCT FROM k.organization_id
+        """
+    )
+{%- endif %}
+{%- if use_pydantic_deep and use_jwt %}
+    op.create_table(
+        PROJECTS,
+        sa.Column("id", UUID, nullable=False),
+        sa.Column("owner_id", UUID, nullable=False),
+        sa.Column("organization_id", UUID, nullable=False),
+        sa.Column("name", sa.String(length=255), nullable=False),
+        sa.Column("description", sa.Text(), nullable=True),
+        sa.Column("image", sa.String(length=255), nullable=False),
+        sa.Column("container_name", sa.String(length=255), nullable=False),
+        sa.Column("volume_name", sa.String(length=255), nullable=False),
+        sa.Column("archived_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=True),
+        # An account's deletion does not take the project with it: the end of the owner's
+        # membership hands it over (hand_over_projects).
+        sa.ForeignKeyConstraint(["owner_id"], ["users.id"], name=op.f("projects_owner_id_fkey"), ondelete="RESTRICT"),
+        sa.ForeignKeyConstraint(
+            ["organization_id"], ["organizations.id"], name=op.f("projects_organization_id_fkey"), ondelete="CASCADE"
+        ),
+        sa.PrimaryKeyConstraint("id", name=op.f("projects_pkey")),
+        sa.UniqueConstraint("container_name", name=op.f("projects_container_name_key")),
+        sa.UniqueConstraint("volume_name", name=op.f("projects_volume_name_key")),
+        # Its workspace is named after its id: deleting it removes no other container or volume.
+        sa.CheckConstraint(WORKSPACE_CHECK, name=op.f("projects_workspace_check")),
+    )
+    op.create_index("projects_owner_id_idx", PROJECTS, ["owner_id"])
+    op.create_index("projects_organization_id_idx", PROJECTS, ["organization_id"])
+    op.create_table(
+        PROJECT_MEMBERS,
+        sa.Column("project_id", UUID, nullable=False),
+        sa.Column("user_id", UUID, nullable=False),
+        sa.Column("role", sa.String(length=20), nullable=False),
+        sa.Column("invited_by", UUID, nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["project_id"], ["projects.id"], name=op.f("project_members_project_id_fkey"), ondelete="CASCADE"
+        ),
+        sa.ForeignKeyConstraint(["user_id"], ["users.id"], name=op.f("project_members_user_id_fkey"), ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(
+            ["invited_by"], ["users.id"], name=op.f("project_members_invited_by_fkey"), ondelete="SET NULL"
+        ),
+        sa.PrimaryKeyConstraint("project_id", "user_id", name=op.f("project_members_pkey")),
+        sa.CheckConstraint(
+            "role IN (" + ", ".join(f"'{role}'" for role in PROJECT_MEMBER_ROLES) + ")",
+            name=op.f("project_members_role_check"),
+        ),
+    )
+    op.add_column("conversations", sa.Column("project_id", UUID, nullable=True))
+    op.create_foreign_key(
+        op.f("conversations_project_id_fkey"), "conversations", PROJECTS, ["project_id"], ["id"], ondelete="CASCADE"
+    )
+    op.create_index("conversations_project_id_idx", "conversations", ["project_id"])
+{%- endif %}
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements(_existing(SEGREGATED) | {CONVERSATIONS, ORGANIZATIONS}):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    # The earlier rules, before the column and the functions they no longer read go.
+    def previous(policy: tenancy.Policy) -> tenancy.Policy:
+        return tenancy.Policy(
+            policy.command,
+            using=ADDED_CONDITIONS.sub("true", policy.using) if policy.using else None,
+            check=ADDED_CONDITIONS.sub("true", policy.check) if policy.check else None,
+            requires=tuple(column for column in policy.requires if column != "organization_id"),
+        )
+
+    def unbound(policy: tenancy.Policy) -> tenancy.Policy:
+        def earlier_rule(rule: str | None) -> str | None:
+            return re.sub(_ACTIVE, lambda m: tenancy.ACTIVE_ORGANIZATION_K0022.format(column=m[1]), rule) if rule else rule
+
+        return tenancy.Policy(policy.command, using=earlier_rule(policy.using), check=earlier_rule(policy.check),
+                              requires=policy.requires)
+
+    earlier = {table: [previous(policy) for policy in tenancy.POLICIES.get(table, [])] for table in SEGREGATED}
+    # Conversations kept the active organization, with the earlier fallback when none is bound.
+    earlier[CONVERSATIONS] = [unbound(policy) for policy in tenancy.POLICIES[CONVERSATIONS]]
+    # Without the projects, no rule of conversations reads them.
+    earlier[CONVERSATIONS] = [tenancy.without_projects(policy) for policy in earlier[CONVERSATIONS]]
+    earlier[CHAT_FILES] = PREVIOUS_CHAT_FILES
+    # Stored objects were read by their owners only (attached_object goes with this revision).
+    # and were created by any member of their organization, viewers included.
+    earlier_objects = {
+        "SELECT": previous(tenancy.Policy("SELECT", using=tenancy._OBJECT_OWNER)),
+        "INSERT": previous(tenancy.Policy("INSERT", check=f"({tenancy._OBJECT_OWNER}) AND {tenancy._OBJECT_NEW}")),
+    }
+    earlier[OBJECTS] = [earlier_objects.get(policy.command, previous(policy)) for policy in tenancy.POLICIES[OBJECTS]]
+    earlier[RATINGS] = tenancy._all(tenancy._OWN_RATING)
+    frozen = {CHAT_FILES: ()}
+{%- if use_pydantic_deep and use_jwt %}
+    tables = _existing(SEGREGATED - {PROJECTS, PROJECT_MEMBERS}) | {CONVERSATIONS}
+{%- else %}
+    tables = _existing(SEGREGATED) | {CONVERSATIONS}
+{%- endif %}
+    with (
+        patch.dict(tenancy.POLICIES, earlier),
+        patch.dict(tenancy.FROZEN_COLUMNS, frozen),
+        # The functions (conversation_access) with the earlier fallback too.
+        patch.object(tenancy, "ACTIVE_ORGANIZATION", tenancy.ACTIVE_ORGANIZATION_K0022),
+    ):
+        op.execute("SET LOCAL check_function_bodies = off")
+        for statement in segregation_statements(tables):
+            op.execute(statement)
+{%- if use_pydantic_deep and use_jwt %}
+    op.drop_index("conversations_project_id_idx", table_name="conversations")
+    op.drop_constraint(op.f("conversations_project_id_fkey"), "conversations", type_="foreignkey")
+    op.drop_column("conversations", "project_id")
+    # The project cap of conversation_access, now without the column.
+    op.execute(tenancy.conversation_project_role_statement("public"))
+    op.drop_table(PROJECT_MEMBERS)
+    op.drop_table(PROJECTS)
+{%- endif %}
+    security = security_schema("public")
+    for function in ADDED_FUNCTIONS:
+        op.execute(f'DROP FUNCTION IF EXISTS "{security}".{function}')
+    op.alter_column(CONVERSATIONS, "organization_id", nullable=True)
+    op.drop_constraint(CONVERSATIONS_FKEY, CONVERSATIONS, type_="foreignkey")
+    op.create_foreign_key(
+        CONVERSATIONS_FKEY, CONVERSATIONS, "organizations", ["organization_id"], ["id"], ondelete="SET NULL"
+    )
+    op.drop_index(PERSONAL_ORGANIZATION_INDEX, table_name=ORGANIZATIONS)
+    op.drop_index(f"{CHAT_FILES}_organization_id_idx", table_name=CHAT_FILES)
+    op.drop_constraint(op.f(f"{CHAT_FILES}_organization_id_fkey"), CHAT_FILES, type_="foreignkey")
+    op.drop_column(CHAT_FILES, "organization_id")
+{%- endif %}

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AlreadyExistsError, AuthorizationError, BadRequestError, NotFoundError
 from app.db.models.knowledge_base import KBScope, KnowledgeBase
 from app.db.models.organization import ORG_WRITER_ROLES
-from app.repositories import conversation_repo, knowledge_base_repo, member_repo
+from app.repositories import conversation_repo, knowledge_base_repo, member_repo, organization_repo
 from app.repositories import sync_source as sync_source_repo
 from app.schemas.knowledge_base import KnowledgeBaseCreate, KnowledgeBaseUpdate
 from app.services.rag.tenancy import APP_TENANT, TenantFilter, knowledge_base_tenant
@@ -106,10 +106,23 @@ class KnowledgeBaseService:
         self.db = db
 
     async def reader(self, user_id: UUID | None, organization_id: UUID | None) -> TenantFilter:
-        """The tenants this user may read through the agent, in an organization they belong to."""
+        """The tenants this user may read through the agent, in an organization they belong to.
+
+        Keelstone (#88): the user's personal vectors only in the user's personal organization.
+        """
+        member_organization = await self._member_organization(organization_id, user_id)
         return TenantFilter.for_reader(
-            user_id, await self._member_organization(organization_id, user_id)
+            user_id,
+            member_organization,
+            personal=await self._is_personal_organization(member_organization, user_id),
         )
+
+    async def _is_personal_organization(self, organization_id: UUID | None, user_id: UUID | None) -> bool:
+        """Whether ``organization_id`` is the user's own personal organization (Keelstone, #88)."""
+        if organization_id is None or user_id is None:
+            return False
+        organization = await organization_repo.get_by_id(self.db, organization_id)
+        return organization is not None and organization.is_personal_of(user_id)
 
     async def _member_organization(
         self, organization_id: UUID | None, user_id: UUID | None
@@ -451,10 +464,12 @@ class KnowledgeBaseService:
     ) -> None:
         if kb.scope == KBScope.APP.value:
             return
-        if kb.scope == KBScope.PERSONAL.value and str(kb.owner_user_id) == str(user_id):
-            return
+        # Keelstone (#88): a personal knowledge base, like an organization's, is read in the
+        # organization it belongs to only (its owner's personal organization).
+        if kb.scope == KBScope.PERSONAL.value and str(kb.owner_user_id) != str(user_id):
+            raise NotFoundError(message="Knowledge base not found", details={"kb_id": str(kb.id)})
         if (
-            kb.scope == KBScope.ORG.value
+            kb.scope in (KBScope.ORG.value, KBScope.PERSONAL.value)
             and organization_id
             and str(kb.organization_id) == str(organization_id)
         ):
@@ -495,6 +510,7 @@ class KnowledgeBaseService:
                 )
             return
         if kb.scope == KBScope.PERSONAL.value:
+            # Read access (``get``) already placed it in the active organization.
             if str(kb.owner_user_id) != str(user_id):
                 raise AuthorizationError(message="Only the owner can modify this knowledge base")
             return
@@ -520,6 +536,13 @@ class KnowledgeBaseService:
                     message="Organization context required to create org-scoped knowledge base"
                 )
             await self._check_org_writer(organization_id, user_id)
+        # Keelstone (#88): a personal knowledge base belongs to the personal organization and is
+        # reached there only, so it is created there: elsewhere it would bridge organizations.
+        if scope == KBScope.PERSONAL.value and not await self._is_personal_organization(organization_id, user_id):
+            raise BadRequestError(
+                message="Personal knowledge bases are created in the personal organization",
+                details={"scope": scope},
+            )
 
 {%- else %}
 """Knowledge Base service — not configured."""

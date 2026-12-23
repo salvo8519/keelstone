@@ -21,7 +21,7 @@ from app.api import deps
 from app.core.config import settings
 from app.core.exceptions import BadRequestError
 from app.main import app
-from app.repositories import knowledge_base_repo, member_repo, rag_document_repo, sync_source_repo
+from app.repositories import knowledge_base_repo, member_repo, organization_repo, rag_document_repo, sync_source_repo
 from app.schemas.knowledge_base import KnowledgeBaseCreate
 from app.services.knowledge_base import KnowledgeBaseService
 from app.services.rag.ingestion import IngestionService
@@ -50,7 +50,9 @@ class Scene:
 
     def kb_is(self, scope: str, *, owner: UUID | None = None, is_default: bool = False) -> None:
         self.kb.scope = scope
-        self.kb.organization_id = self.org_id if scope == "org" else None
+        # Keelstone (#88): a personal knowledge base belongs to the organization the scene acts in,
+        # its owner's personal one.
+        self.kb.organization_id = self.org_id if scope in ("org", "personal") else None
         self.kb.owner_user_id = owner
         self.kb.is_default = is_default
 
@@ -280,11 +282,37 @@ async def test_only_the_application_knowledge_bases_choose_their_collection(scop
     service = KnowledgeBaseService(MagicMock())
     member_repo_get = AsyncMock(return_value=MagicMock(role="owner"))
     data = KnowledgeBaseCreate(name="Mine", scope=scope, collection_name="global_handbook")
+    user_id = uuid4()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(member_repo, "get", member_repo_get)
+        patch.setattr(organization_repo, "get_by_id", AsyncMock(return_value=_personal_organization_of(user_id)))
         patch.setattr(knowledge_base_repo, "create", AsyncMock())
-        with pytest.raises(BadRequestError):
-            await service.create(data, user_id=uuid4(), organization_id=uuid4(), is_app_admin=False)
+        with pytest.raises(BadRequestError, match="collection"):
+            await service.create(data, user_id=user_id, organization_id=uuid4(), is_app_admin=False)
+
+
+def _personal_organization_of(user_id: UUID) -> MagicMock:
+    organization = MagicMock()
+    organization.is_personal_of = lambda other: other == user_id
+    return organization
+
+
+@pytest.mark.anyio
+async def test_a_personal_knowledge_base_is_created_in_the_personal_organization_only() -> None:
+    """Keelstone (#88): elsewhere it would be no one's to see, or a bridge between organizations."""
+    service = KnowledgeBaseService(MagicMock())
+    data = KnowledgeBaseCreate(name="Mine", scope="personal")
+    user_id, organization_id = uuid4(), uuid4()
+    with pytest.MonkeyPatch.context() as patch:
+        created = AsyncMock()
+        patch.setattr(knowledge_base_repo, "create", created)
+        patch.setattr(organization_repo, "get_by_id", AsyncMock(return_value=_personal_organization_of(uuid4())))
+        with pytest.raises(BadRequestError, match="personal organization"):
+            await service.create(data, user_id=user_id, organization_id=organization_id)
+        created.assert_not_awaited()
+        patch.setattr(organization_repo, "get_by_id", AsyncMock(return_value=_personal_organization_of(user_id)))
+        await service.create(data, user_id=user_id, organization_id=organization_id)
+        assert created.await_args.kwargs["organization_id"] == organization_id
 
 
 # --- Local sync reads one configured directory --------------------------------------------
@@ -297,7 +325,7 @@ def _local_sync(monkeypatch: pytest.MonkeyPatch, root: Path | None, scope: str =
     monkeypatch.setattr(
         knowledge_base_repo, "get_by_collection_name", AsyncMock(return_value=MagicMock(scope=scope))
     )
-    service = RAGSyncService(MagicMock())
+    service = RAGSyncService(MagicMock(commit=AsyncMock()))
     service.create_sync_log = AsyncMock()  # type: ignore[method-assign]
     return service
 

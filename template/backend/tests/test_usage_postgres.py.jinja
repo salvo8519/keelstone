@@ -38,6 +38,9 @@ from app.db.tenancy import Principal
 from app.repositories import usage_event_repo
 from app.services import usage_metering
 from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
+{%- if use_pydantic_deep and use_jwt %}
+from tests.postgres import project_values
+{%- endif %}
 
 pytestmark = pytest.mark.anyio
 
@@ -584,7 +587,8 @@ class _Turns:
         self.database = database
         self.monkeypatch = monkeypatch
         # With ``in_company`` the user is also a member of a company organization, active for the
-        # connection (what get_active_organization_ws binds); otherwise no organization is active.
+        # connection (what get_active_organization_ws binds); otherwise the personal one is, as the
+        # handshake binds it when none is named (#88).
         self.in_company = in_company
         self.events: list[tuple[str, Any, Any]] = []
 
@@ -629,7 +633,7 @@ class _Turns:
         self.session = AgentSession(AsyncMock(), self.user)
         self._stack = ExitStack()
         self._stack.enter_context(serving(app, self.database))
-        self._stack.enter_context(acting_as(Principal(user_id=self.user.id, organization_id=self.company)))
+        self._stack.enter_context(acting_as(Principal(user_id=self.user.id, organization_id=self.company or organization.id)))
         self._stack.enter_context(patch("app.services.agent_session.send_event", send_event))
         self._stack.enter_context(patch("app.services.agent.send_event", send_event))
 {%- if enable_rag %}
@@ -799,66 +803,6 @@ async def test_a_conversation_of_an_organization_the_user_is_not_in_is_not_named
     assert calls == [] and rows == []
 
 
-async def test_a_conversation_from_before_organizations_is_pinned_to_the_organization_of_its_first_turn(
-    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _fake_model(monkeypatch)
-    async with _Turns(database, monkeypatch, in_company=True) as turns:
-        async with database.system() as db:
-            legacy = await insert_row(db, "conversations", user_id=turns.user.id, title="old")
-            await db.commit()
-        await turns.turn({"message": "and now?", "conversation_id": str(legacy)})
-        rows = await turns.rows()
-    async with database.system() as db:
-        pinned = (await db.execute(
-            text("SELECT organization_id FROM conversations WHERE id = :c"), {"c": legacy}
-        )).scalar_one()
-    assert turns.errors() == []
-    assert pinned == turns.company
-    assert {row["organization_id"] for row in rows} == {turns.company}
-
-
-async def test_a_conversation_pinned_meanwhile_from_another_organization_is_refused_not_charged(
-    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keelstone: two connections, in A (the personal organization) and B (the company), continue
-    the same conversation from before organizations: both read it without organization, and A
-    pins it first. B's pin finds it taken: B's turn is refused, its prompt not stored and no
-    usage charged to B."""
-    from app.repositories import conversation_repo
-
-    calls = _fake_model(monkeypatch)
-    async with _Turns(database, monkeypatch, in_company=True) as turns:
-        async with database.system() as db:
-            legacy = await insert_row(db, "conversations", user_id=turns.user.id, title="old")
-            await db.commit()
-        pin = conversation_repo.pin_organization
-
-        async def pinned_first_by_a(db: AsyncSession, conversation_id: uuid.UUID, organization_id: uuid.UUID) -> bool:
-            # Connection A, between B's read and B's pin.
-            async with database.system() as other:
-                await pin(other, conversation_id, turns.organization.id)
-                await other.commit()
-            return await pin(db, conversation_id, organization_id)
-
-        monkeypatch.setattr(conversation_repo, "pin_organization", pinned_first_by_a)
-        await turns.turn({"message": "and now?", "conversation_id": str(legacy)})
-        rows = await turns.rows()
-    async with database.system() as db:
-        owner = (await db.execute(
-            text("SELECT organization_id FROM conversations WHERE id = :c"), {"c": legacy}
-        )).scalar_one()
-        prompts = (await db.execute(
-            text("SELECT count(*) FROM messages WHERE conversation_id = :c"), {"c": legacy}
-        )).scalar_one()
-    assert [(event["code"], event.get("organization_id")) for event in turns.error_events()] == [
-        ("conversation_in_other_organization", str(turns.organization.id))
-    ]
-    assert owner == turns.organization.id
-    assert prompts == 0
-    assert calls == [] and rows == []
-
-
 async def test_a_turn_of_an_impersonation_names_the_administrator_on_its_usage(
     database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -921,6 +865,28 @@ async def test_a_member_suspended_in_the_active_organization_runs_no_more_turns_
     assert [record.message for record in caplog.records if record.levelno >= logging.ERROR] == []
 
 
+async def test_a_member_demoted_to_viewer_runs_no_more_turns_and_records_no_usage(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88, maintainer decision): a viewer is read only everywhere, so an open chat of a
+    member demoted between two frames stops at its next turn: the model does not run and no usage
+    is charged to the organization."""
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await turns.turn({"message": "first"})
+        recorded = len(await turns.rows())
+        async with database.system() as db:
+            await db.execute(
+                text("UPDATE organization_members SET role = 'viewer' WHERE organization_id = :o AND user_id = :u"),
+                {"o": turns.company, "u": turns.user.id},
+            )
+            await db.commit()
+        await turns.turn({"message": "and now?"})
+        assert len(await turns.rows()) == recorded
+    assert turns.errors() == ["read_only"]
+    assert len(calls) == 1
+
+
 {%- if use_pydantic_ai %}
 
 
@@ -974,6 +940,7 @@ async def test_the_connection_acts_in_the_organization_it_names_if_the_user_is_a
     user, company = await _people(database)
     _, other = await _people(database)
     _, suspended = await _people(database)
+    _, reader = await _people(database)
     async with database.system() as db:
         from app.services.organization import OrganizationService
 
@@ -983,6 +950,7 @@ async def test_the_connection_acts_in_the_organization_it_names_if_the_user_is_a
             db, "organization_members", organization_id=suspended, user_id=user, role="member",
             suspended_at=datetime.now(UTC),
         )
+        await insert_row(db, "organization_members", organization_id=reader, user_id=user, role="viewer")
         await db.commit()
 
     @asynccontextmanager
@@ -1013,6 +981,10 @@ async def test_the_connection_acts_in_the_organization_it_names_if_the_user_is_a
     with pytest.raises(WebSocketException) as error:
         await resolve({deps.ORGANIZATION_QUERY: str(suspended)})
     assert (error.value.code, error.value.reason) == deps.MEMBERSHIP_SUSPENDED_CLOSE
+    # A viewer is read only everywhere (#88): the agent chat refuses it on the handshake.
+    with pytest.raises(WebSocketException) as error:
+        await resolve({deps.ORGANIZATION_QUERY: str(reader)})
+    assert (error.value.code, error.value.reason) == deps.READ_ONLY_CLOSE
 
 
 def _fake_model(monkeypatch: pytest.MonkeyPatch, *, slow: bool = False) -> list[str]:
@@ -1103,6 +1075,73 @@ def _fake_model(monkeypatch: pytest.MonkeyPatch, *, slow: bool = False) -> list[
 {%- endif %}
     return received
 {%- endif %}
+{%- if websocket_auth_jwt %}
+
+
+async def _turn_in_personal_organization(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, message: str, *, delete_first: bool = False
+) -> tuple[Any, uuid.UUID]:
+    """A turn of the agent chat in a conversation of the user's personal organization, through
+    persist_user_turn under row level security; with ``delete_first`` the conversation is
+    deleted by another session just before the prompt is stored."""
+    from app.db.session import _managed_session
+    from app.repositories import organization_repo, user_repo
+    from app.services import agent as agent_service
+    from app.services.agent import persist_user_turn
+    from app.services.organization import OrganizationService
+
+    async with database.system() as db:
+        user = await user_repo.create(db, email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
+        await OrganizationService(db).create_personal_org(user.id, user.email)
+        personal = await organization_repo.get_personal_for_user(db, user.id)
+        assert personal is not None
+        chat = await insert_row(db, "conversations", user_id=user.id, organization_id=personal.id, title="t")
+        await db.commit()
+
+    @asynccontextmanager
+    async def application_session() -> AsyncIterator[AsyncSession]:
+        async with _managed_session(database.app) as session:
+            yield session
+
+    monkeypatch.setattr(agent_service, "get_db_context", application_session)
+    if delete_first:
+        from app.repositories import conversation_repo
+
+        store = conversation_repo.create_message
+
+        async def deleted_meanwhile(*args: Any, **kwargs: Any) -> Any:
+            # After the service read the conversation, before the prompt is written.
+            async with database.system() as other:
+                await other.execute(text("DELETE FROM conversations WHERE id = :c"), {"c": chat})
+                await other.commit()
+            return await store(*args, **kwargs)
+
+        monkeypatch.setattr(conversation_repo, "create_message", deleted_meanwhile)
+    with acting_as(Principal(user_id=user.id, organization_id=personal.id)):
+        return await persist_user_turn(
+            user, message, [], requested_conversation_id=str(chat), current_conversation_id=None
+        ), chat
+
+
+@pytest.mark.parametrize(
+    ("message", "delete_first", "code"),
+    [("a\x00b", False, "turn_not_recorded"), ("hello", True, "conversation_not_available")],
+    ids=["nul", "deleted"],
+)
+async def test_a_prompt_that_cannot_be_stored_refuses_the_turn_before_the_model(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, message: str, delete_first: bool, code: str
+) -> None:
+    """Keelstone (#88): a NUL character, or the conversation deleted meanwhile: the prompt is not
+    stored, so the turn is refused before the model and nothing is charged. A NUL character is
+    turn_not_recorded; the deleted conversation is refused by the database, so it is no longer
+    available to the user."""
+    from app.services.agent import TurnRefused
+
+    with pytest.raises(TurnRefused) as refused:
+        await _turn_in_personal_organization(database, monkeypatch, message, delete_first=delete_first)
+    assert refused.value.code == code
+    assert await _usage_rows(database) == []
+{%- endif %}
 {%- if use_pydantic_deep and websocket_auth_jwt %}
 
 
@@ -1190,6 +1229,11 @@ class _ProjectSocket:
         self.state = SimpleNamespace(session_claims=None)
         self.headers: dict[str, str] = {}
         self.closed: tuple[int, str | None] | None = None
+        # Run before the second frame, with what the chat acts on (Keelstone #88: a change of
+        # role while the chat is open).
+        self.between: Any = None
+        self.context: dict[str, Any] = {}
+        self.taken = 0
 
     async def accept(self, subprotocol: str | None = None) -> None:
         return None
@@ -1199,6 +1243,9 @@ class _ProjectSocket:
 
         if not self.frames:
             raise WebSocketDisconnect()
+        if self.taken == 1 and self.between is not None:
+            await self.between(self.context)
+        self.taken += 1
         return self.frames.pop(0)
 
     async def send_json(self, data: dict[str, Any]) -> None:
@@ -1218,11 +1265,14 @@ async def _project_chat(
     conversation: uuid.UUID,
     *,
     in_personal: bool = False,
+    project_in_personal: bool = False,
+    role: str = "member",
+    as_editor: bool = False,
 ) -> tuple[Any, uuid.UUID, uuid.UUID]:
     """Run a project chat of a user acting in a company: (user, personal organization, company).
-    With ``in_personal`` the conversation of the path exists, in the user's personal organization.
-    The project lookup is stubbed: the projects table has no policy yet (read nowhere under row
-    level security), which is a gap of its own."""
+    With ``in_personal`` the conversation of the path exists, in the user's personal organization;
+    with ``project_in_personal`` the project does. The project is read by the real service, under
+    row level security (#88)."""
     from app.api.routes.v1 import agent as agent_route
     from app.db.session import _managed_session
     from app.main import app
@@ -1238,12 +1288,22 @@ async def _project_chat(
         company = await insert_row(
             db, "organizations", name="Company", slug=f"c-{uuid.uuid4().hex[:8]}", created_by_user_id=user.id
         )
-        await insert_row(db, "organization_members", organization_id=company, user_id=user.id, role="member")
+        await insert_row(db, "organization_members", organization_id=company, user_id=user.id, role=role)
         assert personal is not None
+        owner = user.id
+        if as_editor:
+            # The project is someone else's; the user writes in it as an editor.
+            owner = await insert_row(db, "users", email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
+            await insert_row(db, "organization_members", organization_id=company, user_id=owner, role="owner")
         project = await insert_row(
-            db, "projects", owner_id=user.id, name="P", container_name=f"pd-{uuid.uuid4()}",
-            volume_name=f"pd-vol-{uuid.uuid4()}",
+            db, "projects",
+            **project_values(owner_id=owner, name="P", organization_id=personal.id if project_in_personal else company),
         )
+        if as_editor:
+            await db.execute(
+                text("INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'editor')"),
+                {"p": project, "u": user.id},
+            )
         if in_personal:
             await insert_row(
                 db, "conversations", id=conversation, user_id=user.id, organization_id=personal.id, title="mine"
@@ -1255,13 +1315,9 @@ async def _project_chat(
         async with _managed_session(database.app) as session:
             yield session
 
-    class Projects:
-        async def get(self, project_id: uuid.UUID, *, user_id: uuid.UUID | None = None) -> None:
-            return None
-
     for module in (agent_route, agent_service):
         monkeypatch.setattr(module, "get_db_context", application_session)
-    monkeypatch.setattr(agent_route, "get_project_service", lambda db: Projects())
+    socket.context = {"user": user.id, "company": company, "project": project}
     with serving(app, database), acting_as(Principal(user_id=user.id, organization_id=company)):
         await agent_route.project_chat_websocket(
             project, conversation, socket, user=user, organization_id=company  # type: ignore[arg-type]
@@ -1295,6 +1351,142 @@ async def test_a_project_chat_turn_is_metered_in_a_conversation_of_the_active_or
         (company, user.id, created)
     }
     assert len({row["turn_id"] for row in rows}) == 2
+
+
+async def test_a_project_of_another_organization_is_not_found_and_not_charged(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): acting in the company, the user's project of the personal organization is
+    not found: the connection closes before any turn."""
+    received = _deep_model(monkeypatch)
+    socket = _ProjectSocket("hello")
+    await _project_chat(database, monkeypatch, socket, uuid.uuid4(), project_in_personal=True)
+
+    assert socket.closed is not None and socket.closed[0] == 4004
+    assert socket.of("conversation_created") == []
+    assert received == [] and await _usage_rows(database) == []
+
+
+async def test_the_agent_chat_does_not_continue_a_project_conversation(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): a project conversation belongs to the project chat, which checks the project
+    role; a turn of the agent chat refuses it before it stores or charges anything."""
+    from app.db.session import _managed_session
+    from app.repositories import organization_repo, user_repo
+    from app.services import agent as agent_service
+    from app.services.agent import TurnRefused, persist_user_turn
+    from app.services.organization import OrganizationService
+
+    async with database.system() as db:
+        user = await user_repo.create(db, email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
+        await OrganizationService(db).create_personal_org(user.id, user.email)
+        personal = await organization_repo.get_personal_for_user(db, user.id)
+        assert personal is not None
+        project = await insert_row(db, "projects", **project_values(owner_id=user.id, organization_id=personal.id, name="P"))
+        chat = await insert_row(db, "conversations", user_id=user.id, organization_id=personal.id, project_id=project,
+                                title="p")
+        await db.commit()
+
+    @asynccontextmanager
+    async def application_session() -> AsyncIterator[AsyncSession]:
+        async with _managed_session(database.app) as session:
+            yield session
+
+    monkeypatch.setattr(agent_service, "get_db_context", application_session)
+    with acting_as(Principal(user_id=user.id, organization_id=personal.id)):
+        with pytest.raises(TurnRefused) as refused:
+            await persist_user_turn(user, "hello", [], requested_conversation_id=str(chat), current_conversation_id=None)
+        assert refused.value.code == "conversation_not_available"
+        # The project chat names its project and goes on.
+        assert (await persist_user_turn(
+            user, "hello", [], requested_conversation_id=str(chat), current_conversation_id=None, project_id=project
+        ))[0] == str(chat)
+    async with database.system() as db:
+        prompts = (await db.execute(text("SELECT count(*) FROM messages WHERE conversation_id = :c"), {"c": chat})).scalar_one()
+    assert prompts == 1
+    assert await _usage_rows(database) == []
+
+
+async def test_a_viewer_of_the_organization_does_not_chat_in_its_own_project(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): a viewer reads; the project chat runs the agent at the organization's cost."""
+    received = _deep_model(monkeypatch)
+    socket = _ProjectSocket("hello")
+    await _project_chat(database, monkeypatch, socket, uuid.uuid4(), role="viewer")
+
+    assert socket.closed is not None and socket.closed[0] == 4003
+    assert socket.of("conversation_created") == []
+    assert received == [] and await _usage_rows(database) == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE organization_members SET role = 'viewer' WHERE user_id = :user AND organization_id = :company",
+        "DELETE FROM project_members WHERE project_id = :project AND user_id = :user",
+        "UPDATE project_members SET role = 'viewer' WHERE project_id = :project AND user_id = :user",
+    ],
+    ids=["organization-viewer", "removed-from-the-project", "project-viewer"],
+)
+async def test_an_open_project_chat_stops_writing_once_the_role_is_gone(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """Keelstone (#88): the project role is checked at every turn, not only at the handshake: a
+    member made viewer or removed between two frames gets no model call and no usage for the
+    second, and its prompt is not stored."""
+    received = _deep_model(monkeypatch)
+    socket = _ProjectSocket("hello", "again")
+
+    async def demote(context: dict[str, Any]) -> None:
+        async with database.system() as db:
+            await db.execute(text(change), context)
+            await db.commit()
+
+    socket.between = demote
+    await _project_chat(database, monkeypatch, socket, uuid.uuid4(), as_editor=True)
+
+    assert "again" not in received
+    rows = await _usage_rows(database)
+    assert rows and len({row["turn_id"] for row in rows}) == 1, "the first turn only"
+    assert len(socket.of("error")) == 1
+    created = uuid.UUID(socket.of("conversation_created")[0]["conversation_id"])
+    async with database.system() as db:
+        prompts = (await db.execute(
+            text("SELECT count(*) FROM messages WHERE conversation_id = :c AND role = 'user'"), {"c": created}
+        )).scalar_one()
+    assert prompts == 1
+
+
+async def test_the_database_refuses_a_project_prompt_the_service_would_have_let_through(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): the safety net under the service's check: with the check bypassed, a member
+    made viewer between two frames is refused by row level security, and the turn ends as
+    conversation_not_available before the model runs."""
+    from app.services.conversation import ConversationService
+
+    async def no_check(self: Any, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(ConversationService, "_require", no_check)
+    received = _deep_model(monkeypatch)
+    socket = _ProjectSocket("hello", "again")
+
+    async def demote(context: dict[str, Any]) -> None:
+        async with database.system() as db:
+            await db.execute(
+                text("UPDATE project_members SET role = 'viewer' WHERE project_id = :project AND user_id = :user"),
+                context,
+            )
+            await db.commit()
+
+    socket.between = demote
+    await _project_chat(database, monkeypatch, socket, uuid.uuid4(), as_editor=True)
+
+    assert "again" not in received
+    assert [data["code"] for data in socket.of("error")] == ["conversation_not_available"]
 
 
 async def test_a_project_chat_of_another_organization_is_refused_not_charged(

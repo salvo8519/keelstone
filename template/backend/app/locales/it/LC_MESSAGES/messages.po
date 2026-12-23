@@ -150,6 +150,12 @@ msgstr "Periodo di grazia troppo lungo"
 msgid "Incorrect password"
 msgstr "Password errata"
 
+msgid "Personal knowledge bases are created in the personal organization"
+msgstr "Le knowledge base personali si creano nell'organizzazione personale"
+
+msgid "Project members must be members of the project's organization"
+msgstr "I membri di un progetto devono essere membri dell'organizzazione del progetto"
+
 msgid "Sign in again to make this change"
 msgstr "Accedi di nuovo per effettuare questa modifica"
 
@@ -346,6 +352,18 @@ msgstr "L'organizzazione personale non può essere eliminata"
 
 msgid "Personal organization not found — please re-register"
 msgstr "Organizzazione personale non trovata: registrati di nuovo"
+
+msgid "Viewers cannot create projects"
+msgstr "I viewer non possono creare progetti"
+
+msgid "Viewers read the organization's content and change nothing in it"
+msgstr "I viewer leggono i contenuti dell'organizzazione e non vi modificano nulla"
+
+msgid "The text contains a character that cannot be stored"
+msgstr "Il testo contiene un carattere che non può essere salvato"
+
+msgid "Your project role does not allow this action"
+msgstr "Il tuo ruolo nel progetto non consente questa azione"
 
 msgid "Project not found"
 msgstr "Progetto non trovato"
@@ -602,6 +620,9 @@ msgstr "Non sei più membro di questa organizzazione."
 msgid "The conversation could not be saved, so the agent did not answer. Try again."
 msgstr "Non è stato possibile salvare la conversazione, quindi l'agente non ha risposto. Riprova."
 
+msgid "Viewers read the organization's conversations and do not chat with the agent."
+msgstr "I viewer leggono le conversazioni dell'organizzazione e non usano la chat con l'agente."
+
 msgid "There is no pending action to resume."
 msgstr "Non ci sono azioni in sospeso da riprendere."
 
@@ -625,6 +646,21 @@ msgstr "Non è stato possibile completare la sincronizzazione. Riprova più tard
 
 msgid "The source is not configured correctly: check its connector, its path and its knowledge base."
 msgstr "La sorgente non è configurata correttamente: controlla il connettore, il percorso e la knowledge base."
+
+msgid "The processing of the document stopped before it finished, for example because the worker restarted. Retry it."
+msgstr "L'elaborazione del documento si è interrotta prima della fine, per esempio perché il worker è stato riavviato. Riprova."
+
+msgid "The sync stopped before it finished, for example because the worker restarted. Start it again."
+msgstr "La sincronizzazione si è interrotta prima della fine, per esempio perché il worker è stato riavviato. Avviala di nuovo."
+
+msgid "The processing of the document took longer than its time limit. Retry it, or split the file."
+msgstr "L'elaborazione del documento ha superato il suo limite di tempo. Riprova, oppure dividi il file."
+
+msgid "The sync took longer than its time limit. Start it again, or sync fewer files at a time."
+msgstr "La sincronizzazione ha superato il suo limite di tempo. Avviala di nuovo, oppure sincronizza meno file alla volta."
+
+msgid "A sync of this source is already running"
+msgstr "Una sincronizzazione di questa sorgente è già in corso"
 
 msgid "The webhook URL must be a public http or https address"
 msgstr "L'URL del webhook deve essere un indirizzo http o https pubblico"

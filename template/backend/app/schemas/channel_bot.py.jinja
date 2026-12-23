@@ -8,7 +8,7 @@ from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.schemas.base import BaseSchema
+from app.schemas.base import BaseSchema, StoredText
 
 
 class AccessPolicy(BaseSchema):
@@ -26,7 +26,7 @@ class ChannelBotCreate(BaseSchema):
     """Schema for creating a channel bot."""
 
     platform: str = Field("telegram", max_length=20)
-    name: str = Field(..., max_length=255)
+    name: StoredText = Field(..., max_length=255)
     token: str = Field(..., min_length=10, max_length=500)
     webhook_mode: bool = False
     webhook_url: str | None = None
@@ -41,7 +41,7 @@ class ChannelBotCreate(BaseSchema):
 class ChannelBotUpdate(BaseSchema):
     """Schema for updating a channel bot (all fields optional)."""
 
-    name: str | None = Field(default=None, max_length=255)
+    name: StoredText | None = Field(default=None, max_length=255)
     token: str | None = Field(default=None, min_length=10, max_length=500)
     webhook_mode: bool | None = None
     webhook_url: str | None = None

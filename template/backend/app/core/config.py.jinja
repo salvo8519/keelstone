@@ -52,6 +52,9 @@ from app.core.secret_rules import (  # noqa: F401 - re-exported, the settings' r
     is_weak_key_id as is_weak_key_id,
     is_weak_secret as is_weak_secret,
 )
+{%- if (use_liteparse or use_all_pdf_parsers) and (use_celery or use_taskiq or use_arq) %}
+from app.worker.limits import PARSER_TIMEOUT
+{%- endif %}
 from app.core.workload_identity import WorkloadTrust
 
 
@@ -839,6 +842,13 @@ class Settings(BaseSettings):
     # knowledge bases. Unset: local sync is refused in staging and production, and reads any
     # path in local and development.
     RAG_LOCAL_SYNC_ROOT: Path | None = None
+{%- if use_celery or use_taskiq or use_arq %}
+    # Keelstone: minutes a document stays processing, or a sync running, beyond the longest
+    # run its task backend allows (app/worker/limits.py) before the sweeper marks it failed, so
+    # that it can be retried. A worker killed by a time limit, a lack of memory or a restart
+    # leaves it unfinished otherwise. Raise it when the queue can hold uploads longer than this.
+    RAG_STALE_JOB_MARGIN_MINUTES: int = Field(default=15, ge=5, le=1440)
+{%- endif %}
 
     {%- if enable_reranker and use_cohere_reranker %}
     COHERE_API_KEY: str = ""
@@ -863,7 +873,9 @@ class Settings(BaseSettings):
     # point at e.g. http://easyocr:8000 or http://paddleocr:8000 for HTTP OCR.
     LITEPARSE_OCR_SERVER_URL: str = ""
     LITEPARSE_OCR_LANGUAGE: str = "en"
-    LITEPARSE_TIMEOUT_SECONDS: float = 600.0
+    # Keelstone: the parse ends before the ingestion's soft time limit (app/worker/limits.py);
+    # upstream allowed 600 seconds, past the limit, so the task was killed first.
+    LITEPARSE_TIMEOUT_SECONDS: float = Field(default=PARSER_TIMEOUT, gt=0, le=PARSER_TIMEOUT)
     {%- endif %}
 
 {%- if enable_rag_image_description %}

@@ -10,6 +10,15 @@ from app.core.exceptions import AuthorizationError, NotFoundError
 from app.services.conversation import ConversationService
 
 
+def _session() -> AsyncMock:
+    """A mock database session whose ``info`` is a dict, as a real session's: the service reads it
+    synchronously (``REQUEST_SESSION``), and a mock attribute there answered a coroutine nobody
+    awaited instead of ``None``. Not a request session, so the service derives access itself."""
+    session = AsyncMock()
+    session.info = {}
+    return session
+
+
 class MockConversation:
     """Mock conversation for testing."""
 
@@ -76,7 +85,7 @@ class TestConversationServiceGetConversation:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -191,7 +200,7 @@ class TestConversationServiceListConversations:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -244,7 +253,7 @@ class TestConversationServiceCreate:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -276,7 +285,7 @@ class TestConversationServiceAddMessageAuthorization:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -334,7 +343,7 @@ class TestConversationServiceUpdate:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -399,7 +408,7 @@ class TestConversationServiceArchive:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -457,7 +466,7 @@ class TestConversationServiceDelete:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -534,7 +543,7 @@ class TestConversationServiceGetMessage:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -571,7 +580,7 @@ class TestConversationServiceListMessages:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -644,7 +653,7 @@ class TestConversationServiceAddMessage:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -691,7 +700,7 @@ class TestConversationServiceDeleteMessage:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -727,7 +736,7 @@ class TestConversationServiceToolCalls:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -851,7 +860,7 @@ class TestConversationServiceLinkFiles:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:
@@ -889,7 +898,7 @@ class TestConversationServiceExportAll:
     @pytest.fixture
     def mock_db(self) -> AsyncMock:
         """Create mock database session."""
-        return AsyncMock()
+        return _session()
 
     @pytest.fixture
     def service(self, mock_db: AsyncMock) -> ConversationService:

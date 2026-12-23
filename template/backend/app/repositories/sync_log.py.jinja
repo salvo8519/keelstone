@@ -4,13 +4,15 @@
 Contains database operations for SyncLog entities.
 """
 
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.sync_log import SyncLog
+from app.db.results import affected_rows
 
 
 async def get_by_id(db: AsyncSession, sync_id: UUID) -> SyncLog | None:
@@ -55,6 +57,59 @@ async def create(
     db.add(log)
     await db.flush()
     return log
+
+
+async def start_attempt(db: AsyncSession, sync_id: UUID) -> bool:
+    """Keelstone: record that a worker starts a running sync; False when it is no longer running
+    (failed by the sweeper, cancelled, finished) or gone. The sweeper counts from here."""
+    result = await db.execute(
+        sql_update(SyncLog)
+        .where(SyncLog.id == sync_id, SyncLog.status == "running")
+        .values(updated_at=func.now())
+        .execution_options(synchronize_session=False)
+    )
+    return bool(affected_rows(result))
+
+
+async def abandon(db: AsyncSession, sync_id: UUID, *, error_message: str) -> bool:
+    """Keelstone: mark failed a sync still running that will not run (its run could not be
+    queued); False when it is no longer running."""
+    result = await db.execute(
+        sql_update(SyncLog)
+        .where(SyncLog.id == sync_id, SyncLog.status == "running")
+        .values(status="error", error_message=error_message, completed_at=func.now())
+        .execution_options(synchronize_session=False)
+    )
+    return bool(affected_rows(result))
+
+
+async def has_unfinished(db: AsyncSession, sync_source_id: UUID) -> bool:
+    """Keelstone: a sync of the source is still running (queued or started)."""
+    query = select(SyncLog.id).where(SyncLog.sync_source_id == sync_source_id, SyncLog.status == "running")
+    return (await db.execute(query.limit(1))).scalar_one_or_none() is not None
+
+
+async def fail_stale(
+    db: AsyncSession, *, attempt_before: datetime, started_before: datetime, error_message: str
+) -> list[UUID]:
+    """Keelstone: mark failed the syncs running whose last attempt started before
+    ``attempt_before`` or that were queued before ``started_before``; their ids.
+
+    A sync is created running when it is queued (``started_at``), and its worker touches
+    ``updated_at`` when an attempt starts (``start_attempt``). One conditional update, so a
+    concurrent sweep changes each row once (as ``rag_document.fail_stale``).
+    """
+    result = await db.execute(
+        sql_update(SyncLog)
+        .where(
+            SyncLog.status == "running",
+            or_(SyncLog.updated_at < attempt_before, SyncLog.started_at < started_before),
+        )
+        .values(status="error", error_message=error_message, completed_at=func.now())
+        .returning(SyncLog.id)
+        .execution_options(synchronize_session=False)
+    )
+    return list(result.scalars())
 
 
 async def update_status(

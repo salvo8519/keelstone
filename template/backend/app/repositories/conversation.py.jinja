@@ -18,7 +18,6 @@ from app.db.models.conversation import Conversation, Message, ToolCall
 {%- if enable_teams and use_postgresql and use_jwt %}
 from app.db.models.conversation_share import ConversationShare
 from app.db.models.organization import OrganizationMember
-from app.db.results import affected_rows
 from app.db.tenancy import security_schema
 from app.repositories import member as member_repo
 {%- endif %}
@@ -590,6 +589,14 @@ async def drop_unread_kept_conversations(db: AsyncSession) -> int:
     return int(await db.scalar(text(f'SELECT "{schema}".drop_unread_kept_conversations()')) or 0)
 
 
+async def access(db: AsyncSession, conversation_id: UUID) -> str | None:
+    """Keelstone (#88): how the acting principal may use a conversation ("owner", "edit", "view" or
+    None), read from the database's one rule (``conversation_access`` in app/db/tenancy.py): its
+    author, shares, organization segregation and the role in its project."""
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    return await db.scalar(text(f'SELECT "{schema}".conversation_access(:c)'), {"c": conversation_id})
+
+
 async def organization_open_to(db: AsyncSession, conversation_id: UUID, user_id: UUID) -> UUID | None:
     """Keelstone: the organization of a conversation that ``user_id`` could use from it (its author,
     or a share to them, and a member in force of that organization, ``member_repo.in_force``); None
@@ -612,15 +619,4 @@ async def organization_open_to(db: AsyncSession, conversation_id: UUID, user_id:
         )
     )
 
-
-async def pin_organization(db: AsyncSession, conversation_id: UUID, organization_id: UUID) -> bool:
-    """Keelstone: give a conversation without organization (from before organizations) the
-    organization ``organization_id``; whether it had none. A system write: the organization of a
-    conversation is frozen for the application login."""
-    result = await db.execute(
-        sql_update(Conversation)
-        .where(Conversation.id == conversation_id, Conversation.organization_id.is_(None))
-        .values(organization_id=organization_id)
-    )
-    return affected_rows(result) > 0
 {%- endif %}

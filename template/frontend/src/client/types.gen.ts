@@ -6137,6 +6137,12 @@ export type ragRagStatusStreamResponses = {
 
 export type filesUploadFileData = {
     body: Body_files_upload_file;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path?: never;
     query?: never;
     url: '/api/v1/files/upload';
@@ -6162,6 +6168,12 @@ export type filesUploadFileResponse = filesUploadFileResponses[keyof filesUpload
 
 export type filesDownloadFileData = {
     body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * File Id
@@ -6195,6 +6207,12 @@ export type filesDownloadFileResponses = {
 
 export type filesGetFileInfoData = {
     body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
     path: {
         /**
          * File Id

@@ -31,8 +31,12 @@ The rules (``POLICIES``) mirror the application's access model:
   conversation of an organization is reached only by active members of that organization,
   and only while the request acts in it (its active organization), its author included; it
   is shared only with active members of the same organization;
+* personal resources (personal knowledge bases, personal stored objects, chat files uploaded in
+  the personal organization) are reached only while the request acts in its user's own personal
+  organization (``ACTING_PERSONALLY``): they are no bridge between the user's organizations;
 * organization data (organization stored objects included) is visible to the organization's
-  members, and to its API keys; a conversation without an author belongs to the API keys of its
+  members in force, and to its API keys, while it is the active organization
+  (``ACTIVE_ORGANIZATION``); a conversation without an author belongs to the API keys of its
   organization, unless its author's account was deleted (``author_deleted``: kept only for the
   members it was shared with, app/services/account_deletion.py);
 * managing API keys, members and invitations needs the owner or admin role, in the database too;
@@ -72,8 +76,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION
-from app.db.models.organization import ORG_WRITER_ROLES
+from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION, SUBJECT_DETAIL
+from app.db.models.organization import ORG_WRITER_ROLES, OrgRole
+{%- if use_pydantic_deep and use_jwt %}
+from app.db.models.project import PROJECT_MANAGER_ROLES, PROJECT_MEMBER_ROLES, PROJECT_WRITER_ROLES
+{%- endif %}
 from app.db.models.stored_object import ORGANIZATION_PREFIX, USER_PREFIX
 from app.db.session import REQUEST_SESSION
 
@@ -96,6 +103,32 @@ CLOSED_TABLES: dict[str, str] = {
     # Keelstone (block B): the lease and outcome of the retention task (app/services/usage_metering.py).
     "retention_runs": "scheduled maintenance, system sessions only",
 }
+
+# Keelstone (#88): the order in which the roles of an organization succeed a departing member
+# (organization_successor).
+SUCCESSOR_ROLES = (OrgRole.OWNER.value, OrgRole.ADMIN.value, OrgRole.MEMBER.value, OrgRole.VIEWER.value)
+# Keelstone (#88): what hand_over_projects records: the audit action of a project that passes to
+# the organization's successor, and the outbox event that removes the workspace of one deleted.
+PROJECT_OWNERSHIP_TRANSFERRED = "project.ownership_transferred"
+PROJECT_WORKSPACE_REMOVAL = "project.remove_workspace"
+# Keelstone (#88): the prefix of the advisory lock that serialises the exits of one organization.
+EXIT_LOCK = "keelstone.membership_end:"
+# Keelstone (#88): functions of the security schema that only the system runs (the membership-end
+# trigger, the purge): the application login may not execute them. They act on any organization
+# and check no principal: handing over, deleting and queueing are the end of a membership's work,
+# and the succession names members of any organization.
+SYSTEM_FUNCTIONS = (
+    "hand_over_projects(uuid, uuid)",
+    "queue_workspace_removal(uuid)",
+    "drop_project_members_outside_organization(uuid)",
+    "organization_successor(uuid, uuid)",
+    "drop_project_shares_of(uuid, uuid)",
+{%- if use_pydantic_deep and use_jwt %}
+    "project_role_of(uuid, uuid)",
+{%- endif %}
+)
+# Keelstone (#88): the trigger on project_members that ends what a member leaves behind there.
+PROJECT_MEMBER_END_TRIGGER = f"{POLICY_PREFIX}project_member_end_drops_shares"
 
 # Policies name the security schema "@"; table_statements writes the real one.
 S = "@"
@@ -130,15 +163,25 @@ def _writes(rule: str) -> list[Policy]:
 
 
 
-def _reachable(column: str) -> str:
-    """Keelstone (block B, organization segregation): the organization in ``column`` lets the
-    acting principal reach its conversations: none (a personal conversation, its author's alone),
-    or one the principal is in force in (``in_organization``) that is also the transaction's
-    active organization when one is bound (a request acts in one organization at a time)."""
-    return (
-        f"({column} IS NULL OR ({S}.in_organization({column})"
-        f" AND {column} = COALESCE({S}.current_organization_id(), {column})))"
-    )
+# Keelstone (block B, organization segregation): the organization in ``{column}`` is the
+# transaction's active organization. Every request acts in one organization, the one it names or
+# its user's personal one (#88), so a transaction that binds none reaches no organization's rows.
+# The downgrade of k0023 writes the earlier rule (an unbound transaction reached them all). "IS
+# TRUE": a comparison with no bound organization is false, never NULL, also under NOT, so that
+# no CASE (conversation_access) skips the refusal.
+ACTIVE_ORGANIZATION = "({column} = @.current_organization_id()) IS TRUE"
+# The rule ACTIVE_ORGANIZATION replaced in k0023, for its downgrade.
+ACTIVE_ORGANIZATION_K0022 = "{column} = COALESCE(@.current_organization_id(), {column})"
+# Keelstone (#88): the request acts in the acting user's own personal organization, as a member
+# in force. Personal resources (knowledge bases, objects, chat files) are reached only there: they
+# are no bridge between the user's organizations.
+ACTING_PERSONALLY = "@.acting_personally()"
+
+
+def _in_active(column: str) -> str:
+    """The acting principal is in force in the organization ``column`` (``in_organization``), and
+    it is the transaction's active organization: the rule of every organization's rows."""
+    return f"{S}.in_organization({column}) AND {ACTIVE_ORGANIZATION.format(column=column)}"
 
 
 # Keelstone (block B, k0021): an organization that never had a member (``populated`` is set by a
@@ -154,7 +197,6 @@ def _never_populated(alias: str = "") -> str:
 
 
 _MESSAGE_VISIBLE = "EXISTS (SELECT 1 FROM messages m WHERE m.id = message_id)"
-_OWN_FILE = f"user_id = {ME} AND (message_id IS NULL OR {_MESSAGE_VISIBLE})"
 _CONVERSATION_WRITERS = f"{S}.conversation_access(conversation_id) IN ('owner', 'edit')"
 # Keelstone (block B, organization segregation): a share is written by the conversation's owner,
 # and a share with a user only with an active member of the conversation's organization. A public
@@ -170,18 +212,29 @@ _MEMBERSHIP_MANAGER = (
     f"{S}.has_org_role(organization_id, ARRAY['owner'])"
     f" OR ({S}.has_org_role(organization_id, ARRAY['admin']) AND role::text IN ('member', 'viewer'))"
 )
-_OBJECT_OWNER = (
-    f"(organization_id IS NULL AND user_id = {ME})"
-    f" OR (organization_id IS NOT NULL AND {S}.in_organization(organization_id))"
+# Keelstone (#88): where a chat file lives: its organization, or, without one, the personal
+# organization of its uploader.
+_FILE_HERE = (
+    f"CASE WHEN organization_id IS NULL THEN {ACTING_PERSONALLY} ELSE {_in_active('organization_id')} END"
 )
+_OWN_FILE = f"user_id = {ME} AND {_FILE_HERE} AND (message_id IS NULL OR {_MESSAGE_VISIBLE})"
+# Keelstone (#88): personal objects are their user's in the personal organization only;
+# an organization's, its members' and API keys' while it is the active organization.
+_OBJECT_OWNER = (
+    f"(organization_id IS NULL AND user_id = {ME} AND {ACTING_PERSONALLY})"
+    f" OR (organization_id IS NOT NULL AND {_in_active('organization_id')})"
+)
+# A personal object attached to a message before #88 is still read by its uploader with the
+# message (chat_files: the conversation decides), wherever the conversation is.
+_OBJECT_VISIBLE = f"({_OBJECT_OWNER}) OR (organization_id IS NULL AND user_id = {ME} AND {S}.attached_object(id))"
 _OBJECT_KEY = (
     f"storage_key = CASE WHEN organization_id IS NOT NULL"
     f" THEN '{ORGANIZATION_PREFIX}/' || organization_id || '/' || id"
     f" ELSE '{USER_PREFIX}/' || user_id || '/' || id END"
 )
 _KB_VISIBLE = (
-    f"(scope = 'personal' AND owner_user_id = {ME})"
-    f" OR (scope = 'org' AND {S}.in_organization(organization_id))"
+    f"(scope = 'personal' AND owner_user_id = {ME} AND {ACTING_PERSONALLY})"
+    f" OR (scope = 'org' AND {_in_active('organization_id')})"
     # The application's knowledge bases are for every authenticated principal, not anyone.
     f" OR (scope = 'app' AND ({ME} IS NOT NULL OR {S}.is_service()))"
 )
@@ -189,8 +242,9 @@ _WRITER_ROLES = "ARRAY[" + ", ".join(f"'{role}'" for role in ORG_WRITER_ROLES) +
 
 
 def _org_writer(column: str) -> str:
-    """The acting user may change the content of organization ``column`` (viewers read only)."""
-    return f"{S}.has_org_role({column}, {_WRITER_ROLES})"
+    """The acting user may change the content of organization ``column`` (viewers read only), in
+    that organization only."""
+    return f"{S}.has_org_role({column}, {_WRITER_ROLES}) AND {ACTIVE_ORGANIZATION.format(column=column)}"
 
 
 def _kb_writable(alias: str = "") -> str:
@@ -200,19 +254,37 @@ def _kb_writable(alias: str = "") -> str:
     the system session: no rule here opens them to the application login.
     """
     return (
-        f"({alias}scope = 'personal' AND {alias}owner_user_id = {ME})"
+        # Keelstone (#88): a personal knowledge base lives in its owner's personal organization.
+        f"({alias}scope = 'personal' AND {alias}owner_user_id = {ME} AND {ACTING_PERSONALLY}"
+        f" AND {S}.own_personal_organization({alias}organization_id))"
         f" OR ({alias}scope = 'org' AND {_org_writer(alias + 'organization_id')})"
     )
 
 
 _KB_WRITABLE = _kb_writable()
+# Keelstone (#88, maintainer decision): viewers are read only everywhere, so new chat files and
+# stored objects of an organization are written by its owners, admins and members only.
+_FILE_CREATED_HERE = (
+    f"CASE WHEN organization_id IS NULL THEN {ACTING_PERSONALLY} ELSE {_org_writer('organization_id')} END"
+)
+_OBJECT_NEW = f"{_OBJECT_KEY} AND previous_key IS NULL AND previous_backend IS NULL"
+_OBJECT_CREATOR = (
+    f"(organization_id IS NULL AND user_id = {ME} AND {ACTING_PERSONALLY})"
+    f" OR (organization_id IS NOT NULL AND {_org_writer('organization_id')})"
+)
+# A user's own rating, of a message they read; changed only in an organization they may write in.
+_OWN_RATING = f"user_id = {ME} AND EXISTS (SELECT 1 FROM messages m WHERE m.id = message_id)"
+_RATING_WRITABLE = (
+    f"{_OWN_RATING} AND EXISTS (SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id"
+    f" WHERE m.id = message_id AND {_org_writer('c.organization_id')})"
+)
 # Content of a knowledge base follows the knowledge base, not the organization stored on the
 # row: an upload into a personal knowledge base carries the active organization, and the other
 # members of that organization must not read it. Content outside any knowledge base follows
 # its organization.
 _DOCUMENT_VISIBLE = (
     f"CASE WHEN knowledge_base_id IS NULL"
-    f" THEN organization_id IS NOT NULL AND {S}.in_organization(organization_id)"
+    f" THEN organization_id IS NOT NULL AND {_in_active('organization_id')}"
     " ELSE EXISTS (SELECT 1 FROM knowledge_bases k WHERE k.id = knowledge_base_id) END"
 )
 # A document is written with its knowledge base, in that knowledge base's collection (the
@@ -225,7 +297,7 @@ _DOCUMENT_WRITABLE = (
     " AND k.collection_name = rag_documents.collection_name AND ({kb}))"
     " END"
 ).format(
-    in_org=f"{S}.in_organization(organization_id)",
+    in_org=_in_active("organization_id"),
     writer=_org_writer("organization_id"),
     kb=_kb_writable("k."),
 )
@@ -242,13 +314,58 @@ def _source_knowledge_base(rule: str) -> str:
 
 
 _SYNC_SOURCE_VISIBLE = (
-    f"organization_id IS NOT NULL AND {S}.in_organization(organization_id)"
+    f"organization_id IS NOT NULL AND {_in_active('organization_id')}"
     f" AND {_source_knowledge_base('true')}"
 )
 _SYNC_SOURCE_WRITABLE = (
     f"organization_id IS NOT NULL AND {_org_writer('organization_id')}"
     f" AND {_source_knowledge_base(_kb_writable('k.'))}"
 )
+{%- if use_pydantic_deep and use_jwt %}
+
+
+def _sql_list(values: tuple[str, ...]) -> str:
+    return "(" + ", ".join(f"'{value}'" for value in values) + ")"
+
+
+# Keelstone (#88): how the acting user may use a project ('owner', 'admin', 'editor', 'viewer' or
+# NULL, never above the organization role), and who a project member may be: a member in force of
+# the project's organization, added by its owner or an admin.
+_PROJECT_ROLE = f"{S}.project_role(id)"
+_PROJECT_MANAGERS = _sql_list(PROJECT_MANAGER_ROLES)
+_PROJECT_MEMBER_WRITABLE = (
+    f"{S}.project_role(project_id) IN {_PROJECT_MANAGERS} AND {S}.project_organization_member(project_id, user_id)"
+)
+# Keelstone (#88): a conversation is created in a project only by who may write in its chats.
+# The downgrade of k0023, which drops the projects, removes this condition.
+PROJECT_CONVERSATION = f"(project_id IS NULL OR {S}.project_role(project_id) IN {_sql_list(PROJECT_WRITER_ROLES)})"
+# Keelstone (#88): and its author reads it from its columns only while they have a role in the
+# project (the row an insert returns is read so).
+PROJECT_READABLE = f"(project_id IS NULL OR {S}.project_role(project_id) IS NOT NULL)"
+{%- endif %}
+
+
+def without_projects(policy: Policy) -> Policy:
+    """Keelstone (#88): ``policy`` without the conditions on the projects of conversations, for the
+    downgrades that leave a schema without them (k0023, and those below it)."""
+{%- if use_pydantic_deep and use_jwt %}
+
+    def strip(rule: str | None) -> str | None:
+        if rule is None:
+            return None
+        return rule.replace(" AND " + PROJECT_CONVERSATION, "").replace(
+            f"(user_id = {ME} AND {PROJECT_READABLE})", f"user_id = {ME}"
+        )
+
+    return Policy(
+        policy.command,
+        using=strip(policy.using),
+        check=strip(policy.check),
+        requires=tuple(column for column in policy.requires if column != "project_id"),
+    )
+{%- else %}
+    return policy
+{%- endif %}
 
 # table -> policies for TENANT_ROLE. Tables in UNISOLATED_TABLES carry the reason they have
 # none (closed to the application login). Tables a project does not have are skipped.
@@ -268,7 +385,13 @@ POLICIES: dict[str, list[Policy]] = {
         ),
         # Keelstone (block B): a new organization is created unpopulated (the column is frozen for
         # updates; this keeps an insert from setting it either).
-        Policy("INSERT", check=f"created_by_user_id = {ME} AND {_never_populated()}", requires=("populated",)),
+        # Keelstone (#88): nor personal: a personal organization is created by the system (at
+        # registration), one per user, where their personal resources live.
+        Policy(
+            "INSERT",
+            check=f"created_by_user_id = {ME} AND {_never_populated()} AND NOT is_personal",
+            requires=("populated",),
+        ),
         Policy(
             "UPDATE",
             using=f"{S}.has_org_role(id, ARRAY['owner', 'admin'])",
@@ -301,7 +424,13 @@ POLICIES: dict[str, list[Policy]] = {
         # visible to conversation_access.
         Policy(
             "SELECT",
-            using=f"{_reachable('organization_id')} AND (user_id = {ME} OR {S}.conversation_access(id) IS NOT NULL)",
+{%- if use_pydantic_deep and use_jwt %}
+            using=f"{_in_active('organization_id')} AND ((user_id = {ME} AND {PROJECT_READABLE})"
+            f" OR {S}.conversation_access(id) IS NOT NULL)",
+            requires=("project_id",),
+{%- else %}
+            using=f"{_in_active('organization_id')} AND (user_id = {ME} OR {S}.conversation_access(id) IS NOT NULL)",
+{%- endif %}
         ),
         # A public demo is shown to anonymous visitors: only the platform administration marks
         # one (system session), so a conversation is never created as one.
@@ -309,9 +438,17 @@ POLICIES: dict[str, list[Policy]] = {
         Policy(
             "INSERT",
             check=f"NOT is_demo AND NOT author_deleted AND ("
-            f"(user_id = {ME} AND (organization_id IS NULL OR {S}.in_organization(organization_id)))"
-            f" OR (user_id IS NULL AND {S}.is_service() AND {S}.in_organization(organization_id)))",
+            # Keelstone (#88): in the active organization (every conversation has one, k0023).
+            # Keelstone (#88): and only by a writer of the organization (a viewer reads only).
+            f"(user_id = {ME} AND {_org_writer('organization_id')})"
+            f" OR (user_id IS NULL AND {S}.is_service() AND {_in_active('organization_id')}))"
+{%- if use_pydantic_deep and use_jwt %}
+            f" AND {PROJECT_CONVERSATION}",
+            requires=("author_deleted", "project_id"),
+{%- else %}
+            ,
             requires=("author_deleted",),
+{%- endif %}
         ),
         Policy(
             "UPDATE",
@@ -341,18 +478,21 @@ POLICIES: dict[str, list[Policy]] = {
             f" AND {S}.conversation_access(m.conversation_id) IN ('owner', 'edit'))"
         ),
     ],
-    "message_ratings": _all(
-        f"user_id = {ME} AND EXISTS (SELECT 1 FROM messages m WHERE m.id = message_id)"
-    ),
+    "message_ratings": [Policy("SELECT", using=_OWN_RATING), *_writes(_RATING_WRITABLE)],
     # Keelstone (block B): a file attached to a message belongs where the message is: it is read
     # through the message only (conversation_access), so a member suspended or removed from the
     # organization, its uploader included, no longer reads it. A file not yet attached is its
     # uploader's. Changes need the uploader and, once attached, the message.
+    # Keelstone (#88): a file not yet attached is read where it was uploaded only (_FILE_HERE).
     "chat_files": [
-        Policy("SELECT", using=f"CASE WHEN message_id IS NULL THEN user_id = {ME} ELSE {_MESSAGE_VISIBLE} END"),
-        Policy("INSERT", check=f"user_id = {ME}"),
-        Policy("UPDATE", using=_OWN_FILE, check=_OWN_FILE),
-        Policy("DELETE", using=_OWN_FILE),
+        Policy(
+            "SELECT",
+            using=f"CASE WHEN message_id IS NULL THEN user_id = {ME} AND {_FILE_HERE} ELSE {_MESSAGE_VISIBLE} END",
+            requires=("organization_id",),
+        ),
+        Policy("INSERT", check=f"user_id = {ME} AND {_FILE_CREATED_HERE}", requires=("organization_id",)),
+        Policy("UPDATE", using=_OWN_FILE, check=_OWN_FILE, requires=("organization_id",)),
+        Policy("DELETE", using=_OWN_FILE, requires=("organization_id",)),
     ],
     "user_slash_commands": _all(f"user_id = {ME}"),
     # Contents of documents and chat files: personal objects to their user, organization
@@ -362,10 +502,10 @@ POLICIES: dict[str, list[Policy]] = {
     # that say where the bytes live are frozen (FROZEN_COLUMNS). Moving bytes between backends
     # is system work (storage migration).
     "stored_objects": [
-        Policy("SELECT", using=_OBJECT_OWNER),
+        Policy("SELECT", using=_OBJECT_VISIBLE),
         Policy(
             "INSERT",
-            check=f"({_OBJECT_OWNER}) AND {_OBJECT_KEY} AND previous_key IS NULL AND previous_backend IS NULL",
+            check=f"({_OBJECT_CREATOR}) AND {_OBJECT_NEW}",
         ),
         Policy("UPDATE", using=_OBJECT_OWNER, check=_OBJECT_OWNER),
         Policy("DELETE", using=_OBJECT_OWNER),
@@ -407,6 +547,25 @@ POLICIES: dict[str, list[Policy]] = {
             check=f"user_id = {ME} AND revoked_at IS NOT NULL AND revoked_by = {ME}",
         ),
     ],
+{%- if use_pydantic_deep and use_jwt %}
+    # Keelstone (#88): a project belongs to one organization and is reached in it only, by its owner
+    # and its project members who are members in force of that organization (project_role). The
+    # owner's own row is read from its columns: the row an insert returns is not yet visible to
+    # project_role. Project members are added only from the project's organization.
+    "projects": [
+        Policy("SELECT", using=f"{_in_active('organization_id')} AND (owner_id = {ME} OR {_PROJECT_ROLE} IS NOT NULL)"),
+        # Viewers read an organization's content and create none of it.
+        Policy("INSERT", check=f"owner_id = {ME} AND {_org_writer('organization_id')}"),
+        Policy("UPDATE", using=f"{_PROJECT_ROLE} IN {_PROJECT_MANAGERS}", check=f"{_PROJECT_ROLE} IN {_PROJECT_MANAGERS}"),
+        Policy("DELETE", using=f"{_PROJECT_ROLE} = 'owner'"),
+    ],
+    "project_members": [
+        Policy("SELECT", using=f"{S}.project_role(project_id) IS NOT NULL"),
+        Policy("INSERT", check=_PROJECT_MEMBER_WRITABLE),
+        Policy("UPDATE", using=_PROJECT_MEMBER_WRITABLE, check=_PROJECT_MEMBER_WRITABLE),
+        Policy("DELETE", using=f"{S}.project_role(project_id) IN {_PROJECT_MANAGERS} OR user_id = {ME}"),
+    ],
+{%- endif %}
     # Keelstone (block B): token usage is read by the owners and admins of its organization. It is
     # written by metering in system sessions only (app/services/usage_metering.py): no policy
     # and no privilege (READ_ONLY_TABLES) lets the application login write, change or delete a
@@ -459,10 +618,14 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
         "role", "is_app_admin", "is_active", "oauth_provider", "oauth_id", "external_user_id",
         "email", "email_verified", "deletion_requested_at", "purge_started_at",
     ),
-    "conversations": ("user_id", "organization_id", "is_demo", "author_deleted"),
+    # Keelstone (#88): and its project, set at its creation.
+    "conversations": ("user_id", "organization_id", "is_demo", "author_deleted", "project_id"),
     "conversation_shares": ("shared_by",),
+    # Keelstone (#88): where a chat file lives is set at its upload.
+    "chat_files": ("user_id", "organization_id", "stored_object_id"),
     # Keelstone (block B): set by a trigger at the first membership, never by a request.
-    "organizations": ("populated",),
+    # Keelstone (#88): what makes an organization personal, and whose, is set at its creation.
+    "organizations": ("populated", "is_personal", "created_by_user_id"),
     "organization_members": ("organization_id", "user_id"),
     "stored_objects": (
         "organization_id", "user_id", "backend", "storage_key", "previous_backend", "previous_key"
@@ -471,6 +634,11 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     "knowledge_bases": ("scope", "organization_id", "owner_user_id", "collection_name", "is_default"),
     "rag_documents": ("organization_id", "knowledge_base_id", "collection_name"),
     "sync_sources": ("organization_id",),
+{%- if use_pydantic_deep and use_jwt %}
+    # Keelstone (#88): a project's owner, organization and workspace are set at its creation.
+    "projects": ("owner_id", "organization_id", "container_name", "volume_name"),
+    "project_members": ("project_id", "user_id"),
+{%- endif %}
     "user_sessions": (
         "id", "user_id", "organization_id", "created_at", "last_seen_at", "expires_at", "idle_expires_at",
         "token_generation", "rotated_at", "user_agent", "ip_prefix",
@@ -529,6 +697,18 @@ def _functions(schema: str) -> list[str]:
         f" WHERE m.organization_id = org AND m.user_id = {S}.current_user_id())"
     )
     definer = definer_clause(schema)
+
+    def _t(table: str) -> str:
+        """``table`` of the application's schema, never a temporary table of the caller
+        (pg_temp is on the search path of the definer functions; issue #88, third review)."""
+        return f'"{schema}".{table}'
+
+    # Keelstone (#88): the project tables are absent unless the pydantic_deep answer has them; the
+    # name is qualified, or a temporary table of the caller named projects would be found.
+    project_tables_missing = (
+        f"""to_regclass('"{schema}".project_members') IS NULL OR to_regclass('"{schema}".projects') IS NULL"""
+    )
+    successor_managers = "(" + ", ".join(f"'{role}'" for role in ORG_WRITER_ROLES) + ")"
     statements = [
         f'CREATE SCHEMA IF NOT EXISTS "{S}"',
         f"""CREATE OR REPLACE FUNCTION {S}.current_user_id() RETURNS uuid LANGUAGE sql STABLE AS
@@ -557,6 +737,15 @@ def _functions(schema: str) -> list[str]:
                 AND {_in_force('mine')}) $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.has_members(org uuid) RETURNS boolean {definer} AS
             $$ SELECT EXISTS (SELECT 1 FROM organization_members m WHERE m.organization_id = org) $$""",
+        # Keelstone (#88): whether ``org`` is the acting user's own personal organization, and
+        # whether the request acts in it as a member in force.
+        f"""CREATE OR REPLACE FUNCTION {S}.own_personal_organization(org uuid) RETURNS boolean {definer} AS
+            $$ SELECT EXISTS (SELECT 1 FROM organizations o WHERE o.id = org AND o.is_personal
+                AND o.created_by_user_id = {S}.current_user_id()) $$""",
+        f"""CREATE OR REPLACE FUNCTION {S}.acting_personally() RETURNS boolean {definer} AS
+            $$ SELECT {S}.current_user_id() IS NOT NULL
+                AND {S}.own_personal_organization({S}.current_organization_id())
+                AND {S}.in_organization({S}.current_organization_id()) $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.created_organization(org uuid) RETURNS boolean {definer} AS
             $$ SELECT EXISTS (SELECT 1 FROM organizations o
                 WHERE o.id = org AND o.created_by_user_id = {S}.current_user_id()
@@ -567,26 +756,92 @@ def _functions(schema: str) -> list[str]:
         f"""CREATE OR REPLACE FUNCTION {S}.knowledge_base_collection(name text) RETURNS boolean {definer} AS
             $$ SELECT EXISTS (SELECT 1 FROM knowledge_bases k WHERE k.collection_name = name) $$""",
 {%- endif %}
+{%- if use_pydantic_deep and use_jwt %}
+        # Keelstone (#88): how the acting user may use a project: NULL outside the active
+        # organization or without a membership in force in the project's organization, then
+        # 'owner' for its owner or the role of its project member, at most 'viewer' for a viewer
+        # of the organization (read only, as everywhere in the organization).
+        f"""CREATE OR REPLACE FUNCTION {S}.project_role(project uuid) RETURNS text {definer} AS
+            $$ SELECT CASE
+                WHEN r.role IS NULL THEN NULL
+                WHEN {S}.has_org_role(r.organization_id, ARRAY['{OrgRole.VIEWER.value}']) THEN '{PROJECT_MEMBER_ROLES[0]}'
+                ELSE r.role
+               END
+               FROM (SELECT p.organization_id, CASE
+                    WHEN NOT ({_in_active('p.organization_id')}) THEN NULL
+                    WHEN p.owner_id = {S}.current_user_id() THEN 'owner'
+                    ELSE (SELECT m.role::text FROM project_members m
+                          WHERE m.project_id = p.id AND m.user_id = {S}.current_user_id())
+                   END AS role
+                   FROM projects p WHERE p.id = project) r $$""",
+        # Keelstone (#88): the role of ``member`` (not the acting principal) in a project, by the rule
+        # of project_role without the active organization: for the system only (SYSTEM_FUNCTIONS),
+        # which checks that the creator of a public link of a project conversation still has one.
+        f"""CREATE OR REPLACE FUNCTION {S}.project_role_of(member uuid, project uuid) RETURNS text {definer} AS
+            $$ SELECT CASE
+                WHEN r.role IS NULL THEN NULL
+                WHEN EXISTS (SELECT 1 FROM {_t('organization_members')} m WHERE m.organization_id = r.organization_id
+                             AND m.user_id = member AND m.role::text = '{OrgRole.VIEWER.value}' AND {_in_force('m')})
+                    THEN '{PROJECT_MEMBER_ROLES[0]}'
+                ELSE r.role
+               END
+               FROM (SELECT p.organization_id, CASE
+                    WHEN NOT EXISTS (SELECT 1 FROM {_t('organization_members')} m
+                                     WHERE m.organization_id = p.organization_id AND m.user_id = member
+                                       AND {_in_force('m')}) THEN NULL
+                    WHEN p.owner_id = member THEN 'owner'
+                    ELSE (SELECT pm.role::text FROM {_t('project_members')} pm
+                          WHERE pm.project_id = p.id AND pm.user_id = member)
+                   END AS role
+                   FROM {_t('projects')} p WHERE p.id = project) r $$""",
+        # Keelstone (#88): whether ``member`` holds a membership in force in the project's
+        # organization (who a project member may be); answered to its owner and admins only.
+        f"""CREATE OR REPLACE FUNCTION {S}.project_organization_member(project uuid, member uuid)
+            RETURNS boolean {definer} AS
+            $$ SELECT ({S}.project_role(project) IN {_PROJECT_MANAGERS}) IS TRUE AND EXISTS (
+                SELECT 1 FROM projects p JOIN organization_members m ON m.organization_id = p.organization_id
+                WHERE p.id = project AND m.user_id = member AND {_in_force('m')}) $$""",
+{%- endif %}
         # 'owner', 'edit', 'view' or NULL: how the acting principal may use a conversation. A
         # conversation without an author belongs to the API keys of its organization, unless its
         # author's account was deleted (kept for the members it was shared with, k0012).
         # Keelstone (block B, organization segregation): a conversation of an organization is
         # reached only by a principal in force in it (in_organization: an active membership, or an
-        # API key of that organization), and only in the transaction's active organization when
-        # one is bound; a share grants nothing to anyone else, and a conversation without an
-        # organization is its author's alone.
+        # API key of that organization), and only in the transaction's active organization; a share
+        # grants nothing to anyone else. Every conversation has an organization (#88, k0023).
+        conversation_project_role_statement(schema),
+        # Keelstone (#88): a conversation of a project is used within the project role: nothing
+        # without one, read only for a viewer (conversation_project_role). Keelstone (#88,
+        # maintainer decision): a viewer of the organization reads its conversations, their own and
+        # those shared with them, and writes in none.
         f"""CREATE OR REPLACE FUNCTION {S}.conversation_access(conv uuid) RETURNS text {definer} AS
             $$ SELECT CASE
-                WHEN NOT {_reachable('c.organization_id')} THEN NULL
+                WHEN access IS NULL THEN NULL
+                WHEN project_role IS NULL THEN NULL
+                WHEN project_role = '{OrgRole.VIEWER.value}' OR reader THEN 'view'
+                ELSE access
+               END
+               FROM (SELECT {S}.conversation_project_role(conv) AS project_role,
+                            {S}.conversation_base_access(conv) AS access,
+                            EXISTS (SELECT 1 FROM {_t('conversations')} c
+                                    WHERE c.id = conv AND {S}.has_org_role(c.organization_id, ARRAY['{OrgRole.VIEWER.value}'])) AS reader) a $$""",
+        f"""CREATE OR REPLACE FUNCTION {S}.conversation_base_access(conv uuid) RETURNS text {definer} AS
+            $$ SELECT CASE
+                WHEN NOT ({_in_active('c.organization_id')}) THEN NULL
                 WHEN c.user_id IS NOT NULL AND c.user_id = {S}.current_user_id() THEN 'owner'
                 WHEN c.user_id IS NULL AND NOT c.author_deleted AND {S}.is_service()
                     AND c.organization_id = {S}.current_organization_id() THEN 'owner'
-                WHEN c.organization_id IS NULL THEN NULL
                 ELSE (SELECT s.permission::text FROM conversation_shares s
                       WHERE s.conversation_id = c.id AND s.shared_with = {S}.current_user_id()
                       ORDER BY (s.permission::text = 'edit') DESC LIMIT 1)
                END
                FROM conversations c WHERE c.id = conv $$""",
+        # Keelstone (#88): whether an object holds a file attached to a message the acting
+        # principal reads (the conversation decides). A function, so that no policy depends on
+        # the columns of chat_files, which the downgrades of earlier revisions drop.
+        f"""CREATE OR REPLACE FUNCTION {S}.attached_object(obj uuid) RETURNS boolean {definer} AS
+            $$ SELECT EXISTS (SELECT 1 FROM chat_files f JOIN messages m ON m.id = f.message_id
+                WHERE f.stored_object_id = obj AND {S}.conversation_access(m.conversation_id) IS NOT NULL) $$""",
         # Keelstone (block B): whether ``member`` holds a membership in force in the organization
         # of the conversation (who a share may name).
         f"""CREATE OR REPLACE FUNCTION {S}.conversation_member(conv uuid, member uuid) RETURNS boolean {definer} AS
@@ -663,11 +918,155 @@ def _functions(schema: str) -> list[str]:
         # membership (a removal, leaving, a purge, a future one), the shares and links that it
         # leaves granting nothing go with it: once per statement and organization (``ended`` is
         # the statement's deleted rows).
-        f"""CREATE OR REPLACE FUNCTION {S}.membership_end_drops_shares() RETURNS trigger LANGUAGE plpgsql AS
+        # Keelstone (#88): with the owner's rights, so that what it calls stays closed to requests
+        # (SYSTEM_FUNCTIONS); the lock of exits first, in organization order.
+        f"""CREATE OR REPLACE FUNCTION {S}.membership_end_drops_shares() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
             $$ BEGIN
+                -- Exits of one organization decide one after the other: the lock of exits of
+                -- every organization of the statement, in id order, before anything else.
+                PERFORM pg_advisory_xact_lock(hashtextextended('{EXIT_LOCK}' || org::text, 0))
+                    FROM (SELECT DISTINCT organization_id AS org FROM ended ORDER BY 1) orgs;
                 PERFORM {S}.drop_shares_outside_organization(org)
                     FROM (SELECT DISTINCT organization_id AS org FROM ended) orgs;
+                PERFORM {S}.drop_project_members_outside_organization(org)
+                    FROM (SELECT DISTINCT organization_id AS org FROM ended) orgs;
+                PERFORM {S}.hand_over_projects(org, departed)
+                    FROM (SELECT DISTINCT organization_id AS org, user_id AS departed FROM ended
+                          ORDER BY organization_id, user_id) gone;
                 RETURN NULL;
+            END $$""",
+        # Keelstone (#88): deletes the project members of ``org``'s projects who hold no membership
+        # (in force or suspended) in it any more, so that a member added back does not silently
+        # regain the projects; a suspension keeps them. Called by MEMBERSHIP_END_TRIGGER. Projects
+        # exist with the pydantic_deep answer only (k0023): without them it does nothing, so the
+        # trigger and this function are the same in every project and through every downgrade.
+        f"""CREATE OR REPLACE FUNCTION {S}.drop_project_members_outside_organization(org uuid) RETURNS void
+            LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                IF {project_tables_missing} THEN
+                    RETURN;
+                END IF;
+                DELETE FROM {_t('project_members')} pm USING {_t('projects')} p
+                 WHERE p.id = pm.project_id AND p.organization_id = org AND NOT EXISTS (
+                    SELECT 1 FROM {_t('organization_members')} m
+                    WHERE m.organization_id = org AND m.user_id = pm.user_id);
+            END $$""",
+        # Keelstone (#88): who takes over what a departing member of ``org`` owned: a remaining
+        # member, in force before suspended, available (active, no deletion scheduled) first, then
+        # by role (SUCCESSOR_ROLES) and seniority. The one rule of succession: of the organization
+        # (account_deletion_repo.promote_successor) and of its projects (hand_over_projects).
+        f"""CREATE OR REPLACE FUNCTION {S}.organization_successor(org uuid, departing uuid) RETURNS uuid {definer} AS
+            $$ SELECT m.user_id FROM organization_members m JOIN users u ON u.id = m.user_id
+                WHERE m.organization_id = org AND m.user_id IS DISTINCT FROM departing
+                ORDER BY ({_in_force('m')}) DESC, (u.is_active AND u.deletion_requested_at IS NULL) DESC,
+                    array_position(ARRAY[{", ".join(f"'{role}'" for role in SUCCESSOR_ROLES)}], m.role::text),
+                    m.joined_at, m.user_id
+                LIMIT 1 $$""",
+        # Keelstone (#88): deletes the shares and public links ``member`` made on the conversations of
+        # ``project``, once they have no role in it (removed from it, or no longer its owner): a
+        # link must not keep showing a project chat its creator can no longer read. Nothing while
+        # they still have one (the owner, or a project member: a hand-over makes a member the
+        # owner), nor without the project tables.
+        f"""CREATE OR REPLACE FUNCTION {S}.drop_project_shares_of(project uuid, member uuid) RETURNS void
+            LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                IF {project_tables_missing} THEN
+                    RETURN;
+                END IF;
+                IF EXISTS (SELECT 1 FROM {_t('projects')} p WHERE p.id = project AND p.owner_id = member)
+                   OR EXISTS (SELECT 1 FROM {_t('project_members')} pm
+                              WHERE pm.project_id = project AND pm.user_id = member) THEN
+                    RETURN;
+                END IF;
+                DELETE FROM {_t('conversation_shares')} s USING {_t('conversations')} c
+                 WHERE c.id = s.conversation_id AND c.project_id = project AND s.shared_by = member;
+            END $$""",
+        # Keelstone (#88): trigger of PROJECT_MEMBER_END_TRIGGER: whichever path ends a project
+        # membership (a removal from the project, the end of the organization membership), the
+        # shares and links the member made in the project go with it.
+        f"""CREATE OR REPLACE FUNCTION {S}.project_member_end_drops_shares() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                PERFORM {S}.drop_project_shares_of(project_id, user_id)
+                    FROM (SELECT DISTINCT project_id, user_id FROM gone) members;
+                RETURN NULL;
+            END $$""",
+        # Keelstone (#88): writes the outbox event that removes the workspace (container and volume)
+        # of a project about to be deleted, in the transaction that deletes it; the worker removes
+        # it after the commit (app/services/project.py). The one source of that event: used by
+        # hand_over_projects and by the deletion of an organization (organization_deletion.py).
+        # Idempotent; nothing without the project tables.
+        f"""CREATE OR REPLACE FUNCTION {S}.queue_workspace_removal(project uuid) RETURNS void
+            LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                IF {project_tables_missing} THEN
+                    RETURN;
+                END IF;
+                -- The worker names the container and the volume from the id (workspace_names).
+                INSERT INTO {_t('outbox_events')} (id, kind, payload, idempotency_key)
+                SELECT gen_random_uuid(), '{PROJECT_WORKSPACE_REMOVAL}', jsonb_build_object('project_id', p.id),
+                    '{PROJECT_WORKSPACE_REMOVAL}:' || p.id
+                  FROM {_t('projects')} p WHERE p.id = project
+                ON CONFLICT (idempotency_key) DO NOTHING;
+            END $$""",
+        # Keelstone (#88): the projects of ``org`` that ``departed`` owned, once their membership has
+        # ended (by any path: a removal, leaving, an account's purge): a project with other members
+        # passes to the organization's oldest owner in force (who can manage it), else to its
+        # successor, audited; one with nobody else is deleted with its conversations, those of
+        # people removed from the project who are still in the organization included, and its
+        # workspace removed by the worker. The other members' conversations stay. Exits of one
+        # organization take its lock of exits (EXIT_LOCK) and decide one after the other. Nothing happens while the membership exists (a suspension keeps everything), nor
+        # without the project tables (pydantic_deep only), so the function and its trigger are the
+        # same in every project and through every downgrade. Called by MEMBERSHIP_END_TRIGGER.
+        f"""CREATE OR REPLACE FUNCTION {S}.hand_over_projects(org uuid, departed uuid) RETURNS void
+            LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ DECLARE project record; successor uuid; BEGIN
+                IF {project_tables_missing} THEN
+                    RETURN;
+                END IF;
+                -- The lock of exits (EXIT_LOCK) is the trigger's first statement: re-entrant here.
+                PERFORM pg_advisory_xact_lock(hashtextextended('{EXIT_LOCK}' || org::text, 0));
+                IF EXISTS (SELECT 1 FROM {_t('organization_members')} m
+                           WHERE m.organization_id = org AND m.user_id = departed) THEN
+                    RETURN;
+                END IF;
+                FOR project IN SELECT p.id FROM {_t('projects')} p
+                        WHERE p.organization_id = org AND p.owner_id = departed FOR UPDATE LOOP
+                    successor := NULL;
+                    IF EXISTS (SELECT 1 FROM {_t('project_members')} pm WHERE pm.project_id = project.id) THEN
+                        -- The oldest owner in force with an active account (who can manage the
+                        -- project), else the organization's successor if it can manage it too.
+                        successor := (SELECT m.user_id FROM {_t('organization_members')} m
+                            JOIN {_t('users')} u ON u.id = m.user_id
+                            WHERE m.organization_id = org AND m.user_id <> departed
+                              AND m.role::text = '{OrgRole.OWNER.value}' AND {_in_force('m')} AND u.is_active
+                            ORDER BY m.joined_at, m.user_id LIMIT 1);
+                        IF successor IS NULL THEN
+                            successor := (SELECT m.user_id FROM {_t('organization_members')} m
+                                JOIN {_t('users')} u ON u.id = m.user_id
+                                WHERE m.organization_id = org
+                                  AND m.user_id = {S}.organization_successor(org, departed)
+                                  AND m.role::text IN {successor_managers} AND {_in_force('m')} AND u.is_active);
+                        END IF;
+                    END IF;
+                    IF successor IS NOT NULL THEN
+                        -- The owner first: the end of the successor's project membership then
+                        -- leaves their links and shares (drop_project_shares_of).
+                        UPDATE {_t('projects')} SET owner_id = successor WHERE id = project.id;
+                        DELETE FROM {_t('project_members')} WHERE project_id = project.id AND user_id = successor;
+                        PERFORM {S}.drop_project_shares_of(project.id, departed);
+                        INSERT INTO {_t('app_admin_audit_logs')}
+                            (id, actor_user_id, action, organization_id, target_type, target_id, details)
+                        VALUES (gen_random_uuid(), {S}.current_user_id(), '{PROJECT_OWNERSHIP_TRANSFERRED}', org,
+                            'project', project.id::text,
+                            jsonb_build_object('{SUBJECT_DETAIL}', departed, 'new_owner_id', successor));
+                    ELSE
+                        -- Nobody else is in it, or nobody left can manage it.
+                        PERFORM {S}.queue_workspace_removal(project.id);
+                        DELETE FROM {_t('projects')} WHERE id = project.id;
+                    END IF;
+                END LOOP;
             END $$""",
         # Keelstone (block B): trigger of POPULATED_TRIGGER: an organization is populated at its
         # first membership, with the owner's rights (no request may write the column).
@@ -702,6 +1101,33 @@ def _functions(schema: str) -> list[str]:
             END $$""",
     ]
     return [_resolve(statement, schema) for statement in statements]
+
+
+def conversation_project_role_statement(schema: str) -> str:
+    """Keelstone (#88): how the project of a conversation limits it (conversation_access): 'none' for
+    a conversation without a project, NULL when the acting user has no role in its project, else
+    the project role ('viewer' reads only). Static SQL where conversations have a project, a
+    constant 'none' elsewhere: decided by the schema when the statement runs, so that every
+    migration that writes the functions, and the downgrade of k0023 once the column is gone, get
+    the one that matches the schema."""
+    definer = definer_clause(schema)
+    return _resolve(
+        f"""
+        DO $do$ BEGIN
+            IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = '{schema}'
+                       AND table_name = 'conversations' AND column_name = 'project_id') THEN
+                EXECUTE $statement$CREATE OR REPLACE FUNCTION {S}.conversation_project_role(conv uuid)
+                    RETURNS text {definer} AS $body$
+                    SELECT CASE WHEN c.project_id IS NULL THEN 'none' ELSE {S}.project_role(c.project_id) END
+                    FROM "{schema}".conversations c WHERE c.id = conv $body$ $statement$;
+            ELSE
+                EXECUTE $statement$CREATE OR REPLACE FUNCTION {S}.conversation_project_role(conv uuid)
+                    RETURNS text LANGUAGE sql IMMUTABLE AS $body$ SELECT 'none'::text $body$ $statement$;
+            END IF;
+        END $do$
+        """,
+        schema,
+    )
 
 
 def _resolve(statement: str, schema: str) -> str:
@@ -868,6 +1294,8 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
         statements.append(_session_version_statement(schema))
     if table == "organization_members":
         statements.append(_membership_triggers_statement(schema))
+    if table == "project_members":
+        statements.append(_project_member_trigger_statement(schema))
     return statements
 
 
@@ -887,6 +1315,21 @@ def _membership_triggers_statement(schema: str) -> str:
                 CREATE TRIGGER {POPULATED_TRIGGER} AFTER INSERT ON "organization_members"
                     FOR EACH ROW EXECUTE FUNCTION {S}.mark_populated();
             END IF;
+        END $$
+        """,
+        schema,
+    )
+
+
+def _project_member_trigger_statement(schema: str) -> str:
+    """The trigger of ``PROJECT_MEMBER_END_TRIGGER`` (Keelstone, #88)."""
+    return _resolve(
+        f"""
+        DO $$ BEGIN
+            DROP TRIGGER IF EXISTS {PROJECT_MEMBER_END_TRIGGER} ON "project_members";
+            CREATE TRIGGER {PROJECT_MEMBER_END_TRIGGER} AFTER DELETE ON "project_members"
+                REFERENCING OLD TABLE AS gone
+                FOR EACH STATEMENT EXECUTE FUNCTION {S}.project_member_end_drops_shares();
         END $$
         """,
         schema,
@@ -986,6 +1429,9 @@ def segregation_statements(tables: set[str], schema: str = "public") -> list[str
     # the security schema run with the owner's rights, so only the application login may.
     statements.append(f'REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA "{security}" FROM PUBLIC')
     statements.append(f'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA "{security}" TO "{TENANT_ROLE}"')
+    statements += [
+        f'REVOKE EXECUTE ON FUNCTION "{security}".{function} FROM "{TENANT_ROLE}"' for function in SYSTEM_FUNCTIONS
+    ]
     # Keelstone (issue #28): the application login writes audit entries, and their index computes
     # audit_detail_strings: granted explicitly, not left to the default right of PUBLIC. Once
     # the function exists (k0015 creates it; earlier migrations apply these statements too).

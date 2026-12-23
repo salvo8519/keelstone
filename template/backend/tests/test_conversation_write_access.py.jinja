@@ -64,7 +64,7 @@ class TestPersistUserTurn:
     async def test_a_view_only_share_is_refused(self):
         user = MagicMock(id=uuid.uuid4())
         service = _service(
-            get_conversation=AsyncMock(return_value=MagicMock(title="t", organization_id=None)),
+            get_conversation=AsyncMock(return_value=MagicMock(title="t", organization_id=None, project_id=None)),
             add_message=AsyncMock(
                 side_effect=AuthorizationError(
                     message="You do not have edit permission for this conversation"
@@ -80,32 +80,24 @@ class TestPersistUserTurn:
         assert service.add_message.call_args.kwargs["user_id"] == user.id
 
     @pytest.mark.anyio
-    async def test_other_failures_are_still_logged_and_the_turn_goes_on(self):
+    async def test_any_other_failure_to_store_the_prompt_refuses_the_turn(self):
+        """Keelstone (#88): a prompt that is not stored runs no model (fail closed); upstream logged
+        the failure and let the agent answer, unrecorded and charged."""
         organization_id = uuid.uuid4()
         service = _service(
             get_conversation=AsyncMock(
-                return_value=MagicMock(title="t", organization_id=organization_id)
+                return_value=MagicMock(title="t", organization_id=organization_id, project_id=None)
             ),
             add_message=AsyncMock(side_effect=RuntimeError("database hiccup")),
         )
 
-{%- if enable_teams %}
-        # Keelstone: a turn acts in an organization where the user is a member in force (a turn
-        # without one is refused before the model runs, app/services/usage_metering.py).
-        with patch(
-            "app.services.agent.member_repo.get",
-            AsyncMock(return_value=MagicMock(suspended_at=None)),
+        with (
+            patch("app.services.agent.member_repo.get", AsyncMock(return_value=MagicMock(suspended_at=None))),
+            pytest.raises(TurnRefused) as refused,
         ):
-            conversation_id, newly_created, turn_organization = await _persist(
-                service, MagicMock(id=uuid.uuid4())
-            )
-        assert turn_organization == str(organization_id)
-{%- else %}
-        conversation_id, newly_created, _ = await _persist(service, MagicMock(id=uuid.uuid4()))
-{%- endif %}
-
-        assert conversation_id is not None
-        assert newly_created is False
+            await _persist(service, MagicMock(id=uuid.uuid4()))
+        assert refused.value.code == AgentError.TURN_NOT_RECORDED
+        assert organization_id is not None
 
 
 class TestRefusedTurn:

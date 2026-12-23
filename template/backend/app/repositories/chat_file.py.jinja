@@ -53,9 +53,15 @@ async def create(
     stored_object_id: UUID,
     file_type: str,
     parsed_content: str | None = None,
+{%- if enable_teams and use_postgresql %}
+    organization_id: UUID | None = None,
+{%- endif %}
 ) -> ChatFile:
     """Create a new chat file record."""
     chat_file = ChatFile(
+{%- if enable_teams and use_postgresql %}
+        organization_id=organization_id,
+{%- endif %}
         user_id=user_id,
         filename=filename,
         mime_type=mime_type,

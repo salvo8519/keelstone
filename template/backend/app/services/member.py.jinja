@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit
 from app.core.exceptions import AuthorizationError, BadRequestError, NotFoundError
-from app.db.models.organization import OrgRole, OrganizationMember
+from app.db.models.organization import ORG_WRITER_ROLES, OrgRole, OrganizationMember
 from app.repositories import member_repo, organization_repo, user_repo
 {%- if enable_teams and use_postgresql and use_jwt %}
 from app.repositories import conversation_repo
@@ -43,6 +43,32 @@ def ensure_in_force(membership: OrganizationMember | None, organization_id: UUID
     """Refuse a membership whose access is suspended; no membership is for the caller to judge."""
     if membership is not None and not member_repo.is_in_force(membership):
         raise suspended_refusal(organization_id)
+
+
+# Keelstone (#88, maintainer decision): the code of the refusal of a viewer, who is read only
+# everywhere in the organization.
+READ_ONLY = "READ_ONLY"
+
+
+def read_only_refusal(organization_id: UUID) -> AuthorizationError:
+    """The refusal (403, ``READ_ONLY``) of a change by a viewer of the organization."""
+    return AuthorizationError(
+        message="Viewers read the organization's content and change nothing in it",
+        code=READ_ONLY,
+        details={"org_id": str(organization_id), "required": list(ORG_WRITER_ROLES)},
+    )
+
+
+async def require_writer(db: AsyncSession, *, organization_id: UUID, user_id: UUID) -> None:
+    """Refuse a change in ``organization_id`` by one of its viewers (``read_only_refusal``).
+
+    The one check of the services that write an organization's content for a user (conversations,
+    messages, ratings, shares, chat files); row level security refuses the same writes
+    (``_org_writer``). No membership is for the caller to judge, as in ``ensure_in_force``.
+    """
+    membership = await member_repo.get(db, organization_id=organization_id, user_id=user_id)
+    if membership is not None and membership.role not in ORG_WRITER_ROLES:
+        raise read_only_refusal(organization_id)
 
 
 class MemberService:

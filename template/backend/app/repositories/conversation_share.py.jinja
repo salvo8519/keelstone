@@ -33,6 +33,19 @@ async def get_share(
     return result.scalar_one_or_none()
 
 
+{%- if use_pydantic_deep and use_jwt %}
+
+
+async def member_project_role(db: AsyncSession, user_id: UUID, project_id: UUID) -> str | None:
+    """Keelstone (#88): the role of ``user_id`` in a project (``project_role_of`` in
+    app/db/tenancy.py), for the system session that serves a public link."""
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    return await db.scalar(
+        text(f'SELECT "{schema}".project_role_of(:u, :p)'), {"u": user_id, "p": project_id}
+    )
+{%- endif %}
+
+
 async def get_by_token(db: AsyncSession, token: str) -> ConversationShare | None:
     """Get a share by its public token."""
     result = await db.execute(

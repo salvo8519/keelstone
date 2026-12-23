@@ -13,6 +13,8 @@ from app.worker.tasks.email_tasks import send_low_credits_alerts_task
 from app.worker.tasks.cleanup_tasks import cleanup_usage_events_task
 {%- endif %}
 {%- if enable_rag %}
+from app.worker.limits import STALE_SWEEP_EVERY_MINUTES
+from app.worker.tasks.rag_sweep_tasks import sweep_stale_rag_jobs_task
 from app.worker.tasks.rag_tasks import check_scheduled_syncs
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
@@ -71,6 +73,13 @@ async def scheduled_storage_cleanup() -> dict:
 async def scheduled_rag_sync_check() -> dict:
     """Scheduled task: check for connector sources due for sync and dispatch."""
     result = await check_scheduled_syncs.kiq()
+    return {"scheduled": True, "task_id": str(result.task_id)}
+
+
+@broker.task(schedule=at(f"*/{STALE_SWEEP_EVERY_MINUTES} * * * *"))
+async def scheduled_rag_stale_sweep() -> dict:
+    """Scheduled task: mark failed the documents and syncs a killed worker left unfinished."""
+    result = await sweep_stale_rag_jobs_task.kiq()
     return {"scheduled": True, "task_id": str(result.task_id)}
 {%- endif %}
 {%- if enable_email and enable_billing %}

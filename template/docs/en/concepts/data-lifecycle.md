@@ -79,8 +79,20 @@ alone.
 Avatar files are removed before the commit; removing them again is harmless.
 
 An organization of which the user is still the only owner while it has other members (it
-gained them during the grace period) passes to another member: an active one not scheduled for
-deletion first, then the oldest admin, then the oldest member. The transfer is audited, with the user's pseudonym as actor.
+gained them during the grace period) passes to another member: one in force, active and not
+scheduled for deletion first, then the oldest admin, member and viewer, in this order. The transfer is audited, with the user's pseudonym as actor.
+
+The account's memberships then end on the path of every membership's end (a removal, leaving):
+each project of the `pydantic_deep` answer the user owns in an organization that stays passes,
+when someone else is in it, to that organization's oldest owner in force with an active account
+(after the hand-over of the organization above), or without one to its successor (a member in
+force and available first, then the oldest owner, admin, member, viewer) if that is at least a
+member, audited under the user's pseudonym; the other
+members' conversations in it stay. A project nobody else is in, or that nobody left can manage,
+is deleted with its conversations, those of people removed from the project who are still in the organization
+included, and its workspace removed by the worker. Clearing the accounts (`seed --clear`) ends
+their memberships on the same path. The deletion of an account never deletes
+a project by itself (`projects.owner_id` is `RESTRICT`).
 
 | Data | What the purge does |
 | --- | --- |
@@ -95,6 +107,7 @@ deletion first, then the oldest admin, then the oldest member. The transfer is a
 | Invitations sent by the user | Pending ones deleted (at the request); the others kept without their inviter |
 | Invitations received by the user | Pending ones deleted; the others kept, the address replaced by the user's pseudonym (also those accepted under an earlier address) |
 | Organizations created by the user that stay | Kept without their creator |
+| Projects the user owns in organizations that stay | Passed to the organization's successor when someone else is in them; deleted with their conversations otherwise |
 | Audit log | Kept and pseudonymised (below) |
 | Outbox events of the user | Deleted, finished and abandoned ones included, except the pending notice of the deletion, which is still sent |
 | Avatar | Deleted |
@@ -147,6 +160,7 @@ wait for each other in a cycle.
 | Memberships, invitations, API keys, integrations | Deleted |
 | Files of the organization (stored objects) | Deleted; the bytes are removed by the daily storage cleanup |
 | Avatar | Deleted by the worker after the commit, through the outbox, and retried while the storage fails; a deletion that fails keeps it |
+| Projects of the organization (`pydantic_deep` answer) | Deleted with their conversations; their workspaces (container and volume) are removed by the worker after the commit, through the outbox |
 | Audit log | Kept; one more entry (`organization.deleted`) records who deleted the organization and its name |
 
 The rule is the one of the purge of an account: what belongs to an organization goes with it.

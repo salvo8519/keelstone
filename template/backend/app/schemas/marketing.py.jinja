@@ -3,14 +3,14 @@
 
 from pydantic import EmailStr, Field
 
-from app.schemas.base import BaseSchema
+from app.schemas.base import BaseSchema, StoredText
 
 
 class NewsletterSignupCreate(BaseSchema):
     """Request body for subscribing to the newsletter."""
 
     email: EmailStr = Field(..., description="Email address to subscribe")
-    name: str | None = Field(default=None, max_length=255)
+    name: StoredText | None = Field(default=None, max_length=255)
 
 
 class NewsletterSignupRead(BaseSchema):

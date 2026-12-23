@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,9 @@ from docx import Document as DOCXDocument
 from app.core.config import settings as app_settings
 from app.services.rag.config import RAGSettings, DocumentExtensions
 from app.services.rag.models import Document, DocumentMetadata, DocumentPage, DocumentPageChunk
+{%- if use_all_pdf_parsers or use_liteparse %}
+from app.worker.limits import PARSER_TIMEOUT
+{%- endif %}
 {%- if enable_rag_image_description %}
 from app.services.rag.models import DocumentImage
 {%- if use_pydantic_ai %}
@@ -471,7 +475,7 @@ class PdfParserFactory:
                 enable_ocr=settings.enable_ocr if settings else True,
                 ocr_server_url=getattr(pdf, "liteparse_ocr_server_url", None),
                 ocr_language=getattr(pdf, "liteparse_ocr_language", "en"),
-                timeout_seconds=getattr(pdf, "liteparse_timeout_seconds", 600.0),
+                timeout_seconds=getattr(pdf, "liteparse_timeout_seconds", PARSER_TIMEOUT),
             )
         else:
             return PyMuPDFParser(
@@ -826,6 +830,17 @@ class LiteParseParser(BaseDocumentParser):
 {%- endif %}
 
 
+async def _off_loop(parse: Callable[[Path], Coroutine[Any, Any, Document]], filepath: Path) -> Document:
+    """Keelstone: run a parser whose work is synchronous (plain text, python-docx, PyMuPDF) in a
+    thread with an event loop of its own.
+
+    Inline, the parse blocked the worker's loop: Taskiq and ARQ could not run their other tasks,
+    and the time limit of the task (``asyncio.timeout``) could not end it. A thread is not
+    stopped by the limit: the task fails at once, and the thread ends with its parse.
+    """
+    return await asyncio.to_thread(asyncio.run, parse(filepath))
+
+
 class DocumentProcessor:
     """Orchestrates parsing and chunking of files into Document objects.
 
@@ -886,7 +901,7 @@ class DocumentProcessor:
             enable_ocr=settings.enable_ocr,
             ocr_server_url=getattr(settings.pdf_parser, "liteparse_ocr_server_url", None),
             ocr_language=getattr(settings.pdf_parser, "liteparse_ocr_language", "en"),
-            timeout_seconds=getattr(settings.pdf_parser, "liteparse_timeout_seconds", 600.0),
+            timeout_seconds=getattr(settings.pdf_parser, "liteparse_timeout_seconds", PARSER_TIMEOUT),
         )
         self.docx_parser = DocxDocumentParser()
         {%- else %}
@@ -982,10 +997,10 @@ class DocumentProcessor:
             ValueError: If the file type is not supported.
         """
         if filepath.suffix in (".txt", ".md"):
-            document = await self.text_parser.parse(filepath)
+            document = await _off_loop(self.text_parser.parse, filepath)
         {%- if use_all_pdf_parsers %}
         elif filepath.suffix == ".docx":
-            document = await self.docx_parser.parse(filepath)
+            document = await _off_loop(self.docx_parser.parse, filepath)
         elif filepath.suffix == ".pdf":
             document = await self.pdf_parser.parse(filepath)
         {%- elif use_llamaparse %}
@@ -993,14 +1008,19 @@ class DocumentProcessor:
             document = await self.llamaparse_parser.parse(filepath)
         {%- elif use_liteparse %}
         elif filepath.suffix == ".docx":
-            document = await self.docx_parser.parse(filepath)
+            document = await _off_loop(self.docx_parser.parse, filepath)
         elif filepath.suffix == ".pdf":
             document = await self.liteparse_parser.parse(filepath)
         {%- else %}
         elif filepath.suffix == ".docx":
-            document = await self.docx_parser.parse(filepath)
+            document = await _off_loop(self.docx_parser.parse, filepath)
         elif filepath.suffix == ".pdf":
+            {%- if enable_rag_image_description %}
+            # The image describer calls the model on the worker's loop.
             document = await self.pdf_parser.parse(filepath)
+            {%- else %}
+            document = await _off_loop(self.pdf_parser.parse, filepath)
+            {%- endif %}
         {%- endif %}
         else:
             raise ValueError(f"Unsupported file type: {filepath.suffix}")

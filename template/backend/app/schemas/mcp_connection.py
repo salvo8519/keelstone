@@ -8,7 +8,7 @@ from uuid import UUID
 from pydantic import Field
 
 from app.db.models.mcp_connection import McpConnection
-from app.schemas.base import BaseSchema, TimestampSchema
+from app.schemas.base import BaseSchema, StoredText, TimestampSchema
 
 # Slug-style names: lowercase letters, digits, hyphens. The name doubles as
 # the tool prefix in the agent (sanitized to snake_case), so keep it tight.
@@ -18,7 +18,7 @@ MAX_ALLOWED_TOOLS = 100
 
 
 class McpConnectionCreate(BaseSchema):
-    name: str = Field(..., min_length=1, max_length=32, pattern=NAME_PATTERN)
+    name: StoredText = Field(..., min_length=1, max_length=32, pattern=NAME_PATTERN)
     url: str = Field(..., min_length=1, max_length=2048)
     # Sent as "Authorization: Bearer <token>" to the MCP server.
     auth_token: str | None = Field(default=None, max_length=4096)
@@ -28,7 +28,7 @@ class McpConnectionCreate(BaseSchema):
 
 
 class McpConnectionUpdate(BaseSchema):
-    name: str | None = Field(default=None, min_length=1, max_length=32, pattern=NAME_PATTERN)
+    name: StoredText | None = Field(default=None, min_length=1, max_length=32, pattern=NAME_PATTERN)
     url: str | None = Field(default=None, min_length=1, max_length=2048)
     # None = leave unchanged; "" = clear the stored token.
     auth_token: str | None = Field(default=None, max_length=4096)

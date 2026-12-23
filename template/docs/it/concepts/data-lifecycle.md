@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 44dd595189d9
+source_hash: 9b9fc215b3e1
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -88,9 +88,22 @@ non viene toccato. I file degli
 avatar vengono rimossi prima del commit; rimuoverli di nuovo non ha effetti.
 
 Un'organizzazione di cui l'utente è ancora l'unico proprietario mentre ha altri membri (li ha
-acquisiti durante il periodo di tolleranza) passa a un altro membro: prima uno attivo e senza
-eliminazione programmata, poi l'admin più anziano, poi il membro più anziano. Il passaggio viene registrato nell'audit, con lo pseudonimo
+acquisiti durante il periodo di tolleranza) passa a un altro membro: prima uno non sospeso, attivo e
+senza eliminazione programmata, poi l'admin, il member e il viewer più anziani, in quest'ordine. Il passaggio viene registrato nell'audit, con lo pseudonimo
 dell'utente come autore.
+
+Poi le appartenenze dell'account finiscono per la strada di ogni fine di appartenenza (una
+rimozione, un'uscita): ogni progetto della risposta `pydantic_deep` che l'utente possiede in
+un'organizzazione che resta passa, se dentro c'è qualcun altro, all'owner non sospeso più
+anziano di quell'organizzazione con un account attivo (dopo il passaggio dell'organizzazione
+descritto sopra), o in sua mancanza al suo successore (prima un membro attivo e disponibile, poi
+l'owner, l'admin, il member, il viewer più anziano) se è almeno member, registrato nell'audit con
+lo pseudonimo dell'utente; le conversazioni degli
+altri membri restano. Un progetto in cui non c'è nessun altro, o che nessuno rimasto può gestire,
+viene eliminato con le sue conversazioni, comprese quelle di chi è stato tolto dal progetto ma è ancora nell'organizzazione,
+e il suo workspace viene rimosso dal worker. Lo svuotamento degli account (`seed --clear`) chiude
+le loro appartenenze per la stessa strada. L'eliminazione di un account non
+elimina mai da sola un progetto (`projects.owner_id` è `RESTRICT`).
 
 | Dati | Che cosa fa la cancellazione definitiva |
 | --- | --- |
@@ -105,6 +118,7 @@ dell'utente come autore.
 | Inviti inviati dall'utente | Quelli in attesa eliminati (alla richiesta); gli altri mantenuti senza chi ha invitato |
 | Inviti ricevuti dall'utente | Quelli in attesa eliminati; gli altri mantenuti, con l'indirizzo sostituito dallo pseudonimo dell'utente (anche quelli accettati con un indirizzo precedente) |
 | Organizzazioni create dall'utente che restano | Mantenute senza chi le ha create |
+| Progetti che l'utente possiede in organizzazioni che restano | Passati al successore dell'organizzazione se dentro c'è qualcun altro; altrimenti eliminati con le loro conversazioni |
 | Registro di audit | Mantenuto e pseudonimizzato (sotto) |
 | Eventi dell'outbox dell'utente | Eliminati, compresi quelli conclusi e abbandonati, tranne l'avviso dell'eliminazione ancora in attesa, che viene comunque inviato |
 | Avatar | Eliminato |
@@ -161,6 +175,7 @@ non si attendono mai a vicenda in un ciclo.
 | Appartenenze, inviti, chiavi API, integrazioni | Eliminati |
 | File dell'organizzazione (oggetti archiviati) | Eliminati; i byte vengono rimossi dalla pulizia giornaliera dell'archivio |
 | Avatar | Eliminato dal worker dopo il commit, tramite l'outbox, e ritentato finché l'archivio non risponde; un'eliminazione fallita lo conserva |
+| Progetti dell'organizzazione (risposta `pydantic_deep`) | Eliminati con le loro conversazioni; i loro workspace (container e volume) vengono rimossi dal worker dopo il commit, tramite l'outbox |
 | Registro di audit | Mantenuto; una voce in più (`organization.deleted`) registra chi ha eliminato l'organizzazione e il suo nome |
 
 La regola è quella della cancellazione definitiva di un account: ciò che appartiene a

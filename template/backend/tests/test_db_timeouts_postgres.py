@@ -100,3 +100,55 @@ async def test_a_request_that_waits_too_long_for_a_lock_answers_busy(database) -
     assert busy.json()["detail"] == gettext(
         "The service is busy right now. Try again in a few seconds.", "it"
     )
+
+
+async def test_a_refusal_of_the_database_answers_forbidden_not_a_server_error() -> None:
+    """Keelstone (#88): row level security or a privilege refusing a statement is a 403 the service
+    should have answered, never a 500."""
+    refusal = DBAPIError(
+        "INSERT ...", {}, SimpleNamespace(sqlstate="42501", args=("new row violates row-level security policy",))
+    )
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": [], "query_string": b""})
+
+    answer = await database_exception_handler(request, refusal)
+
+    assert answer is not None and answer.status_code == 403
+    assert "row-level" not in json.loads(bytes(answer.body))["detail"]
+
+
+async def test_text_the_database_cannot_store_answers_unprocessable_not_a_server_error() -> None:
+    """Keelstone (#88): the net behind StoredText: a character PostgreSQL text cannot hold (SQLSTATE
+    22021) in a field without the validator is the client's error (422), never a 500."""
+    unstorable = DBAPIError(
+        "INSERT ...", {}, SimpleNamespace(sqlstate="22021", args=("invalid byte sequence for encoding UTF8: 0x00",))
+    )
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": [], "query_string": b""})
+
+    answer = await database_exception_handler(request, unstorable)
+
+    assert answer is not None and answer.status_code == 422
+    assert "0x00" not in json.loads(bytes(answer.body))["detail"]
+
+
+@pytest.mark.parametrize(
+    ("schema", "fields", "text_field"),
+    [
+        ("app.schemas.conversation:MessageCreate", {"role": "user"}, "content"),
+        ("app.schemas.conversation:MessageCreate", {"role": "assistant", "content": "ab"}, "thinking"),
+        ("app.schemas.conversation:ConversationUpdate", {}, "title"),
+        ("app.schemas.user_slash_command:UserSlashCommandCustomCreate", {"name": "mine"}, "prompt"),
+        ("app.schemas.organization:OrganizationCreate", {}, "name"),
+        ("app.schemas.user:UserUpdate", {}, "full_name"),
+    ],
+)
+def test_stored_text_refuses_a_nul_character(schema: str, fields: dict[str, str], text_field: str) -> None:
+    """Keelstone (#88): PostgreSQL text cannot hold NUL; a client text with one is a 422."""
+    import importlib
+
+    from pydantic import ValidationError
+
+    module, name = schema.split(":")
+    model = getattr(importlib.import_module(module), name)
+    with pytest.raises(ValidationError):
+        model(**fields, **{text_field: "a\x00b"})
+    assert getattr(model(**fields, **{text_field: "abc"}), text_field) == "abc"

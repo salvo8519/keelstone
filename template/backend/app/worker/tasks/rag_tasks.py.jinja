@@ -4,6 +4,7 @@
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import tempfile
@@ -12,9 +13,9 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
-import redis.asyncio as aioredis
 {%- if use_celery %}
 from celery import shared_task
+from celery.exceptions import SoftTimeLimitExceeded
 {%- elif use_taskiq %}
 from app.worker.taskiq_app import broker
 {%- elif use_prefect %}
@@ -23,8 +24,7 @@ from prefect import flow
 
 from app.core.config import settings
 from app.db.session import get_worker_db_context
-from app.repositories import sync_source as sync_source_repo
-from app.services.rag.config import DocumentExtensions, rag_status_channel
+from app.services.rag.config import DocumentExtensions
 from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.file_logs import FileTaskError, file_ref, log_file_error
@@ -33,8 +33,27 @@ from app.services.rag.models import IngestionFailure
 from app.services.knowledge_base import collection_tenant, source_tenant
 from app.services.sync_source import SyncSourceService
 from app.services.rag.vectorstore import build_vector_store
+from app.services.rag_status import StatusEvent, publish_statuses
 {%- if use_arq %}
 from app.worker.telemetry import enqueue
+{%- endif %}
+{%- if use_celery %}
+from app.worker.limits import (
+    INGESTION_MAX_RETRIES,
+    INGESTION_RETRY_DELAY,
+    INGESTION_SOFT_TIME_LIMIT,
+    INGESTION_TIME_LIMIT,
+    SOURCE_SYNC_MAX_RETRIES,
+    SYNC_MAX_RETRIES,
+    SYNC_RETRY_DELAY,
+    SYNC_SOFT_TIME_LIMIT,
+    SYNC_TIME_LIMIT,
+)
+{%- elif use_taskiq or use_arq %}
+from app.worker.limits import INGESTION_SOFT_TIME_LIMIT, SYNC_SOFT_TIME_LIMIT
+{%- endif %}
+{%- if use_taskiq %}
+from app.worker.limits import INGESTION_TIME_LIMIT, SYNC_TIME_LIMIT
 {%- endif %}
 
 logger = logging.getLogger(__name__)
@@ -61,14 +80,25 @@ async def _with_ingestion_service(
 {%- if use_celery %}
 
 
-@shared_task(bind=True, max_retries=2, soft_time_limit=300, time_limit=360)
+# Keelstone: limits and retries from app/worker/limits.py, which the sweeper of unfinished jobs
+# reads.
+@shared_task(
+    bind=True,
+    max_retries=INGESTION_MAX_RETRIES,
+    default_retry_delay=INGESTION_RETRY_DELAY,
+    soft_time_limit=INGESTION_SOFT_TIME_LIMIT,
+    time_limit=INGESTION_TIME_LIMIT,
+)
 def ingest_document_task(self: Any, rag_document_id: str, collection_name: str, stored_object_id: str, replace: bool = False) -> dict[str, Any]:
     """Process a document: parse, chunk, embed, store in vector DB."""
     logger.info("Starting ingestion: %s -> %s", rag_document_id, collection_name)
+    reason = IngestionFailure.INTERNAL
     try:
         return asyncio.run(_run_ingestion(rag_document_id, collection_name, stored_object_id, replace))
-    except Exception:
+    except Exception as exc:
         log_file_error(logger, "Ingestion of %s failed", rag_document_id)
+        if isinstance(exc, SoftTimeLimitExceeded):
+            reason = IngestionFailure.TIMED_OUT
     # Keelstone: out of the except block, so that the error Celery logs, stores and traces (on a
     # retry or the last failure) does not carry the original one as its context; that was logged
     # above without its message.
@@ -76,9 +106,9 @@ def ingest_document_task(self: Any, rag_document_id: str, collection_name: str, 
     # Keelstone: the document becomes an error only when no retry is left; meanwhile it stays
     # processing, so a user's retry cannot run a second ingestion beside the automatic one.
     if self.request.retries >= self.max_retries:
-        asyncio.run(_update_status(rag_document_id, "error", error_message=IngestionFailure.INTERNAL))
+        asyncio.run(_update_status(rag_document_id, "error", error_message=reason))
         raise error
-    raise self.retry(exc=error, countdown=30)
+    raise self.retry(exc=error, countdown=INGESTION_RETRY_DELAY)
 
 
 def sync_kwargsrepr(task_kwargs: dict[str, Any]) -> str:
@@ -88,74 +118,61 @@ def sync_kwargsrepr(task_kwargs: dict[str, Any]) -> str:
     return repr({**task_kwargs, "path": f"sync {task_kwargs['sync_log_id']}"})
 
 
-@shared_task(bind=True, max_retries=1, soft_time_limit=600, time_limit=720)
+@shared_task(
+    bind=True,
+    max_retries=SYNC_MAX_RETRIES,
+    default_retry_delay=SYNC_RETRY_DELAY,
+    soft_time_limit=SYNC_SOFT_TIME_LIMIT,
+    time_limit=SYNC_TIME_LIMIT,
+)
 def sync_collection_task(self: Any, sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
     """Sync a collection from a local directory."""
     logger.info("Starting sync: %s -> %s (mode=%s)", source, collection_name, mode)
+    reason = IngestionFailure.SYNC
     try:
         return asyncio.run(_run_sync(sync_log_id, source, collection_name, mode, path))
-    except Exception:
+    except Exception as exc:
         log_file_error(logger, "Sync %s failed", sync_log_id)
+        if isinstance(exc, SoftTimeLimitExceeded):
+            reason = IngestionFailure.SYNC_TIMED_OUT
     # Keelstone: out of the except block, as in ingest_document_task; the sync log becomes an
     # error only when no retry is left.
     error = FileTaskError("sync", sync_log_id)
     if self.request.retries >= self.max_retries:
-        asyncio.run(_update_sync_log(sync_log_id, "error", error_message=IngestionFailure.SYNC))
+        asyncio.run(_update_sync_log(sync_log_id, "error", error_message=reason))
         raise error
     task_kwargs = {"sync_log_id": sync_log_id, "source": source, "collection_name": collection_name, "mode": mode, "path": path}
-    raise self.retry(exc=error, countdown=60, kwargsrepr=sync_kwargsrepr(task_kwargs))
+    raise self.retry(exc=error, countdown=SYNC_RETRY_DELAY, kwargsrepr=sync_kwargsrepr(task_kwargs))
 {%- elif use_taskiq %}
 
 
-@broker.task
+# Keelstone: a task without a time limit could run for ever; the sweeper of unfinished jobs reads
+# the limit (app/worker/limits.py).
+@broker.task(timeout=INGESTION_TIME_LIMIT)
 async def ingest_document_task(rag_document_id: str, collection_name: str, stored_object_id: str, replace: bool = False) -> dict[str, Any]:
     """Process a document: parse, chunk, embed, store in vector DB."""
     logger.info("Starting ingestion: %s -> %s", rag_document_id, collection_name)
-    try:
-        return await _run_ingestion(rag_document_id, collection_name, stored_object_id, replace)
-    except Exception:
-        log_file_error(logger, "Ingestion of %s failed", rag_document_id)
-        await _update_status(rag_document_id, "error", error_message=IngestionFailure.INTERNAL)
-        # Keelstone: the worker logs and records the exception a task raises, its message
-        # included; the error was logged above without it.
-        raise FileTaskError("ingestion of document", rag_document_id) from None
+    return await _ingest_within_limit(rag_document_id, collection_name, stored_object_id, replace)
 
 
-@broker.task
+@broker.task(timeout=SYNC_TIME_LIMIT)
 async def sync_collection_task(sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
     """Sync a collection from a local directory."""
     logger.info("Starting sync: %s -> %s (mode=%s)", source, collection_name, mode)
-    try:
-        return await _run_sync(sync_log_id, source, collection_name, mode, path)
-    except Exception:
-        log_file_error(logger, "Sync %s failed", sync_log_id)
-        await _update_sync_log(sync_log_id, "error", error_message=IngestionFailure.SYNC)
-        raise FileTaskError("sync", sync_log_id) from None
+    return await _sync_within_limit(sync_log_id, source, collection_name, mode, path)
 {%- elif use_arq %}
 
 
 async def ingest_document_task(ctx: dict, rag_document_id: str, collection_name: str, stored_object_id: str, replace: bool = False) -> dict[str, Any]:
     """Process a document: parse, chunk, embed, store in vector DB."""
     logger.info("Starting ingestion: %s -> %s", rag_document_id, collection_name)
-    try:
-        return await _run_ingestion(rag_document_id, collection_name, stored_object_id, replace)
-    except Exception:
-        log_file_error(logger, "Ingestion of %s failed", rag_document_id)
-        await _update_status(rag_document_id, "error", error_message=IngestionFailure.INTERNAL)
-        # Keelstone: the worker logs and records the exception a task raises, its message
-        # included; the error was logged above without it.
-        raise FileTaskError("ingestion of document", rag_document_id) from None
+    return await _ingest_within_limit(rag_document_id, collection_name, stored_object_id, replace)
 
 
 async def sync_collection_task(ctx: dict, sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
     """Sync a collection from a local directory."""
     logger.info("Starting sync: %s -> %s (mode=%s)", source, collection_name, mode)
-    try:
-        return await _run_sync(sync_log_id, source, collection_name, mode, path)
-    except Exception:
-        log_file_error(logger, "Sync %s failed", sync_log_id)
-        await _update_sync_log(sync_log_id, "error", error_message=IngestionFailure.SYNC)
-        raise FileTaskError("sync", sync_log_id) from None
+    return await _sync_within_limit(sync_log_id, source, collection_name, mode, path)
 {%- endif %}
 
 
@@ -163,7 +180,13 @@ async def sync_collection_task(ctx: dict, sync_log_id: str, source: str, collect
 {%- if use_celery %}
 
 
-@shared_task(bind=True, max_retries=2, soft_time_limit=600, time_limit=720)
+@shared_task(
+    bind=True,
+    max_retries=SOURCE_SYNC_MAX_RETRIES,
+    default_retry_delay=SYNC_RETRY_DELAY,
+    soft_time_limit=SYNC_SOFT_TIME_LIMIT,
+    time_limit=SYNC_TIME_LIMIT,
+)
 def sync_single_source_task(self: Any, source_id: str, sync_log_id: str | None = None) -> dict[str, Any]:
     """Sync a single connector source. If sync_log_id provided, use existing log."""
     logger.info("Starting source sync: %s", source_id)
@@ -172,54 +195,39 @@ def sync_single_source_task(self: Any, source_id: str, sync_log_id: str | None =
     except Exception:
         log_file_error(logger, "Source sync %s failed", source_id)
     # Keelstone: out of the except block, as in ingest_document_task.
-    raise self.retry(exc=FileTaskError("sync of source", source_id), countdown=60)
+    raise self.retry(exc=FileTaskError("sync of source", source_id), countdown=SYNC_RETRY_DELAY)
 
 
 @shared_task
 def check_scheduled_syncs() -> None:
     """Periodic task: find sources due for sync and dispatch individual tasks."""
-    async def _check() -> None:
-        async with get_worker_db_context() as db:
-            sources = await sync_source_repo.get_due_for_sync(db)
-            for source in sources:
-                sync_single_source_task.delay(str(source.id))
-            logger.info("Scheduled sync check: dispatched %d source(s)", len(sources))
-
-    asyncio.run(_check())
+    asyncio.run(_claim_and_queue(lambda source_id, sync_log_id: sync_single_source_task.delay(source_id, sync_log_id)))
 {%- elif use_taskiq %}
 
 
-@broker.task
+@broker.task(timeout=SYNC_TIME_LIMIT)
 async def sync_single_source_task(source_id: str, sync_log_id: str | None = None) -> dict[str, Any]:
     """Sync a single connector source. If sync_log_id provided, use existing log."""
     logger.info("Starting source sync: %s", source_id)
-    return await _run_source_sync(source_id, sync_log_id=sync_log_id)
+    return await _source_sync_within_limit(source_id, sync_log_id)
 
 
 @broker.task
 async def check_scheduled_syncs() -> None:
     """Periodic task: find sources due for sync and dispatch individual tasks."""
-    async with get_worker_db_context() as db:
-        sources = await sync_source_repo.get_due_for_sync(db)
-        for source in sources:
-            await sync_single_source_task.kiq(str(source.id))
-        logger.info("Scheduled sync check: dispatched %d source(s)", len(sources))
+    await _claim_and_queue(sync_single_source_task.kiq)
 {%- elif use_arq %}
 
 
 async def sync_single_source_task(ctx: dict, source_id: str, sync_log_id: str | None = None) -> dict[str, Any]:
     """Sync a single connector source. If sync_log_id provided, use existing log."""
     logger.info("Starting source sync: %s", source_id)
-    return await _run_source_sync(source_id, sync_log_id=sync_log_id)
+    return await _source_sync_within_limit(source_id, sync_log_id)
 
 
 async def check_scheduled_syncs(ctx: dict) -> None:
     """Periodic task: find sources due for sync and dispatch individual tasks."""
-    async with get_worker_db_context() as db:
-        sources = await sync_source_repo.get_due_for_sync(db)
-        for source in sources:
-            await enqueue("sync_single_source_task", str(source.id))
-        logger.info("Scheduled sync check: dispatched %d source(s)", len(sources))
+    await _claim_and_queue(lambda source_id, sync_log_id: enqueue("sync_single_source_task", source_id, sync_log_id))
 
 {%- elif use_prefect %}
 
@@ -261,15 +269,96 @@ async def sync_single_source_flow(source_id: str, sync_log_id: str | None = None
 async def check_scheduled_syncs_flow() -> None:
     """Scheduled flow: find sources due for sync and dispatch individual flows."""
     import asyncio
-    async with get_worker_db_context() as db:
-        sources = await sync_source_repo.get_due_for_sync(db)
-        tasks = [asyncio.create_task(sync_single_source_flow(str(source.id))) for source in sources]
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        logger.info("Scheduled sync check: dispatched %d source(s)", len(sources))
+    tasks = [
+        asyncio.create_task(sync_single_source_flow(source_id, sync_log_id))
+        for source_id, sync_log_id in await _claim_due_syncs()
+    ]
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 {%- endif %}
 
 
+
+
+{%- if use_taskiq or use_arq %}
+
+
+async def _ingest_within_limit(rag_document_id: str, collection_name: str, stored_object_id: str, replace: bool) -> dict[str, Any]:
+    """Keelstone (Taskiq, ARQ): the ingestion within its soft time limit.
+
+    The hard limit of the backend cancels the task and leaves its document processing until the
+    sweeper; the soft limit, shorter, fails it at once with its reason (as Celery's does).
+    """
+    limit = asyncio.timeout(INGESTION_SOFT_TIME_LIMIT)
+    try:
+        async with limit:
+            return await _run_ingestion(rag_document_id, collection_name, stored_object_id, replace)
+    except Exception:
+        log_file_error(logger, "Ingestion of %s failed", rag_document_id)
+        reason = IngestionFailure.TIMED_OUT if limit.expired() else IngestionFailure.INTERNAL
+        await _update_status(rag_document_id, "error", error_message=reason)
+        # Keelstone: the worker logs and records the exception a task raises, its message
+        # included; the error was logged above without it.
+        raise FileTaskError("ingestion of document", rag_document_id) from None
+
+
+async def _sync_within_limit(sync_log_id: str, source: str, collection_name: str, mode: str, path: str) -> dict[str, Any]:
+    """Keelstone (Taskiq, ARQ): the local sync within its soft time limit (as the ingestion)."""
+    limit = asyncio.timeout(SYNC_SOFT_TIME_LIMIT)
+    try:
+        async with limit:
+            return await _run_sync(sync_log_id, source, collection_name, mode, path)
+    except Exception:
+        log_file_error(logger, "Sync %s failed", sync_log_id)
+        reason = IngestionFailure.SYNC_TIMED_OUT if limit.expired() else IngestionFailure.SYNC
+        await _update_sync_log(sync_log_id, "error", error_message=reason)
+        raise FileTaskError("sync", sync_log_id) from None
+
+
+async def _source_sync_within_limit(source_id: str, sync_log_id: str | None) -> dict[str, Any]:
+    """Keelstone (Taskiq, ARQ): the sync of a source within its soft time limit; its other
+    errors reach the task as before."""
+    limit = asyncio.timeout(SYNC_SOFT_TIME_LIMIT)
+    try:
+        async with limit:
+            return await _run_source_sync(source_id, sync_log_id=sync_log_id)
+    except TimeoutError:
+        if not limit.expired():
+            raise
+        log_file_error(logger, "Source sync %s stopped at its time limit", source_id)
+        if sync_log_id:
+            await _update_sync_log(sync_log_id, "error", error_message=IngestionFailure.SYNC_TIMED_OUT)
+        raise FileTaskError("sync of source", source_id) from None
+{%- endif %}
+
+
+async def _claim_due_syncs() -> list[tuple[str, str]]:
+    """Keelstone: the due sources with no sync running, each with the sync log opened for its
+    run, committed before the runs are queued (SyncSourceService.claim_due_syncs)."""
+    async with get_worker_db_context() as db:
+        claims = await SyncSourceService(db).claim_due_syncs()
+    logger.info("Scheduled sync check: %d source(s) to sync", len(claims))
+    return claims
+
+
+async def _claim_and_queue(send: Callable[[str, str], object]) -> None:
+    """Keelstone: queue the run of every claimed source with ``send(source_id, sync_log_id)``.
+
+    A run the broker does not take ends its sync log at once, with the reason of a failed sync,
+    so the source is queued again at the next check instead of after the sweeper; the other
+    runs are still queued.
+    """
+    from app.services.rag_sync import RAGSyncService
+
+    for source_id, sync_log_id in await _claim_due_syncs():
+        try:
+            sent = send(source_id, sync_log_id)
+            if inspect.isawaitable(sent):
+                await sent
+        except Exception:
+            log_file_error(logger, "Sync %s of source %s could not be queued", sync_log_id, source_id)
+            async with get_worker_db_context() as db:
+                await RAGSyncService(db).abandon(sync_log_id)
 
 
 async def _run_ingestion(rag_document_id: str, collection_name: str, stored_object_id: str, replace: bool) -> dict[str, Any]:
@@ -290,10 +379,17 @@ async def _ingest(ingestion_service: IngestionService, rag_document_id: str, col
         # Keelstone: the file name is read from the document, not passed with the task: task
         # backends log the arguments of a task (Celery writes them with a failure).
         try:
-            source_path = (await RAGDocumentService(db).get_document(rag_document_id)).filename
+            document, started = await RAGDocumentService(db).start_attempt(rag_document_id)
         except NotFoundError:
             logger.info("Document %s deleted before its ingestion", rag_document_id)
             return {"status": "deleted", "document_id": None}
+        # Keelstone: only a processing document is ingested. A task the sweeper took for lost
+        # (app/services/rag/stale_jobs.py) finds it failed, or ingested by its owner's retry,
+        # and writes no second copy of its vectors.
+        if not started:
+            logger.info("Document %s is %s: nothing to ingest", rag_document_id, document.status)
+            return {"status": document.status, "document_id": document.vector_document_id}
+        source_path = document.filename
     # Keelstone: the worker reads the stored original (local disk or S3) into a private
     # temporary directory, removed when the ingestion ends; it needs no disk shared with
     # the API.
@@ -330,6 +426,12 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
 
     from app.services.rag_sync import local_sync_files
 
+    # Keelstone: a sync the sweeper of unfinished jobs failed, or its owner cancelled, while it
+    # waited in the queue does not run; a started one is recorded for the sweeper.
+    async with get_worker_db_context() as db:
+        if not await RAGSyncService(db).start_attempt(sync_log_id):
+            logger.info("Sync %s is no longer running: nothing to do", sync_log_id)
+            return {"status": "skipped", "ingested": 0, "updated": 0, "skipped": 0, "failed": 0}
     if not Path(path).exists():
         # Keelstone: the server's path stays in the log, not in the sync log users read.
         logger.error("Sync %s: its path was not found", sync_log_id)
@@ -432,15 +534,9 @@ async def _update_status(rag_document_id: str, status: str, error_message: str |
         log_file_error(logger, "Failed to update the status of document %s", rag_document_id, level=logging.WARNING)
 
 
-async def _notify_ws(organization_id: object | None, rag_document_id: str, status: str, filename: str) -> None:
-    try:
-        r = aioredis.from_url(f"redis://{settings.REDIS_HOST}:{settings.REDIS_PORT}/{settings.REDIS_DB}")  # type: ignore[no-untyped-call]
-        await r.publish(rag_status_channel(organization_id), json.dumps({
-            "document_id": rag_document_id, "status": status, "filename": filename,
-        }))
-        await r.aclose()
-    except Exception:
-        log_file_error(logger, "Failed to send the status of document %s", rag_document_id, level=logging.WARNING)
+async def _notify_ws(organization_id: UUID | None, rag_document_id: str, status: str, filename: str) -> None:
+    # Keelstone: one publisher for the worker's status events (app/services/rag_status.py).
+    await publish_statuses([StatusEvent(organization_id, rag_document_id, status, filename)])
 
 
 async def _update_sync_log(sync_log_id: str, status: str, error_message: str | None = None) -> None:
@@ -489,12 +585,15 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
             return {"status": "error", "message": message}
         tenant = found
 
-        # Use existing SyncLog (from API trigger) or create new one (from scheduler)
-        if sync_log_id:
-            log_id = sync_log_id
-        else:
-            log = await source_svc.trigger_sync(source_id)
-            log_id = str(log.id)
+        # Keelstone: the trigger and the scheduler open the sync log when they queue the run
+        # (SyncSourceService.trigger_sync, claim_due_syncs). Upstream's scheduler queued none,
+        # and this task then called trigger_sync, which queued a second run of the source.
+        log_id = sync_log_id or str((await source_svc.open_sync_log(source_id)).id)
+        # A sync the sweeper of unfinished jobs failed, or its owner cancelled, while it waited
+        # in the queue does not run; a started one is recorded for the sweeper.
+        if not await RAGSyncService(db).start_attempt(log_id):
+            logger.info("Sync %s is no longer running: nothing to do", log_id)
+            return {"status": "skipped", "total": 0, "ingested": 0, "skipped": 0, "failed": 0}
 
     connector = connector_cls()
     # Built once the source is known to run: a refused source needs no embeddings client.

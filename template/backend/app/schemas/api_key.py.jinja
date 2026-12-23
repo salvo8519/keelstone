@@ -7,13 +7,13 @@ from uuid import UUID
 from pydantic import Field, field_validator
 
 from app.core.api_keys import MAX_ROTATION_GRACE, SCOPES, unknown_scopes
-from app.schemas.base import BaseSchema
+from app.schemas.base import BaseSchema, StoredText
 
 _MAX_GRACE_MINUTES = int(MAX_ROTATION_GRACE.total_seconds() // 60)
 
 
 class ApiKeyCreate(BaseSchema):
-    name: str = Field(min_length=1, max_length=100)
+    name: StoredText = Field(min_length=1, max_length=100)
     scopes: list[str] = Field(min_length=1, description=f"Any of: {', '.join(SCOPES)}")
     expires_at: datetime | None = Field(
         default=None, description="When the key stops working; none for no expiry."
