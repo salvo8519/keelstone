@@ -575,16 +575,33 @@ async def test_an_api_key_reaches_no_more_than_its_scopes(world: World) -> None:
     kb_org_a = await _kb_id(world, "kb_org_a")
     await _refused_insert(world, knowledge, "rag_documents", **_document("kb_org_a", kb_org_a, world.org_a))
     uploader = _key(world, Scope.KNOWLEDGE_WRITE)
-    await _allowed_insert(world, uploader, "rag_documents", **_document("kb_org_a", kb_org_a, world.org_a))
+    uploaded = await _allowed_insert(world, uploader, "rag_documents", **_document("kb_org_a", kb_org_a, world.org_a))
+    # A key adds documents, and changes or deletes none (the worker records ingestions as the system).
+    await _refused(world, uploader, "UPDATE rag_documents SET status = 'done' WHERE id = :d", d=uploaded)
+    await _refused(world, uploader, "DELETE FROM rag_documents WHERE id = :d", d=uploaded)
     for name, org in (("kb_org_b", world.org_b), ("kb_app", None), ("kb_a1", world.personal_a1)):
         await _refused_insert(world, uploader, "rag_documents", **_document(name, await _kb_id(world, name), org))
     await _refused(world, uploader, "UPDATE knowledge_bases SET name = 'x' WHERE id = :k", k=kb_org_a)
     await _refused(world, uploader, "DELETE FROM knowledge_bases WHERE id = :k", k=kb_org_a)
+    # A key writes an object as the upload does: created pending, made available in the same
+    # transaction; nothing else afterwards, and no deletion.
     own = uuid.uuid4()
-    await _allowed_insert(world, uploader, "stored_objects", id=own, organization_id=world.org_a, size=1,
+    with acting_as(uploader):
+        async with world.db.app() as session:
+            await _insert(session, "stored_objects", id=own, organization_id=world.org_a, size=1,
                           content_type="text/plain", backend="local", storage_key=f"org/{world.org_a}/{own}",
                           status="pending", purpose="document")
-    await _allowed(world, uploader, "DELETE FROM stored_objects WHERE id = :o", o=own)
+            made = await session.execute(text("UPDATE stored_objects SET status = 'available' WHERE id = :o"), {"o": own})
+            assert made.rowcount == 1
+            await session.commit()
+    await _refused(world, uploader, "UPDATE stored_objects SET size = 2 WHERE id = :o", o=own)
+    await _refused(world, uploader, "DELETE FROM stored_objects WHERE id = :o", o=own)
+    waiting = uuid.uuid4()
+    await _allowed_insert(world, uploader, "stored_objects", id=waiting, organization_id=world.org_a, size=1,
+                          content_type="text/plain", backend="local", storage_key=f"org/{world.org_a}/{waiting}",
+                          status="pending", purpose="document")
+    await _refused(world, uploader, "UPDATE stored_objects SET status = 'available' WHERE id = :o", o=waiting)
+    await _refused(world, uploader, "UPDATE stored_objects SET status = 'migrating' WHERE id = :o", o=document)
     other = uuid.uuid4()
     await _refused_insert(world, uploader, "stored_objects", id=other, organization_id=world.org_a, size=1,
                           content_type="text/plain", backend="local", storage_key=f"org/{world.org_a}/{other}",

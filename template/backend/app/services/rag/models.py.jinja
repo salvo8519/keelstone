@@ -162,6 +162,9 @@ class IngestionResult(BaseModel):
     document_id: str | None = None
     # Keelstone: the chunks written to the vector store, recorded on the document.
     chunk_count: int = 0
+    # Keelstone: the vectors of the previous version a replacement removed; the worker removes
+    # its row too, so the list of documents matches what search finds.
+    replaced_id: str | None = None
 
     @property
     def indexed_id(self) -> str | None:

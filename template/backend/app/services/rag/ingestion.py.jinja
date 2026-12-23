@@ -187,6 +187,7 @@ class IngestionService:
             document_id=document.id,
             chunk_count=chunk_count,
             message=f"Successfully {action} '{filepath.name}'",
+            replaced_id=existing_id,
         )
 
     @staticmethod

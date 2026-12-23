@@ -305,7 +305,7 @@ agent, the key creation API (`GET /api/v1/api-keys/scopes`) and the tests read i
 | `conversations:read` | `GET /conversations`, `GET /conversations/{id}`, `GET /conversations/{id}/messages` | Reads the conversations of the key's lineage: those it created and those of the keys it replaced or that replaced it |
 | `conversations:write` | `POST /conversations`, `POST /conversations/{id}/messages`; implies `conversations:read` | Creates and writes them |
 | `knowledge:read` | `GET /kb`, `GET /kb/{id}`, `GET /kb/{id}/documents`, `POST /rag/search` | Reads the organization's and the application's knowledge bases, their documents and the stored objects of the organization's documents |
-| `knowledge:write` | `POST /kb/{id}/documents`; implies `knowledge:read` | Uploads documents into the organization's knowledge bases and writes their stored objects; never changes a knowledge base, never reaches a chat attachment |
+| `knowledge:write` | `POST /kb/{id}/documents`; implies `knowledge:read` | Uploads documents into the organization's knowledge bases and writes their stored objects; never changes or deletes a document once uploaded, never replaces one (`replace` is ignored for a key), never changes a knowledge base, never reaches a chat attachment |
 | `agent:run` | Reserved for the agent endpoint of API keys | None |
 
 Deny by default: a route without a scope dependency refuses every key (401), a key without the

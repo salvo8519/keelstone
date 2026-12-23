@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 8c4b8aebea51 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 7d51876226e2 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -321,7 +321,7 @@ test.
 | `conversations:read` | `GET /conversations`, `GET /conversations/{id}`, `GET /conversations/{id}/messages` | Legge le conversazioni della discendenza della chiave: quelle che ha creato e quelle delle chiavi che ha sostituito o che l'hanno sostituita |
 | `conversations:write` | `POST /conversations`, `POST /conversations/{id}/messages`; implica `conversations:read` | Le crea e le scrive |
 | `knowledge:read` | `GET /kb`, `GET /kb/{id}`, `GET /kb/{id}/documents`, `POST /rag/search` | Legge le knowledge base dell'organizzazione e dell'applicazione, i loro documenti e gli oggetti archiviati dei documenti dell'organizzazione |
-| `knowledge:write` | `POST /kb/{id}/documents`; implica `knowledge:read` | Carica documenti nelle knowledge base dell'organizzazione e ne scrive gli oggetti archiviati; non modifica mai una knowledge base, non raggiunge mai un allegato di chat |
+| `knowledge:write` | `POST /kb/{id}/documents`; implica `knowledge:read` | Carica documenti nelle knowledge base dell'organizzazione e ne scrive gli oggetti archiviati; non modifica né elimina mai un documento caricato, non ne sostituisce mai uno (`replace` è ignorato per una chiave), non modifica mai una knowledge base, non raggiunge mai un allegato di chat |
 | `agent:run` | Riservato all'endpoint dell'agente per le API key | Nessuno |
 
 Negato per impostazione predefinita: una route senza dipendenza di scope rifiuta ogni chiave

@@ -159,7 +159,12 @@ async def upload_kb_document(
     Needs write access to the KB, not only read access: the owner of a personal KB, an owner,
     admin or member of the KB's organization, a platform administrator for the application's
     KBs, an API key with ``knowledge:write`` for its organization's KBs.
+
+    ``replace`` replaces the previous version of the file, found by name or content in the
+    knowledge base. An API key's upload never replaces a document: it adds one.
     """
+    # Keelstone (block C): the previous version is looked up in the whole collection, the
+    # documents of the organization's people included, so a key never replaces.
     kb = writer.kb
     # Keelstone: the file is streamed into a stored object, never read whole into memory. A
     # personal knowledge base keeps its files as the user's; the others as the organization's.
@@ -172,7 +177,7 @@ async def upload_kb_document(
         collection_name=kb.collection_name,
         upload=file,
         filename=file.filename or "unknown",
-        replace=replace,
+        replace=replace and caller.key is None,
         vector_store=vector_store,
         owner=owner,
         organization_id=caller.organization_id,

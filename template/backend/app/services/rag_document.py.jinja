@@ -354,6 +354,7 @@ class RAGDocumentService:
             await self.complete_ingestion(
                 doc_id, vector_document_id=vector_document_id, chunk_count=result.chunk_count
             )
+            await self.forget_replaced(collection_name, result, keep_id=doc_id)
         except NotFoundError:
             logger.info("Document %s deleted during its ingestion: removing its vectors", doc_id)
             if not await ingestion.remove_document(collection_name, vector_document_id):
@@ -363,6 +364,16 @@ class RAGDocumentService:
                 )
             return "deleted"
         return "done"
+
+    async def forget_replaced(self, collection_name: str, result: IngestionResult, *, keep_id: str) -> None:
+        """Keelstone: a replacement removed the vectors of the previous version; its row and
+        stored original go too (upstream left the row done, listed but never found by search)."""
+        if result.replaced_id is None:
+            return
+        for stored_object_id in await rag_document_repo.delete_replaced(
+            self.db, collection_name=collection_name, vector_document_id=result.replaced_id, keep_id=UUID(keep_id)
+        ):
+            await StoredObjectService(self.db).delete(stored_object_id)
 
     async def fail_ingestion(self, doc_id: str, error_message: str) -> None:
         """Mark a document ingestion as failed."""

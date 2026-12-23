@@ -87,7 +87,7 @@ from app.db.models.organization import ORG_MANAGER_ROLES, ORG_WRITER_ROLES, OrgR
 {%- if use_pydantic_deep and use_jwt %}
 from app.db.models.project import PROJECT_MANAGER_ROLES, PROJECT_MEMBER_ROLES, PROJECT_WRITER_ROLES
 {%- endif %}
-from app.db.models.stored_object import ORGANIZATION_PREFIX, USER_PREFIX, StoredObjectPurpose
+from app.db.models.stored_object import ORGANIZATION_PREFIX, USER_PREFIX, StoredObjectPurpose, StoredObjectStatus
 from app.db.session import REQUEST_SESSION
 
 # Group role of the application login (no login of its own). Roles are cluster-wide in
@@ -408,22 +408,24 @@ _DOCUMENT_VISIBLE = (
 )
 # A document is written with its knowledge base, in that knowledge base's collection (the
 # vectors a delete removes), and never carries another organization.
-_DOCUMENT_WRITABLE = (
+_DOCUMENT_RULE = (
     "(organization_id IS NULL OR {in_org})"
     " AND CASE WHEN knowledge_base_id IS NULL"
-    " THEN organization_id IS NOT NULL AND ({writer} OR {key_writer})"
+    " THEN organization_id IS NOT NULL AND ({writer})"
     " ELSE EXISTS (SELECT 1 FROM knowledge_bases k WHERE k.id = knowledge_base_id"
-    " AND k.collection_name = rag_documents.collection_name AND ({kb}"
-    # Keelstone (block C): an API key writes the documents of its organization's knowledge bases,
-    # never the knowledge bases themselves.
-    " OR (k.scope = 'org' AND {key_kb})))"
+    " AND k.collection_name = rag_documents.collection_name AND ({kb}))"
     " END"
-).format(
+)
+_DOCUMENT_WRITABLE = _DOCUMENT_RULE.format(
+    in_org=_in_active("organization_id"), writer=_org_writer("organization_id"), kb=_kb_writable("k.")
+)
+# Keelstone (block C): an API key adds documents to its organization's knowledge bases (or to
+# none), never the knowledge bases themselves, and changes or deletes no document: the upload is
+# the only route it writes through, and the worker records an ingestion as the system.
+_DOCUMENT_ADDED_BY_KEY = _DOCUMENT_RULE.format(
     in_org=_in_active("organization_id"),
-    writer=_org_writer("organization_id"),
-    key_writer=_key_writer("organization_id"),
-    kb=_kb_writable("k."),
-    key_kb=_key_writer("k.organization_id"),
+    writer=_key_writer("organization_id"),
+    kb=f"k.scope = 'org' AND {_key_writer('k.organization_id')}",
 )
 
 
@@ -648,8 +650,9 @@ POLICIES: dict[str, list[Policy]] = {
     ],
     "user_slash_commands": _all(f"user_id = {ME}"),
     # Contents of documents and chat files: personal objects to their user, organization
-    # objects to its members and API keys. Documents and chat files reference them; they do
-    # not widen who may read them.
+    # objects to its members; an API key reads its organization's documents only, with
+    # knowledge:read (_key_object). Documents and chat files reference them; they do not widen
+    # who may read them.
     # A row names its own bytes: the key is derived from the owner and the id, and the columns
     # that say where the bytes live are frozen (FROZEN_COLUMNS). Moving bytes between backends
     # is system work (storage migration).
@@ -663,10 +666,17 @@ POLICIES: dict[str, list[Policy]] = {
         Policy("DELETE", using=_OBJECT_OWNER),
         # Keelstone (block C): the policies of API keys, once the column they read exists (k0024).
         Policy("SELECT", using=_key_object(KeyScope.KNOWLEDGE_READ), requires=("purpose",)),
+        # A key writes an object as the upload does (StoredObjectService.store): created pending
+        # and made available in the same transaction (xmin, the transaction that wrote the row);
+        # no other change, and no deletion.
         Policy("INSERT", check=f"{_key_object(KeyScope.KNOWLEDGE_WRITE)} AND {_OBJECT_NEW}", requires=("purpose",)),
-        Policy("UPDATE", using=_key_object(KeyScope.KNOWLEDGE_WRITE), check=_key_object(KeyScope.KNOWLEDGE_WRITE),
-               requires=("purpose",)),
-        Policy("DELETE", using=_key_object(KeyScope.KNOWLEDGE_WRITE), requires=("purpose",)),
+        Policy(
+            "UPDATE",
+            using=f"{_key_object(KeyScope.KNOWLEDGE_WRITE)} AND status = '{StoredObjectStatus.PENDING.value}'"
+            " AND xmin = pg_current_xact_id()::xid",
+            check=f"{_key_object(KeyScope.KNOWLEDGE_WRITE)} AND status = '{StoredObjectStatus.AVAILABLE.value}'",
+            requires=("purpose",),
+        ),
     ],
     "knowledge_bases": [
         Policy("SELECT", using=_KB_VISIBLE),
@@ -679,10 +689,16 @@ POLICIES: dict[str, list[Policy]] = {
     # application's knowledge bases are visible to everyone, written by the system). Keelstone:
     # the row's own organization opens neither a knowledge base the user cannot write nor one
     # the user cannot read.
-    "rag_documents": [Policy("SELECT", using=_DOCUMENT_VISIBLE), *_writes(_DOCUMENT_WRITABLE)],
-    # Integrations of an organization, with their credentials: read by its members and API
-    # keys, changed by its owners, admins and members. A source feeding a knowledge base is
-    # read and changed with that knowledge base (a personal one's by its owner only).
+    "rag_documents": [
+        Policy("SELECT", using=_DOCUMENT_VISIBLE),
+        Policy("INSERT", check=f"({_DOCUMENT_WRITABLE}) OR ({_DOCUMENT_ADDED_BY_KEY})"),
+        Policy("UPDATE", using=_DOCUMENT_WRITABLE, check=_DOCUMENT_WRITABLE),
+        Policy("DELETE", using=_DOCUMENT_WRITABLE),
+    ],
+    # Integrations of an organization, with their credentials: read by its members (never by an
+    # API key: _SYNC_SOURCE_VISIBLE), changed by its owners, admins and members. A source feeding
+    # a knowledge base is read and changed with that knowledge base (a personal one's by its
+    # owner only).
     "sync_sources": [Policy("SELECT", using=_SYNC_SOURCE_VISIBLE), *_writes(_SYNC_SOURCE_WRITABLE)],
     "sync_logs": [
         Policy(

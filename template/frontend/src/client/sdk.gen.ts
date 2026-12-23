@@ -2337,6 +2337,9 @@ export class KnowledgeBasesService {
      * Needs write access to the KB, not only read access: the owner of a personal KB, an owner,
      * admin or member of the KB's organization, a platform administrator for the application's
      * KBs, an API key with ``knowledge:write`` for its organization's KBs.
+     *
+     * ``replace`` replaces the previous version of the file, found by name or content in the
+     * knowledge base. An API key's upload never replaces a document: it adds one.
      */
     public static uploadKbDocument<ThrowOnError extends boolean = true>(options: Options<knowledgeBasesUploadKbDocumentData, ThrowOnError>): RequestResult<knowledgeBasesUploadKbDocumentResponses, knowledgeBasesUploadKbDocumentErrors, ThrowOnError> {
         return (options.client ?? client).post<knowledgeBasesUploadKbDocumentResponses, knowledgeBasesUploadKbDocumentErrors, ThrowOnError>({

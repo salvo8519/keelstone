@@ -410,6 +410,22 @@ async def test_a_key_uploads_a_document_within_its_scopes(
     assert (await client.post(f"{API}/kb/{company.other_kb}/documents", files=upload, headers=writer)).status_code == 404
     assert (await client.patch(f"{API}/kb/{company.kb}", json={"name": "x"}, headers=writer)).status_code == 401
     RAGDocumentService._enqueue_ingestion.assert_awaited_once()
+
+
+async def test_a_key_upload_never_replaces_another_document(
+    client: AsyncClient, database: SegregatedDatabase, company: Company, monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """A replacement finds the previous version by name or content in the whole collection, the
+    documents of the organization's people included: a key's upload is always a new document."""
+    monkeypatch.setattr(settings, "MEDIA_DIR", tmp_path / "media")
+    monkeypatch.setattr(settings, "STORAGE_BACKEND", "local")
+    monkeypatch.setattr(RAGDocumentService, "_enqueue_ingestion", AsyncMock())
+    app.dependency_overrides[get_vectorstore] = lambda: _Collections()
+    upload = {"file": ("manual.txt", b"Torque: 40 Nm", "text/plain")}
+    writer = await _key(database, company, Scope.KNOWLEDGE_WRITE)
+    accepted = await client.post(f"{API}/kb/{company.kb}/documents?replace=true", files=upload, headers=writer)
+    assert accepted.status_code == 202, accepted.text
+    assert RAGDocumentService._enqueue_ingestion.await_args.kwargs["replace"] is False
 {%- endif %}
 {%- if enable_email %}
 
