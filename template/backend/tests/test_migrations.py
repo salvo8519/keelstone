@@ -469,7 +469,7 @@ class TestMigrations:
     def test_organization_lock_migration_and_its_downgrade(self):
         """Keelstone (issue #21, k0013): the function that locks an organization before a change
         of membership comes with the migration and goes with its downgrade."""
-        from app.db.tenancy import TENANT_ROLE, security_schema
+        from app.db.tenancy import SYSTEM_FUNCTIONS, TENANT_ROLE, security_schema
 
         def functions() -> int:
             return self._sql("SELECT count(*) FROM pg_proc WHERE proname = 'lock_organization'")[0][
@@ -487,9 +487,11 @@ class TestMigrations:
             tenant=TENANT_ROLE,
             security=security_schema("public"),
         )
-        assert executable and all(not public and tenant for _, public, tenant in executable), (
-            executable
-        )
+        # Keelstone (#88): only the system runs SYSTEM_FUNCTIONS (the membership-end trigger).
+        system_only = {function.split("(")[0] for function in SYSTEM_FUNCTIONS}
+        assert executable and all(
+            not public and tenant == (name not in system_only) for name, public, tenant in executable
+        ), executable
         try:
             self._alembic("downgrade", "k0012_account_deletion")
             assert functions() == 0

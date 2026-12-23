@@ -104,6 +104,20 @@ async def segregated_database() -> AsyncIterator[SegregatedDatabase]:
         await admin.dispose()
 
 
+{%- if use_pydantic_deep and use_jwt %}
+
+
+def project_values(**values: object) -> dict[str, object]:
+    """Keelstone (#88): the values of a project row, its id and workspace names included (the
+    names follow from the id, ``workspace_names``)."""
+    from app.db.models.project import workspace_names
+
+    project_id = values.setdefault("id", uuid.uuid4())
+    container_name, volume_name = workspace_names(str(project_id))
+    return {"container_name": container_name, "volume_name": volume_name, **values}
+{%- endif %}
+
+
 async def insert_row(session: AsyncSession, table: str, **values: object) -> uuid.UUID:
     """A row with the model's defaults (a Core insert applies them, raw SQL would not)."""
     values.setdefault("id", uuid.uuid4())

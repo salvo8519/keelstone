@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 381f536447c9 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: fff0fec4d2fc -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -67,11 +67,16 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   dell'organizzazione non crea progetti ed è al massimo viewer di ogni progetto, anche dei suoi
   (solo lettura: niente chat con l'agente, nessuna modifica, nessun nuovo membro; `403`). Quando
   un'appartenenza finisce (una rimozione, un'uscita, la purge di un account), il membro esce dai
-  progetti dell'organizzazione, e ogni progetto che possedeva passa al successore
-  dell'organizzazione se dentro c'è qualcun altro, altrimenti viene eliminato con le sue
-  conversazioni; se viene aggiunto di nuovo non ritrova nulla, e una sospensione conserva tutto.
-  La chat del progetto agisce nell'organizzazione indicata all'apertura e continua solo una
-  conversazione di quel progetto.
+  progetti dell'organizzazione, e ogni progetto che possedeva passa, se dentro c'è qualcun altro,
+  all'owner non sospeso più anziano dell'organizzazione (qualcuno che può gestirlo), o in sua
+  mancanza al successore dell'organizzazione; altrimenti viene eliminato con le sue conversazioni,
+  comprese quelle di chi è stato tolto dal progetto ma è ancora nell'organizzazione. Se viene
+  aggiunto di nuovo non ritrova nulla, una sospensione conserva tutto, e due uscite dalla stessa
+  organizzazione si decidono una dopo l'altra. Una conversazione di progetto segue il ruolo nel
+  progetto (sola lettura per un viewer, nulla senza un ruolo): si continua solo nella chat del
+  progetto, che agisce nell'organizzazione indicata all'apertura e continua solo una conversazione
+  di quel progetto. Il container e il volume di un progetto prendono il nome dal suo id
+  (`pd-<id>`, `pd-vol-<id>`), mai scelto da un client.
 - Un'organizzazione personale la crea il sistema, una per utente; nessuno rende personale
   un'organizzazione né cambia di chi è.
 - Un link pubblico di una conversazione funziona solo finché il suo autore è membro attivo

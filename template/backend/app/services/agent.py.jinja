@@ -306,6 +306,9 @@ async def persist_user_turn(
     file_ids: list[Any],
     requested_conversation_id: str | None,
     current_conversation_id: str | None,
+{%- if use_pydantic_deep and use_jwt %}
+    project_id: UUID | None = None,
+{%- endif %}
 ) -> tuple[str | None, bool, str | None]:
     """Resolve the conversation, persist the user message, and link any uploaded files.
 
@@ -341,6 +344,9 @@ async def persist_user_turn(
             file_ids,
             requested_conversation_id,
             current_conversation_id,
+{%- if use_pydantic_deep and use_jwt %}
+            project_id,
+{%- endif %}
         )
     except (NotFoundError, AuthorizationError) as refusal:
         # Access decisions are not persistence hiccups: the caller refuses the turn.
@@ -355,8 +361,19 @@ async def _persist_user_turn(
     file_ids: list[Any],
     requested_conversation_id: str | None,
     current_conversation_id: str | None,
+{%- if use_pydantic_deep and use_jwt %}
+    project_id: UUID | None = None,
+{%- endif %}
 ) -> tuple[str | None, bool, str | None]:
-    """``persist_user_turn``, with the refusals of the conversation service as they are raised."""
+    """``persist_user_turn``, with the refusals of the conversation service as they are raised.
+
+{%- if use_pydantic_deep and use_jwt %}
+
+    Keelstone (#88): ``project_id`` is the project of the project chat; a conversation of another
+    project, or of a project when the agent chat (no ``project_id``) continues it, is refused as
+    not found: a project conversation is used through its project's chat and role.
+{%- endif %}
+    """
     newly_created = False
     organization_id: str | None = None
 {%- if enable_teams %}
@@ -387,6 +404,10 @@ async def _persist_user_turn(
             elif {% endif %}requested_conversation_id or current_conversation_id:
                 current_conversation_id = requested_conversation_id or current_conversation_id
                 conv = await conv_service.get_conversation(UUID(current_conversation_id){% if websocket_auth_jwt %}, user_id=user.id{% endif %})
+{%- if use_pydantic_deep and use_jwt %}
+                if getattr(conv, "project_id", None) != project_id:
+                    raise NotFoundError(message="Conversation not found")
+{%- endif %}
 {%- if enable_teams %}
                 conversation_org = getattr(conv, "organization_id", None)
                 if conversation_org is not None:

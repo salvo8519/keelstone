@@ -308,6 +308,7 @@ async def project_chat_websocket(
                     [],
                     requested_conversation_id=str(conversation_id),
                     current_conversation_id=None,
+                    project_id=project_id,
                 )
             except TurnRefused as refused:
                 await send_refusal(websocket, refused)

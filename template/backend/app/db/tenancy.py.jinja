@@ -111,6 +111,18 @@ SUCCESSOR_ROLES = (OrgRole.OWNER.value, OrgRole.ADMIN.value, OrgRole.MEMBER.valu
 # the organization's successor, and the outbox event that removes the workspace of one deleted.
 PROJECT_OWNERSHIP_TRANSFERRED = "project.ownership_transferred"
 PROJECT_WORKSPACE_REMOVAL = "project.remove_workspace"
+# Keelstone (#88): the prefix of the advisory lock that serialises the exits of one organization.
+EXIT_LOCK = "keelstone.membership_end:"
+# Keelstone (#88): functions of the security schema that only the system runs (the membership-end
+# trigger, the purge): the application login may not execute them. They act on any organization
+# and check no principal: handing over, deleting and queueing are the end of a membership's work,
+# and the succession names members of any organization.
+SYSTEM_FUNCTIONS = (
+    "hand_over_projects(uuid, uuid)",
+    "queue_workspace_removal(uuid)",
+    "drop_project_members_outside_organization(uuid)",
+    "organization_successor(uuid, uuid)",
+)
 
 # Policies name the security schema "@"; table_statements writes the real one.
 S = "@"
@@ -712,7 +724,32 @@ def _functions(schema: str) -> list[str]:
         # reached only by a principal in force in it (in_organization: an active membership, or an
         # API key of that organization), and only in the transaction's active organization; a share
         # grants nothing to anyone else. Every conversation has an organization (#88, k0023).
+        # Keelstone (#88): how the project of a conversation limits it: 'none' (no project, or no
+        # project tables), NULL (the acting user has no role in the project), else the project
+        # role ('viewer' reads only). Dynamic SQL: the column exists only with the project tables.
+        f"""CREATE OR REPLACE FUNCTION {S}.conversation_project_role(conv uuid) RETURNS text
+            LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ DECLARE project uuid; BEGIN
+                IF to_regclass('projects') IS NULL THEN
+                    RETURN 'none';
+                END IF;
+                EXECUTE 'SELECT project_id FROM conversations WHERE id = $1' INTO project USING conv;
+                IF project IS NULL THEN
+                    RETURN 'none';
+                END IF;
+                RETURN {S}.project_role(project);
+            END $$""",
+        # Keelstone (#88): a conversation of a project is used within the project role: nothing
+        # without one, read only for a viewer (conversation_project_role).
         f"""CREATE OR REPLACE FUNCTION {S}.conversation_access(conv uuid) RETURNS text {definer} AS
+            $$ SELECT CASE
+                WHEN access IS NULL THEN NULL
+                WHEN project_role IS NULL THEN NULL
+                WHEN project_role = '{OrgRole.VIEWER.value}' THEN 'view'
+                ELSE access
+               END
+               FROM (SELECT {S}.conversation_project_role(conv) AS project_role, {S}.conversation_base_access(conv) AS access) a $$""",
+        f"""CREATE OR REPLACE FUNCTION {S}.conversation_base_access(conv uuid) RETURNS text {definer} AS
             $$ SELECT CASE
                 WHEN NOT ({_in_active('c.organization_id')}) THEN NULL
                 WHEN c.user_id IS NOT NULL AND c.user_id = {S}.current_user_id() THEN 'owner'
@@ -805,14 +842,18 @@ def _functions(schema: str) -> list[str]:
         # membership (a removal, leaving, a purge, a future one), the shares and links that it
         # leaves granting nothing go with it: once per statement and organization (``ended`` is
         # the statement's deleted rows).
-        f"""CREATE OR REPLACE FUNCTION {S}.membership_end_drops_shares() RETURNS trigger LANGUAGE plpgsql AS
+        # Keelstone (#88): with the owner's rights, so that what it calls stays closed to requests
+        # (SYSTEM_FUNCTIONS); in organization order, the order of the locks hand_over_projects takes.
+        f"""CREATE OR REPLACE FUNCTION {S}.membership_end_drops_shares() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
             $$ BEGIN
                 PERFORM {S}.drop_shares_outside_organization(org)
                     FROM (SELECT DISTINCT organization_id AS org FROM ended) orgs;
                 PERFORM {S}.drop_project_members_outside_organization(org)
                     FROM (SELECT DISTINCT organization_id AS org FROM ended) orgs;
                 PERFORM {S}.hand_over_projects(org, departed)
-                    FROM (SELECT DISTINCT organization_id AS org, user_id AS departed FROM ended) gone;
+                    FROM (SELECT DISTINCT organization_id AS org, user_id AS departed FROM ended
+                          ORDER BY organization_id, user_id) gone;
                 RETURN NULL;
             END $$""",
         # Keelstone (#88): deletes the project members of ``org``'s projects who hold no membership
@@ -861,24 +902,38 @@ def _functions(schema: str) -> list[str]:
             END $$""",
         # Keelstone (#88): the projects of ``org`` that ``departed`` owned, once their membership has
         # ended (by any path: a removal, leaving, an account's purge): a project with other members
-        # passes to the organization's successor, audited; one with nobody else is deleted with its
-        # conversations, and its workspace removed by the worker. The other members' conversations
-        # stay. Nothing happens while the membership exists (a suspension keeps everything), nor
+        # passes to the organization's oldest owner in force (who can manage it), else to its
+        # successor, audited; one with nobody else is deleted with its conversations, those of
+        # people removed from the project who are still in the organization included, and its
+        # workspace removed by the worker. The other members' conversations stay. Exits of one
+        # organization take its lock of exits (EXIT_LOCK) and decide one after the other. Nothing happens while the membership exists (a suspension keeps everything), nor
         # without the project tables (pydantic_deep only), so the function and its trigger are the
         # same in every project and through every downgrade. Called by MEMBERSHIP_END_TRIGGER.
         f"""CREATE OR REPLACE FUNCTION {S}.hand_over_projects(org uuid, departed uuid) RETURNS void
             LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
             $$ DECLARE project record; successor uuid; BEGIN
-                IF to_regclass('project_members') IS NULL OR to_regclass('projects') IS NULL
-                   OR EXISTS (SELECT 1 FROM organization_members m
-                              WHERE m.organization_id = org AND m.user_id = departed) THEN
+                IF to_regclass('project_members') IS NULL OR to_regclass('projects') IS NULL THEN
+                    RETURN;
+                END IF;
+                -- Exits of one organization decide one after the other (a lock per organization
+                -- until the transaction ends): each sees who the others left.
+                PERFORM pg_advisory_xact_lock(hashtextextended('{EXIT_LOCK}' || org::text, 0));
+                IF EXISTS (SELECT 1 FROM organization_members m WHERE m.organization_id = org AND m.user_id = departed) THEN
                     RETURN;
                 END IF;
                 FOR project IN SELECT p.id, p.container_name, p.volume_name FROM projects p
                         WHERE p.organization_id = org AND p.owner_id = departed FOR UPDATE LOOP
                     successor := NULL;
                     IF EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = project.id) THEN
-                        successor := {S}.organization_successor(org, departed);
+                        -- The oldest owner in force (who can manage the project), else the
+                        -- organization's successor.
+                        successor := (SELECT m.user_id FROM organization_members m
+                            WHERE m.organization_id = org AND m.user_id <> departed
+                              AND m.role::text = '{OrgRole.OWNER.value}' AND {_in_force('m')}
+                            ORDER BY m.joined_at, m.user_id LIMIT 1);
+                        IF successor IS NULL THEN
+                            successor := {S}.organization_successor(org, departed);
+                        END IF;
                     END IF;
                     IF successor IS NOT NULL THEN
                         DELETE FROM project_members WHERE project_id = project.id AND user_id = successor;
@@ -1211,6 +1266,9 @@ def segregation_statements(tables: set[str], schema: str = "public") -> list[str
     # the security schema run with the owner's rights, so only the application login may.
     statements.append(f'REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA "{security}" FROM PUBLIC')
     statements.append(f'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA "{security}" TO "{TENANT_ROLE}"')
+    statements += [
+        f'REVOKE EXECUTE ON FUNCTION "{security}".{function} FROM "{TENANT_ROLE}"' for function in SYSTEM_FUNCTIONS
+    ]
     # Keelstone (issue #28): the application login writes audit entries, and their index computes
     # audit_detail_strings: granted explicitly, not left to the default right of PUBLIC. Once
     # the function exists (k0015 creates it; earlier migrations apply these statements too).

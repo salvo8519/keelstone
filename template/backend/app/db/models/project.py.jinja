@@ -123,6 +123,17 @@ PROJECT_ROLES = (*PROJECT_MEMBER_ROLES, PROJECT_OWNER)
 PROJECT_MANAGER_ROLES = (PROJECT_OWNER, "admin")
 PROJECT_WRITER = "editor"
 PROJECT_WRITER_ROLES = (PROJECT_OWNER, "admin", PROJECT_WRITER)
+# Keelstone (#88): a project's Docker container and volume are named after its id, never chosen by
+# a client: deleting a project removes them, so a name of another container (the database's)
+# must not be accepted (WORKSPACE_CHECK, a CHECK constraint).
+CONTAINER_PREFIX = "pd-"
+VOLUME_PREFIX = "pd-vol-"
+WORKSPACE_CHECK = f"container_name = '{CONTAINER_PREFIX}' || id::text AND volume_name = '{VOLUME_PREFIX}' || id::text"
+
+
+def workspace_names(project_id: uuid.UUID | str) -> tuple[str, str]:
+    """The container and volume names of a project (the rule WORKSPACE_CHECK enforces)."""
+    return f"{CONTAINER_PREFIX}{project_id}", f"{VOLUME_PREFIX}{project_id}"
 
 
 class Project(Base, TimestampMixin):
@@ -133,6 +144,7 @@ class Project(Base, TimestampMixin):
     """
 
     __tablename__ = "projects"
+    __table_args__ = (CheckConstraint(WORKSPACE_CHECK, name="workspace"),)
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4

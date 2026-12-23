@@ -441,10 +441,12 @@ async def delete_outbox_events(db: AsyncSession, user_id: UUID, email: str, *, k
     return affected_rows(result)
 
 
-async def leave_organizations(db: AsyncSession, user_id: UUID) -> None:
-    """End the user's remaining memberships (Keelstone, #88): MEMBERSHIP_END_TRIGGER
-    (app/db/tenancy.py) hands their projects over and drops what they leave granting nothing."""
-    await db.execute(delete(OrganizationMember).where(OrganizationMember.user_id == user_id))
+async def leave_organizations(db: AsyncSession, user_ids: Sequence[UUID]) -> None:
+    """End the users' remaining memberships (Keelstone, #88), before their accounts go:
+    MEMBERSHIP_END_TRIGGER (app/db/tenancy.py) hands their projects over and drops what they
+    leave granting nothing. Used by the purge and by the clearing of accounts (seed --clear)."""
+    if user_ids:
+        await db.execute(delete(OrganizationMember).where(OrganizationMember.user_id.in_(list(user_ids))))
 
 
 async def delete_user(db: AsyncSession, user_id: UUID) -> bool:

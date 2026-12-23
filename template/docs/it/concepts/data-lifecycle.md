@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: cd7386fa6042
+source_hash: 1edc775f4c22
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -94,11 +94,14 @@ dell'utente come autore.
 
 Poi le appartenenze dell'account finiscono per la strada di ogni fine di appartenenza (una
 rimozione, un'uscita): ogni progetto della risposta `pydantic_deep` che l'utente possiede in
-un'organizzazione che resta passa, se dentro c'è qualcun altro, al successore di
-quell'organizzazione (prima un membro attivo e disponibile, poi l'owner, l'admin, il member, il
-viewer più anziano), registrato nell'audit con lo pseudonimo dell'utente; le conversazioni degli
+un'organizzazione che resta passa, se dentro c'è qualcun altro, all'owner non sospeso più
+anziano di quell'organizzazione (dopo il passaggio dell'organizzazione descritto sopra), o in sua
+mancanza al suo successore (prima un membro attivo e disponibile, poi l'owner, l'admin, il member,
+il viewer più anziano), registrato nell'audit con lo pseudonimo dell'utente; le conversazioni degli
 altri membri restano. Un progetto in cui non c'è nessun altro viene eliminato con le sue
-conversazioni, e il suo workspace viene rimosso dal worker. L'eliminazione di un account non
+conversazioni, comprese quelle di chi è stato tolto dal progetto ma è ancora nell'organizzazione,
+e il suo workspace viene rimosso dal worker. Lo svuotamento degli account (`seed --clear`) chiude
+le loro appartenenze per la stessa strada. L'eliminazione di un account non
 elimina mai da sola un progetto (`projects.owner_id` è `RESTRICT`).
 
 | Dati | Che cosa fa la cancellazione definitiva |

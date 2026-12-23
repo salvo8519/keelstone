@@ -38,6 +38,9 @@ from app.db.tenancy import Principal
 from app.repositories import usage_event_repo
 from app.services import usage_metering
 from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
+{%- if use_pydantic_deep and use_jwt %}
+from tests.postgres import project_values
+{%- endif %}
 
 pytestmark = pytest.mark.anyio
 
@@ -1184,8 +1187,8 @@ async def _project_chat(
         await insert_row(db, "organization_members", organization_id=company, user_id=user.id, role=role)
         assert personal is not None
         project = await insert_row(
-            db, "projects", owner_id=user.id, name="P", container_name=f"pd-{uuid.uuid4()}",
-            volume_name=f"pd-vol-{uuid.uuid4()}", organization_id=personal.id if project_in_personal else company,
+            db, "projects",
+            **project_values(owner_id=user.id, name="P", organization_id=personal.id if project_in_personal else company),
         )
         if in_personal:
             await insert_row(
@@ -1247,6 +1250,47 @@ async def test_a_project_of_another_organization_is_not_found_and_not_charged(
     assert socket.closed is not None and socket.closed[0] == 4004
     assert socket.of("conversation_created") == []
     assert received == [] and await _usage_rows(database) == []
+
+
+async def test_the_agent_chat_does_not_continue_a_project_conversation(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): a project conversation belongs to the project chat, which checks the project
+    role; a turn of the agent chat refuses it before it stores or charges anything."""
+    from app.db.session import _managed_session
+    from app.repositories import organization_repo, user_repo
+    from app.services import agent as agent_service
+    from app.services.agent import TurnRefused, persist_user_turn
+    from app.services.organization import OrganizationService
+
+    async with database.system() as db:
+        user = await user_repo.create(db, email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
+        await OrganizationService(db).create_personal_org(user.id, user.email)
+        personal = await organization_repo.get_personal_for_user(db, user.id)
+        assert personal is not None
+        project = await insert_row(db, "projects", **project_values(owner_id=user.id, organization_id=personal.id, name="P"))
+        chat = await insert_row(db, "conversations", user_id=user.id, organization_id=personal.id, project_id=project,
+                                title="p")
+        await db.commit()
+
+    @asynccontextmanager
+    async def application_session() -> AsyncIterator[AsyncSession]:
+        async with _managed_session(database.app) as session:
+            yield session
+
+    monkeypatch.setattr(agent_service, "get_db_context", application_session)
+    with acting_as(Principal(user_id=user.id, organization_id=personal.id)):
+        with pytest.raises(TurnRefused) as refused:
+            await persist_user_turn(user, "hello", [], requested_conversation_id=str(chat), current_conversation_id=None)
+        assert refused.value.code == "conversation_not_available"
+        # The project chat names its project and goes on.
+        assert (await persist_user_turn(
+            user, "hello", [], requested_conversation_id=str(chat), current_conversation_id=None, project_id=project
+        ))[0] == str(chat)
+    async with database.system() as db:
+        prompts = (await db.execute(text("SELECT count(*) FROM messages WHERE conversation_id = :c"), {"c": chat})).scalar_one()
+    assert prompts == 1
+    assert await _usage_rows(database) == []
 
 
 async def test_a_viewer_of_the_organization_does_not_chat_in_its_own_project(

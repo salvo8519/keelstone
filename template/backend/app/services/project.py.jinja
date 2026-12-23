@@ -16,7 +16,7 @@ from app.core.exceptions import AlreadyExistsError, AuthorizationError, BadReque
 {%- if enable_teams and use_postgresql %}
 from app.db.models.organization import ORG_WRITER_ROLES, OrgRole
 {%- endif %}
-from app.db.models.project import PROJECT_OWNER, PROJECT_ROLES, Project, ProjectMember
+from app.db.models.project import PROJECT_OWNER, PROJECT_ROLES, Project, ProjectMember, workspace_names
 {%- if enable_teams and use_postgresql %}
 from app.db.tenancy import PROJECT_WORKSPACE_REMOVAL
 from app.repositories import member_repo, project_repo
@@ -83,8 +83,8 @@ class ProjectService:
         self.db = db
 
     def _make_names(self, project_id: str) -> tuple[str, str]:
-        """Generate stable container and volume names for a project."""
-        return f"pd-{project_id}", f"pd-vol-{project_id}"
+        """Generate stable container and volume names for a project (``workspace_names``)."""
+        return workspace_names(project_id)
 
     def _create_docker_volume(self, volume_name: str) -> None:
         """Create a Docker volume for the project (lazy — only if docker backend)."""

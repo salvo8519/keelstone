@@ -64,7 +64,7 @@ class TestPersistUserTurn:
     async def test_a_view_only_share_is_refused(self):
         user = MagicMock(id=uuid.uuid4())
         service = _service(
-            get_conversation=AsyncMock(return_value=MagicMock(title="t", organization_id=None)),
+            get_conversation=AsyncMock(return_value=MagicMock(title="t", organization_id=None, project_id=None)),
             add_message=AsyncMock(
                 side_effect=AuthorizationError(
                     message="You do not have edit permission for this conversation"
@@ -84,7 +84,7 @@ class TestPersistUserTurn:
         organization_id = uuid.uuid4()
         service = _service(
             get_conversation=AsyncMock(
-                return_value=MagicMock(title="t", organization_id=organization_id)
+                return_value=MagicMock(title="t", organization_id=organization_id, project_id=None)
             ),
             add_message=AsyncMock(side_effect=RuntimeError("database hiccup")),
         )

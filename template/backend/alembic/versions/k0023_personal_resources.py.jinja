@@ -40,9 +40,11 @@ organization), the upgrade stops and names their number instead of guessing an o
 
 The end of a membership, by any path (a removal, leaving, the purge of an account), takes the
 member out of the organization's projects and hands the projects they owned over: to the
-organization's successor (organization_successor, the rule of the organization's own succession)
-when someone else is in the project, audited; otherwise the project is deleted with its
-conversations and its workspace removed by the worker. Being added back brings nothing back; a
+organization's oldest owner in force, else to its successor (organization_successor), when someone
+else is in the project, audited; otherwise the project is deleted with its conversations (those of
+people removed from the project who are still in the organization included) and its workspace
+removed by the worker. Exits of one organization decide one after the other (an advisory lock).
+A project's container and volume are named after its id (a CHECK constraint). Being added back brings nothing back; a
 suspension keeps everything. projects.owner_id is RESTRICT, so the deletion of an account never
 takes a project, or the other members' conversations in it, with it.
 
@@ -66,7 +68,7 @@ from sqlalchemy.dialects import postgresql
 from app.db import tenancy
 from app.db.models.organization import PERSONAL_ORGANIZATION_INDEX
 {%- if use_pydantic_deep and use_jwt %}
-from app.db.models.project import PROJECT_MEMBER_ROLES
+from app.db.models.project import PROJECT_MEMBER_ROLES, WORKSPACE_CHECK
 {%- endif %}
 from app.db.tenancy import security_schema, segregation_statements
 
@@ -241,6 +243,8 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id", name=op.f("projects_pkey")),
         sa.UniqueConstraint("container_name", name=op.f("projects_container_name_key")),
         sa.UniqueConstraint("volume_name", name=op.f("projects_volume_name_key")),
+        # Its workspace is named after its id: deleting it removes no other container or volume.
+        sa.CheckConstraint(WORKSPACE_CHECK, name=op.f("projects_workspace_check")),
     )
     op.create_index("projects_owner_id_idx", PROJECTS, ["owner_id"])
     op.create_index("projects_organization_id_idx", PROJECTS, ["organization_id"])
