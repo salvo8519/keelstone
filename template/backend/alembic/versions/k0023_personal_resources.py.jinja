@@ -299,18 +299,8 @@ def downgrade() -> None:
     earlier = {table: [previous(policy) for policy in tenancy.POLICIES.get(table, [])] for table in SEGREGATED}
     # Conversations kept the active organization, with the earlier fallback when none is bound.
     earlier[CONVERSATIONS] = [unbound(policy) for policy in tenancy.POLICIES[CONVERSATIONS]]
-{%- if use_pydantic_deep and use_jwt %}
     # Without the projects, no rule of conversations reads them.
-    earlier[CONVERSATIONS] = [
-        tenancy.Policy(
-            policy.command,
-            using=policy.using,
-            check=policy.check.replace(" AND " + tenancy.PROJECT_CONVERSATION, "") if policy.check else None,
-            requires=tuple(column for column in policy.requires if column != "project_id"),
-        )
-        for policy in earlier[CONVERSATIONS]
-    ]
-{%- endif %}
+    earlier[CONVERSATIONS] = [tenancy.without_projects(policy) for policy in earlier[CONVERSATIONS]]
     earlier[CHAT_FILES] = PREVIOUS_CHAT_FILES
     # Stored objects were read by their owners only (attached_object goes with this revision).
     earlier[OBJECTS] = [
@@ -336,6 +326,8 @@ def downgrade() -> None:
     op.drop_index("conversations_project_id_idx", table_name="conversations")
     op.drop_constraint(op.f("conversations_project_id_fkey"), "conversations", type_="foreignkey")
     op.drop_column("conversations", "project_id")
+    # The project cap of conversation_access, now without the column.
+    op.execute(tenancy.conversation_project_role_statement("public"))
     op.drop_table(PROJECT_MEMBERS)
     op.drop_table(PROJECTS)
 {%- endif %}

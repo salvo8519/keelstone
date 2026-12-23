@@ -25,7 +25,7 @@ from app.repositories import project_repo
 {%- endif %}
 from app.schemas.project import ProjectCreate, ProjectMemberCreate, ProjectMemberUpdate, ProjectUpdate
 {%- if enable_teams and use_postgresql %}
-from app.services.outbox import Delivery, EventKind, Send
+from app.services.outbox import Delivery, Discard, EventKind, Send
 {%- endif %}
 
 logger = logging.getLogger(__name__)
@@ -379,9 +379,13 @@ class ProjectService:
 
 
 async def _prepare_workspace_removal(db: AsyncSession, delivery: Delivery) -> Send:
-    """Keelstone (#88): the workspace of a project deleted when its owner left the organization
-    (hand_over_projects in app/db/tenancy.py writes the event)."""
-    container_name, volume_name = delivery.payload["container_name"], delivery.payload["volume_name"]
+    """Keelstone (#88): the workspace of a deleted project (queue_workspace_removal in
+    app/db/tenancy.py writes the event). Its names follow from the project's id, never from the
+    payload: an event without an id is discarded."""
+    try:
+        container_name, volume_name = workspace_names(UUID(str(delivery.payload["project_id"])))
+    except (KeyError, ValueError):
+        raise Discard from None
 
     async def send() -> None:
         await asyncio.to_thread(remove_workspace, container_name, volume_name)

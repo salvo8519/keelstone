@@ -1134,6 +1134,11 @@ class _ProjectSocket:
         self.state = SimpleNamespace(session_claims=None)
         self.headers: dict[str, str] = {}
         self.closed: tuple[int, str | None] | None = None
+        # Run before the second frame, with what the chat acts on (Keelstone #88: a change of
+        # role while the chat is open).
+        self.between: Any = None
+        self.context: dict[str, Any] = {}
+        self.taken = 0
 
     async def accept(self, subprotocol: str | None = None) -> None:
         return None
@@ -1143,6 +1148,9 @@ class _ProjectSocket:
 
         if not self.frames:
             raise WebSocketDisconnect()
+        if self.taken == 1 and self.between is not None:
+            await self.between(self.context)
+        self.taken += 1
         return self.frames.pop(0)
 
     async def send_json(self, data: dict[str, Any]) -> None:
@@ -1164,6 +1172,7 @@ async def _project_chat(
     in_personal: bool = False,
     project_in_personal: bool = False,
     role: str = "member",
+    as_editor: bool = False,
 ) -> tuple[Any, uuid.UUID, uuid.UUID]:
     """Run a project chat of a user acting in a company: (user, personal organization, company).
     With ``in_personal`` the conversation of the path exists, in the user's personal organization;
@@ -1186,10 +1195,20 @@ async def _project_chat(
         )
         await insert_row(db, "organization_members", organization_id=company, user_id=user.id, role=role)
         assert personal is not None
+        owner = user.id
+        if as_editor:
+            # The project is someone else's; the user writes in it as an editor.
+            owner = await insert_row(db, "users", email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
+            await insert_row(db, "organization_members", organization_id=company, user_id=owner, role="owner")
         project = await insert_row(
             db, "projects",
-            **project_values(owner_id=user.id, name="P", organization_id=personal.id if project_in_personal else company),
+            **project_values(owner_id=owner, name="P", organization_id=personal.id if project_in_personal else company),
         )
+        if as_editor:
+            await db.execute(
+                text("INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'editor')"),
+                {"p": project, "u": user.id},
+            )
         if in_personal:
             await insert_row(
                 db, "conversations", id=conversation, user_id=user.id, organization_id=personal.id, title="mine"
@@ -1203,6 +1222,7 @@ async def _project_chat(
 
     for module in (agent_route, agent_service):
         monkeypatch.setattr(module, "get_db_context", application_session)
+    socket.context = {"user": user.id, "company": company, "project": project}
     with serving(app, database), acting_as(Principal(user_id=user.id, organization_id=company)):
         await agent_route.project_chat_websocket(
             project, conversation, socket, user=user, organization_id=company  # type: ignore[arg-type]
@@ -1304,6 +1324,44 @@ async def test_a_viewer_of_the_organization_does_not_chat_in_its_own_project(
     assert socket.closed is not None and socket.closed[0] == 4003
     assert socket.of("conversation_created") == []
     assert received == [] and await _usage_rows(database) == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE organization_members SET role = 'viewer' WHERE user_id = :user AND organization_id = :company",
+        "DELETE FROM project_members WHERE project_id = :project AND user_id = :user",
+        "UPDATE project_members SET role = 'viewer' WHERE project_id = :project AND user_id = :user",
+    ],
+    ids=["organization-viewer", "removed-from-the-project", "project-viewer"],
+)
+async def test_an_open_project_chat_stops_writing_once_the_role_is_gone(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """Keelstone (#88): the project role is checked at every turn, not only at the handshake: a
+    member made viewer or removed between two frames gets no model call and no usage for the
+    second, and its prompt is not stored."""
+    received = _deep_model(monkeypatch)
+    socket = _ProjectSocket("hello", "again")
+
+    async def demote(context: dict[str, Any]) -> None:
+        async with database.system() as db:
+            await db.execute(text(change), context)
+            await db.commit()
+
+    socket.between = demote
+    await _project_chat(database, monkeypatch, socket, uuid.uuid4(), as_editor=True)
+
+    assert "again" not in received
+    rows = await _usage_rows(database)
+    assert rows and len({row["turn_id"] for row in rows}) == 1, "the first turn only"
+    assert len(socket.of("error")) == 1
+    created = uuid.UUID(socket.of("conversation_created")[0]["conversation_id"])
+    async with database.system() as db:
+        prompts = (await db.execute(
+            text("SELECT count(*) FROM messages WHERE conversation_id = :c AND role = 'user'"), {"c": created}
+        )).scalar_one()
+    assert prompts == 1
 
 
 async def test_a_project_chat_of_another_organization_is_refused_not_charged(

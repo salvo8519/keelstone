@@ -317,6 +317,32 @@ _PROJECT_MEMBER_WRITABLE = (
 # Keelstone (#88): a conversation is created in a project only by who may write in its chats.
 # The downgrade of k0023, which drops the projects, removes this condition.
 PROJECT_CONVERSATION = f"(project_id IS NULL OR {S}.project_role(project_id) IN {_sql_list(PROJECT_WRITER_ROLES)})"
+# Keelstone (#88): and its author reads it from its columns only while they have a role in the
+# project (the row an insert returns is read so).
+PROJECT_READABLE = f"(project_id IS NULL OR {S}.project_role(project_id) IS NOT NULL)"
+{%- endif %}
+
+
+def without_projects(policy: Policy) -> Policy:
+    """Keelstone (#88): ``policy`` without the conditions on the projects of conversations, for the
+    downgrades that leave a schema without them (k0023, and those below it)."""
+{%- if use_pydantic_deep and use_jwt %}
+
+    def strip(rule: str | None) -> str | None:
+        if rule is None:
+            return None
+        return rule.replace(" AND " + PROJECT_CONVERSATION, "").replace(
+            f"(user_id = {ME} AND {PROJECT_READABLE})", f"user_id = {ME}"
+        )
+
+    return Policy(
+        policy.command,
+        using=strip(policy.using),
+        check=strip(policy.check),
+        requires=tuple(column for column in policy.requires if column != "project_id"),
+    )
+{%- else %}
+    return policy
 {%- endif %}
 
 # table -> policies for TENANT_ROLE. Tables in UNISOLATED_TABLES carry the reason they have
@@ -376,7 +402,13 @@ POLICIES: dict[str, list[Policy]] = {
         # visible to conversation_access.
         Policy(
             "SELECT",
+{%- if use_pydantic_deep and use_jwt %}
+            using=f"{_in_active('organization_id')} AND ((user_id = {ME} AND {PROJECT_READABLE})"
+            f" OR {S}.conversation_access(id) IS NOT NULL)",
+            requires=("project_id",),
+{%- else %}
             using=f"{_in_active('organization_id')} AND (user_id = {ME} OR {S}.conversation_access(id) IS NOT NULL)",
+{%- endif %}
         ),
         # A public demo is shown to anonymous visitors: only the platform administration marks
         # one (system session), so a conversation is never created as one.
@@ -644,6 +676,18 @@ def _functions(schema: str) -> list[str]:
         f" WHERE m.organization_id = org AND m.user_id = {S}.current_user_id())"
     )
     definer = definer_clause(schema)
+
+    def _t(table: str) -> str:
+        """``table`` of the application's schema, never a temporary table of the caller
+        (pg_temp is on the search path of the definer functions; issue #88, third review)."""
+        return f'"{schema}".{table}'
+
+    # Keelstone (#88): the project tables are absent unless the pydantic_deep answer has them; the
+    # name is qualified, or a temporary table of the caller named projects would be found.
+    project_tables_missing = (
+        f"""to_regclass('"{schema}".project_members') IS NULL OR to_regclass('"{schema}".projects') IS NULL"""
+    )
+    successor_managers = "(" + ", ".join(f"'{role}'" for role in ORG_WRITER_ROLES) + ")"
     statements = [
         f'CREATE SCHEMA IF NOT EXISTS "{S}"',
         f"""CREATE OR REPLACE FUNCTION {S}.current_user_id() RETURNS uuid LANGUAGE sql STABLE AS
@@ -724,21 +768,7 @@ def _functions(schema: str) -> list[str]:
         # reached only by a principal in force in it (in_organization: an active membership, or an
         # API key of that organization), and only in the transaction's active organization; a share
         # grants nothing to anyone else. Every conversation has an organization (#88, k0023).
-        # Keelstone (#88): how the project of a conversation limits it: 'none' (no project, or no
-        # project tables), NULL (the acting user has no role in the project), else the project
-        # role ('viewer' reads only). Dynamic SQL: the column exists only with the project tables.
-        f"""CREATE OR REPLACE FUNCTION {S}.conversation_project_role(conv uuid) RETURNS text
-            LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
-            $$ DECLARE project uuid; BEGIN
-                IF to_regclass('projects') IS NULL THEN
-                    RETURN 'none';
-                END IF;
-                EXECUTE 'SELECT project_id FROM conversations WHERE id = $1' INTO project USING conv;
-                IF project IS NULL THEN
-                    RETURN 'none';
-                END IF;
-                RETURN {S}.project_role(project);
-            END $$""",
+        conversation_project_role_statement(schema),
         # Keelstone (#88): a conversation of a project is used within the project role: nothing
         # without one, read only for a viewer (conversation_project_role).
         f"""CREATE OR REPLACE FUNCTION {S}.conversation_access(conv uuid) RETURNS text {definer} AS
@@ -843,10 +873,14 @@ def _functions(schema: str) -> list[str]:
         # leaves granting nothing go with it: once per statement and organization (``ended`` is
         # the statement's deleted rows).
         # Keelstone (#88): with the owner's rights, so that what it calls stays closed to requests
-        # (SYSTEM_FUNCTIONS); in organization order, the order of the locks hand_over_projects takes.
+        # (SYSTEM_FUNCTIONS); the lock of exits first, in organization order.
         f"""CREATE OR REPLACE FUNCTION {S}.membership_end_drops_shares() RETURNS trigger LANGUAGE plpgsql
             SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
             $$ BEGIN
+                -- Exits of one organization decide one after the other: the lock of exits of
+                -- every organization of the statement, in id order, before anything else.
+                PERFORM pg_advisory_xact_lock(hashtextextended('{EXIT_LOCK}' || org::text, 0))
+                    FROM (SELECT DISTINCT organization_id AS org FROM ended ORDER BY 1) orgs;
                 PERFORM {S}.drop_shares_outside_organization(org)
                     FROM (SELECT DISTINCT organization_id AS org FROM ended) orgs;
                 PERFORM {S}.drop_project_members_outside_organization(org)
@@ -864,12 +898,13 @@ def _functions(schema: str) -> list[str]:
         f"""CREATE OR REPLACE FUNCTION {S}.drop_project_members_outside_organization(org uuid) RETURNS void
             LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
             $$ BEGIN
-                IF to_regclass('project_members') IS NULL OR to_regclass('projects') IS NULL THEN
+                IF {project_tables_missing} THEN
                     RETURN;
                 END IF;
-                DELETE FROM project_members pm USING projects p
+                DELETE FROM {_t('project_members')} pm USING {_t('projects')} p
                  WHERE p.id = pm.project_id AND p.organization_id = org AND NOT EXISTS (
-                    SELECT 1 FROM organization_members m WHERE m.organization_id = org AND m.user_id = pm.user_id);
+                    SELECT 1 FROM {_t('organization_members')} m
+                    WHERE m.organization_id = org AND m.user_id = pm.user_id);
             END $$""",
         # Keelstone (#88): who takes over what a departing member of ``org`` owned: a remaining
         # member, in force before suspended, available (active, no deletion scheduled) first, then
@@ -890,14 +925,14 @@ def _functions(schema: str) -> list[str]:
         f"""CREATE OR REPLACE FUNCTION {S}.queue_workspace_removal(project uuid) RETURNS void
             LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
             $$ BEGIN
-                IF to_regclass('projects') IS NULL THEN
+                IF {project_tables_missing} THEN
                     RETURN;
                 END IF;
-                INSERT INTO outbox_events (id, kind, payload, idempotency_key)
-                SELECT gen_random_uuid(), '{PROJECT_WORKSPACE_REMOVAL}',
-                    jsonb_build_object('container_name', p.container_name, 'volume_name', p.volume_name),
+                -- The worker names the container and the volume from the id (workspace_names).
+                INSERT INTO {_t('outbox_events')} (id, kind, payload, idempotency_key)
+                SELECT gen_random_uuid(), '{PROJECT_WORKSPACE_REMOVAL}', jsonb_build_object('project_id', p.id),
                     '{PROJECT_WORKSPACE_REMOVAL}:' || p.id
-                  FROM projects p WHERE p.id = project
+                  FROM {_t('projects')} p WHERE p.id = project
                 ON CONFLICT (idempotency_key) DO NOTHING;
             END $$""",
         # Keelstone (#88): the projects of ``org`` that ``departed`` owned, once their membership has
@@ -912,40 +947,46 @@ def _functions(schema: str) -> list[str]:
         f"""CREATE OR REPLACE FUNCTION {S}.hand_over_projects(org uuid, departed uuid) RETURNS void
             LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
             $$ DECLARE project record; successor uuid; BEGIN
-                IF to_regclass('project_members') IS NULL OR to_regclass('projects') IS NULL THEN
+                IF {project_tables_missing} THEN
                     RETURN;
                 END IF;
-                -- Exits of one organization decide one after the other (a lock per organization
-                -- until the transaction ends): each sees who the others left.
+                -- The lock of exits (EXIT_LOCK) is the trigger's first statement: re-entrant here.
                 PERFORM pg_advisory_xact_lock(hashtextextended('{EXIT_LOCK}' || org::text, 0));
-                IF EXISTS (SELECT 1 FROM organization_members m WHERE m.organization_id = org AND m.user_id = departed) THEN
+                IF EXISTS (SELECT 1 FROM {_t('organization_members')} m
+                           WHERE m.organization_id = org AND m.user_id = departed) THEN
                     RETURN;
                 END IF;
-                FOR project IN SELECT p.id, p.container_name, p.volume_name FROM projects p
+                FOR project IN SELECT p.id FROM {_t('projects')} p
                         WHERE p.organization_id = org AND p.owner_id = departed FOR UPDATE LOOP
                     successor := NULL;
-                    IF EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = project.id) THEN
-                        -- The oldest owner in force (who can manage the project), else the
-                        -- organization's successor.
-                        successor := (SELECT m.user_id FROM organization_members m
+                    IF EXISTS (SELECT 1 FROM {_t('project_members')} pm WHERE pm.project_id = project.id) THEN
+                        -- The oldest owner in force with an active account (who can manage the
+                        -- project), else the organization's successor if it can manage it too.
+                        successor := (SELECT m.user_id FROM {_t('organization_members')} m
+                            JOIN {_t('users')} u ON u.id = m.user_id
                             WHERE m.organization_id = org AND m.user_id <> departed
-                              AND m.role::text = '{OrgRole.OWNER.value}' AND {_in_force('m')}
+                              AND m.role::text = '{OrgRole.OWNER.value}' AND {_in_force('m')} AND u.is_active
                             ORDER BY m.joined_at, m.user_id LIMIT 1);
                         IF successor IS NULL THEN
-                            successor := {S}.organization_successor(org, departed);
+                            successor := (SELECT m.user_id FROM {_t('organization_members')} m
+                                JOIN {_t('users')} u ON u.id = m.user_id
+                                WHERE m.organization_id = org
+                                  AND m.user_id = {S}.organization_successor(org, departed)
+                                  AND m.role::text IN {successor_managers} AND {_in_force('m')} AND u.is_active);
                         END IF;
                     END IF;
                     IF successor IS NOT NULL THEN
-                        DELETE FROM project_members WHERE project_id = project.id AND user_id = successor;
-                        UPDATE projects SET owner_id = successor WHERE id = project.id;
-                        INSERT INTO app_admin_audit_logs
+                        DELETE FROM {_t('project_members')} WHERE project_id = project.id AND user_id = successor;
+                        UPDATE {_t('projects')} SET owner_id = successor WHERE id = project.id;
+                        INSERT INTO {_t('app_admin_audit_logs')}
                             (id, actor_user_id, action, organization_id, target_type, target_id, details)
                         VALUES (gen_random_uuid(), {S}.current_user_id(), '{PROJECT_OWNERSHIP_TRANSFERRED}', org,
                             'project', project.id::text,
                             jsonb_build_object('{SUBJECT_DETAIL}', departed, 'new_owner_id', successor));
                     ELSE
+                        -- Nobody else is in it, or nobody left can manage it.
                         PERFORM {S}.queue_workspace_removal(project.id);
-                        DELETE FROM projects WHERE id = project.id;
+                        DELETE FROM {_t('projects')} WHERE id = project.id;
                     END IF;
                 END LOOP;
             END $$""",
@@ -982,6 +1023,33 @@ def _functions(schema: str) -> list[str]:
             END $$""",
     ]
     return [_resolve(statement, schema) for statement in statements]
+
+
+def conversation_project_role_statement(schema: str) -> str:
+    """Keelstone (#88): how the project of a conversation limits it (conversation_access): 'none' for
+    a conversation without a project, NULL when the acting user has no role in its project, else
+    the project role ('viewer' reads only). Static SQL where conversations have a project, a
+    constant 'none' elsewhere: decided by the schema when the statement runs, so that every
+    migration that writes the functions, and the downgrade of k0023 once the column is gone, get
+    the one that matches the schema."""
+    definer = definer_clause(schema)
+    return _resolve(
+        f"""
+        DO $do$ BEGIN
+            IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = '{schema}'
+                       AND table_name = 'conversations' AND column_name = 'project_id') THEN
+                EXECUTE $statement$CREATE OR REPLACE FUNCTION {S}.conversation_project_role(conv uuid)
+                    RETURNS text {definer} AS $body$
+                    SELECT CASE WHEN c.project_id IS NULL THEN 'none' ELSE {S}.project_role(c.project_id) END
+                    FROM "{schema}".conversations c WHERE c.id = conv $body$ $statement$;
+            ELSE
+                EXECUTE $statement$CREATE OR REPLACE FUNCTION {S}.conversation_project_role(conv uuid)
+                    RETURNS text LANGUAGE sql IMMUTABLE AS $body$ SELECT 'none'::text $body$ $statement$;
+            END IF;
+        END $do$
+        """,
+        schema,
+    )
 
 
 def _resolve(statement: str, schema: str) -> str:

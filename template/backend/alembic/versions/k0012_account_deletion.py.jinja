@@ -37,7 +37,14 @@ from unittest.mock import patch
 import sqlalchemy as sa
 from alembic import op
 
-from app.db.tenancy import POLICIES, definer_clause, security_schema, segregation_statements, table_statements
+from app.db.tenancy import (
+    POLICIES,
+    definer_clause,
+    security_schema,
+    segregation_statements,
+    table_statements,
+    without_projects,
+)
 
 revision = "k0012_account_deletion"
 down_revision = "k0011_outbox_events"
@@ -120,16 +127,6 @@ $$ SELECT CASE
 """
 
 
-def _without_projects(rule: str) -> str:
-{%- if use_pydantic_deep and use_jwt %}
-    from app.db.tenancy import PROJECT_CONVERSATION
-
-    return rule.replace(" AND " + PROJECT_CONVERSATION, "")
-{%- else %}
-    return rule
-{%- endif %}
-
-
 def downgrade() -> None:
     # What the previous schema cannot hold (see the module docstring).
     op.execute("DELETE FROM conversations WHERE author_deleted")
@@ -148,13 +145,17 @@ def downgrade() -> None:
     op.execute(f'DROP FUNCTION IF EXISTS "{security_schema("public")}".drop_unread_kept_conversations()')
     # The policies of conversations as k0011 left them: the insert rule without author_deleted,
     # applied before the column goes (a policy that reads a column keeps it from being dropped).
-    previous = [
+    previous = []
+    for policy in POLICIES["conversations"]:
         # Keelstone (#88): nor the projects, which come later (k0023).
-        replace(policy, check=_without_projects(policy.check.replace("NOT author_deleted AND ", "")), requires=())
-        if policy.requires
-        else policy
-        for policy in POLICIES["conversations"]
-    ]
+        policy = without_projects(policy)
+        if "author_deleted" in policy.requires:
+            policy = replace(
+                policy,
+                check=policy.check.replace("NOT author_deleted AND ", "") if policy.check else None,
+                requires=tuple(column for column in policy.requires if column != "author_deleted"),
+            )
+        previous.append(policy)
     with patch.dict(POLICIES, {"conversations": previous}):
         for statement in table_statements("conversations"):
             op.execute(statement)

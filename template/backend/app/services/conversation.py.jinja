@@ -12,6 +12,9 @@ from app.db.models.conversation import Conversation, Message, ToolCall
 {%- if use_jwt %}
 from app.db.models.message_rating import MessageRating
 from app.db.models.user import User
+{%- if enable_teams and use_postgresql %}
+from app.db.session import REQUEST_SESSION
+{%- endif %}
 {%- endif %}
 from app.repositories import conversation_repo
 {%- if use_jwt %}
@@ -203,7 +206,15 @@ class ConversationService:
         the request's active organization) is the database's: a conversation outside it is not
         read at all.
         """
-        if user_id is None or (conversation.user_id is not None and str(conversation.user_id) == str(user_id)):
+        if user_id is None:
+            return "owner"
+{%- if enable_teams and use_postgresql %}
+        # Keelstone (#88): a request reads the rule from the database, which also limits a project
+        # conversation to the project role; re-deriving it here answered "owner" to a viewer.
+        if self.db.info.get(REQUEST_SESSION) is True:
+            return await conversation_repo.access(self.db, conversation.id)
+{%- endif %}
+        if conversation.user_id is not None and str(conversation.user_id) == str(user_id):
             return "owner"
         if conversation.user_id is None and not getattr(conversation, "author_deleted", False):
             return "owner"

@@ -1130,8 +1130,8 @@ async def test_a_removed_owner_hands_projects_over_and_does_not_get_them_back(wo
     audit = await _system(world, "SELECT target_id, details ->> 'user_id', details ->> 'new_owner_id' FROM app_admin_audit_logs"
                                  " WHERE action = 'project.ownership_transferred'")
     assert audit == [(str(shared), str(world.a2), str(world.a1))]
-    removal = await _system(world, "SELECT payload ->> 'container_name' FROM outbox_events WHERE kind = 'project.remove_workspace'")
-    assert len(removal) == 1
+    removal = await _system(world, "SELECT payload ->> 'project_id' FROM outbox_events WHERE kind = 'project.remove_workspace'")
+    assert removal == [(str(alone),)]
     await _system(world, "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES (:id, :o, :u, 'member')",
                   id=uuid.uuid4(), o=world.org_a, u=world.a2)
     assert await _ids(world, _user(world, world.a2, world.org_a), "projects") == set()
@@ -1239,6 +1239,39 @@ async def test_a_project_passes_to_the_oldest_owner_of_the_organization(world: W
     assert await _owner_of(world, project) == world.a1
 
 
+async def test_a_project_goes_to_someone_who_can_manage_it_or_nowhere(world: World) -> None:
+    """Keelstone (#88): an inactive owner is skipped, the fallback is at least a member; with
+    nobody who can manage it, the project is deleted as one nobody else is in."""
+    kept, dropped = await _project(world, world.a2, "kept"), await _project(world, world.a2, "dropped")
+    await _system(world, "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES (:id, :o, :u, 'member')",
+                  id=uuid.uuid4(), o=world.org_a, u=world.c)
+    for project in (kept, dropped):
+        await _system(world, "INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'editor')",
+                      p=project, u=world.c)
+    await _system(world, "UPDATE users SET is_active = false WHERE id = :u", u=world.a1)
+    await _system(world, "DELETE FROM organization_members WHERE user_id = :u AND organization_id = :o", u=world.a2, o=world.org_a)
+    assert (await _owner_of(world, kept), await _owner_of(world, dropped)) == (world.c, world.c)
+    # Only a viewer is left to take what c owns.
+    await _system(world, "UPDATE organization_members SET role = 'viewer' WHERE user_id = :u AND organization_id = :o",
+                  u=world.a1, o=world.org_a)
+    await _system(world, "UPDATE users SET is_active = true WHERE id = :u", u=world.a1)
+    await _system(world, "INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'viewer')",
+                  p=kept, u=world.a1)
+    await _system(world, "DELETE FROM organization_members WHERE user_id = :u AND organization_id = :o", u=world.c, o=world.org_a)
+    assert await _owner_of(world, kept) is None
+    queued = await _system(world, "SELECT payload ->> 'project_id' FROM outbox_events WHERE kind = 'project.remove_workspace'")
+    assert str(kept) in {row[0] for row in queued}
+
+
+async def test_the_project_cap_is_static_sql_where_projects_exist(world: World) -> None:
+    """Keelstone (#88): conversation_access runs for every row it guards; no dynamic SQL in it."""
+    languages = await _system(world, "SELECT l.lanname FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang"
+                                     " JOIN pg_namespace n ON n.oid = p.pronamespace"
+                                     " WHERE p.proname = 'conversation_project_role' AND n.nspname = :s",
+                              s=security_schema(world.db.schema))
+    assert languages == [("sql",)]
+
+
 async def test_a_workspace_is_named_after_its_project(world: World) -> None:
     """Keelstone (#88): deleting a project removes its container and volume: their names are not
     chosen by whoever inserts the row (another container, the database's, would go)."""
@@ -1246,6 +1279,72 @@ async def test_a_workspace_is_named_after_its_project(world: World) -> None:
         with pytest.raises(DBAPIError, match="projects_workspace_check"):
             await _seed(world, "projects", owner_id=world.a1, organization_id=world.org_a, name="p",
                         container_name=container, volume_name=volume)
+
+
+async def test_the_conversation_service_answers_with_the_rule_of_the_database(world: World) -> None:
+    """Keelstone (#88): the service reads conversation_access instead of re-deriving it, so a
+    viewer of the project reads and changes nothing, and an author removed from the project
+    finds nothing: 403 and 404, never a 500 or a deletion reported as done."""
+    from app.core.exceptions import AuthorizationError, NotFoundError
+    from app.schemas.conversation import ConversationUpdate, MessageCreate
+    from app.services.conversation import ConversationService
+
+    project = await _project(world, world.a1)
+    await _system(world, "INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'viewer')",
+                  p=project, u=world.a2)
+    chat = await _seed(world, "conversations", user_id=world.a2, organization_id=world.org_a, project_id=project, title="t")
+    viewer = _user(world, world.a2, world.org_a)
+    with acting_as(viewer):
+        async with world.db.app() as session:
+            service = ConversationService(session)
+            assert (await service.get_conversation(chat, user_id=world.a2)).id == chat
+            for change in (
+                service.update_conversation(chat, ConversationUpdate(title="x"), user_id=world.a2),
+                service.add_message(chat, MessageCreate(role="user", content="x"), user_id=world.a2),
+                service.delete_conversation(chat, user_id=world.a2),
+            ):
+                with pytest.raises(AuthorizationError):
+                    await change
+    await _system(world, "DELETE FROM project_members WHERE project_id = :p AND user_id = :u", p=project, u=world.a2)
+    assert chat not in await _ids(world, viewer, "conversations"), "the author's own row is hidden too"
+    with acting_as(viewer):
+        async with world.db.app() as session:
+            service = ConversationService(session)
+            for call in (
+                service.get_conversation(chat, user_id=world.a2),
+                service.update_conversation(chat, ConversationUpdate(title="x"), user_id=world.a2),
+                service.delete_conversation(chat, user_id=world.a2),
+            ):
+                with pytest.raises(NotFoundError):
+                    await call
+    assert await _system(world, "SELECT id FROM conversations WHERE id = :c", c=chat) == [(chat,)]
+
+
+async def test_two_exits_that_wait_on_each_other_do_not_deadlock(world: World) -> None:
+    """Keelstone (#88): the lock of exits is the first thing the end of a membership takes, so the
+    first exit no longer waits for a row the second locked while the second waits for its lock."""
+    import asyncio
+
+    project = await _project(world, world.a2)
+    await _system(world, "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES (:id, :o, :u, 'member')",
+                  id=uuid.uuid4(), o=world.org_a, u=world.c)
+    for member in (world.a1, world.c):
+        await _system(world, "INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'editor')",
+                      p=project, u=member)
+    leave = text("DELETE FROM organization_members WHERE user_id = :u AND organization_id = :o")
+    async with world.db.system() as holder, world.db.system() as first, world.db.system() as second:
+        # The first exit is held at the project's row, after its lock of exits.
+        await holder.execute(text("SELECT id FROM projects WHERE id = :p FOR UPDATE"), {"p": project})
+        exit_a2 = asyncio.create_task(first.execute(leave, {"u": world.a2, "o": world.org_a}))
+        await asyncio.sleep(0.3)
+        exit_a1 = asyncio.create_task(second.execute(leave, {"u": world.a1, "o": world.org_a}))
+        await asyncio.sleep(0.3)
+        await holder.rollback()
+        await exit_a2
+        await first.commit()
+        await exit_a1
+        await second.commit()
+    assert await _owner_of(world, project) == world.c
 
 
 async def test_project_members_hold_a_member_role_and_are_checked_by_managers_only(world: World) -> None:
@@ -1275,4 +1374,24 @@ async def test_a_personal_organization_is_made_by_the_system_only(world: World) 
                           created_by_user_id=world.c, is_personal=True, populated=False)
     with pytest.raises(DBAPIError, match="organizations_personal_creator_key"):
         await _seed(world, "organizations", name="Second", slug="second-a1", created_by_user_id=world.a1, is_personal=True)
+
+
+async def test_temporary_tables_do_not_stand_in_for_the_projects(world: World) -> None:
+    """Keelstone (#88): the functions of a membership's end name their tables with the schema; a
+    member's temporary tables named like them are not read (pg_temp is on their search path)."""
+    member = _user(world, world.a2, world.org_a)
+    with acting_as(member):
+        async with world.db.app() as session:
+            for statement in (
+                "CREATE TEMP TABLE projects (id uuid, organization_id uuid, owner_id uuid, name text,"
+                " container_name text, volume_name text)",
+                "CREATE TEMP TABLE project_members (project_id uuid, user_id uuid, role text)",
+                "INSERT INTO pg_temp.projects VALUES (gen_random_uuid(), :o, :u, 'p', 'postgres', 'app-db-data')",
+                "INSERT INTO pg_temp.project_members SELECT id, :u, 'editor' FROM pg_temp.projects",
+                "DELETE FROM organization_members WHERE user_id = :u AND organization_id = :o",
+            ):
+                await session.execute(text(statement), {"o": world.org_a, "u": world.a2})
+            await session.commit()
+    assert await _system(world, "SELECT count(*) FROM outbox_events") == [(0,)]
+    assert await _system(world, "SELECT count(*) FROM app_admin_audit_logs WHERE action = 'project.ownership_transferred'") == [(0,)]
 {%- endif %}

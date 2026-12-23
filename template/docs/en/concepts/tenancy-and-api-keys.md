@@ -63,13 +63,18 @@ names this principle "organization segregation". It has these consequences:
   most a viewer of every project, its own included (read only: no chat with the agent, no change,
   no new member; `403`). When a membership ends (a removal, leaving, an account's purge), the
   member leaves the organization's projects, and each project they owned passes, if someone else
-  is in it, to the organization's oldest owner in force (someone who can manage it), or without
-  one to the organization's successor; otherwise it is deleted with its conversations, including
-  those of people removed from the project who are still in the organization. Being added back
+  is in it, to the organization's oldest owner in force with an active account (someone who can
+  manage it), or without one to the organization's successor if that is at least a member;
+  otherwise (nobody else in it, or nobody left who can manage it) it is deleted with its
+  conversations, including those of people removed from the project who are still in the
+  organization. Being added back
   brings nothing back, a suspension keeps everything, and two exits of one organization decide
   one after the other. A conversation of a project follows the project role (read only for a
-  viewer, nothing without a role): it is continued only in the project chat, which acts in the
-  organization named on its handshake and continues only a conversation of that project. A
+  viewer, nothing without a role, the author included): it is continued only in the project
+  chat, which acts in the organization named on its handshake, continues only a conversation of
+  that project and checks the role at every turn, so a member made viewer or removed while the
+  chat is open gets the next turn refused before the agent runs and nothing is charged. The API
+  answers `403` to a viewer's change and `404` to someone without a role. A
   project's container and volume are named after its id (`pd-<id>`, `pd-vol-<id>`), never
   chosen by a client.
 - A personal organization is created by the system, one per user; nobody makes an organization

@@ -84,11 +84,12 @@ scheduled for deletion first, then the oldest admin, member and viewer, in this 
 
 The account's memberships then end on the path of every membership's end (a removal, leaving):
 each project of the `pydantic_deep` answer the user owns in an organization that stays passes,
-when someone else is in it, to that organization's oldest owner in force (after the hand-over of
-the organization above), or without one to its successor (a member in force and available first,
-then the oldest owner, admin, member, viewer), audited under the user's pseudonym; the other
-members' conversations in it stay. A project nobody else is in is deleted with its
-conversations, those of people removed from the project who are still in the organization
+when someone else is in it, to that organization's oldest owner in force with an active account
+(after the hand-over of the organization above), or without one to its successor (a member in
+force and available first, then the oldest owner, admin, member, viewer) if that is at least a
+member, audited under the user's pseudonym; the other
+members' conversations in it stay. A project nobody else is in, or that nobody left can manage,
+is deleted with its conversations, those of people removed from the project who are still in the organization
 included, and its workspace removed by the worker. Clearing the accounts (`seed --clear`) ends
 their memberships on the same path. The deletion of an account never deletes
 a project by itself (`projects.owner_id` is `RESTRICT`).

@@ -32,6 +32,9 @@ from pydantic_ai.messages import (
 {%- elif use_langchain or use_langgraph or use_deepagents %}
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 {%- endif %}
+{%- if use_postgresql %}
+from sqlalchemy.exc import DBAPIError
+{%- endif %}
 
 from app.core.config import settings
 from app.core.i18n import N_, gettext
@@ -485,6 +488,15 @@ async def _persist_user_turn(
         raise
     except AuthorizationError:
         raise
+{%- if use_postgresql %}
+    except DBAPIError as error:
+        # Keelstone (#88): the database refused the write (row level security, a privilege): the
+        # turn is refused, fail closed, before the model runs; only other failures are hiccups.
+        if not refused_by_database(error):
+            logger.warning("Failed to persist conversation: %s", error)
+        else:
+            raise TurnRefused(AgentError.CONVERSATION_NOT_AVAILABLE) from None
+{%- endif %}
     except Exception as e:
         logger.warning("Failed to persist conversation: %s", e)
 {%- if enable_teams %}
@@ -505,6 +517,19 @@ async def _persist_user_turn(
 {%- if enable_teams and use_postgresql %}
 
 
+{%- if use_postgresql %}
+# Keelstone (#88): the SQLSTATE of a refusal of row level security or of a privilege.
+INSUFFICIENT_PRIVILEGE = "42501"
+
+
+def refused_by_database(error: DBAPIError) -> bool:
+    """Whether the database refused the statement (row level security, a privilege), not failed it."""
+    original = getattr(error, "orig", None)
+    state = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+    return state == INSUFFICIENT_PRIVILEGE or "row-level security" in str(error)
+
+
+{%- endif %}
 def _attribute_turn({% if websocket_auth_jwt %}user: Any, {% endif %}organization_id: str, conversation_id: str | None) -> None:
     """Name who the usage of the running turn belongs to (usage_metering)."""
     usage_metering.attribute(

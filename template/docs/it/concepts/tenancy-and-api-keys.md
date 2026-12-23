@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: fff0fec4d2fc -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 57a6a706b7b3 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -68,14 +68,18 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   (solo lettura: niente chat con l'agente, nessuna modifica, nessun nuovo membro; `403`). Quando
   un'appartenenza finisce (una rimozione, un'uscita, la purge di un account), il membro esce dai
   progetti dell'organizzazione, e ogni progetto che possedeva passa, se dentro c'è qualcun altro,
-  all'owner non sospeso più anziano dell'organizzazione (qualcuno che può gestirlo), o in sua
-  mancanza al successore dell'organizzazione; altrimenti viene eliminato con le sue conversazioni,
-  comprese quelle di chi è stato tolto dal progetto ma è ancora nell'organizzazione. Se viene
+  all'owner non sospeso più anziano dell'organizzazione con un account attivo (qualcuno che può
+  gestirlo), o in sua mancanza al successore dell'organizzazione se è almeno member; altrimenti
+  (nessun altro dentro, o nessuno rimasto che possa gestirlo) viene eliminato con le sue
+  conversazioni, comprese quelle di chi è stato tolto dal progetto ma è ancora nell'organizzazione. Se viene
   aggiunto di nuovo non ritrova nulla, una sospensione conserva tutto, e due uscite dalla stessa
   organizzazione si decidono una dopo l'altra. Una conversazione di progetto segue il ruolo nel
-  progetto (sola lettura per un viewer, nulla senza un ruolo): si continua solo nella chat del
-  progetto, che agisce nell'organizzazione indicata all'apertura e continua solo una conversazione
-  di quel progetto. Il container e il volume di un progetto prendono il nome dal suo id
+  progetto (sola lettura per un viewer, nulla senza un ruolo, anche per il suo autore): si continua
+  solo nella chat del progetto, che agisce nell'organizzazione indicata all'apertura, continua solo
+  una conversazione di quel progetto e controlla il ruolo a ogni turno, quindi a un membro reso
+  viewer o tolto mentre la chat è aperta il turno successivo viene rifiutato prima che l'agente
+  parta e nulla viene addebitato. L'API risponde `403` alla modifica di un viewer e `404` a chi non
+  ha un ruolo. Il container e il volume di un progetto prendono il nome dal suo id
   (`pd-<id>`, `pd-vol-<id>`), mai scelto da un client.
 - Un'organizzazione personale la crea il sistema, una per utente; nessuno rende personale
   un'organizzazione né cambia di chi è.
