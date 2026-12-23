@@ -12,7 +12,7 @@ Bun caches are restored between runs.
 
 | Job | What it checks | Time |
 | --- | --- | --- |
-| `check` | House style, YAML, lint and strict types of the tooling, skills lock, agent mirrors, translations, workflows (zizmor, offline; online when a workflow changes), unit tests of the tooling | about 2 minutes |
+| `check` | House style, YAML, lint and strict types of the tooling, skills lock, agent mirrors, translations, the dependency cutoff, workflows (zizmor, offline; online when a workflow changes), unit tests of the tooling | about 2 minutes |
 | `render` | The template rendered over the answer matrix (`tests/test_render.py`) | about 4 minutes |
 | `generated` | The default project, rendered: lint, types, message catalogs, and the checks the change affects | 3 to 15 minutes |
 | `security` | Secrets in the whole history (gitleaks, a cached archive checked against its digest); the agent skills, when their lock or installer changes | about 1 minute |
@@ -62,7 +62,8 @@ schedule is in the workflow). It runs without caches.
 
 | Job | What it checks |
 | --- | --- |
-| `checks` | The pull request gate with `full: true`: every check of the default project (the whole backend suite on PostgreSQL with coverage, frontend, API contract, documentation, deployment), the type check of the other answers, the online audits of the workflows and the agent skills fetched from their sources |
+| `checks` | The pull request gate with `full: true`: every check of the default project (the whole backend suite on PostgreSQL with coverage, frontend, API contract, documentation, deployment), the type check of the other answers with the agent tests of Pydantic Deep, the same tests after `uv lock --upgrade` at today's index (never on a pull request: a new upstream release can fail it whatever the change), the online audits of the workflows and the agent skills fetched from their sources |
+| `release-versions` | Every combination of the answers resolves its backend at the dependency cutoff, and the cutoff is at most 45 days old (`just backend-resolve`): nightly, an old cutoff is a warning well before the tag |
 | `compose` | The production stack of the default project builds and starts (`make prod-local`) |
 | `e2e` | The Playwright suite of the default project against its development stack |
 | `report` | A failure on `main` opens one issue labelled `ci-nightly`, or comments on the open one; the next green run of `main` closes it. A tag or a manual run of another branch only comments on an open issue |

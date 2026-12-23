@@ -1,10 +1,11 @@
 # Release gate of the Keelstone repository: every check, on a tag, on demand and every night.
 # It calls the pull request gate (ci.yml) with `full: true`, which runs the whole render matrix,
 # every check of the default project on PostgreSQL (API contract included), the type check of
-# the other answers and the checks that read external services; then it starts the default
-# project's production stack and runs its end-to-end suite, both of which pull container images.
-# A failure opens one issue labelled ci-nightly, or comments on the open one; the next green
-# run closes it. docs/en/project/ci.md describes both gates.
+# the other answers and the checks that read external services; it resolves the backend of every
+# combination of the answers at the dependency cutoff; then it starts the default project's
+# production stack and runs its end-to-end suite, both of which pull container images. A failure
+# on main opens one issue labelled ci-nightly, or comments on the open one; the next green run
+# of main closes it. docs/en/project/ci.md describes both gates.
 name: Release gate
 
 on:
@@ -35,6 +36,26 @@ jobs:
       full: true
     permissions:
       contents: read
+
+  release-versions:
+    # Every combination of the answers resolves its backend at the dependency cutoff, and the
+    # cutoff is recent (scripts/backend_versions.py, decision 0004). Nightly and on demand too,
+    # so the refusal of an old cutoff is an early warning before the tag.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.13"
+          enable-cache: false
+      - run: uv sync --all-groups --locked
+      - run: uv run just backend-resolve
 
   compose:
     # The default project's production stack starts: images built, migrations applied, the API
@@ -130,7 +151,7 @@ jobs:
     # One issue for a failing release gate of main: opened on the first failure, commented on
     # the next ones, closed by the first green run of main. A tag or a manual run of another
     # branch at most comments on the open issue.
-    needs: [checks, compose, e2e]
+    needs: [checks, release-versions, compose, e2e]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

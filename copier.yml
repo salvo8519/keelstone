@@ -87,7 +87,7 @@ security_contact:
 
 timezone:
   type: str
-  help: IANA timezone used by schedulers and logs
+  help: IANA time zone of the hours of the scheduled jobs (default of TIMEZONE)
   default: UTC
 
 # --- Brand (white label) ---------------------------------------------------
@@ -154,6 +154,13 @@ ai_framework:
     Deep Agents (experimental in Keelstone): deepagents
     Pydantic Deep (experimental in Keelstone): pydantic_deep
   default: pydantic_ai
+  # Pydantic Deep needs redis 7.4 or later (through pydantic-ai-todo), and every ARQ release caps
+  # redis below 6: the backend of the pair cannot be installed (scripts/backend_versions.py).
+  validator: >-
+    {% if ai_framework == 'pydantic_deep' and task_backend == 'arq' %}
+    Pydantic Deep cannot run with ARQ (they need incompatible redis releases): choose Taskiq or
+    Celery.
+    {% endif %}
 
 llm_provider:
   type: str
@@ -234,6 +241,23 @@ gitleaks_sha256:
   when: false
   # SHA-256 of gitleaks_<version>_linux_x64.tar.gz, from the checksums of the release.
   default: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+
+dependency_cutoff:
+  type: str
+  when: false
+  # Single source of the date, in UTC, at which the backend of a new project is resolved
+  # (`uv lock --exclude-newer`, in _post_gen.py): every project of a Keelstone release gets the
+  # versions its tests ran with, whatever the day. Moved by `uv run just backend-cutoff`;
+  # decision record 0004.
+  default: "2026-12-18T00:00:00Z"
+
+dependency_cooldown_days:
+  type: int
+  when: false
+  # Single source of how long a new release waits before it is proposed: the cooldown of
+  # Dependabot and Renovate in generated projects, and the age `just backend-cutoff` leaves
+  # between today and the dependency cutoff (scripts/backend_versions.py).
+  default: 7
 
 # --- Reverse proxy ---------------------------------------------------------------
 proxy_network_subnet:
@@ -412,3 +436,11 @@ rag_ocr:
   # it (LiteParse, or PyMuPDF with an image describer). Without one, the OCR setting is not
   # rendered, because it would have no effect.
   default: "{{ use_liteparse or use_all_pdf_parsers or enable_rag_image_description }}"
+
+local_models:
+  type: bool
+  when: false
+  # Single source of whether the project runs models it downloads (Sentence Transformers
+  # embeddings, the cross-encoder reranker): the only readers of MODELS_CACHE_DIR, which is not
+  # rendered without them.
+  default: "{{ enable_rag and (use_sentence_transformers or use_cross_encoder_reranker) }}"

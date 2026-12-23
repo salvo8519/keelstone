@@ -3,7 +3,9 @@
 # updates as pull requests, which run the full pipeline. Base images are pinned by tag: pin
 # them by digest (`image:tag@sha256:...`) once, as CONTRIBUTING.md, Container images, describes,
 # and Dependabot keeps tag and digest current (it never adds a missing digest).
-# A cooldown leaves a new release a few days before it is proposed.
+# A cooldown leaves a new release a few days before it is proposed. backend/uv.lock starts at the
+# versions the template release was tested with; Dependabot moves the direct dependencies, and
+# `uv lock --upgrade` in backend/ the indirect ones.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -11,14 +13,14 @@ updates:
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: {{ dependency_cooldown_days }}
 
   - package-ecosystem: uv
     directory: /backend
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: {{ dependency_cooldown_days }}
 {%- if enable_docker %}
 
   - package-ecosystem: docker
@@ -30,14 +32,14 @@ updates:
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: {{ dependency_cooldown_days }}
 
   - package-ecosystem: docker-compose
     directory: /
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: {{ dependency_cooldown_days }}
 {%- endif %}
 {%- if use_frontend %}
 
@@ -46,5 +48,5 @@ updates:
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: {{ dependency_cooldown_days }}
 {%- endif %}

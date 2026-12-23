@@ -56,6 +56,12 @@ refs/tags/<tag>` (the `^{}` line for an annotated tag) and keep the version in t
 `tests/test_render.py` keeps the uv, Bun and gitleaks versions of this repository's workflows
 equal to the template's.
 
+The backend packages of generated projects are resolved at `dependency_cutoff` in `copier.yml`
+(decision record 0004). Move it with `uv run just backend-cutoff`, then run `uv run just test`
+and `uv run just test-generated` in the same pull request; `uv run just backend-resolve` locks
+every combination of the answers at the cutoff. The release gate refuses a cutoff older than
+45 days.
+
 Container images in the template are pinned by tag, not by digest: a digest is read from the
 registry and some tags depend on the answers (the Python version). Generated projects pin them
 once: Renovate does it on its first run (`docker:pinDigests` in `renovate.json`); with

@@ -25,6 +25,7 @@ from uuid import UUID, uuid4
 from opentelemetry import context as otel_context
 from opentelemetry import propagate, trace
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
+from opentelemetry.sdk.trace.sampling import ParentBased, Sampler, TraceIdRatioBased
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
@@ -138,6 +139,17 @@ class OutboundTraceContext(TraceContextTextMapPropagator):
 
     def extract(self, carrier: Any, context: otel_context.Context | None = None, getter: Any = None) -> otel_context.Context:
         return context if context is not None else otel_context.Context()
+
+
+def trace_sampler(ratio: float) -> Sampler:
+    """The sampler of both tracing paths (OpenTelemetry and Logfire), for ``OTEL_TRACES_SAMPLE_RATIO``.
+
+    The sampling decision of a remote caller is not trusted (a client could ask for every
+    request to be recorded); the ratio decides from the trace id, so the jobs of a sampled
+    request, whose parent is remote too, are sampled with it.
+    """
+    ratio_sampler = TraceIdRatioBased(ratio)
+    return ParentBased(ratio_sampler, remote_parent_sampled=ratio_sampler, remote_parent_not_sampled=ratio_sampler)
 
 
 def configure_propagation(trust_inbound: bool) -> None:

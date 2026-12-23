@@ -40,7 +40,10 @@ BACKEND_TESTS_ENV = "KEELSTONE_BACKEND_TESTS"
 # Every test of tests/test_generated.py belongs to one check (a test enforces it).
 CHECKS: dict[str, tuple[str, ...]] = {
     "backend": ("test_default_project_backend_passes_its_checks",),
-    "answers": ("test_other_answers_pass_lint_and_type_checks",),
+    "answers": (
+        "test_other_answers_pass_lint_and_type_checks",
+        "test_pydantic_deep_agent_keeps_its_history",
+    ),
     "frontend": ("test_default_project_frontend_passes_its_checks",),
     "contract": ("test_default_project_api_contract",),
     "docs": ("test_default_project_documentation_builds",),
@@ -49,14 +52,19 @@ CHECKS: dict[str, tuple[str, ...]] = {
         "test_prod_local_secrets_start_in_production",
         "test_kubernetes_secret_stand_ins_do_not_start_in_production",
     ),
+    # Reads today's package index: a new release upstream can fail it whatever the change, so it
+    # runs in the release gate only (RELEASE_ONLY), never in the pull request gate.
+    "upgrade": ("test_pydantic_deep_agent_survives_a_lock_upgrade",),
 }
+RELEASE_ONLY = ("upgrade",)
 # A full run of the default project; "answers" joins it only when the change can render
 # differently with other answers (answers_reason).
 DEFAULT_PROJECT = ("backend", "frontend", "contract", "docs", "deploy")
 
 # With the default render, these cover every value of the task queue, agent framework, LLM
 # provider and vector database answers, and Logfire: code rendered only with one of them is
-# type checked before a release, not first in a generated project's CI.
+# type checked, and its settings checked for an effect, before a release, not first in a
+# generated project's CI.
 TYPE_CHECKED_ANSWERS: list[dict[str, object]] = [
     {
         "task_backend": "celery",
@@ -88,6 +96,8 @@ SHARED = (
     GENERATED_TESTS,
     "scripts/affected.py",
     "scripts/_git.py",
+    "scripts/backend_versions.py",
+    "tests/test_backend_versions.py",
     "justfile",
     ".github/workflows/*",
     "template/_post_gen.py.jinja",
@@ -496,7 +506,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.all:
         result = Plan()
         result.run_everything("--all: every check")
-        result.add(["answers"], "--all")
+        result.add(["answers", *RELEASE_ONLY], "--all")
     else:
         changed = args.files or _git.changed(args.base) + _git.changed(untracked=True)
         result = plan(changed)

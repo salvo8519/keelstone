@@ -1,6 +1,6 @@
 ---
 source: project/ci.md
-source_hash: 216e744ee2b0
+source_hash: 53dd370e727b
 ---
 # Integrazione continua
 
@@ -17,7 +17,7 @@ cache di uv e Bun vengono ripristinate tra un'esecuzione e l'altra.
 
 | Job | Cosa controlla | Tempo |
 | --- | --- | --- |
-| `check` | Stile della casa, YAML, lint e tipi stretti degli strumenti, lock delle skill, mirror degli agenti, traduzioni, workflow (zizmor, offline; online quando cambia un workflow), test unitari degli strumenti | circa 2 minuti |
+| `check` | Stile della casa, YAML, lint e tipi stretti degli strumenti, lock delle skill, mirror degli agenti, traduzioni, data limite delle dipendenze, workflow (zizmor, offline; online quando cambia un workflow), test unitari degli strumenti | circa 2 minuti |
 | `render` | Il template generato sulla matrice delle risposte (`tests/test_render.py`) | circa 4 minuti |
 | `generated` | Il progetto predefinito, generato: lint, tipi, cataloghi dei messaggi e i controlli toccati dalla modifica | da 3 a 15 minuti |
 | `security` | Segreti in tutta la storia (gitleaks, da un archivio in cache verificato con il suo digest); le skill degli agenti, quando cambiano il loro lock o l'installatore | circa 1 minuto |
@@ -69,7 +69,8 @@ Workflow `.github/workflows/release.yml`, su un tag `v*`, su esecuzione manuale 
 
 | Job | Cosa controlla |
 | --- | --- |
-| `checks` | Il cancello delle pull request con `full: true`: ogni controllo del progetto predefinito (l'intera suite del backend su PostgreSQL con la copertura, frontend, contratto dell'API, documentazione, deployment), il controllo dei tipi delle altre risposte, gli audit online dei workflow e le skill degli agenti scaricate dalle loro fonti |
+| `checks` | Il cancello delle pull request con `full: true`: ogni controllo del progetto predefinito (l'intera suite del backend su PostgreSQL con la copertura, frontend, contratto dell'API, documentazione, deployment), il controllo dei tipi delle altre risposte con i test dell'agente Pydantic Deep, gli stessi test dopo `uv lock --upgrade` sull'indice di oggi (mai su una pull request: una nuova release a monte può farlo fallire qualunque sia la modifica), gli audit online dei workflow e le skill degli agenti scaricate dalle loro fonti |
+| `release-versions` | Ogni combinazione delle risposte risolve il suo backend alla data limite delle dipendenze, e la data limite ha al massimo 45 giorni (`just backend-resolve`): di notte, una data limite vecchia è un avviso con largo anticipo sul tag |
 | `compose` | Lo stack di produzione del progetto predefinito si costruisce e si avvia (`make prod-local`) |
 | `e2e` | La suite Playwright del progetto predefinito contro il suo stack di sviluppo |
 | `report` | Un fallimento su `main` apre una issue con l'etichetta `ci-nightly`, o commenta quella aperta; la prima esecuzione verde di `main` la chiude. Un tag o un'esecuzione manuale di un altro branch commenta solo una issue già aperta |

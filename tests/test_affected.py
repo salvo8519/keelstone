@@ -10,6 +10,7 @@ import pytest
 from affected import (
     CHECKS,
     DEFAULT_PROJECT,
+    RELEASE_ONLY,
     SHARED,
     TEMPLATE_RULES,
     TYPE_CHECKED_ANSWERS,
@@ -177,3 +178,28 @@ def test_the_frontend_packages_run_the_contract(path: str) -> None:
 def test_a_module_the_api_loads_runs_the_contract(path: str) -> None:
     """Outside routes/ and schemas/, but loaded by the router or a schema."""
     assert {"contract", "docs"} <= plan([path]).checks
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "copier.yml",
+        "template/_post_gen.py.jinja",
+        "scripts/backend_versions.py",
+        "template/backend/app/core/config.py.jinja",
+    ],
+)
+def test_the_dependency_cutoff_and_the_hook_run_every_check(path: str) -> None:
+    """dependency_cutoff and dependency_cooldown_days live in copier.yml; _post_gen.py locks
+    the backend at the cutoff."""
+    result = plan([path])
+    assert result.backend_tests is None
+    assert set(DEFAULT_PROJECT) <= result.checks
+    if path != "scripts/backend_versions.py":
+        assert "answers" in result.checks
+
+
+def test_the_release_only_checks_never_run_on_a_pull_request() -> None:
+    """The lock upgrade test reads today's index: a pull request must not fail for it."""
+    every_path = _git.ls_files(others=True, cwd=ROOT)
+    assert not set(RELEASE_ONLY) & plan(every_path).checks

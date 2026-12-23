@@ -56,7 +56,7 @@ jobs:
           python-version: "3.13"
           enable-cache: ${{ !inputs.full }}
       - run: uv sync --all-groups --locked
-      - run: uv run just style yaml python skills-lock agents i18n workflows unit
+      - run: uv run just style yaml python skills-lock agents i18n backend-versions workflows unit
       # The online audits of zizmor (impostor commits, known vulnerable actions) read the
       # GitHub API: on a change of a workflow, and in the release gate.
       - name: Online audit of the workflows
