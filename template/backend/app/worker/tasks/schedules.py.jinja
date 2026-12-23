@@ -76,7 +76,7 @@ async def scheduled_rag_sync_check() -> dict:
     return {"scheduled": True, "task_id": str(result.task_id)}
 
 
-@broker.task(schedule=[{"cron": f"*/{STALE_SWEEP_EVERY_MINUTES} * * * *"}])
+@broker.task(schedule=at(f"*/{STALE_SWEEP_EVERY_MINUTES} * * * *"))
 async def scheduled_rag_stale_sweep() -> dict:
     """Scheduled task: mark failed the documents and syncs a killed worker left unfinished."""
     result = await sweep_stale_rag_jobs_task.kiq()
