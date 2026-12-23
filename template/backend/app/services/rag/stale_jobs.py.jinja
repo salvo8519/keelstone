@@ -9,9 +9,12 @@ marks them failed with a reason of their own, ``IngestionFailure.INTERRUPTED`` o
 
 Only rows unfinished for longer than the longest run their task backend allows
 (``app/worker/limits.py``) plus ``RAG_STALE_JOB_MARGIN_MINUTES`` are changed: a job that may
-still run is never ended. The time is measured from the moment the row entered its state, so a
-job that waited in the queue longer than that counts as lost; if it runs later, it records its
-result as usual. The run is one conditional update per table in a system session (the worker's
+still run is never ended. The time is measured from the start of the last attempt (the worker
+touches the row when it starts) or, before any, from the moment the row entered its state. A
+job still waiting in the queue past the threshold therefore counts as lost: when it runs, it
+finds its row failed and does nothing, and its owner retries it. Telling a job still queued from
+one lost before it started needs a column for the start of the attempt (after migration k0023). Each swept document is announced on the status stream of its organization.
+The run is one conditional update per table in a system session (the worker's
 owner login), safe with two sweepers at once; it logs counts and identifiers only.
 """
 
@@ -24,6 +27,7 @@ from app.core.config import settings
 from app.db.session import SessionFactory
 from app.repositories import rag_document_repo, sync_log_repo
 from app.services.rag.models import IngestionFailure
+from app.services.rag_status import StatusEvent, publish_statuses
 from app.worker.limits import DOCUMENT_LONGEST_RUN, SYNC_LONGEST_RUN
 
 logger = logging.getLogger(__name__)
@@ -50,7 +54,7 @@ async def sweep(sessions: SessionFactory, *, now: datetime | None = None) -> Swe
     now = now or datetime.now(UTC)
     report = SweepReport()
     async with sessions() as db:
-        report.documents = await rag_document_repo.fail_stale(
+        documents = await rag_document_repo.fail_stale(
             db,
             before=now - stale_after(DOCUMENT_LONGEST_RUN),
             error_message=IngestionFailure.INTERRUPTED,
@@ -60,6 +64,12 @@ async def sweep(sessions: SessionFactory, *, now: datetime | None = None) -> Swe
             before=now - stale_after(SYNC_LONGEST_RUN),
             error_message=IngestionFailure.SYNC_INTERRUPTED,
         )
+    report.documents = [document.id for document in documents]
+    # After the commit: the stream of each organization hears its documents fail, as it hears
+    # the worker's results (the name is the stream's, never the log's).
+    await publish_statuses(
+        StatusEvent(document.organization_id, str(document.id), "error", document.filename) for document in documents
+    )
     if report.documents or report.syncs:
         logger.warning(
             "stale_rag_jobs_failed",

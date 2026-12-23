@@ -132,24 +132,38 @@ not take, leaves its document `processing` or its sync `running`, and only a fai
 be retried. A scheduled job of the worker (every 10 minutes, on Taskiq, Celery and ARQ alike)
 marks them failed, with a reason of their own: "The processing of the document stopped before it
 finished" for a document, which its owner can then retry, and "The sync stopped before it
-finished" for a sync, which can be started again.
+finished" for a sync, which can be started again. Each failed document is announced on the
+status stream of its organization (`GET /api/v1/rag/status/stream`), as the results of the
+worker are.
 
-A job is ended only when it is older than the longest run its task backend allows, plus
-`RAG_STALE_JOB_MARGIN_MINUTES` (15 by default). The longest run is computed from the limits the
-backend enforces, defined once in `app/worker/limits.py`:
+Every task backend runs an ingestion for at most 6 minutes and a sync for at most 12, limits
+defined once in `app/worker/limits.py`. A job is ended only when it is older than the longest
+run its task backend allows, plus `RAG_STALE_JOB_MARGIN_MINUTES` (15 by default):
 
 | Task backend | Longest run of an ingestion | Longest run of a sync | Why |
 | --- | --- | --- | --- |
 | Taskiq | 6 minutes | 12 minutes | The `timeout` of the task; a task is not retried. |
 | Celery | 85 minutes | 110 minutes | Every attempt at its hard limit with its retry delay, and the hour after which the broker gives the task of a dead worker to another one (`visibility_timeout`), which runs its current attempt again. |
-| ARQ | 26 minutes | 26 minutes | Up to five runs of the job timeout (5 minutes) and the 10 seconds before ARQ runs again a job whose worker died. |
+| ARQ | 37 minutes | 37 minutes | Up to three runs (two for a local sync), each started at most 12 minutes and 10 seconds after the previous one: ARQ runs again a job whose worker died once its longest timeout has passed. |
 
-The age of a document is counted from its upload or its last retry, the age of a sync from its
-start. A job still waiting in the queue past that time counts as lost: if it runs later, it
-records its result as usual, and a document already ingested by its owner's retry is not
-ingested twice. Raise the margin when the queue can hold uploads for longer. The sweep is one
-conditional update per table, so two sweeps at once change each row once; it logs the number
-and the identifiers of the rows it changed (`stale_rag_jobs_failed`), never a file name.
+The age of a job is counted from the start of its last attempt: the worker records it on the
+document or the sync when it starts. Before the first attempt it is counted from the upload, the
+retry or the moment the sync was queued, so a job still waiting in the queue past the threshold
+counts as lost. When it runs, it finds its document or sync failed and does nothing; its owner
+retries it. Raise the margin when the queue can hold uploads for longer. Telling a job still
+queued from one lost before it started needs a column for the start of each attempt, planned
+after migration `k0023`.
+
+The sweep is one conditional update per table, so two sweeps at once change each row once; it
+logs the number and the identifiers of the rows it changed (`stale_rag_jobs_failed`), never a
+file name.
+
+### Scheduled syncs
+
+The scheduler checks the scheduled sources every minute. It opens the sync log of a run when it
+queues the run and skips a source with a sync running, so a sync longer than a minute is not
+queued again; two schedulers at once queue a source once (the source is locked, and a second
+scheduler skips it). A sync log the sweeper failed lets the source be queued again.
 
 ## Limits
 

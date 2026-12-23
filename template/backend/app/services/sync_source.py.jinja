@@ -390,13 +390,7 @@ class SyncSourceService:
                 message="Cannot sync a source without an assigned knowledge base collection.",
                 details={"source_id": source_id},
             )
-        sync_log = await sync_log_repo.create(
-            self.db,
-            source=source.connector_type,
-            collection_name=source.collection_name,
-            mode=source.sync_mode,
-            sync_source_id=source.id,
-        )
+        sync_log = await self._open_log(source)
 {%- if use_celery %}
         from app.worker.tasks.rag_tasks import sync_single_source_task
         sync_single_source_task.delay(source_id, str(sync_log.id))
@@ -417,6 +411,41 @@ class SyncSourceService:
         )
 {%- endif %}
         return sync_log
+
+    async def _open_log(self, source: SyncSource) -> SyncLog:
+        """A running sync log of ``source``: the run it is about to queue or start."""
+        return await sync_log_repo.create(
+            self.db,
+            source=source.connector_type,
+            collection_name=source.collection_name or "",
+            mode=source.sync_mode,
+            sync_source_id=source.id,
+        )
+
+    async def open_sync_log(self, source_id: str) -> SyncLog:
+        """Keelstone: open the sync log of a run started without one, without queuing a run.
+
+        Raises:
+            NotFoundError: If sync source does not exist.
+        """
+        return await self._open_log(await self._get(source_id, None, None))
+
+    async def claim_due_syncs(self) -> list[tuple[str, str]]:
+        """Keelstone: open a sync log for every scheduled source that is due and has no sync
+        running; the (source, sync log) pairs to queue once the transaction commits.
+
+        Upstream queued a due source every minute until its sync finished, so a long sync ran
+        several times at once. Each source is locked with ``SKIP LOCKED`` and its running syncs
+        are read after the lock: two schedulers at once queue it once.
+        """
+        claims: list[tuple[str, str]] = []
+        for due in await sync_source_repo.get_due_for_sync(self.db):
+            source = await sync_source_repo.lock_for_sync(self.db, due.id)
+            if source is None or await sync_log_repo.has_unfinished(self.db, source.id):
+                continue
+            log = await self._open_log(source)
+            claims.append((str(source.id), str(log.id)))
+        return claims
 
     async def update_after_sync(
         self,

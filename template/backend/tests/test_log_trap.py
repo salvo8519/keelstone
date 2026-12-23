@@ -654,12 +654,28 @@ def test_keys_of_any_type_are_written_as_text() -> None:
     json.dumps(audited)
 
 
+def _redaction_seconds(name: str) -> float:
+    """The best of three timings of the redaction of ``name``: the least disturbed by load."""
+    timings = []
+    for _ in range(3):
+        started = time.perf_counter()
+        scrub({name: "value"})
+        without_secrets([(name, "value")])
+        timings.append(time.perf_counter() - started)
+    return min(timings)
+
+
 def test_a_huge_name_does_not_slow_logging_down() -> None:
-    name = "a_" * 500_000
-    started = time.perf_counter()
-    scrub({name: "value"})
-    without_secrets([(name, "value")])
-    assert time.perf_counter() - started < 0.5
+    """The redaction of a name grows linearly with its length, not quadratically.
+
+    Measured as the ratio between two lengths in the same run, so a loaded machine slows both
+    alike: four times the length costs about four times the time when linear, sixteen when
+    quadratic; the bound sits between the two. A wall-clock bound failed under load (several suites at once on one machine).
+    """
+    short = _redaction_seconds("a_" * 125_000)
+    huge = _redaction_seconds("a_" * 500_000)
+    # The floor keeps a fast run (a few milliseconds, where noise dominates) from failing.
+    assert huge < 8 * max(short, 0.01)
 
 
 def _jwt_part(payload: dict[str, object]) -> str:

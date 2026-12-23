@@ -9,10 +9,12 @@ before. Against a real PostgreSQL, as the worker runs it.
 
 import asyncio
 import logging
+import math
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -26,6 +28,7 @@ from app.db.session import _managed_session
 from app.repositories import rag_document_repo, sync_log_repo
 from app.services.rag import stale_jobs
 from app.services.rag.models import IngestionFailure
+from app.services.stored_object import StoredObjectService
 from app.worker import limits
 from app.worker.tasks import rag_tasks
 from tests.postgres import SegregatedDatabase, insert_row, require_postgres, segregated_database
@@ -36,6 +39,18 @@ NOW = datetime.now(UTC)
 DOCUMENT_CUTOFF = NOW - stale_jobs.stale_after(limits.DOCUMENT_LONGEST_RUN)
 SYNC_CUTOFF = NOW - stale_jobs.stale_after(limits.SYNC_LONGEST_RUN)
 MINUTE = timedelta(minutes=1)
+
+
+@pytest.fixture(autouse=True)
+def published(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The status events the sweeps publish (no Redis in these tests)."""
+    events: list[Any] = []
+
+    async def publish(batch: Any) -> None:
+        events.extend(batch)
+
+    monkeypatch.setattr(stale_jobs, "publish_statuses", publish)
+    return events
 
 
 @pytest.fixture
@@ -102,7 +117,7 @@ async def _status(database: SegregatedDatabase, model: type, row_id: uuid.UUID) 
 
 
 def _minutes(duration: timedelta) -> int:
-    return round(duration.total_seconds() / 60)
+    return math.ceil(duration.total_seconds() / 60)
 
 
 def test_the_threshold_covers_the_longest_run_of_the_task_backend() -> None:
@@ -114,7 +129,7 @@ def test_the_threshold_covers_the_longest_run_of_the_task_backend() -> None:
 {%- elif use_taskiq %}
     assert (_minutes(limits.DOCUMENT_LONGEST_RUN), _minutes(limits.SYNC_LONGEST_RUN)) == (6, 12)
 {%- elif use_arq %}
-    assert (_minutes(limits.DOCUMENT_LONGEST_RUN), _minutes(limits.SYNC_LONGEST_RUN)) == (26, 26)
+    assert (_minutes(limits.DOCUMENT_LONGEST_RUN), _minutes(limits.SYNC_LONGEST_RUN)) == (37, 37)
 {%- endif %}
 {%- if use_celery %}
     attempts = limits.INGESTION_MAX_RETRIES + 1
@@ -144,15 +159,36 @@ def test_the_threshold_covers_the_longest_run_of_the_task_backend() -> None:
     from app.worker.arq_app import WorkerSettings
 
     # The tasks run with the limits the sweeper reads.
-    assert WorkerSettings.job_timeout == limits.ARQ_JOB_TIMEOUT
-    assert WorkerSettings.max_tries == limits.ARQ_MAX_TRIES
-    assert limits.DOCUMENT_LONGEST_RUN >= timedelta(seconds=limits.ARQ_MAX_TRIES * limits.ARQ_JOB_TIMEOUT)
-    assert limits.SYNC_LONGEST_RUN >= timedelta(seconds=limits.ARQ_MAX_TRIES * limits.ARQ_JOB_TIMEOUT)
+    assert (WorkerSettings.job_timeout, WorkerSettings.max_tries) == (limits.ARQ_JOB_TIMEOUT, limits.ARQ_MAX_TRIES)
+    jobs = {function.name: function for function in WorkerSettings.functions if hasattr(function, "timeout_s")}
+    assert (jobs["ingest_document_task"].timeout_s, jobs["ingest_document_task"].max_tries) == (
+        limits.INGESTION_TIME_LIMIT,
+        limits.INGESTION_MAX_RETRIES + 1,
+    )
+    assert jobs["sync_collection_task"].timeout_s == limits.SYNC_TIME_LIMIT
+    assert jobs["sync_single_source_task"].max_tries == limits.SOURCE_SYNC_MAX_RETRIES + 1
+    in_progress = max(limits.ARQ_JOB_TIMEOUT, limits.INGESTION_TIME_LIMIT, limits.SYNC_TIME_LIMIT) + 10
+    assert limits.DOCUMENT_LONGEST_RUN >= timedelta(seconds=(limits.INGESTION_MAX_RETRIES + 1) * in_progress)
+{%- endif %}
+
+
+def test_a_parser_stops_before_the_soft_time_limit_of_the_ingestion() -> None:
+    """A parser that outlasted the limit was killed with its task instead of failing cleanly."""
+    assert limits.PARSER_TIMEOUT < limits.INGESTION_SOFT_TIME_LIMIT < limits.INGESTION_TIME_LIMIT
+    assert limits.SYNC_SOFT_TIME_LIMIT < limits.SYNC_TIME_LIMIT
+{%- if use_liteparse or use_all_pdf_parsers %}
+    from pydantic import ValidationError
+
+    from app.core.config import Settings
+
+    assert Settings().LITEPARSE_TIMEOUT_SECONDS == limits.PARSER_TIMEOUT
+    with pytest.raises(ValidationError):
+        Settings(LITEPARSE_TIMEOUT_SECONDS=limits.INGESTION_SOFT_TIME_LIMIT)
 {%- endif %}
 
 
 async def test_a_document_processing_beyond_the_threshold_fails_and_can_be_retried(
-    database: SegregatedDatabase, caplog: pytest.LogCaptureFixture
+    database: SegregatedDatabase, caplog: pytest.LogCaptureFixture, published: list[Any]
 ) -> None:
     stuck = await _document(database, created_at=DOCUMENT_CUTOFF - MINUTE)
 
@@ -169,6 +205,8 @@ async def test_a_document_processing_beyond_the_threshold_fails_and_can_be_retri
     (record,) = [r for r in caplog.records if r.getMessage() == "stale_rag_jobs_failed"]
     assert record.documents == 1 and record.document_ids == [str(stuck)]  # type: ignore[attr-defined]
     assert "private-name" not in repr(record.__dict__)
+    # Its organization's status stream hears it fail (the name is for the stream only).
+    assert [(event.document_id, event.status) for event in published] == [(str(stuck), "error")]
 
 
 async def test_a_document_within_the_threshold_or_finished_is_untouched(database: SegregatedDatabase) -> None:
@@ -228,23 +266,70 @@ async def test_a_sweep_waits_for_a_concurrent_one_and_then_changes_nothing(datab
         await first.commit()
         assert await late == []
         await second.commit()
-    assert taken == [stuck]
+    assert [document.id for document in taken] == [stuck]
     assert await _status(database, RAGDocument, stuck) == ("error", "a")
 
 
-async def test_an_ingestion_of_a_document_already_ingested_writes_nothing(
-    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A task the sweeper took for lost and its owner's retry both run: the second does nothing."""
-    document = await _document(database, status="done")
-    ingestion = MagicMock(ingest_file=AsyncMock(), store=MagicMock())
+def _no_ingestion(database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """An ingestion service that must not be used, and the task's sessions on the test schema."""
     monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _sessions(database))
     monkeypatch.setattr(rag_tasks, "collection_tenant", AsyncMock(return_value="app"))
+    return MagicMock(ingest_file=AsyncMock(), store=MagicMock())
+
+
+@pytest.mark.parametrize("status", ["done", "error"])
+async def test_an_ingestion_of_a_document_no_longer_processing_writes_nothing(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    """A task the sweeper took for lost runs late: its document failed (swept) or was ingested
+    by its owner's retry; it writes no second copy of the vectors."""
+    document = await _document(database, status=status)
+    ingestion = _no_ingestion(database, monkeypatch)
 
     result = await rag_tasks._ingest(ingestion, str(document), "kb", str(uuid.uuid4()), False)
 
-    assert result["status"] == "done"
+    assert result["status"] == status
     ingestion.ingest_file.assert_not_awaited()
+    assert (await _status(database, RAGDocument, document))[0] == status
+
+
+async def test_a_started_ingestion_is_measured_from_its_start_not_from_its_upload(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Queued past the threshold, then started: the sweeper leaves it running."""
+    document = await _document(database, created_at=DOCUMENT_CUTOFF - MINUTE)
+    ingestion = _no_ingestion(database, monkeypatch)
+    ingestion.ingest_file.side_effect = RuntimeError("stop after the start")
+    monkeypatch.setattr(StoredObjectService, "copy_to_file", AsyncMock())
+
+    with pytest.raises(RuntimeError):
+        await rag_tasks._ingest(ingestion, str(document), "kb", str(uuid.uuid4()), False)
+    report = await stale_jobs.sweep(lambda: _sessions(database), now=NOW)
+
+    assert report.documents == []
+    assert (await _status(database, RAGDocument, document))[0] == "processing"
+
+
+async def test_a_sync_is_measured_from_its_start_and_a_swept_one_does_not_run(
+    database: SegregatedDatabase,
+) -> None:
+    from app.services.rag_sync import RAGSyncService
+
+    started = await _sync_log(database, started_at=SYNC_CUTOFF - MINUTE)
+    swept = await _sync_log(database, started_at=SYNC_CUTOFF - MINUTE)
+    async with database.system() as session:
+        await session.execute(update(SyncLog).where(SyncLog.id == swept).values(status="error"))
+        await session.commit()
+
+    async with _sessions(database) as session:
+        assert await RAGSyncService(session).start_attempt(str(started)) is True
+        assert await RAGSyncService(session).start_attempt(str(swept)) is False
+    report = await stale_jobs.sweep(lambda: _sessions(database), now=NOW)
+
+    assert report.syncs == []
+    assert (await _status(database, SyncLog, started))[0] == "running"
+
+
 {%- if use_celery %}
 
 
@@ -274,7 +359,9 @@ def test_the_arq_worker_runs_and_schedules_the_sweep() -> None:
     from app.worker.arq_app import WorkerSettings
     from app.worker.tasks.rag_sweep_tasks import sweep_stale_rag_jobs_task
 
-    registered = {getattr(function, "__wrapped__", function) for function in WorkerSettings.functions}
+    # Plain coroutines, or arq Functions with limits of their own (the ingestion and sync jobs).
+    coroutines = (getattr(function, "coroutine", function) for function in WorkerSettings.functions)
+    registered = {getattr(coroutine, "__wrapped__", coroutine) for coroutine in coroutines}
     assert sweep_stale_rag_jobs_task in registered
     jobs = {getattr(job.coroutine, "__wrapped__", job.coroutine): job for job in WorkerSettings.cron_jobs}
     assert jobs[sweep_stale_rag_jobs_task].minute == set(range(0, 60, limits.STALE_SWEEP_EVERY_MINUTES))

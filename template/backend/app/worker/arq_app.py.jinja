@@ -5,9 +5,23 @@ import logging
 from typing import Any
 
 from arq import cron
+{%- if enable_rag %}
+from arq.worker import func
+{%- endif %}
 
 from app.worker.arq_pool import REDIS_SETTINGS
-from app.worker.limits import ARQ_JOB_TIMEOUT, ARQ_MAX_TRIES{% if enable_rag %}, STALE_SWEEP_EVERY_MINUTES{% endif %}
+from app.worker.limits import (
+    ARQ_JOB_TIMEOUT,
+    ARQ_MAX_TRIES,
+{%- if enable_rag %}
+    INGESTION_MAX_RETRIES,
+    INGESTION_TIME_LIMIT,
+    SOURCE_SYNC_MAX_RETRIES,
+    STALE_SWEEP_EVERY_MINUTES,
+    SYNC_MAX_RETRIES,
+    SYNC_TIME_LIMIT,
+{%- endif %}
+)
 from app.worker.telemetry import setup_worker, shutdown_worker, traced
 {%- if enable_rag %}
 from app.worker.tasks.rag_tasks import (
@@ -60,9 +74,11 @@ class WorkerSettings:
 {%- if enable_rag %}
         # Keelstone: the jobs the API enqueues by name are registered (upstream registered only
         # the sync of one source, so uploads and local syncs never ran).
-        traced(ingest_document_task),
-        traced(sync_collection_task),
-        traced(sync_single_source_task),
+        # Keelstone: with the time limits and runs of every backend (app/worker/limits.py), which
+        # the sweeper of unfinished jobs reads; upstream gave them the 300 seconds of every job.
+        func(traced(ingest_document_task), timeout=INGESTION_TIME_LIMIT, max_tries=INGESTION_MAX_RETRIES + 1),
+        func(traced(sync_collection_task), timeout=SYNC_TIME_LIMIT, max_tries=SYNC_MAX_RETRIES + 1),
+        func(traced(sync_single_source_task), timeout=SYNC_TIME_LIMIT, max_tries=SOURCE_SYNC_MAX_RETRIES + 1),
         traced(sweep_stale_rag_jobs_task),
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
@@ -112,7 +128,8 @@ class WorkerSettings:
     on_shutdown = shutdown
 
     max_jobs = 10
-    # Keelstone: from app/worker/limits.py, which the sweeper of unfinished jobs reads.
+    # Keelstone: from app/worker/limits.py, which the sweeper of unfinished jobs reads (the
+    # ingestion and sync jobs have their own, above).
     job_timeout = ARQ_JOB_TIMEOUT
     max_tries = ARQ_MAX_TRIES
     keep_result = 3600

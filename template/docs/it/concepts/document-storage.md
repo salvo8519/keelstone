@@ -1,6 +1,6 @@
 ---
 source: concepts/document-storage.md
-source_hash: f176ad3c9dec
+source_hash: a4ca660d2f43
 ---
 # Archiviazione dei documenti
 
@@ -144,27 +144,42 @@ sincronizzazione `running`, e si può riprovare solo un documento fallito. Un jo
 worker (ogni 10 minuti, allo stesso modo su Taskiq, Celery e ARQ) li segna come falliti, con un
 motivo proprio: "L'elaborazione del documento si è interrotta prima della fine" per un
 documento, che il proprietario può poi riprovare, e "La sincronizzazione si è interrotta prima
-della fine" per una sincronizzazione, che si può avviare di nuovo.
+della fine" per una sincronizzazione, che si può avviare di nuovo. Ogni documento fallito viene
+annunciato sullo stream di stato della sua organizzazione (`GET /api/v1/rag/status/stream`), come
+i risultati del worker.
 
-Un job viene chiuso solo quando è più vecchio dell'esecuzione più lunga consentita dal suo
-backend dei task, più `RAG_STALE_JOB_MARGIN_MINUTES` (15 per impostazione predefinita).
-L'esecuzione più lunga si calcola dai limiti che il backend applica, definiti una sola volta in
-`app/worker/limits.py`:
+Ogni backend dei task esegue un'ingestione per al massimo 6 minuti e una sincronizzazione per al
+massimo 12, limiti definiti una sola volta in `app/worker/limits.py`. Un job viene chiuso solo
+quando è più vecchio dell'esecuzione più lunga consentita dal suo backend dei task, più
+`RAG_STALE_JOB_MARGIN_MINUTES` (15 per impostazione predefinita):
 
 | Backend dei task | Esecuzione più lunga di un'ingestione | Esecuzione più lunga di una sincronizzazione | Perché |
 | --- | --- | --- | --- |
 | Taskiq | 6 minuti | 12 minuti | Il `timeout` del task; un task non viene ripetuto. |
 | Celery | 85 minuti | 110 minuti | Ogni tentativo al suo limite rigido con la sua attesa prima del nuovo tentativo, e l'ora dopo la quale il broker passa il task di un worker morto a un altro (`visibility_timeout`), che esegue di nuovo il tentativo in corso. |
-| ARQ | 26 minuti | 26 minuti | Fino a cinque esecuzioni del timeout del job (5 minuti) e i 10 secondi prima che ARQ esegua di nuovo un job il cui worker è morto. |
+| ARQ | 37 minuti | 37 minuti | Fino a tre esecuzioni (due per una sincronizzazione locale), ognuna avviata al più 12 minuti e 10 secondi dopo la precedente: ARQ esegue di nuovo un job il cui worker è morto quando è passato il suo timeout più lungo. |
 
-L'età di un documento si conta dal caricamento o dall'ultimo nuovo tentativo, quella di una
-sincronizzazione dal suo avvio. Un job ancora in coda oltre quel tempo conta come perso: se
-viene eseguito più tardi registra il suo risultato come di consueto, e un documento già
-ingerito dal nuovo tentativo del proprietario non viene ingerito due volte. Aumentare il margine
-quando la coda può trattenere i caricamenti più a lungo. Lo sweep è un solo aggiornamento
-condizionale per tabella, quindi due sweep contemporanei cambiano ogni riga una volta sola;
-registra nei log il numero e gli identificativi delle righe cambiate (`stale_rag_jobs_failed`),
-mai un nome di file.
+L'età di un job si conta dall'avvio del suo ultimo tentativo: il worker lo registra sul documento
+o sulla sincronizzazione quando parte. Prima del primo tentativo si conta dal caricamento, dal
+nuovo tentativo o dal momento in cui la sincronizzazione è stata messa in coda, quindi un job
+ancora in coda oltre la soglia conta come perso. Quando viene eseguito trova il documento o la
+sincronizzazione falliti e non fa nulla; il proprietario lo riprova. Aumentare il margine quando
+la coda può trattenere i caricamenti più a lungo. Distinguere un job ancora in coda da uno perso
+prima di partire richiede una colonna per l'avvio di ogni tentativo, prevista dopo la migrazione
+`k0023`.
+
+Lo sweep è un solo aggiornamento condizionale per tabella, quindi due sweep contemporanei
+cambiano ogni riga una volta sola; registra nei log il numero e gli identificativi delle righe
+cambiate (`stale_rag_jobs_failed`), mai un nome di file.
+
+### Sincronizzazioni pianificate
+
+Lo scheduler controlla le sorgenti pianificate ogni minuto. Apre il log di sincronizzazione di
+un'esecuzione quando la mette in coda e salta una sorgente con una sincronizzazione in corso,
+quindi una sincronizzazione più lunga di un minuto non viene rimessa in coda; due scheduler
+contemporanei mettono in coda una sorgente una volta sola (la sorgente viene bloccata e il
+secondo scheduler la salta). Un log di sincronizzazione fallito per opera dello sweeper consente
+di rimettere in coda la sorgente.
 
 ## Limiti
 

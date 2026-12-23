@@ -12,6 +12,7 @@ from sqlalchemy import func, select, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.sync_log import SyncLog
+from app.db.results import affected_rows
 
 
 async def get_by_id(db: AsyncSession, sync_id: UUID) -> SyncLog | None:
@@ -58,11 +59,30 @@ async def create(
     return log
 
 
+async def start_attempt(db: AsyncSession, sync_id: UUID) -> bool:
+    """Keelstone: record that a worker starts a running sync; False when it is no longer running
+    (failed by the sweeper, cancelled, finished) or gone. The sweeper counts from here."""
+    result = await db.execute(
+        sql_update(SyncLog)
+        .where(SyncLog.id == sync_id, SyncLog.status == "running")
+        .values(updated_at=func.now())
+        .execution_options(synchronize_session=False)
+    )
+    return bool(affected_rows(result))
+
+
+async def has_unfinished(db: AsyncSession, sync_source_id: UUID) -> bool:
+    """Keelstone: a sync of the source is still running (queued or started)."""
+    query = select(SyncLog.id).where(SyncLog.sync_source_id == sync_source_id, SyncLog.status == "running")
+    return (await db.execute(query.limit(1))).scalar_one_or_none() is not None
+
+
 async def fail_stale(db: AsyncSession, *, before: datetime, error_message: str) -> list[UUID]:
     """Keelstone: mark failed the syncs running since before ``before``; their ids.
 
     One conditional update, so a concurrent sweep changes each row once (as
-    ``rag_document.fail_stale``).
+    ``rag_document.fail_stale``). A sync is created running when it is queued, and its worker
+    touches ``updated_at`` when an attempt starts (``start_attempt``).
     """
     result = await db.execute(
         sql_update(SyncLog)

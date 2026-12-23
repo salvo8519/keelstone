@@ -1,10 +1,14 @@
 {%- if use_celery or use_taskiq or use_arq %}
 """Time limits and retries of the ingestion and sync jobs (Keelstone).
 
-One source for the task backend, which enforces them, and for the sweeper of the jobs a killed
-worker left unfinished (``app/services/rag/stale_jobs.py``). The sweeper ends a job only after
-the longest time it can legitimately take, ``DOCUMENT_LONGEST_RUN`` or ``SYNC_LONGEST_RUN``,
+One source for the task backend, which enforces them, for the parsers, which must stop before
+them, and for the sweeper of the jobs a killed worker left unfinished
+(``app/services/rag/stale_jobs.py``). The sweeper ends a job only after the longest time it can
+legitimately take since its attempt started, ``DOCUMENT_LONGEST_RUN`` or ``SYNC_LONGEST_RUN``,
 plus ``RAG_STALE_JOB_MARGIN_MINUTES``: a job that may still run is never ended.
+
+Every backend runs an ingestion for at most ``INGESTION_TIME_LIMIT`` seconds and a sync for at
+most ``SYNC_TIME_LIMIT``.
 """
 
 from datetime import timedelta
@@ -12,23 +16,30 @@ from datetime import timedelta
 # Minutes between two runs of the sweeper; a divisor of 60 (it is a cron step on every backend).
 STALE_SWEEP_EVERY_MINUTES = 10
 
-{%- if use_celery or use_taskiq %}
-
-# Seconds an attempt of a job may run.
+# Seconds an attempt of a job may run. The soft limit comes first: on Celery it raises in the
+# task, so the attempt can fail cleanly before the hard limit kills it.
+INGESTION_SOFT_TIME_LIMIT = 300
 INGESTION_TIME_LIMIT = 360
+SYNC_SOFT_TIME_LIMIT = 600
 SYNC_TIME_LIMIT = 720
+
+# Seconds a parser may take on one file (LITEPARSE_TIMEOUT_SECONDS by default, and its upper
+# bound): it ends before the soft limit of the ingestion, leaving a minute to chunk and embed.
+PARSER_TIMEOUT = INGESTION_SOFT_TIME_LIMIT - 60
+
+{%- if use_celery or use_arq %}
+
+# Runs of a job after the first: Celery retries a failed attempt; ARQ runs again a job whose
+# worker died.
+INGESTION_MAX_RETRIES = 2
+SYNC_MAX_RETRIES = 1
+SOURCE_SYNC_MAX_RETRIES = 2
 {%- endif %}
 
 {%- if use_celery %}
 
-# Celery: the soft limit raises in the task, the hard limit kills the attempt.
-INGESTION_SOFT_TIME_LIMIT = 300
-SYNC_SOFT_TIME_LIMIT = 600
-# Retries after the first attempt, and the seconds a retry waits.
-INGESTION_MAX_RETRIES = 2
+# Seconds a Celery retry waits.
 INGESTION_RETRY_DELAY = 30
-SYNC_MAX_RETRIES = 1
-SOURCE_SYNC_MAX_RETRIES = 2
 SYNC_RETRY_DELAY = 60
 # Seconds after which the broker hands a task whose worker died to another worker (the Redis
 # transport; Celery's default, set explicitly in app/worker/celery_app.py). The task then runs
@@ -40,9 +51,7 @@ def _longest_run(time_limit: int, max_retries: int, retry_delay: int) -> timedel
     """Every attempt at its hard limit with its retry delay, one attempt run again after a
     redelivery."""
     attempts = max_retries + 1
-    return timedelta(
-        seconds=VISIBILITY_TIMEOUT + (attempts + 1) * time_limit + max_retries * retry_delay
-    )
+    return timedelta(seconds=VISIBILITY_TIMEOUT + (attempts + 1) * time_limit + max_retries * retry_delay)
 
 
 DOCUMENT_LONGEST_RUN = _longest_run(INGESTION_TIME_LIMIT, INGESTION_MAX_RETRIES, INGESTION_RETRY_DELAY)
@@ -58,14 +67,15 @@ DOCUMENT_LONGEST_RUN = timedelta(seconds=INGESTION_TIME_LIMIT)
 SYNC_LONGEST_RUN = timedelta(seconds=SYNC_TIME_LIMIT)
 {%- elif use_arq %}
 
-# ARQ: one timeout for every job (WorkerSettings.job_timeout). A job that raises is not retried,
-# but a job whose worker died runs again once its in-progress key expires (the longest timeout
-# plus ARQ_IN_PROGRESS_EXTRA seconds), up to ARQ_MAX_TRIES runs in all.
+# ARQ: the timeout of the other jobs (WorkerSettings.job_timeout) and their runs in all
+# (WorkerSettings.max_tries); the ingestion and sync jobs have their own (app/worker/arq_app.py).
 ARQ_JOB_TIMEOUT = 300
 ARQ_MAX_TRIES = 5
-ARQ_IN_PROGRESS_EXTRA = 10
+# A job that raises is not run again, but a job whose worker died is, once its in-progress key
+# expires: ARQ keeps it for the longest timeout of the worker plus 10 seconds.
+ARQ_IN_PROGRESS = max(ARQ_JOB_TIMEOUT, INGESTION_TIME_LIMIT, SYNC_TIME_LIMIT) + 10
 
-DOCUMENT_LONGEST_RUN = timedelta(seconds=ARQ_MAX_TRIES * (ARQ_JOB_TIMEOUT + ARQ_IN_PROGRESS_EXTRA))
-SYNC_LONGEST_RUN = DOCUMENT_LONGEST_RUN
+DOCUMENT_LONGEST_RUN = timedelta(seconds=(INGESTION_MAX_RETRIES + 1) * ARQ_IN_PROGRESS)
+SYNC_LONGEST_RUN = timedelta(seconds=(max(SYNC_MAX_RETRIES, SOURCE_SYNC_MAX_RETRIES) + 1) * ARQ_IN_PROGRESS)
 {%- endif %}
 {%- endif %}

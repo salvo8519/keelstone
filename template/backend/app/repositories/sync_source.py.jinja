@@ -60,6 +60,17 @@ async def get_due_for_sync(db: AsyncSession) -> list[SyncSource]:
     ]
 
 
+async def lock_for_sync(db: AsyncSession, source_id: UUID) -> SyncSource | None:
+    """Keelstone: lock a source to queue its sync; None when another transaction holds it.
+
+    ``SKIP LOCKED``: a second scheduler skips the source instead of waiting, and one that comes
+    after the first committed finds its sync running (``sync_log.has_unfinished``, read after the
+    lock, in a later snapshot).
+    """
+    query = select(SyncSource).where(SyncSource.id == source_id).with_for_update(skip_locked=True)
+    return (await db.execute(query)).scalar_one_or_none()
+
+
 async def create(
     db: AsyncSession,
     *,

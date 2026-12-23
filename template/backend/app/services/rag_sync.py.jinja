@@ -124,6 +124,11 @@ class RAGSyncService:
             )
         return log
 
+    async def start_attempt(self, sync_id: str) -> bool:
+        """Keelstone: a worker starts the sync; False when it is no longer running (failed by the
+        sweeper of unfinished jobs, cancelled, finished) or gone, and must not run."""
+        return await sync_log_repo.start_attempt(self.db, UUID(sync_id))
+
     async def create_sync_log(
         self,
         *,

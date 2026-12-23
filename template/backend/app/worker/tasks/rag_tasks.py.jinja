@@ -12,7 +12,6 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
-import redis.asyncio as aioredis
 {%- if use_celery %}
 from celery import shared_task
 {%- elif use_taskiq %}
@@ -23,8 +22,7 @@ from prefect import flow
 
 from app.core.config import settings
 from app.db.session import get_worker_db_context
-from app.repositories import sync_source as sync_source_repo
-from app.services.rag.config import DocumentExtensions, rag_status_channel
+from app.services.rag.config import DocumentExtensions
 from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.file_logs import FileTaskError, file_ref, log_file_error
@@ -33,6 +31,7 @@ from app.services.rag.models import IngestionFailure
 from app.services.knowledge_base import collection_tenant, source_tenant
 from app.services.sync_source import SyncSourceService
 from app.services.rag.vectorstore import build_vector_store
+from app.services.rag_status import StatusEvent, publish_statuses
 {%- if use_arq %}
 from app.worker.telemetry import enqueue
 {%- endif %}
@@ -209,14 +208,8 @@ def sync_single_source_task(self: Any, source_id: str, sync_log_id: str | None =
 @shared_task
 def check_scheduled_syncs() -> None:
     """Periodic task: find sources due for sync and dispatch individual tasks."""
-    async def _check() -> None:
-        async with get_worker_db_context() as db:
-            sources = await sync_source_repo.get_due_for_sync(db)
-            for source in sources:
-                sync_single_source_task.delay(str(source.id))
-            logger.info("Scheduled sync check: dispatched %d source(s)", len(sources))
-
-    asyncio.run(_check())
+    for source_id, sync_log_id in asyncio.run(_claim_due_syncs()):
+        sync_single_source_task.delay(source_id, sync_log_id)
 {%- elif use_taskiq %}
 
 
@@ -230,11 +223,8 @@ async def sync_single_source_task(source_id: str, sync_log_id: str | None = None
 @broker.task
 async def check_scheduled_syncs() -> None:
     """Periodic task: find sources due for sync and dispatch individual tasks."""
-    async with get_worker_db_context() as db:
-        sources = await sync_source_repo.get_due_for_sync(db)
-        for source in sources:
-            await sync_single_source_task.kiq(str(source.id))
-        logger.info("Scheduled sync check: dispatched %d source(s)", len(sources))
+    for source_id, sync_log_id in await _claim_due_syncs():
+        await sync_single_source_task.kiq(source_id, sync_log_id)
 {%- elif use_arq %}
 
 
@@ -246,11 +236,8 @@ async def sync_single_source_task(ctx: dict, source_id: str, sync_log_id: str | 
 
 async def check_scheduled_syncs(ctx: dict) -> None:
     """Periodic task: find sources due for sync and dispatch individual tasks."""
-    async with get_worker_db_context() as db:
-        sources = await sync_source_repo.get_due_for_sync(db)
-        for source in sources:
-            await enqueue("sync_single_source_task", str(source.id))
-        logger.info("Scheduled sync check: dispatched %d source(s)", len(sources))
+    for source_id, sync_log_id in await _claim_due_syncs():
+        await enqueue("sync_single_source_task", source_id, sync_log_id)
 
 {%- elif use_prefect %}
 
@@ -292,15 +279,24 @@ async def sync_single_source_flow(source_id: str, sync_log_id: str | None = None
 async def check_scheduled_syncs_flow() -> None:
     """Scheduled flow: find sources due for sync and dispatch individual flows."""
     import asyncio
-    async with get_worker_db_context() as db:
-        sources = await sync_source_repo.get_due_for_sync(db)
-        tasks = [asyncio.create_task(sync_single_source_flow(str(source.id))) for source in sources]
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        logger.info("Scheduled sync check: dispatched %d source(s)", len(sources))
+    tasks = [
+        asyncio.create_task(sync_single_source_flow(source_id, sync_log_id))
+        for source_id, sync_log_id in await _claim_due_syncs()
+    ]
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 {%- endif %}
 
 
+
+
+async def _claim_due_syncs() -> list[tuple[str, str]]:
+    """Keelstone: the due sources with no sync running, each with the sync log opened for its
+    run, committed before the runs are queued (SyncSourceService.claim_due_syncs)."""
+    async with get_worker_db_context() as db:
+        claims = await SyncSourceService(db).claim_due_syncs()
+    logger.info("Scheduled sync check: %d source(s) to sync", len(claims))
+    return claims
 
 
 async def _run_ingestion(rag_document_id: str, collection_name: str, stored_object_id: str, replace: bool) -> dict[str, Any]:
@@ -321,16 +317,16 @@ async def _ingest(ingestion_service: IngestionService, rag_document_id: str, col
         # Keelstone: the file name is read from the document, not passed with the task: task
         # backends log the arguments of a task (Celery writes them with a failure).
         try:
-            document = await RAGDocumentService(db).get_document(rag_document_id)
+            document, started = await RAGDocumentService(db).start_attempt(rag_document_id)
         except NotFoundError:
             logger.info("Document %s deleted before its ingestion", rag_document_id)
             return {"status": "deleted", "document_id": None}
-        # Keelstone: a second run of an ingested document writes no second copy of its vectors:
-        # a task the sweeper took for lost (app/services/rag/stale_jobs.py) and its owner's
-        # retry both run, one after the other.
-        if document.status == "done":
-            logger.info("Document %s already ingested", rag_document_id)
-            return {"status": "done", "document_id": document.vector_document_id}
+        # Keelstone: only a processing document is ingested. A task the sweeper took for lost
+        # (app/services/rag/stale_jobs.py) finds it failed, or ingested by its owner's retry,
+        # and writes no second copy of its vectors.
+        if not started:
+            logger.info("Document %s is %s: nothing to ingest", rag_document_id, document.status)
+            return {"status": document.status, "document_id": document.vector_document_id}
         source_path = document.filename
     # Keelstone: the worker reads the stored original (local disk or S3) into a private
     # temporary directory, removed when the ingestion ends; it needs no disk shared with
@@ -368,6 +364,12 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
 
     from app.services.rag_sync import local_sync_files
 
+    # Keelstone: a sync the sweeper of unfinished jobs failed, or its owner cancelled, while it
+    # waited in the queue does not run; a started one is recorded for the sweeper.
+    async with get_worker_db_context() as db:
+        if not await RAGSyncService(db).start_attempt(sync_log_id):
+            logger.info("Sync %s is no longer running: nothing to do", sync_log_id)
+            return {"status": "skipped", "ingested": 0, "updated": 0, "skipped": 0, "failed": 0}
     if not Path(path).exists():
         # Keelstone: the server's path stays in the log, not in the sync log users read.
         logger.error("Sync %s: its path was not found", sync_log_id)
@@ -471,14 +473,8 @@ async def _update_status(rag_document_id: str, status: str, error_message: str |
 
 
 async def _notify_ws(organization_id: object | None, rag_document_id: str, status: str, filename: str) -> None:
-    try:
-        r = aioredis.from_url(f"redis://{settings.REDIS_HOST}:{settings.REDIS_PORT}/{settings.REDIS_DB}")  # type: ignore[no-untyped-call]
-        await r.publish(rag_status_channel(organization_id), json.dumps({
-            "document_id": rag_document_id, "status": status, "filename": filename,
-        }))
-        await r.aclose()
-    except Exception:
-        log_file_error(logger, "Failed to send the status of document %s", rag_document_id, level=logging.WARNING)
+    # Keelstone: one publisher for the worker's status events (app/services/rag_status.py).
+    await publish_statuses([StatusEvent(organization_id, rag_document_id, status, filename)])
 
 
 async def _update_sync_log(sync_log_id: str, status: str, error_message: str | None = None) -> None:
@@ -527,12 +523,15 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
             return {"status": "error", "message": message}
         tenant = found
 
-        # Use existing SyncLog (from API trigger) or create new one (from scheduler)
-        if sync_log_id:
-            log_id = sync_log_id
-        else:
-            log = await source_svc.trigger_sync(source_id)
-            log_id = str(log.id)
+        # Keelstone: the trigger and the scheduler open the sync log when they queue the run
+        # (SyncSourceService.trigger_sync, claim_due_syncs). Upstream's scheduler queued none,
+        # and this task then called trigger_sync, which queued a second run of the source.
+        log_id = sync_log_id or str((await source_svc.open_sync_log(source_id)).id)
+        # A sync the sweeper of unfinished jobs failed, or its owner cancelled, while it waited
+        # in the queue does not run; a started one is recorded for the sweeper.
+        if not await RAGSyncService(db).start_attempt(log_id):
+            logger.info("Sync %s is no longer running: nothing to do", log_id)
+            return {"status": "skipped", "total": 0, "ingested": 0, "skipped": 0, "failed": 0}
 
     connector = connector_cls()
     # Built once the source is known to run: a refused source needs no embeddings client.

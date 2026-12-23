@@ -508,6 +508,27 @@ parser to configure.
 
 {%- endif %}
 
+{%- if enable_rag and (use_celery or use_taskiq or use_arq) %}
+
+## Time limits of ingestion and sync jobs
+
+The limits are code, not settings: they are defined once in `app/worker/limits.py` and read by
+the task backend, the parsers and the sweeper of unfinished jobs
+(`docs/en/concepts/document-storage.md`). Every task backend applies the same ones:
+
+| Job | Soft limit | Hard limit |
+|-----|------------|------------|
+| Ingestion of a document | 5 minutes | 6 minutes |
+| Sync of a directory or a source | 10 minutes | 12 minutes |
+
+The soft limit raises in the task on Celery, so the attempt fails cleanly before the hard limit
+stops it; Taskiq and ARQ apply the hard limit (`timeout`). On Taskiq the ingestion and sync tasks
+had no limit before, and on ARQ they had the 5 minutes of every job: a run longer than its limit
+now fails, and its document or sync can be retried. A parser that takes longer than a minute
+before the soft limit of the ingestion (LiteParse: `LITEPARSE_TIMEOUT_SECONDS`, which cannot be
+set higher) stops first, so its document fails with its reason instead of with the task.
+{%- endif %}
+
 {%- if use_celery %}
 
 ## Celery
