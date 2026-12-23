@@ -67,7 +67,7 @@ def test_tenant_of_a_knowledge_base_follows_its_scope() -> None:
 
 
 def test_a_reader_sees_itself_its_organization_and_the_application() -> None:
-    reader = TenantFilter.for_reader(USER_A, ORG_A)
+    reader = TenantFilter.for_reader(USER_A, ORG_A, personal=True)
     assert reader.unrestricted is False
     assert TenantFilter.nobody().unrestricted is False
     assert TenantFilter.everything().unrestricted is True
@@ -75,6 +75,14 @@ def test_a_reader_sees_itself_its_organization_and_the_application() -> None:
     assert reader.allows(APP_TENANT)
     assert not reader.allows(user_tenant(USER_B)) and not reader.allows(organization_tenant(ORG_B))
     assert not reader.allows(None), "vectors without a tenant are never returned"
+
+
+def test_personal_vectors_are_read_in_the_personal_organization_only() -> None:
+    """Keelstone (#88): acting in a team organization, a user does not read their own personal
+    knowledge bases: personal resources are no bridge between organizations."""
+    reader = TenantFilter.for_reader(USER_A, ORG_A, personal=False)
+    assert reader.allows(organization_tenant(ORG_A)) and reader.allows(APP_TENANT)
+    assert not reader.allows(user_tenant(USER_A))
 
 
 def test_without_a_reader_nothing_is_visible() -> None:
@@ -87,7 +95,7 @@ def test_without_a_reader_nothing_is_visible() -> None:
 
 def test_the_reader_of_a_turn_stays_in_its_task() -> None:
     async def turn() -> TenantFilter:
-        set_reader(TenantFilter.for_reader(USER_A, ORG_A))
+        set_reader(TenantFilter.for_reader(USER_A, ORG_A, personal=True))
         return current_reader()
 
     async def main() -> tuple[TenantFilter, TenantFilter]:
@@ -117,7 +125,7 @@ async def test_qdrant_stores_the_tenant_and_filters_every_search() -> None:
     assert await store.search("kb", "q", tenants=TenantFilter.nobody()) == []
     store.client.query_points.assert_not_called()
 
-    await store.search("kb", "q", tenants=TenantFilter.for_reader(USER_A, ORG_A))
+    await store.search("kb", "q", tenants=TenantFilter.for_reader(USER_A, ORG_A, personal=True))
     conditions = store.client.query_points.await_args.kwargs["query_filter"].must
     tenant_condition = next(c for c in conditions if c.key == "tenant")
     assert set(tenant_condition.match.any) == {APP_TENANT, user_tenant(USER_A), organization_tenant(ORG_A)}
@@ -144,9 +152,9 @@ async def test_pgvector_returns_only_the_reader_vectors(pg_store) -> None:
     await store.insert_document(collection, _document("b_secret"), tenant=organization_tenant(ORG_B))
     await store.insert_document(collection, _document("mine"), tenant=user_tenant(USER_B))
 
-    as_a = await store.search(collection, "q", tenants=TenantFilter.for_reader(USER_A, ORG_A), limit=10)
+    as_a = await store.search(collection, "q", tenants=TenantFilter.for_reader(USER_A, ORG_A, personal=True), limit=10)
     assert {r.content for r in as_a} == {"a_secret"}
-    as_b = await store.search(collection, "q", tenants=TenantFilter.for_reader(USER_B, ORG_B), limit=10)
+    as_b = await store.search(collection, "q", tenants=TenantFilter.for_reader(USER_B, ORG_B, personal=True), limit=10)
     assert {r.content for r in as_b} == {"b_secret", "mine"}
     assert await store.search(collection, "q", tenants=TenantFilter.nobody(), limit=10) == []
     everything = await store.search(collection, "q", tenants=TenantFilter.everything(), limit=10)

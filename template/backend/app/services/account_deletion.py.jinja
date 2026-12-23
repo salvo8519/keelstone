@@ -336,6 +336,11 @@ async def _purge(db: AsyncSession, user: User) -> None:
     await account_deletion_repo.delete_pending_invitations_sent_by(db, user_id)
     await account_deletion_repo.delete_pending_invitations_received(db, email)
     await account_deletion_repo.pseudonymise_invitations_received(db, user_id, email, alias)
+    # Keelstone (#88): the memberships end here, by the path of every membership's end, which hands
+    # the user's projects over to each organization's successor (or deletes those nobody else is
+    # in) and writes its audit entries before they are pseudonymised below. The account's own row
+    # cannot take a project with it (projects.owner_id is RESTRICT).
+    await account_deletion_repo.leave_organizations(db, [user_id])
     # Entries written since the pages above (normally none).
     await _rewrite_audit(db, user_id, email, await account_deletion_repo.audit_entries_naming(db, user_id, email))
     await account_deletion_repo.delete_outbox_events(

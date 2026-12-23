@@ -51,6 +51,9 @@ from app.core.security import (
 from app.db.models.user import User, UserRole
 from app.db.session import system_session
 from app.repositories import user_repo
+{%- if enable_teams and use_postgresql %}
+from app.repositories import account_deletion_repo
+{%- endif %}
 from app.schemas.user import UserCreate, UserMe, UserRead, UserRegister, UserUpdate, UserUpdateMe
 {%- if enable_session_management %}
 from app.services.session import uuid_or_none
@@ -212,17 +215,21 @@ class UserService:
 {%- endif %}
 
     async def delete_non_admins(self) -> int:
-{%- if enable_memory %}
         user_ids = await user_repo.list_non_admin_ids(self.db)
+{%- if enable_teams and use_postgresql %}
+        # Keelstone (#88): their memberships end first, by the path of every membership's end
+        # (the purge's), which hands their projects over; the projects that name an owner keep
+        # the account's row otherwise (projects.owner_id is RESTRICT).
+        await account_deletion_repo.leave_organizations(self.db, user_ids)
+{%- endif %}
         deleted = await user_repo.delete_non_admins(self.db)
+{%- if enable_memory %}
         # As in the account purge: the memory store has no foreign key to users, and a
         # failure to clear it rolls the request's transaction back too.
         for user_id in user_ids:
             await forget_user_memory(user_id)
-        return deleted
-{%- else %}
-        return await user_repo.delete_non_admins(self.db)
 {%- endif %}
+        return deleted
 
     async def has_any(self) -> bool:
         return await user_repo.has_any(self.db)

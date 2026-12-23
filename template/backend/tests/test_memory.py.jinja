@@ -312,6 +312,9 @@ async def test_deleting_all_non_admins_forgets_their_memory():
     with (
         patch("app.services.user.user_repo.list_non_admin_ids", AsyncMock(return_value=ids)),
         patch("app.services.user.user_repo.delete_non_admins", AsyncMock(return_value=2)),
+{%- if enable_teams and use_postgresql %}
+        patch("app.services.user.account_deletion_repo.leave_organizations", AsyncMock()),
+{%- endif %}
         patch("app.services.user.forget_user_memory", _forget),
     ):
         deleted = await UserService(MagicMock()).delete_non_admins()

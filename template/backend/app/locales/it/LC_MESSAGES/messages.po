@@ -150,6 +150,12 @@ msgstr "Periodo di grazia troppo lungo"
 msgid "Incorrect password"
 msgstr "Password errata"
 
+msgid "Personal knowledge bases are created in the personal organization"
+msgstr "Le knowledge base personali si creano nell'organizzazione personale"
+
+msgid "Project members must be members of the project's organization"
+msgstr "I membri di un progetto devono essere membri dell'organizzazione del progetto"
+
 msgid "Sign in again to make this change"
 msgstr "Accedi di nuovo per effettuare questa modifica"
 
@@ -346,6 +352,18 @@ msgstr "L'organizzazione personale non può essere eliminata"
 
 msgid "Personal organization not found — please re-register"
 msgstr "Organizzazione personale non trovata: registrati di nuovo"
+
+msgid "Viewers cannot create projects"
+msgstr "I viewer non possono creare progetti"
+
+msgid "Viewers read the organization's content and change nothing in it"
+msgstr "I viewer leggono i contenuti dell'organizzazione e non vi modificano nulla"
+
+msgid "The text contains a character that cannot be stored"
+msgstr "Il testo contiene un carattere che non può essere salvato"
+
+msgid "Your project role does not allow this action"
+msgstr "Il tuo ruolo nel progetto non consente questa azione"
 
 msgid "Project not found"
 msgstr "Progetto non trovato"
@@ -601,6 +619,9 @@ msgstr "Non sei più membro di questa organizzazione."
 
 msgid "The conversation could not be saved, so the agent did not answer. Try again."
 msgstr "Non è stato possibile salvare la conversazione, quindi l'agente non ha risposto. Riprova."
+
+msgid "Viewers read the organization's conversations and do not chat with the agent."
+msgstr "I viewer leggono le conversazioni dell'organizzazione e non usano la chat con l'agente."
 
 msgid "There is no pending action to resume."
 msgstr "Non ci sono azioni in sospeso da riprendere."

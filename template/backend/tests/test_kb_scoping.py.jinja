@@ -30,13 +30,25 @@ class TestKBAccessControl:
 
     @pytest.mark.anyio
     async def test_personal_kb_visible_to_owner(self, mock_db):
-        user_id = uuid.uuid4()
-        kb = _kb("personal", owner_user_id=user_id)
+        user_id, personal = uuid.uuid4(), uuid.uuid4()
+        kb = _kb("personal", owner_user_id=user_id, organization_id=personal)
 
         with patch("app.repositories.knowledge_base_repo.get_by_id", new=AsyncMock(return_value=kb)):
             svc = KnowledgeBaseService(mock_db)
-            result = await svc.get(kb.id, user_id=user_id)
+            result = await svc.get(kb.id, user_id=user_id, organization_id=personal)
             assert result is kb
+
+    @pytest.mark.anyio
+    async def test_personal_kb_hidden_from_its_owner_in_another_organization(self, mock_db):
+        """Keelstone (#88): a personal knowledge base is no bridge between organizations."""
+        user_id = uuid.uuid4()
+        kb = _kb("personal", owner_user_id=user_id, organization_id=uuid.uuid4())
+
+        with patch("app.repositories.knowledge_base_repo.get_by_id", new=AsyncMock(return_value=kb)):
+            svc = KnowledgeBaseService(mock_db)
+            for organization in (uuid.uuid4(), None):
+                with pytest.raises(NotFoundError):
+                    await svc.get(kb.id, user_id=user_id, organization_id=organization)
 
     @pytest.mark.anyio
     async def test_personal_kb_hidden_from_other_user(self, mock_db):
@@ -125,8 +137,8 @@ class TestKBAccessControl:
 
     @pytest.mark.anyio
     async def test_personal_kb_owner_can_delete(self, mock_db):
-        user_id = uuid.uuid4()
-        kb = _kb("personal", owner_user_id=user_id)
+        user_id, personal = uuid.uuid4(), uuid.uuid4()
+        kb = _kb("personal", owner_user_id=user_id, organization_id=personal)
 
         store = MagicMock(list_collections=AsyncMock(return_value=[]), delete_collection=AsyncMock())
         with patch("app.repositories.knowledge_base_repo.get_by_id", new=AsyncMock(return_value=kb)), \
@@ -134,7 +146,7 @@ class TestKBAccessControl:
              patch("app.repositories.knowledge_base_repo.delete", new=AsyncMock(return_value=True)), \
              patch("app.repositories.sync_source.get_all", new=AsyncMock(return_value=[])):
             svc = KnowledgeBaseService(mock_db)
-            await svc.delete(kb.id, user_id=user_id, vector_store=store)
+            await svc.delete(kb.id, user_id=user_id, organization_id=personal, vector_store=store)
 
     @pytest.mark.anyio
     async def test_personal_kb_non_owner_cannot_delete(self, mock_db):

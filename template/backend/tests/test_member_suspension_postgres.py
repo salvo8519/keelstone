@@ -332,7 +332,7 @@ async def test_an_open_chat_refuses_the_next_turn_in_that_organization(
     async def turn(organization: uuid.UUID) -> Any:
         with (
             patch("app.services.agent.get_db_context", app_session),
-            acting_as(Principal(user_id=member.id)),
+            acting_as(Principal(user_id=member.id, organization_id=organization)),
         ):
             return await persist_user_turn(
                 member,
@@ -345,11 +345,11 @@ async def test_an_open_chat_refuses_the_next_turn_in_that_organization(
     assert (await turn(team.id))[2] == str(team.id)
     await _suspend(client, team, "admin", "member")
 
-    # Keelstone (organization segregation): the database no longer shows a suspended member the
-    # conversations of that organization, their own included, so the turn finds none.
+    # Keelstone: the turn acts in that organization (#88: every turn binds one) and is refused
+    # there; the database no longer shows a suspended member its conversations either.
     with pytest.raises(TurnRefused) as refused:
         await turn(team.id)
-    assert refused.value.code == AgentError.CONVERSATION_NOT_AVAILABLE
+    assert refused.value.code == AgentError.MEMBERSHIP_SUSPENDED
     assert (await turn(team.other))[2] == str(team.other)
 
 
@@ -721,10 +721,13 @@ async def test_an_attachment_follows_its_organization(client, team, database) ->
         )
         await db.commit()
     info = f"{API}/files/{attached}/info"
-    assert (await client.get(info, headers=team.headers("member"))).status_code == 200
+    assert (await client.get(info, headers=team.headers("member", team.id))).status_code == 200
+    # Keelstone (#88): read in the conversation's organization only, not from the personal one.
+    assert (await client.get(info, headers=team.headers("member"))).status_code == 404
 
     await _suspend(client, team, "admin", "member")
 
+    assert (await client.get(info, headers=team.headers("member", team.id))).status_code == 403
     assert (await client.get(info, headers=team.headers("member"))).status_code == 404
 
 

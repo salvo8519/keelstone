@@ -239,12 +239,22 @@ class Conversation(Base, TimestampMixin):
     )
 {%- endif %}
 {%- if enable_teams and use_jwt %}
+{%- if use_postgresql %}
+    # Keelstone (#88): every conversation belongs to an organization, and goes with it (k0023).
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+{%- else %}
     organization_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("organizations.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
     )
+{%- endif %}
 {%- endif %}
 {%- if use_pydantic_deep and use_jwt %}
     project_id: Mapped[uuid.UUID | None] = mapped_column(

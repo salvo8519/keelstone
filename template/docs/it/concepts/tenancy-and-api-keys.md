@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 2c4828550a51 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: d2a2f1ac91b7 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -9,12 +9,22 @@ i loro dati restano separati e come gli altri sistemi ottengono l'accesso.
 Ogni utente ha un'organizzazione personale e può appartenere ad altre, con un ruolo: owner,
 admin, member o viewer. Il frontend permette di scegliere l'organizzazione attiva; ogni
 richiesta la porta nell'header `X-Organization-Id`, e il backend verifica l'appartenenza prima
-di usarla.
+di usarla. Una richiesta che non ne indica nessuna agisce nell'organizzazione personale
+dell'utente: ogni richiesta agisce in una sola organizzazione.
 
-Il database separa i tenant in base all'appartenenza: le richieste di un utente possono leggere
-le righe delle organizzazioni a cui appartiene. L'organizzazione attiva decide dove vanno i
-nuovi dati dell'organizzazione e cosa elencano le schermate. Anche le conversazioni sono
-delimitate da essa (vedi sotto). Le API key agiscono solo per la loro organizzazione.
+| Ruolo | Nell'organizzazione |
+| --- | --- |
+| Owner | Tutto ciò che fa un admin, e assegna o trasferisce il ruolo owner. |
+| Admin | Gestisce membri e viewer, inviti e API key, e lavora come un member. |
+| Member | Apre conversazioni e usa la chat con l'agente, crea progetti e modifica le knowledge base dell'organizzazione. |
+| Viewer | Solo lettura ovunque: legge ciò che gli è condiviso e le knowledge base dell'organizzazione, e non scrive nulla. La chat con l'agente rifiuta un viewer all'apertura (codice di chiusura `4003`) e a ogni turno; creare una conversazione, un messaggio, una valutazione, una condivisione o un link, o caricare un file risponde `403` con il codice `READ_ONLY`, anche in una conversazione scritta prima; il database rifiuta le stesse scritture. Un viewer non rinomina, non archivia e non elimina nemmeno le sue conversazioni: la cancellazione dei suoi dati personali passa dalla cancellazione dell'account. |
+
+Il database separa i tenant in base all'appartenenza e all'organizzazione attiva: le richieste
+di un utente leggono le righe dell'organizzazione attiva, come membro attivo, e le sue risorse
+personali solo quando l'organizzazione attiva è quella personale (vedi sotto). Una transazione
+che non lega alcuna organizzazione non legge né le une né le altre. L'organizzazione
+attiva decide anche dove vanno i nuovi dati e cosa elencano le schermate. Le API key agiscono
+solo per la loro organizzazione.
 
 ## Segregazione delle organizzazioni
 
@@ -31,7 +41,7 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   suoi messaggi, chiamate ai tool e valutazioni.
 - Una conversazione si condivide solo con un membro attivo della sua organizzazione. Una
   condivisione con un utente che non lo è non concede nulla, ed è rifiutata quando viene
-  creata. Una conversazione senza organizzazione non si condivide con nessuno.
+  creata. Ogni conversazione appartiene a un'organizzazione.
 - `GET /api/v1/conversations/shared-with-me` elenca solo le conversazioni condivise con
   l'utente nell'organizzazione attiva. Il WebSocket della chat agisce nell'organizzazione
   indicata quando viene aperto (`organization_id` nell'handshake), e vi crea le sue
@@ -42,9 +52,47 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   `membership_suspended`), e nemmeno un turno in pausa su una domanda dell'agente o su
   un'azione in attesa, quando il client risponde o lo riprende; anche una sessione terminata
   chiude la connessione in quel momento.
+- Le risorse personali stanno nell'organizzazione personale dell'utente e si raggiungono solo
+  quando la richiesta agisce in essa: le knowledge base personali (con i loro documenti, le
+  sorgenti di sincronizzazione e i vettori), gli oggetti personali e i file di chat caricati lì.
+  Agendo in un'altra organizzazione l'utente non ne vede nessuna, quindi non fanno da ponte tra
+  organizzazioni. Una knowledge base personale si crea solo nell'organizzazione personale
+  (altrove `400`).
+- Knowledge base, documenti, sorgenti di sincronizzazione e oggetti di un'organizzazione li
+  raggiungono i suoi membri attivi mentre è l'organizzazione attiva, e le sue API key.
+- Un file di chat (`POST /api/v1/files/upload`) si carica nell'organizzazione attiva: il suo
+  contenuto è salvato come oggetto di quell'organizzazione, o come oggetto personale
+  nell'organizzazione personale, e finché non è allegato a un messaggio si legge solo lì.
 - Un file allegato a un messaggio appartiene dove sta il messaggio: si legge solo attraverso il
   messaggio, quindi un membro sospeso o rimosso dall'organizzazione, compreso chi lo ha
-  caricato, non lo legge più.
+  caricato, non lo legge più. Chi ha caricato un file personale allegato prima di questa regola
+  ne legge ancora il contenuto con il messaggio.
+- Un progetto della risposta `pydantic_deep` appartiene all'organizzazione in cui è creato. Il
+  proprietario e i membri del progetto lo raggiungono solo lì, come membri attivi di
+  quell'organizzazione, e solo i membri di quell'organizzazione diventano membri del progetto
+  (altrimenti `400`). Un ruolo di progetto non supera mai il ruolo nell'organizzazione: un viewer
+  dell'organizzazione non crea progetti ed è al massimo viewer di ogni progetto, anche dei suoi
+  (solo lettura: niente chat con l'agente, nessuna modifica, nessun nuovo membro; `403`). Quando
+  un'appartenenza finisce (una rimozione, un'uscita, la purge di un account), il membro esce dai
+  progetti dell'organizzazione, e ogni progetto che possedeva passa, se dentro c'è qualcun altro,
+  all'owner non sospeso più anziano dell'organizzazione con un account attivo (qualcuno che può
+  gestirlo), o in sua mancanza al successore dell'organizzazione se è almeno member; altrimenti
+  (nessun altro dentro, o nessuno rimasto che possa gestirlo) viene eliminato con le sue
+  conversazioni, comprese quelle di chi è stato tolto dal progetto ma è ancora nell'organizzazione. Se viene
+  aggiunto di nuovo non ritrova nulla, una sospensione conserva tutto, e due uscite dalla stessa
+  organizzazione si decidono una dopo l'altra. Una conversazione di progetto segue il ruolo nel
+  progetto (sola lettura per un viewer, nulla senza un ruolo, anche per il suo autore): si continua
+  solo nella chat del progetto, che agisce nell'organizzazione indicata all'apertura, continua solo
+  una conversazione di quel progetto e controlla il ruolo a ogni turno, quindi a un membro reso
+  viewer o tolto mentre la chat è aperta il turno successivo viene rifiutato prima che l'agente
+  parta e nulla viene addebitato. L'API risponde `403` alla modifica di un viewer e `404` a chi non
+  ha un ruolo, a un progetto sconosciuto o di un'altra organizzazione, anche quando si crea una
+  conversazione in un progetto. Una condivisione o un link pubblico di una conversazione di
+  progetto funziona solo finché il suo autore ha un ruolo nel progetto: uscire dal progetto, o
+  cederlo, elimina quelli che ha creato, e il membro che riceve il progetto conserva i suoi. Il container e il volume di un progetto prendono il nome dal suo id
+  (`pd-<id>`, `pd-vol-<id>`), mai scelto da un client.
+- Un'organizzazione personale la crea il sistema, una per utente; nessuno rende personale
+  un'organizzazione né cambia di chi è.
 - Un link pubblico di una conversazione funziona solo finché il suo autore è membro attivo
   dell'organizzazione della conversazione: una sospensione lo ferma, un ripristino lo riattiva.
   Creazione e revoca di un link sono registrate nell'audit (`conversation.link.created`,
@@ -64,6 +112,15 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   proprietà o elimina esplicitamente l'organizzazione. Chi la crea la vede e ne diventa il primo
   owner solo finché non ha mai avuto membri: un creatore rimosso in seguito non può né leggerla
   né aggiungersi di nuovo.
+
+**L'aggiornamento alla regola delle risorse personali non sposta dati tra organizzazioni.** La
+migrazione che l'ha introdotta (`k0023`) assegna ogni knowledge base personale esistente, con i
+suoi documenti e le sorgenti di sincronizzazione che la alimentano, all'organizzazione personale
+del proprietario, ovunque fosse stata creata, e ogni conversazione senza organizzazione
+all'organizzazione personale del suo autore: ora ogni conversazione ne ha una. Le conversazioni
+conservate di autori eliminati e senza organizzazione non hanno lettori e seguono la regola qui
+sotto; se resta un'altra conversazione senza organizzazione, l'aggiornamento si ferma e ne indica
+il numero. I file di chat caricati prima restano personali.
 
 **L'aggiornamento a questa regola è irreversibile per alcune righe.** La migrazione che l'ha
 introdotta (`k0021`) elimina le condivisioni e i link pubblici che già attraversavano
@@ -115,7 +172,7 @@ e ogni transazione del login applicativo lo scrive in impostazioni locali alla t
 | Principal | Impostato da | Vede |
 | --- | --- | --- |
 | Utente | un JWT o una sessione | le proprie righe, quelle delle sue organizzazioni, le persone con cui condivide un'organizzazione |
-| Organizzazione | l'organizzazione attiva, dopo la verifica dell'appartenenza | dove vengono scritti i nuovi dati dell'organizzazione, e l'unica organizzazione le cui conversazioni la richiesta raggiunge; gli altri confini restano le appartenenze dell'utente |
+| Organizzazione | l'organizzazione attiva, dopo la verifica dell'appartenenza | dove vengono scritti i nuovi dati, e l'unica organizzazione le cui righe la richiesta raggiunge; le risorse personali solo quando è l'organizzazione personale dell'utente |
 | Servizio | una API key | i dati della sua organizzazione, non le conversazioni private dei membri; non può gestire le chiavi |
 | Nessuno | nessuna autenticazione | niente: le policy falliscono in modo chiuso |
 
@@ -123,7 +180,8 @@ e ogni transazione del login applicativo lo scrive in impostazioni locali alla t
 
 - una conversazione è privata del suo autore, salvo condivisione, solo con membri attivi della
   sua organizzazione, e si raggiunge solo nella sua organizzazione; owner e admin di
-  un'organizzazione vedono gli aggregati (uso dei tool, valutazioni), mai le chat dei membri;
+  un'organizzazione vedono gli aggregati (uso dei tool, valutazioni), mai le chat dei membri; un
+  viewer non scrive in nessuna conversazione, qualunque cosa conceda una condivisione;
 - i ruoli sono verificati anche nel database: solo owner e admin gestiscono API key, membri e
   inviti; un admin gestisce solo membri e viewer, il ruolo owner lo assegna un owner, e chi
   crea un'organizzazione ne diventa owner una sola volta; un'appartenenza sospesa non conta;
@@ -169,7 +227,8 @@ eliminerebbe questo limite ed è un possibile passo futuro.
 
 ## Knowledge base e vettori
 
-Una knowledge base è personale (solo il proprietario), di un'organizzazione (i suoi membri) o
+Una knowledge base è personale (solo il proprietario, nella sua organizzazione personale), di
+un'organizzazione (i suoi membri, in quell'organizzazione) o
 dell'applicazione (tutti gli utenti). Chi legge una knowledge base non è chi la modifica: una
 personale la modifica il proprietario, una di un'organizzazione i suoi owner, admin e membri,
 e quelle dell'applicazione solo gli amministratori della piattaforma, attraverso la sessione di
@@ -184,7 +243,8 @@ La vector store non ha una propria row level security, quindi ha due barriere:
    L'agente risolve le sue collezioni sul server a partire dalla conversazione, mai dal modello
    o dal client, e scarta un'organizzazione di cui l'utente non è più membro.
 2. **Quali vettori.** Ogni vettore porta il tenant della sua knowledge base (`user:<id>`,
-   `org:<id>` o `app`) e ogni ricerca dichiara i tenant del suo lettore: un filtro in Qdrant
+   `org:<id>` o `app`) e ogni ricerca dichiara i tenant del suo lettore (`user:<id>` solo
+   nell'organizzazione personale del lettore): un filtro in Qdrant
    (un indice di tenant, il pattern di multitenancy di Qdrant), una clausola `WHERE` in
    pgvector. Una ricerca senza lettore non restituisce nulla. Solo la riga di comando, per
    l'amministrazione, può cercare in tutti i tenant.

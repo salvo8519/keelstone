@@ -3,7 +3,7 @@
 
 from typing import Any
 
-from app.schemas.base import BaseSchema
+from app.schemas.base import BaseSchema, StoredText
 
 
 class ConnectorConfigField(BaseSchema):
@@ -33,7 +33,7 @@ class SyncSourceCreate(BaseSchema):
     integration not yet assigned to a knowledge base.
     """
 
-    name: str
+    name: StoredText
     connector_type: str
     collection_name: str | None = None
     config: dict[str, object]
@@ -51,7 +51,7 @@ class SyncSourceClone(BaseSchema):
 class SyncSourceUpdate(BaseSchema):
     """Schema for updating an existing sync source."""
 
-    name: str | None = None
+    name: StoredText | None = None
     config: dict[str, object] | None = None
     sync_mode: str | None = None
     schedule_minutes: int | None = None

@@ -84,7 +84,11 @@ async def setup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
                 for org, user in (("org_a", "alice"), ("org_b", "bob")):
                     slug = org.replace("_", "-")
                     await s.execute(
-                        tables["organizations"].insert().values(id=ids[org], name=slug, slug=slug, created_by_user_id=ids[user])
+                        # Each user's personal organization (#88: personal objects are stored and read
+                        # there only), which also holds organization objects.
+                        tables["organizations"].insert().values(
+                            id=ids[org], name=slug, slug=slug, created_by_user_id=ids[user], is_personal=True
+                        )
                     )
                     await s.execute(
                         tables["organization_members"].insert().values(

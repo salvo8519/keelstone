@@ -8,12 +8,22 @@ their data is kept apart and how other systems get access.
 Each user has a personal organization and can belong to others, with a role: owner, admin,
 member or viewer. The frontend lets the user choose the active organization; every request
 carries it in the `X-Organization-Id` header, and the backend checks the membership before
-using it.
+using it. A request that names none acts in the user's personal organization: every request acts
+in exactly one organization.
 
-The database separates tenants by membership: a user's requests can read the rows of the
-organizations the user belongs to. The active organization decides where new organization data
-goes and what the screens list. Conversations are bounded by it too (see below). API keys act
-for their one organization only.
+| Role | In the organization |
+| --- | --- |
+| Owner | Everything an administrator does, and grants or transfers the owner role. |
+| Admin | Manages members and viewers, invitations and API keys, and works as a member. |
+| Member | Starts conversations and chats with the agent, creates projects, and changes the organization's knowledge bases. |
+| Viewer | Read only everywhere: reads what is shared with them and the organization's knowledge bases, and writes nothing. The agent chat refuses a viewer on the handshake (close code `4003`) and at every turn; creating a conversation, a message, a rating, a share or a link, or uploading a file answers `403` with the code `READ_ONLY`, also in a conversation they wrote before; the database refuses the same writes. A viewer does not rename, archive or delete their own conversations either: the erasure of their personal data goes through the deletion of their account. |
+
+The database separates tenants by membership and by the active organization: a user's
+requests read the rows of the active organization, as a member in force, and their personal
+resources only while the active organization is their personal one (see below). A transaction
+that binds no organization reads neither. The active
+organization also decides where new data goes and what the screens list. API keys act for their
+one organization only.
 
 ## Organization segregation
 
@@ -28,8 +38,8 @@ names this principle "organization segregation". It has these consequences:
   in B, and a suspended or removed member reads none of A's conversations. Row level security
   enforces it, for the conversation and for its messages, tool calls and ratings.
 - A conversation is shared only with an active member of its organization. A share with a user
-  who is not one grants nothing, and is refused when it is created. A conversation without an
-  organization is shared with nobody.
+  who is not one grants nothing, and is refused when it is created. Every conversation belongs
+  to an organization.
 - `GET /api/v1/conversations/shared-with-me` lists the conversations shared with the user in
   the active organization only. The chat WebSocket acts in the organization named when it is
   opened (`organization_id` on the handshake), and creates its conversations there. A handshake
@@ -39,9 +49,47 @@ names this principle "organization segregation". It has these consequences:
   turn in it (`organization_not_available`, `membership_suspended`), and neither does a turn
   paused on a question of the agent or on a pending action, when the client answers or resumes
   it; an ended session closes the connection at that point too.
+- Personal resources live in the user's personal organization and are reached only while the
+  request acts in it: personal knowledge bases (their documents, sync sources and vectors
+  included), personal stored objects and the chat files uploaded there. Acting in another
+  organization, the user sees none of them, so they are no bridge between organizations. A
+  personal knowledge base is created in the personal organization only (`400` elsewhere).
+- An organization's knowledge bases, documents, sync sources and stored objects are reached by
+  its members in force while it is the active organization, and by its API keys.
+- A chat file (`POST /api/v1/files/upload`) is uploaded in the active organization: its content
+  is stored as an object of that organization, or as a personal object in the personal
+  organization, and until it is attached to a message it is read there only.
 - A file attached to a message belongs where the message is: it is read through the message
   only, so a member suspended or removed from the organization, its uploader included, no longer
-  reads it.
+  reads it. The uploader of a personal file attached before this rule still reads its content
+  with the message.
+- A project of the `pydantic_deep` answer belongs to the organization it is created in. Its
+  owner and its project members reach it there only, as members in force of that organization,
+  and only members of that organization become project members (`400` otherwise). A project role
+  never exceeds the organization role: a viewer of the organization creates no project and is at
+  most a viewer of every project, its own included (read only: no chat with the agent, no change,
+  no new member; `403`). When a membership ends (a removal, leaving, an account's purge), the
+  member leaves the organization's projects, and each project they owned passes, if someone else
+  is in it, to the organization's oldest owner in force with an active account (someone who can
+  manage it), or without one to the organization's successor if that is at least a member;
+  otherwise (nobody else in it, or nobody left who can manage it) it is deleted with its
+  conversations, including those of people removed from the project who are still in the
+  organization. Being added back
+  brings nothing back, a suspension keeps everything, and two exits of one organization decide
+  one after the other. A conversation of a project follows the project role (read only for a
+  viewer, nothing without a role, the author included): it is continued only in the project
+  chat, which acts in the organization named on its handshake, continues only a conversation of
+  that project and checks the role at every turn, so a member made viewer or removed while the
+  chat is open gets the next turn refused before the agent runs and nothing is charged. The API
+  answers `403` to a viewer's change and `404` to someone without a role, an unknown project or
+  a project of another organization, also when a conversation is created in a project. A share
+  or a public link of a project conversation works only while its creator has a role in the
+  project: leaving the project, or handing it over, deletes those they created, and the member
+  who takes a project over keeps theirs. A
+  project's container and volume are named after its id (`pd-<id>`, `pd-vol-<id>`), never
+  chosen by a client.
+- A personal organization is created by the system, one per user; nobody makes an organization
+  personal, or changes whose it is.
 - A public link of a conversation works only while its creator is an active member of the
   conversation's organization: a suspension stops it, a resumption brings it back. Creating and
   revoking a link are audited (`conversation.link.created`, `conversation.link.revoked`), with
@@ -60,6 +108,15 @@ names this principle "organization segregation". It has these consequences:
   cannot leave (`400`, code `ORGANIZATION_LAST_MEMBER`) and transfers ownership or deletes the
   organization explicitly. Its creator sees it and becomes its first owner only while it never
   had a member: a creator removed later can neither read it nor add itself back.
+
+**Upgrading to the rule of personal resources moves no data between organizations.** The
+migration that introduced it (`k0023`) assigns each existing personal knowledge base, with its
+documents and the sync sources that feed it, to its owner's personal organization, where they
+were created or not, and each conversation without an organization to its author's personal
+organization: every conversation now belongs to one. Kept conversations of deleted authors
+without an organization have no reader and go by the rule below; should another conversation
+without an organization remain, the upgrade stops and names their number. Chat files uploaded
+before it stay personal.
 
 **Upgrading to this rule is irreversible for some rows.** The migration that introduced it
 (`k0021`) deletes the shares and public links that already crossed an organization, and then the
@@ -109,7 +166,7 @@ every transaction of the application login writes it into transaction-local sett
 | Principal | Set by | Sees |
 | --- | --- | --- |
 | User | a JWT or a session | their own rows, their organizations' rows, the people they share an organization with |
-| Organization | the active organization, after the membership check | where new organization data is written, and the only organization whose conversations the request reaches; the other boundaries stay the user's memberships |
+| Organization | the active organization, after the membership check | where new data is written, and the only organization whose rows the request reaches; personal resources only when it is the user's personal organization |
 | Service | an API key | its organization's data, not members' private conversations; it cannot manage keys |
 | None | no authentication | nothing: the policies fail closed |
 
@@ -117,7 +174,8 @@ every transaction of the application login writes it into transaction-local sett
 
 - a conversation is private to its author unless shared, with active members of its
   organization only, and is reached in its organization only; owners and administrators of an
-  organization see aggregates (tool usage, ratings), never members' chats;
+  organization see aggregates (tool usage, ratings), never members' chats; a viewer writes in
+  no conversation, whatever a share grants;
 - roles are checked in the database too: only owners and administrators manage API keys,
   members and invitations; an administrator manages members and viewers only, the owner role
   is granted by an owner, and an organization's creator becomes its owner once; a suspended
@@ -160,8 +218,8 @@ a possible future step.
 
 ## Knowledge bases and vectors
 
-A knowledge base is personal (its owner only), of an organization (its members) or of the
-application (every user). Who reads a knowledge base is not who changes it: a personal one is
+A knowledge base is personal (its owner only, in their personal organization), of an
+organization (its members, in that organization) or of the application (every user). Who reads a knowledge base is not who changes it: a personal one is
 changed by its owner, an organization's by its owners, administrators and members, and the
 application's by platform administrators only, through the system session, because every
 tenant reads it. A collection belongs to one knowledge base (a unique index), and the columns
@@ -175,7 +233,8 @@ The vector store has no row level security of its own, so it gets two barriers:
    resolves its collections on the server from the conversation, never from the model or the
    client, and drops an organization the user no longer belongs to.
 2. **Which vectors.** Every vector carries the tenant of its knowledge base (`user:<id>`,
-   `org:<id>` or `app`), and every search states the tenants of its reader: a filter in
+   `org:<id>` or `app`), and every search states the tenants of its reader (`user:<id>` only in
+   the reader's personal organization): a filter in
    Qdrant (a tenant index, Qdrant's multitenancy pattern), a `WHERE` clause in pgvector. A
    search without a reader returns nothing. Only the command line, for administration, may
    search every tenant.

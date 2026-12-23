@@ -45,6 +45,9 @@ from tests.postgres import (
     serving,
     started_session,
 )
+{%- if use_pydantic_deep and use_jwt %}
+from tests.postgres import project_values
+{%- endif %}
 
 pytestmark = pytest.mark.anyio
 
@@ -559,5 +562,53 @@ async def test_a_collection_another_document_uses_is_not_dropped(client, databas
     assert (report.delivered, report.discarded) == (2, 1)
     assert store.dropped == []
     assert store.vectors == {("kb_team", "v9")}
+{%- endif %}
+
+{%- if use_pydantic_deep and use_jwt %}
+
+
+async def test_a_deleted_organization_leaves_one_workspace_removal_per_project(client, database, world) -> None:
+    """Keelstone (#88): the projects go with the organization (ON DELETE CASCADE), and their
+    workspaces with them: one outbox event each, written in the deletion's transaction."""
+    projects = {}
+    async with database.system() as s:
+        for name, owner in (("one", world["ada"].id), ("two", world["carol"].id)):
+            projects[name] = await insert_row(
+                s, "projects", **project_values(owner_id=owner, organization_id=world["team"], name=name)
+            )
+        await insert_row(s, "projects", **project_values(owner_id=world["eve"].id, organization_id=world["other"],
+                                                         name="stays"))
+        await s.commit()
+
+    await organization_deletion.delete_organization(world["team"], actor_id=world["ada"].id)
+
+    assert await _rows(database, "SELECT id FROM projects WHERE organization_id = :o", o=world["team"]) == []
+    events = await _rows(database, "SELECT payload ->> 'project_id' FROM outbox_events WHERE kind = 'project.remove_workspace'")
+    assert sorted(uuid.UUID(project_id) for (project_id,) in events) == sorted(projects.values())
+
+
+async def test_a_workspace_is_removed_by_the_names_of_its_project_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keelstone (#88): the handler names the container and the volume from the project's id, not
+    from names the payload might carry; an event without an id is discarded."""
+    from app.db.models.project import workspace_names
+    from app.services import project as project_service
+    from app.services.outbox import Delivery, Discard
+
+    removed: list[tuple[str, str]] = []
+    monkeypatch.setattr(project_service, "remove_workspace", lambda container, volume: removed.append((container, volume)))
+    project = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    def delivery(payload: dict[str, Any]) -> Delivery:
+        return Delivery(id=uuid.uuid4(), kind="project.remove_workspace", payload=payload, attempt=1,
+                        first_attempt_at=now, claimed_at=now)
+
+    send = await project_service._prepare_workspace_removal(
+        MagicMock(), delivery({"project_id": str(project), "container_name": "postgres", "volume_name": "app-db-data"})
+    )
+    await send()
+    assert removed == [workspace_names(project)]
+    with pytest.raises(Discard):
+        await project_service._prepare_workspace_removal(MagicMock(), delivery({"container_name": "postgres"}))
 {%- endif %}
 {%- endif %}

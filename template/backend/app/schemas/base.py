@@ -1,11 +1,22 @@
 """Base Pydantic schemas."""
 
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
 from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel, ConfigDict
+from pydantic import AfterValidator, BaseModel, ConfigDict
+
+
+def _refuse_nul(value: str) -> str:
+    if "\x00" in value:
+        raise ValueError("text cannot contain NUL characters")
+    return value
+
+
+# Keelstone (#88): text stored in a PostgreSQL text column cannot hold a NUL character; refused at
+# the edge (422) instead of failing the statement that stores it.
+StoredText = Annotated[str, AfterValidator(_refuse_nul)]
 
 
 def serialize_datetime(dt: datetime) -> str:

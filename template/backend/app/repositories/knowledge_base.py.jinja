@@ -22,16 +22,19 @@ async def get_accessible(
     user_id: UUID | None,
     organization_id: UUID | None = None,
 ) -> list[KnowledgeBase]:
-    """All KBs visible to this user: personal (with a user) + org (if org given) + app."""
+    """All KBs visible to this user in ``organization_id``: the organization's, the user's personal
+    ones when it is their personal organization (Keelstone, #88: they belong to it), and the app's."""
     conditions = [KnowledgeBase.scope == KBScope.APP.value]
-    if user_id is not None:
-        conditions.append(
-            (KnowledgeBase.scope == KBScope.PERSONAL.value) & (KnowledgeBase.owner_user_id == user_id)
-        )
     if organization_id is not None:
         conditions.append(
             (KnowledgeBase.scope == KBScope.ORG.value) & (KnowledgeBase.organization_id == organization_id)
         )
+        if user_id is not None:
+            conditions.append(
+                (KnowledgeBase.scope == KBScope.PERSONAL.value)
+                & (KnowledgeBase.owner_user_id == user_id)
+                & (KnowledgeBase.organization_id == organization_id)
+            )
     result = await db.execute(
         select(KnowledgeBase).where(or_(*conditions)).order_by(KnowledgeBase.created_at)
     )

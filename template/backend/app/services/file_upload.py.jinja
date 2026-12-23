@@ -22,6 +22,9 @@ from app.services.file_storage import (
     iter_bytes,
 )
 from app.services.stored_object import ObjectOwner, StoredObjectService
+{%- if enable_teams and use_postgresql %}
+from app.services.member import require_writer
+{%- endif %}
 {%- if use_all_pdf_parsers or use_llamaparse %}
 from app.core.config import settings
 {%- endif %}
@@ -248,22 +251,34 @@ class FileUploadService:
         file_data: bytes,
         filename: str,
         content_type: str | None,
+        organization_id: Any = None,
     ) -> ChatFile:
         """Validate, parse, persist, and record a chat file upload.
 
+        Keelstone (#88): ``organization_id`` is the organization the file is uploaded in, which
+        owns its content; None for the uploader's personal organization (a personal object).
+
         Raises:
             BadRequestError: If file type or size is invalid.
+{%- if enable_teams and use_postgresql %}
+            AuthorizationError: A viewer uploads in the organization (#88, read only everywhere;
+                row level security refuses it too).
+{%- endif %}
         """
+{%- if enable_teams and use_postgresql %}
+        if organization_id is not None:
+            await require_writer(self.db, organization_id=organization_id, user_id=user_id)
+{%- endif %}
         self.check_upload(content_type, len(file_data))
 
         file_type = self.classify_file(content_type or "", filename)
         parsed_content = await self.parse_content(file_data, file_type, content_type or "")
 
-        # Keelstone: the content is a personal stored object of the uploader (hashed while it
-        # is written); the chat file references it, not a path.
+        # Keelstone: the content is a stored object (hashed while it is written) of the
+        # organization, or a personal one of the uploader; the chat file references it, not a path.
         mime_type = content_type or "application/octet-stream"
         stored = await StoredObjectService(self.db).store(
-            owner=ObjectOwner.user(user_id),
+            owner=ObjectOwner.user(user_id) if organization_id is None else ObjectOwner.organization(organization_id),
             chunks=iter_bytes(file_data),
             content_type=mime_type,
             max_size=MAX_UPLOAD_SIZE,
@@ -277,6 +292,7 @@ class FileUploadService:
             stored_object_id=stored.id,
             file_type=file_type,
             parsed_content=parsed_content,
+            organization_id=organization_id,
         )
 
     async def download(
@@ -312,10 +328,14 @@ class FileUploadService:
         stored_object_id: Any,
         file_type: str,
         parsed_content: str | None = None,
+        organization_id: Any = None,
     ) -> ChatFile:
         """Create a chat file record in the database."""
         return await chat_file_repo.create(
             self.db,
+{%- if enable_teams and use_postgresql %}
+            organization_id=organization_id,
+{%- endif %}
             user_id=user_id,
             filename=filename,
             mime_type=mime_type,
