@@ -6,7 +6,7 @@ import ipaddress
 import re
 import socket
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -106,6 +106,11 @@ SECRETS_WHEN_DEPLOYED = (
 # it at once; the limit bounds a stolen token whose session stays open, and refresh tokens carry
 # the long sessions.
 MAX_DEPLOYED_ACCESS_TOKEN_MINUTES = 60
+
+# Keelstone: the thinking efforts a turn may ask for, one list for the settings and the turn checks
+# (app/services/agent.py).
+ThinkingEffort = Literal["low", "medium", "high"]
+THINKING_EFFORTS: frozenset[str] = frozenset(get_args(ThinkingEffort))
 {%- if use_openrouter %}
 # Keelstone: OpenRouter's OpenAI-compatible API, for chat models and embeddings.
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
@@ -215,7 +220,7 @@ class Settings(BaseSettings):
     # Keelstone: the IANA zone of the hours of the scheduled jobs (maintenance at 04:15-04:45,
     # reminders at 09:00), on every task queue; checked at start (validate_timezone).
     TIMEZONE: str = "{{ timezone }}"
-{%- if enable_rag and (use_sentence_transformers or use_cross_encoder_reranker) %}
+{%- if local_models %}
     MODELS_CACHE_DIR: Path = Path("./models_cache")
 {%- endif %}
     MEDIA_DIR: Path = Path("./media")
@@ -590,8 +595,16 @@ class Settings(BaseSettings):
     # Pydantic Deep leave the temperature to the model: reasoning models refuse the parameter.
     AI_TEMPERATURE: float = 0.7
 {%- endif %}
+    # Keelstone: false, the agent does not ask the model to think and the model keeps its own
+    # default (a reasoning model still reasons, at its default effort); true, a turn that chooses
+    # no effort asks for AI_THINKING_EFFORT. The same with every framework (default_thinking_effort).
     AI_THINKING_ENABLED: bool = False
-    AI_THINKING_EFFORT: str = "medium"  # "low", "medium", "high"
+    AI_THINKING_EFFORT: ThinkingEffort = "medium"
+
+    @property
+    def default_thinking_effort(self) -> ThinkingEffort | None:
+        """The thinking effort of a turn that chooses none, or None to leave it to the model."""
+        return self.AI_THINKING_EFFORT if self.AI_THINKING_ENABLED else None
 {%- if use_pydantic_ai %}
     # Keelstone: how long a chat turn waits for the answers to the agent's clarifying questions
     # (ask_user) before it ends with a "complete" event whose reason is "ask_user_timeout".

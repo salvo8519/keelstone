@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/api-reference-and-observability.md source_hash: e8ee2c6407b8 -->
+<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 4c1c29425037 -->
 # Riferimento API e osservabilità
 
 ## Riferimento API
@@ -71,6 +71,8 @@ stesse due impostazioni: con `OTEL_EXPORTER_OTLP_ENDPOINT` impostato, Logfire in
 collector le sue tracce, metriche e log (con o senza un token Logfire), e
 `OTEL_TRACES_SAMPLE_RATIO` campiona le sue tracce con la stessa regola. Il servizio prende il
 nome da `LOGFIRE_SERVICE_NAME`, perciò `OTEL_SERVICE_NAME` non viene generato.
+L'endpoint viene scritto nell'ambiente del processo, dove Logfire lo legge: i processi avviati
+dall'applicazione lo ereditano, come accade quando è impostato nell'ambiente.
 
 Il contesto di traccia in arrivo non viene letto per impostazione predefinita: ogni richiesta
 avvia una traccia propria, quindi un client non può scegliere il suo trace id (e con esso la

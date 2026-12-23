@@ -44,7 +44,7 @@ We aim to acknowledge within 48h and ship a fix within 7 days for high-severity 
 - **CI workload identity** — GitHub Actions and GitLab CI jobs exchange their OpenID Connect token, checked against `WORKLOAD_IDENTITIES` (issuer, audience, repository and branch claims), for a short-lived credential acting for one organization with API key scopes. No secret is stored in the CI.
 
 {%- if enable_rate_limiting %}
-- **Rate limits** — one rule per category of route (sign-in, identity checks, session refresh, e-mail change, invitations, agent turns, uploads, API keys and refused keys), counted per user, per organization or per client address in Redis. The rules are code, `DEFAULT_RATE_LIMITS` in `backend/app/services/rate_limit/rules.py`; no environment variable sets them. When Redis cannot count, sign-in and identity checks are refused (503) and the other categories are allowed. `RATE_LIMITS_DISABLED=true` switches every limit off for an end-to-end test run and is refused in staging and production.
+- **Rate limits** — one rule per category of route (sign-in, identity checks, session refresh, e-mail change, invitations, agent turns, API keys and refused keys), counted per user, per organization or per client address in Redis. The rules are code, `DEFAULT_RATE_LIMITS` in `backend/app/services/rate_limit/rules.py`; no environment variable sets them. When Redis cannot count, sign-in and identity checks are refused (503) and the other categories are allowed. `RATE_LIMITS_DISABLED=true` switches every limit off for an end-to-end test run and is refused in staging and production.
 {%- endif %}
 
 ### Authorization

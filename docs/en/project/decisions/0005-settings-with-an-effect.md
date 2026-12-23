@@ -1,4 +1,4 @@
-# 0004. Settings with an effect
+# 0005. Settings with an effect
 
 Status: Proposed. Issue: #84.
 

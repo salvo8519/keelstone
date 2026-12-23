@@ -152,7 +152,7 @@ class PydanticDeepAssistant:
         self.thinking_effort = (
             thinking_effort
             if thinking_effort is not None
-            else (settings.AI_THINKING_EFFORT if settings.AI_THINKING_ENABLED else None)
+            else settings.default_thinking_effort
         )
         self.conversation_id = conversation_id
         self.user_id = user_id
@@ -281,8 +281,9 @@ class PydanticDeepAssistant:
             summarization_model=model,
             # Cost tracking
             cost_tracking=True,
-            # Keelstone: off without an effort. Upstream passed "auto", which is not a thinking
-            # level of Pydantic AI (True, False or an effort such as "medium").
+            # Keelstone: without an effort pydantic-deep adds no thinking capability, so the model
+            # keeps its default, as with the other frameworks. Upstream passed "auto", which is not
+            # a thinking level of Pydantic AI (True, False or an effort such as "medium").
             thinking=self.thinking_effort or False,
             # Extra tools (e.g. RAG search)
             **({"tools": extra_tools} if extra_tools else {}),

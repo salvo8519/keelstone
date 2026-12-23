@@ -41,7 +41,11 @@ def setup_logfire(extra_span_processors: Sequence[SpanProcessor] = ()) -> None:
     configure_propagation(settings.TRUST_INBOUND_TRACE_CONTEXT)
     # Keelstone: OTEL_EXPORTER_OTLP_ENDPOINT reaches Logfire, which reads it from the process
     # environment only, also when it is set in .env; Logfire then sends traces, metrics and logs
-    # to that collector as well. A value of the environment wins, as in the settings.
+    # to that collector as well. A value of the environment wins, as in the settings. Written to
+    # the environment rather than passed as extra exporters: Compose already puts it there, and
+    # Logfire would then export everything twice. Child processes inherit it (forked workers,
+    # which are this application); it is an address, not a secret, and the backend starts no
+    # other program that reads it.
     if settings.OTEL_EXPORTER_OTLP_ENDPOINT:
         os.environ.setdefault("OTEL_EXPORTER_OTLP_ENDPOINT", settings.OTEL_EXPORTER_OTLP_ENDPOINT)
     logfire.configure(

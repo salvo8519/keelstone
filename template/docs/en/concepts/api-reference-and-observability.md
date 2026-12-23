@@ -67,6 +67,8 @@ two settings apply: with `OTEL_EXPORTER_OTLP_ENDPOINT` set, Logfire also sends i
 metrics and logs to that collector (with or without a Logfire token), and
 `OTEL_TRACES_SAMPLE_RATIO` samples its traces with the same rule. The service is named by
 `LOGFIRE_SERVICE_NAME`, so `OTEL_SERVICE_NAME` is not rendered.
+The endpoint is written to the process environment, where Logfire reads it, so the processes
+the application starts inherit it, as they would when it is set in the environment.
 
 Incoming trace context is not read by default: each request starts its own trace, so a client
 can neither choose its trace id (and with it the sampling decision) nor attach its requests to

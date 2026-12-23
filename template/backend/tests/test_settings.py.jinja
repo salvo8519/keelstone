@@ -2,12 +2,16 @@
 
 What this test guarantees, by reading the source (it cannot prove behaviour):
 
-- every field of ``Settings`` is read in app/ outside the settings module, or by a member of
-  ``Settings`` (a property or a method) that is itself read there: a variable an operator
+- every field of ``Settings`` is read on a settings object in app/ outside the settings module
+  (``settings.X``, ``self.settings.X``, ``app_settings.X``, ``get_settings().X``), or by a member
+  of ``Settings`` (a property or a method) that is itself read so: a variable an operator
   changes changes something. A read only to show a value (an argument of print, echo or a
-  logging call) does not count;
-- every variable that ``.env.example``, ``ENV_VARS.md`` or the configuration guide names is a
-  setting, a variable of the Compose files, or read by another program (``READ_ELSEWHERE``);
+  logging call) does not count, nor does an attribute of the same name on another object;
+- every variable that ``.env.example``, ``ENV_VARS.md``, the configuration guide or the
+  Kubernetes manifests (``data`` and ``stringData`` keys) name is a setting, a variable of the
+  Compose files, or read by another program (``READ_ELSEWHERE``);
+- the default thinking effort is one rule (``Settings.default_thinking_effort``), and an effort
+  that is not one of ``THINKING_EFFORTS`` stops the start;
 - ``.env.example`` assigns each variable once.
 {%- if enable_rag %}
 
@@ -22,18 +26,19 @@ the configured values.
 
 import ast
 import re
+from collections.abc import Callable
 from pathlib import Path
 {%- if enable_rag %}
 from types import SimpleNamespace
 {%- endif %}
 
 import pytest
+import yaml
+from pydantic import ValidationError
 {% if enable_rag %}
 from app.commands import rag as rag_commands
-from app.core.config import Settings, settings
-{%- else %}
-from app.core.config import Settings
 {%- endif %}
+from app.core.config import THINKING_EFFORTS, Settings{% if enable_rag %}, settings{% endif %}
 
 BACKEND = Path(__file__).resolve().parents[1]
 PROJECT = BACKEND.parent
@@ -42,11 +47,13 @@ SETTINGS_MODULE = APP / "core" / "config.py"
 ENV_EXAMPLE = BACKEND / ".env.example"
 # The documents that tell an operator which variables to set.
 DOCUMENTS = (ENV_EXAMPLE, PROJECT / "ENV_VARS.md", PROJECT / "docs" / "en" / "guides" / "configuration.md")
+KUBERNETES = PROJECT / "kubernetes"
 # Variables that are not settings of the application, with the program that reads them.
 READ_ELSEWHERE = {
     "FORWARDED_ALLOW_IPS": "Uvicorn: the addresses whose X-Forwarded-* headers it trusts",
     "VITE_API_URL": "the frontend build",
     "MAILPIT_HOST": "the end-to-end tests of the frontend",
+    "WEB_CONCURRENCY": "Uvicorn: the number of worker processes",
 }
 
 
@@ -83,18 +90,39 @@ def _effective_nodes(tree: ast.AST, *, fstrings: bool) -> list[ast.AST]:
     return nodes
 
 
-def _names_read(trees: list[ast.AST], *, fstrings: bool) -> set[str]:
-    """Attributes read, and names read with getattr and a literal, outside display calls."""
+def _is_settings_object(node: ast.AST) -> bool:
+    """``settings``, ``app_settings``, ``self.settings``, ``get_settings()``: the application settings."""
+    if isinstance(node, ast.Name):
+        return node.id.endswith("settings")
+    if isinstance(node, ast.Attribute):
+        return node.attr.endswith("settings")
+    if isinstance(node, ast.Call):
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        return name == "get_settings"
+    return False
+
+
+def _is_self(node: ast.AST) -> bool:
+    return isinstance(node, ast.Name) and node.id == "self"
+
+
+def _names_read(
+    trees: list[ast.AST], *, fstrings: bool, holder: Callable[[ast.AST], bool] = _is_settings_object
+) -> set[str]:
+    """Attributes read on a ``holder``, and names read from one with getattr and a literal,
+    outside display calls."""
     read: set[str] = set()
     for tree in trees:
         for node in _effective_nodes(tree, fstrings=fstrings):
-            if isinstance(node, ast.Attribute):
+            if isinstance(node, ast.Attribute) and holder(node.value):
                 read.add(node.attr)
             elif (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
                 and node.func.id == "getattr"
                 and len(node.args) >= 2
+                and holder(node.args[0])
                 and isinstance(node.args[1], ast.Constant)
                 and isinstance(node.args[1].value, str)
             ):
@@ -119,7 +147,7 @@ def _with_effect(settings_class: ast.ClassDef, read_outside: set[str]) -> set[st
     pending = [name for name in members if name in effective]
     while pending:
         member = members[pending.pop()]
-        for name in _names_read([member], fstrings=True) - effective:
+        for name in _names_read([member], fstrings=True, holder=_is_self) - effective:
             effective.add(name)
             if name in members:
                 pending.append(name)
@@ -164,8 +192,14 @@ def test_a_setting_read_by_a_member_that_is_read_has_an_effect() -> None:
     [
         ('url = f"{settings.PUBLIC_URL}/callback"', True),
         ("timeout = settings.PUBLIC_URL", True),
+        ("timeout = self.settings.PUBLIC_URL", True),
+        ("timeout = app_settings.PUBLIC_URL", True),
+        ("timeout = get_settings().PUBLIC_URL", True),
+        ('timeout = getattr(settings, "PUBLIC_URL")', True),
         ('logger.info("url %s", settings.PUBLIC_URL)', False),
         ('click.echo(f"URL: {settings.PUBLIC_URL}")', False),
+        ("code = AgentError.PUBLIC_URL", False),
+        ('timeout = getattr(response, "PUBLIC_URL")', False),
     ],
 )
 def test_only_reads_that_are_used_count(source: str, counts: bool) -> None:
@@ -183,6 +217,18 @@ def _documented_names(path: Path) -> set[str]:
     return {*_assigned_names(path, commented=False), *_assigned_names(path, commented=True)}
 
 
+def _kubernetes_names() -> set[str]:
+    """The keys of the ConfigMaps and Secrets: the variables the pods receive."""
+    return {
+        key
+        for path in sorted(KUBERNETES.glob("*.yaml"))
+        for document in yaml.safe_load_all(path.read_text(encoding="utf-8"))
+        if isinstance(document, dict)
+        for section in ("data", "stringData")
+        for key in (document.get(section) or {})
+    }
+
+
 def _compose_variables() -> set[str]:
     return {
         name
@@ -191,11 +237,46 @@ def _compose_variables() -> set[str]:
     }
 
 
+def _known_names() -> set[str]:
+    return set(Settings.model_fields) | _compose_variables() | set(READ_ELSEWHERE)
+
+
 @pytest.mark.parametrize("document", DOCUMENTS, ids=lambda path: path.name)
 def test_every_documented_variable_is_read(document: Path) -> None:
-    known = set(Settings.model_fields) | _compose_variables() | set(READ_ELSEWHERE)
-    unknown = sorted(_documented_names(document) - known)
+    unknown = sorted(_documented_names(document) - _known_names())
     assert unknown == [], f"variables in {document.relative_to(PROJECT)} that nothing reads: {unknown}"
+
+
+def test_every_variable_of_the_kubernetes_manifests_is_read() -> None:
+    if not KUBERNETES.is_dir():
+        pytest.skip("generated without Kubernetes manifests")
+    names = _kubernetes_names()
+    assert names, "no ConfigMap or Secret key found: the manifests changed shape"
+    unknown = sorted(names - _known_names())
+    assert unknown == [], f"keys of the Kubernetes ConfigMaps and Secrets that nothing reads: {unknown}"
+
+
+@pytest.mark.parametrize(("enabled", "expected"), [(False, None), (True, "high")])
+def test_the_default_thinking_effort_follows_the_settings(enabled: bool, expected: str | None) -> None:
+    configured = Settings(_env_file=None, AI_THINKING_ENABLED=enabled, AI_THINKING_EFFORT="high")
+    assert configured.default_thinking_effort == expected
+
+
+def test_an_unknown_thinking_effort_stops_the_start() -> None:
+    assert "maximum" not in THINKING_EFFORTS
+    with pytest.raises(ValidationError, match="AI_THINKING_EFFORT"):
+        Settings(_env_file=None, AI_THINKING_EFFORT="maximum")
+
+
+def test_the_default_thinking_rule_is_read_only_through_the_settings() -> None:
+    """Agents take ``settings.default_thinking_effort``: no copy of the rule outside the settings."""
+    readers = sorted(
+        str(path.relative_to(BACKEND))
+        for path in APP.rglob("*.py")
+        if path != SETTINGS_MODULE
+        and {"AI_THINKING_ENABLED", "AI_THINKING_EFFORT"} & _names_read([ast.parse(path.read_text(encoding="utf-8"))], fstrings=True)
+    )
+    assert readers == [], f"modules that repeat the default thinking rule: {readers}"
 
 
 def test_env_example_assigns_each_variable_once() -> None:

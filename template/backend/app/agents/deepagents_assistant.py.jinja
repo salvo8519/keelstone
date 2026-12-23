@@ -283,7 +283,7 @@ class DeepAgentsAssistant:
         self.thinking_effort = (
             thinking_effort
             if thinking_effort is not None
-            else (settings.AI_THINKING_EFFORT if settings.AI_THINKING_ENABLED else None)
+            else settings.default_thinking_effort
         )
 {%- if enable_rag %}
         self.system_prompt = system_prompt or get_system_prompt_with_rag()

@@ -741,20 +741,26 @@ def test_a_remote_sampling_decision_is_not_trusted(monkeypatch: pytest.MonkeyPat
     from app.core.telemetry import build_provider
 {%- endif %}
 
-    monkeypatch.setattr(settings, "OTEL_TRACES_SAMPLE_RATIO", 0.0)
-{%- if enable_logfire %}
-    global_spans()  # Logfire configured again, with the ratio of the settings
-    tracer = trace.get_tracer(__name__)
-{%- else %}
-    tracer = build_provider(SimpleSpanProcessor(InMemorySpanExporter())).get_tracer(__name__)
-{%- endif %}
     sampled_by_client = TraceContextTextMapPropagator().extract(
         {"traceparent": f"00-{'ab' * 16}-{'cd' * 8}-01"}
     )
-    assert not tracer.start_span("GET /", context=sampled_by_client).is_recording()
 {%- if enable_logfire %}
-    monkeypatch.undo()
-    global_spans()  # the other tests record every span
+    configured_ratio = settings.OTEL_TRACES_SAMPLE_RATIO
+{%- endif %}
+    monkeypatch.setattr(settings, "OTEL_TRACES_SAMPLE_RATIO", 0.0)
+{%- if enable_logfire %}
+    try:
+        global_spans()  # Logfire configured again, with the ratio of the settings
+        assert not trace.get_tracer(__name__).start_span("GET /", context=sampled_by_client).is_recording()
+    finally:
+        # The other tests record every span: Logfire configured again with the configured ratio.
+        monkeypatch.setattr(settings, "OTEL_TRACES_SAMPLE_RATIO", configured_ratio)
+        global_spans()
+{%- else %}
+    tracer = build_provider(SimpleSpanProcessor(InMemorySpanExporter())).get_tracer(__name__)
+    assert not tracer.start_span("GET /", context=sampled_by_client).is_recording()
+{%- endif %}
+{%- if enable_logfire %}
 
 
 def test_the_collector_endpoint_reaches_logfire(monkeypatch: pytest.MonkeyPatch) -> None:

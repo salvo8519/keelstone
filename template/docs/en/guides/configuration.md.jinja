@@ -119,7 +119,7 @@ docker compose --env-file backend/.env -f docker-compose.prod.yml exec db sh -c 
 | `DEBUG` | `false` | Enable debug mode (verbose errors, auto-reload) |
 | `ENVIRONMENT` | `local` | One of: `development`, `local`, `staging`, `production` |
 | `TIMEZONE` | `{{ timezone }}` | IANA time zone of the hours of the scheduled jobs (e.g. `UTC`, `Europe/Rome`, `America/New_York`); an unknown zone stops the start |
-{%- if enable_rag and (use_sentence_transformers or use_cross_encoder_reranker) %}
+{%- if local_models %}
 | `MODELS_CACHE_DIR` | `./models_cache` | Directory for cached ML models |
 {%- endif %}
 | `MEDIA_DIR` | `./media` | Directory for uploaded files |
@@ -244,8 +244,8 @@ Computed properties:
 {%- if use_langchain or use_langgraph or use_deepagents %}
 | `AI_TEMPERATURE` | `0.7` | LLM temperature (0.0 = deterministic, 1.0 = creative) |
 {%- endif %}
-| `AI_THINKING_ENABLED` | `false` | Ask the model to reason before it answers{% if use_pydantic_deep %}; `false` turns thinking off, or to the lowest effort where a model cannot turn it off{% endif %} |
-| `AI_THINKING_EFFORT` | `medium` | Reasoning effort: `low`, `medium` or `high` |
+| `AI_THINKING_ENABLED` | `false` | `true`: a turn that chooses no effort asks the model to reason with `AI_THINKING_EFFORT`. `false`: the agent does not ask, and the model keeps its own default (a reasoning model still reasons, at its default effort) |
+| `AI_THINKING_EFFORT` | `medium` | Reasoning effort: `low`, `medium` or `high`; any other value stops the start |
 {%- if use_pydantic_ai %}
 | `AGENT_ASK_USER_TIMEOUT_SECONDS` | `600` | How long a chat turn waits for the answers to the agent's questions; then it ends with a `complete` event whose `reason` is `ask_user_timeout` |
 {%- endif %}
@@ -569,8 +569,8 @@ Production validation: `CORS_ORIGINS` cannot contain `"*"` in
 
 ## Rate Limiting
 
-Limits are rules per category of route (sign-in, session refresh, agent turns, uploads, API
-keys and others), each counted per user, per organization or per client address in Redis.
+Limits are rules per category of route (sign-in, session refresh, agent turns, API keys and
+others), each counted per user, per organization or per client address in Redis.
 They are defined in code, in `DEFAULT_RATE_LIMITS` (`backend/app/services/rate_limit/rules.py`):
 change a limit there. No environment variable sets them.
 
