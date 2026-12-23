@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 8a7b00c95eb5 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 381f536447c9 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -63,10 +63,17 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
 - Un progetto della risposta `pydantic_deep` appartiene all'organizzazione in cui è creato. Il
   proprietario e i membri del progetto lo raggiungono solo lì, come membri attivi di
   quell'organizzazione, e solo i membri di quell'organizzazione diventano membri del progetto
-  (altrimenti `400`). I viewer non creano progetti (`403`). Un membro rimosso
-  dall'organizzazione esce anche dai suoi progetti, quindi se viene aggiunto di nuovo non li
-  ritrova; una sospensione li conserva. La chat del progetto agisce nell'organizzazione indicata
-  all'apertura.
+  (altrimenti `400`). Un ruolo di progetto non supera mai il ruolo nell'organizzazione: un viewer
+  dell'organizzazione non crea progetti ed è al massimo viewer di ogni progetto, anche dei suoi
+  (solo lettura: niente chat con l'agente, nessuna modifica, nessun nuovo membro; `403`). Quando
+  un'appartenenza finisce (una rimozione, un'uscita, la purge di un account), il membro esce dai
+  progetti dell'organizzazione, e ogni progetto che possedeva passa al successore
+  dell'organizzazione se dentro c'è qualcun altro, altrimenti viene eliminato con le sue
+  conversazioni; se viene aggiunto di nuovo non ritrova nulla, e una sospensione conserva tutto.
+  La chat del progetto agisce nell'organizzazione indicata all'apertura e continua solo una
+  conversazione di quel progetto.
+- Un'organizzazione personale la crea il sistema, una per utente; nessuno rende personale
+  un'organizzazione né cambia di chi è.
 - Un link pubblico di una conversazione funziona solo finché il suo autore è membro attivo
   dell'organizzazione della conversazione: una sospensione lo ferma, un ripristino lo riattiva.
   Creazione e revoca di un link sono registrate nell'audit (`conversation.link.created`,

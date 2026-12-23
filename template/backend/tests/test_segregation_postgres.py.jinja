@@ -1085,5 +1085,110 @@ async def test_the_end_of_a_membership_ends_its_project_memberships(world: World
     await _system(world, "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES (:id, :o, :u, 'member')",
                   id=uuid.uuid4(), o=world.org_a, u=world.a2)
     assert await _ids(world, _user(world, world.a2, world.org_a), "projects") == set()
+
+
+async def _project(world: World, owner: uuid.UUID, name: str = "p") -> uuid.UUID:
+    return await _seed(world, "projects", owner_id=owner, organization_id=world.org_a, name=name,
+                       container_name=f"pd-{uuid.uuid4()}", volume_name=f"pd-vol-{uuid.uuid4()}")
+
+
+async def _owner_of(world: World, project: uuid.UUID) -> uuid.UUID | None:
+    rows = await _system(world, "SELECT owner_id FROM projects WHERE id = :p", p=project)
+    return rows[0][0] if rows else None
+
+
+async def test_a_removed_owner_hands_projects_over_and_does_not_get_them_back(world: World) -> None:
+    """Keelstone (#88): the end of the owner's membership hands a project with other members to the
+    organization's successor (the other members' conversations stay) and deletes one nobody else
+    is in; added back, the former owner owns neither. A suspension keeps everything."""
+    shared, alone = await _project(world, world.a2, "shared"), await _project(world, world.a2, "alone")
+    await _system(world, "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES (:id, :o, :u, 'member')",
+                  id=uuid.uuid4(), o=world.org_a, u=world.c)
+    await _system(world, "INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'editor')", p=shared, u=world.c)
+    chat_of_c = await _seed(world, "conversations", user_id=world.c, organization_id=world.org_a, project_id=shared, title="c")
+    await _system(world, "UPDATE organization_members SET suspended_at = now() WHERE user_id = :u AND organization_id = :o",
+                  u=world.a2, o=world.org_a)
+    assert (await _owner_of(world, shared), await _owner_of(world, alone)) == (world.a2, world.a2)
+    await _system(world, "DELETE FROM organization_members WHERE user_id = :u AND organization_id = :o", u=world.a2, o=world.org_a)
+    assert await _owner_of(world, shared) == world.a1, "the oldest owner of the organization succeeds"
+    assert await _owner_of(world, alone) is None
+    assert await _system(world, "SELECT id FROM conversations WHERE id = :c", c=chat_of_c) == [(chat_of_c,)]
+    audit = await _system(world, "SELECT target_id, details ->> 'user_id', details ->> 'new_owner_id' FROM app_admin_audit_logs"
+                                 " WHERE action = 'project.ownership_transferred'")
+    assert audit == [(str(shared), str(world.a2), str(world.a1))]
+    removal = await _system(world, "SELECT payload ->> 'container_name' FROM outbox_events WHERE kind = 'project.remove_workspace'")
+    assert len(removal) == 1
+    await _system(world, "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES (:id, :o, :u, 'member')",
+                  id=uuid.uuid4(), o=world.org_a, u=world.a2)
+    assert await _ids(world, _user(world, world.a2, world.org_a), "projects") == set()
+
+
+async def test_a_viewer_of_the_organization_is_at_most_a_viewer_of_its_projects(world: World) -> None:
+    """Keelstone (#88): an owner demoted to viewer reads the project and changes nothing of it."""
+    project = await _project(world, world.a2)
+    await _system(world, "UPDATE organization_members SET role = 'viewer' WHERE user_id = :u", u=world.a2)
+    viewer = _user(world, world.a2, world.org_a)
+    assert await _ids(world, viewer, "projects") == {project}
+    await _refused(world, viewer, "UPDATE projects SET name = 'x' WHERE id = :p", p=project)
+    await _refused(world, viewer, "DELETE FROM projects WHERE id = :p", p=project)
+    await _refused(world, viewer, "INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'viewer')",
+                   p=project, u=world.a1)
+    await _refused_insert(world, viewer, "conversations", user_id=world.a2, organization_id=world.org_a, project_id=project)
+    with acting_as(viewer):
+        async with world.db.app() as session:
+            assert await session.scalar(text("SELECT @.project_role(:p)".replace("@", _security(world))), {"p": project}) == "viewer"
+    # The service has the same rule.
+    from app.core.exceptions import AuthorizationError
+    from app.services.project import ProjectService
+
+    with acting_as(viewer):
+        async with world.db.app() as session:
+            service = ProjectService(session)
+            for change in (
+                service.archive(project, user_id=world.a2, organization_id=world.org_a),
+                service.delete(project, user_id=world.a2, organization_id=world.org_a),
+                service.get(project, user_id=world.a2, organization_id=world.org_a, min_role="editor"),
+            ):
+                with pytest.raises(AuthorizationError):
+                    await change
+            assert (await service.get(project, user_id=world.a2, organization_id=world.org_a)).id == project
+
+
+async def test_a_conversation_is_created_only_in_a_project_its_author_may_write(world: World) -> None:
+    """Keelstone (#88): and keeps the project it was created in."""
+    project = await _project(world, world.a1)
+    owner, outsider = _user(world, world.a1, world.org_a), _user(world, world.a2, world.org_a)
+    await _refused_insert(world, outsider, "conversations", user_id=world.a2, organization_id=world.org_a, project_id=project)
+    created = await _allowed_insert(world, owner, "conversations", user_id=world.a1, organization_id=world.org_a,
+                                    project_id=project)
+    await _refused(world, owner, "UPDATE conversations SET project_id = NULL WHERE id = :c", c=created)
+
+
+async def test_project_members_hold_a_member_role_and_are_checked_by_managers_only(world: World) -> None:
+    project = await _project(world, world.a1)
+    with pytest.raises(DBAPIError, match="project_members_role_check"):
+        await _system(world, "INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'owner')",
+                      p=project, u=world.a2)
+    probe = "SELECT @.project_organization_member(:p, :u)"
+    for principal, expected in ((_user(world, world.a2, world.org_a), False), (_user(world, world.a1, world.org_a), True)):
+        with acting_as(principal):
+            async with world.db.app() as session:
+                answer = await session.scalar(text(probe.replace("@", _security(world))), {"p": project, "u": world.a2})
+        assert answer is expected
 {%- endif %}
+
+
+def _security(world: World) -> str:
+    return f'"{security_schema(world.db.schema)}"'
+
+
+async def test_a_personal_organization_is_made_by_the_system_only(world: World) -> None:
+    """Keelstone (#88): nobody makes an organization personal, or someone else's."""
+    owner = _user(world, world.a1, world.org_a)
+    await _refused(world, owner, "UPDATE organizations SET is_personal = true WHERE id = :o", o=world.org_a)
+    await _refused(world, owner, "UPDATE organizations SET created_by_user_id = :u WHERE id = :o", u=world.a2, o=world.org_a)
+    await _refused_insert(world, _user(world, world.c), "organizations", name="Mine", slug="mine-c",
+                          created_by_user_id=world.c, is_personal=True, populated=False)
+    with pytest.raises(DBAPIError, match="organizations_personal_creator_key"):
+        await _seed(world, "organizations", name="Second", slug="second-a1", created_by_user_id=world.a1, is_personal=True)
 {%- endif %}

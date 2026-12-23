@@ -1160,6 +1160,7 @@ async def _project_chat(
     *,
     in_personal: bool = False,
     project_in_personal: bool = False,
+    role: str = "member",
 ) -> tuple[Any, uuid.UUID, uuid.UUID]:
     """Run a project chat of a user acting in a company: (user, personal organization, company).
     With ``in_personal`` the conversation of the path exists, in the user's personal organization;
@@ -1180,7 +1181,7 @@ async def _project_chat(
         company = await insert_row(
             db, "organizations", name="Company", slug=f"c-{uuid.uuid4().hex[:8]}", created_by_user_id=user.id
         )
-        await insert_row(db, "organization_members", organization_id=company, user_id=user.id, role="member")
+        await insert_row(db, "organization_members", organization_id=company, user_id=user.id, role=role)
         assert personal is not None
         project = await insert_row(
             db, "projects", owner_id=user.id, name="P", container_name=f"pd-{uuid.uuid4()}",
@@ -1244,6 +1245,19 @@ async def test_a_project_of_another_organization_is_not_found_and_not_charged(
     await _project_chat(database, monkeypatch, socket, uuid.uuid4(), project_in_personal=True)
 
     assert socket.closed is not None and socket.closed[0] == 4004
+    assert socket.of("conversation_created") == []
+    assert received == [] and await _usage_rows(database) == []
+
+
+async def test_a_viewer_of_the_organization_does_not_chat_in_its_own_project(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): a viewer reads; the project chat runs the agent at the organization's cost."""
+    received = _deep_model(monkeypatch)
+    socket = _ProjectSocket("hello")
+    await _project_chat(database, monkeypatch, socket, uuid.uuid4(), role="viewer")
+
+    assert socket.closed is not None and socket.closed[0] == 4003
     assert socket.of("conversation_created") == []
     assert received == [] and await _usage_rows(database) == []
 

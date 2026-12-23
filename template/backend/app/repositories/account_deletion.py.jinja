@@ -25,6 +25,7 @@ from app.db.models.organization import Invitation, InvitationStatus, Organizatio
 from app.db.models.outbox_event import OutboxEvent
 from app.db.models.user import User
 from app.db.results import affected_rows
+from app.db.tenancy import security_schema
 
 # --- The request -----------------------------------------------------------------------------
 
@@ -148,22 +149,18 @@ async def lock_organizations_of(db: AsyncSession, user_id: UUID) -> None:
 
 
 async def promote_successor(db: AsyncSession, organization_id: UUID, user_id: UUID) -> UUID:
-    """Make a member an owner in place of ``user_id``: an active member not scheduled for deletion
-    first, then the oldest admin, then the oldest member; the new owner."""
-    available = and_(User.is_active.is_(True), User.deletion_requested_at.is_(None))
+    """Make a member an owner in place of ``user_id``, by the one rule of succession
+    (``organization_successor`` in app/db/tenancy.py: in force and available first, then by role
+    and seniority); the new owner."""
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    successor_id = await db.scalar(
+        text(f'SELECT "{schema}".organization_successor(:org, :user)'), {"org": organization_id, "user": user_id}
+    )
     successor = (
         await db.execute(
             select(OrganizationMember)
-            .join(User, User.id == OrganizationMember.user_id)
-            .where(OrganizationMember.organization_id == organization_id, OrganizationMember.user_id != user_id)
-            .order_by(
-                available.desc(),
-                (OrganizationMember.role == OrgRole.ADMIN.value).desc(),
-                OrganizationMember.joined_at,
-                OrganizationMember.user_id,
-            )
-            .limit(1)
-            .with_for_update(of=OrganizationMember)
+            .where(OrganizationMember.organization_id == organization_id, OrganizationMember.user_id == successor_id)
+            .with_for_update()
         )
     ).scalar_one()
     successor.role = OrgRole.OWNER.value
@@ -424,6 +421,12 @@ async def delete_outbox_events(db: AsyncSession, user_id: UUID, email: str, *, k
         )
     )
     return affected_rows(result)
+
+
+async def leave_organizations(db: AsyncSession, user_id: UUID) -> None:
+    """End the user's remaining memberships (Keelstone, #88): MEMBERSHIP_END_TRIGGER
+    (app/db/tenancy.py) hands their projects over and drops what they leave granting nothing."""
+    await db.execute(delete(OrganizationMember).where(OrganizationMember.user_id == user_id))
 
 
 async def delete_user(db: AsyncSession, user_id: UUID) -> bool:

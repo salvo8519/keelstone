@@ -1358,4 +1358,61 @@ def test_a_pseudonym_is_one_per_person_and_depends_on_the_key(monkeypatch: pytes
     assert (alias.version, alias.variant) == (8, uuid.RFC_4122)
     monkeypatch.setattr(settings, "AUDIT_PSEUDONYM_KEY", secrets.token_hex(32))
     assert account_deletion.pseudonym(first) != alias
+
+{%- if use_pydantic_deep and use_jwt %}
+
+
+# --- Projects of a purged account (#88) ----------------------------------------------------
+
+
+async def _project_in(database: SegregatedDatabase, org: uuid.UUID, owner: uuid.UUID) -> uuid.UUID:
+    async with database.system() as s:
+        project = await insert_row(s, "projects", owner_id=owner, organization_id=org, name="p",
+                                   container_name=f"pd-{uuid.uuid4()}", volume_name=f"pd-vol-{uuid.uuid4()}")
+        await s.commit()
+    return project
+
+
+async def test_a_purged_owner_hands_a_shared_project_over_with_the_other_members_chats(client, database) -> None:
+    """Keelstone (#88): an account's deletion never takes other members' work with it: the project
+    passes to the organization's successor, the other member's chat stays, the account's own
+    private chat goes, and the transfer is audited under the account's pseudonym."""
+    ada, bob = await _user(database, "ada@example.com"), await _user(database, "bob@example.com")
+    carol = await _user(database, "carol@example.com")
+    team = await _team(database, "Team", owner=bob.id, members={ada.id: "member", carol.id: "member"})
+    project = await _project_in(database, team, ada.id)
+    async with database.system() as s:
+        await s.execute(text("INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'editor')"),
+                        {"p": project, "u": carol.id})
+        carols = await insert_row(s, "conversations", user_id=carol.id, organization_id=team, project_id=project, title="c")
+        adas = await insert_row(s, "conversations", user_id=ada.id, organization_id=team, project_id=project, title="a")
+        await s.commit()
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    await _make_due(database, ada.id)
+
+    assert (await _purge(database)).purged == 1
+
+    assert await _rows(database, "SELECT owner_id FROM projects WHERE id = :p", p=project) == [(bob.id,)]
+    assert await _rows(database, "SELECT id FROM conversations WHERE id IN (:a, :c)", a=adas, c=carols) == [(carols,)]
+    audit = await _rows(database, "SELECT details::text FROM app_admin_audit_logs WHERE action = 'project.ownership_transferred'")
+    assert len(audit) == 1 and str(ada.id) not in audit[0][0]
+    assert str(account_deletion.pseudonym(ada.id)) in audit[0][0]
+
+
+async def test_a_purged_owner_alone_in_a_project_takes_it_and_its_chats(client, database) -> None:
+    ada, bob = await _user(database, "ada@example.com"), await _user(database, "bob@example.com")
+    team = await _team(database, "Team", owner=bob.id, members={ada.id: "member"})
+    project = await _project_in(database, team, ada.id)
+    async with database.system() as s:
+        chat = await insert_row(s, "conversations", user_id=ada.id, organization_id=team, project_id=project, title="a")
+        await s.commit()
+    await account_deletion.request_deletion(ada.id, actor_id=ada.id)
+    await _make_due(database, ada.id)
+
+    assert (await _purge(database)).purged == 1
+
+    assert await _rows(database, "SELECT id FROM projects WHERE id = :p", p=project) == []
+    assert await _rows(database, "SELECT id FROM conversations WHERE id = :c", c=chat) == []
+    assert len(await _rows(database, "SELECT id FROM outbox_events WHERE kind = 'project.remove_workspace'")) == 1
+{%- endif %}
 {%- endif %}

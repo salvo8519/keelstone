@@ -58,10 +58,16 @@ names this principle "organization segregation". It has these consequences:
   with the message.
 - A project of the `pydantic_deep` answer belongs to the organization it is created in. Its
   owner and its project members reach it there only, as members in force of that organization,
-  and only members of that organization become project members (`400` otherwise). Viewers
-  create no project (`403`). A member removed from the organization leaves its projects too, so
-  being added back does not bring them back; a suspension keeps them. The project chat acts in
-  the organization named on its handshake.
+  and only members of that organization become project members (`400` otherwise). A project role
+  never exceeds the organization role: a viewer of the organization creates no project and is at
+  most a viewer of every project, its own included (read only: no chat with the agent, no change,
+  no new member; `403`). When a membership ends (a removal, leaving, an account's purge), the
+  member leaves the organization's projects, and each project they owned passes to the
+  organization's successor if someone else is in it, or is deleted with its conversations; being
+  added back brings nothing back, and a suspension keeps everything. The project chat acts in the
+  organization named on its handshake, and continues only a conversation of that project.
+- A personal organization is created by the system, one per user; nobody makes an organization
+  personal, or changes whose it is.
 - A public link of a conversation works only while its creator is an active member of the
   conversation's organization: a suspension stops it, a resumption brings it back. Creating and
   revoking a link are audited (`conversation.link.created`, `conversation.link.revoked`), with

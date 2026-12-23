@@ -5,6 +5,7 @@ Business logic for project management, member access control, and Docker
 volume lifecycle when the docker backend is configured.
 """
 
+import asyncio
 import logging
 from uuid import UUID, uuid4 as _uuid4
 
@@ -12,24 +13,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.exceptions import AlreadyExistsError, AuthorizationError, BadRequestError, NotFoundError
-from app.db.models.project import Project, ProjectMember
-from app.repositories import project_repo
 {%- if enable_teams and use_postgresql %}
-from app.db.models.organization import ORG_WRITER_ROLES
-from app.repositories import member_repo
+from app.db.models.organization import ORG_WRITER_ROLES, OrgRole
+{%- endif %}
+from app.db.models.project import PROJECT_OWNER, PROJECT_ROLES, Project, ProjectMember
+{%- if enable_teams and use_postgresql %}
+from app.db.tenancy import PROJECT_WORKSPACE_REMOVAL
+from app.repositories import member_repo, project_repo
+{%- else %}
+from app.repositories import project_repo
 {%- endif %}
 from app.schemas.project import ProjectCreate, ProjectMemberCreate, ProjectMemberUpdate, ProjectUpdate
+{%- if enable_teams and use_postgresql %}
+from app.services.outbox import Delivery, EventKind, Send
+{%- endif %}
 
 logger = logging.getLogger(__name__)
 
-# Role ordering — higher index = more permissions
-_ROLE_ORDER = ["viewer", "editor", "admin"]
 
 
 def _role_gte(role: str, min_role: str) -> bool:
-    """Return True if role has at least the permissions of min_role."""
+    """Return True if role has at least the permissions of min_role (``PROJECT_ROLES`` is ordered)."""
     try:
-        return _ROLE_ORDER.index(role) >= _ROLE_ORDER.index(min_role)
+        return PROJECT_ROLES.index(role) >= PROJECT_ROLES.index(min_role)
     except ValueError:
         return False
 
@@ -43,6 +49,31 @@ def _required(organization_id: UUID | None) -> UUID:
         raise NotFoundError(message="Project not found")
     return organization_id
 {%- endif %}
+
+
+def remove_workspace(container_name: str, volume_name: str) -> None:
+    """Stop and remove a project's container and volume (docker backend only)."""
+    if settings.PYDANTIC_DEEP_BACKEND_TYPE != "docker":
+        return
+    try:
+        import docker  # type: ignore[import]
+
+        client = docker.from_env()
+        try:
+            container = client.containers.get(container_name)
+            container.stop(timeout=5)
+            container.remove(force=True)
+            logger.info("Removed Docker container %s", container_name)
+        except docker.errors.NotFound:
+            pass
+        try:
+            volume = client.volumes.get(volume_name)
+            volume.remove(force=True)
+            logger.info("Removed Docker volume %s", volume_name)
+        except docker.errors.NotFound:
+            pass
+    except Exception as exc:  # pragma: no cover
+        logger.warning("Could not remove Docker resources for %s: %s", container_name, exc)
 
 
 class ProjectService:
@@ -72,27 +103,7 @@ class ProjectService:
 
     def _remove_docker_resources(self, container_name: str, volume_name: str) -> None:
         """Stop & remove container and volume when a project is deleted."""
-        if settings.PYDANTIC_DEEP_BACKEND_TYPE != "docker":
-            return
-        try:
-            import docker  # type: ignore[import]
-
-            client = docker.from_env()
-            try:
-                container = client.containers.get(container_name)
-                container.stop(timeout=5)
-                container.remove(force=True)
-                logger.info("Removed Docker container %s", container_name)
-            except docker.errors.NotFound:
-                pass
-            try:
-                volume = client.volumes.get(volume_name)
-                volume.remove(force=True)
-                logger.info("Removed Docker volume %s", volume_name)
-            except docker.errors.NotFound:
-                pass
-        except Exception as exc:  # pragma: no cover
-            logger.warning("Could not remove Docker resources for %s: %s", container_name, exc)
+        remove_workspace(container_name, volume_name)
 
     async def create(self, data: ProjectCreate, *, owner_id: UUID, organization_id: UUID | None = None) -> Project:
         """Create a project, in the active organization, and provision its Docker volume.
@@ -128,9 +139,14 @@ class ProjectService:
         return project
 
     async def get(
-        self, project_id: UUID, *, user_id: UUID | None = None, organization_id: UUID | None = None
+        self,
+        project_id: UUID,
+        *,
+        user_id: UUID | None = None,
+        organization_id: UUID | None = None,
+        min_role: str = PROJECT_ROLES[0],
     ) -> Project:
-        """Get a project by ID, optionally verifying read access.
+        """Get a project by ID, optionally verifying access (``min_role``, read by default).
 
         Keelstone (#88): a project is reached in its organization only (``organization_id``, the
         active one), as row level security has it.
@@ -150,7 +166,7 @@ class ProjectService:
                 details={"project_id": str(project_id)},
             )
         if user_id is not None:
-            await self._assert_access(project, user_id, min_role="viewer")
+            await self._assert_access(project, user_id, min_role=min_role)
         return project
 
     async def list_for_user(
@@ -193,7 +209,7 @@ class ProjectService:
     async def archive(self, project_id: UUID, *, user_id: UUID, organization_id: UUID | None = None) -> Project:
         """Archive (soft-delete) a project. Only owner can archive."""
         project = await self.get(project_id, organization_id=organization_id)
-        if project.owner_id != user_id:
+        if await self.effective_role(project, user_id) != PROJECT_OWNER:
             raise AuthorizationError(message="Only the project owner can archive it")
         result = await project_repo.archive_project(self.db, project_id)
         if not result:
@@ -203,7 +219,7 @@ class ProjectService:
     async def delete(self, project_id: UUID, *, user_id: UUID, organization_id: UUID | None = None) -> None:
         """Hard-delete a project and its Docker resources. Only owner can delete."""
         project = await self.get(project_id, organization_id=organization_id)
-        if project.owner_id != user_id:
+        if await self.effective_role(project, user_id) != PROJECT_OWNER:
             raise AuthorizationError(message="Only the project owner can delete it")
         container_name = project.container_name
         volume_name = project.volume_name
@@ -320,15 +336,9 @@ class ProjectService:
         *,
         min_role: str = "viewer",
     ) -> None:
-        """Raise AuthorizationError if user does not have the required role.
-
-        Owner always passes. Members are checked against their role.
-        """
-        if project.owner_id == user_id:
-            return
-
-        member = await project_repo.get_project_member(self.db, project.id, user_id)
-        if not member or not _role_gte(member.role, min_role):
+        """Raise AuthorizationError if user does not have the required role (``effective_role``)."""
+        role = await self.effective_role(project, user_id)
+        if role is None or not _role_gte(role, min_role):
             # Keelstone (#88): a static message, so the catalog translates it; the role in details.
             raise AuthorizationError(
                 message="Your project role does not allow this action",
@@ -340,11 +350,47 @@ class ProjectService:
         project = await project_repo.get_project_by_id(self.db, project_id)
         if not project:
             return None
-        if project.owner_id == user_id:
-            return "owner"
-        member = await project_repo.get_project_member(self.db, project_id, user_id)
-        return member.role if member else None
+        return await self.effective_role(project, user_id)
 
+    async def effective_role(self, project: Project, user_id: UUID) -> str | None:
+        """The user's role in the project: its owner's, else their project membership's.
+
+        Keelstone (#88): never above the organization role: a viewer of the organization is at
+        most a viewer of its projects (read only), and a user without a membership in force has
+        none. Row level security has the same rule (project_role in app/db/tenancy.py).
+        """
+        if project.owner_id == user_id:
+            role: str | None = PROJECT_OWNER
+        else:
+            member = await project_repo.get_project_member(self.db, project.id, user_id)
+            role = member.role if member else None
+{%- if enable_teams and use_postgresql %}
+        if role is None:
+            return None
+        membership = await member_repo.get(self.db, organization_id=project.organization_id, user_id=user_id)
+        if membership is None:
+            return None
+        if membership.role == OrgRole.VIEWER.value:
+            return PROJECT_ROLES[0]
+{%- endif %}
+        return role
+
+{%- if enable_teams and use_postgresql %}
+
+
+async def _prepare_workspace_removal(db: AsyncSession, delivery: Delivery) -> Send:
+    """Keelstone (#88): the workspace of a project deleted when its owner left the organization
+    (hand_over_projects in app/db/tenancy.py writes the event)."""
+    container_name, volume_name = delivery.payload["container_name"], delivery.payload["volume_name"]
+
+    async def send() -> None:
+        await asyncio.to_thread(remove_workspace, container_name, volume_name)
+
+    return send
+
+
+EVENT_KINDS: dict[str, EventKind] = {PROJECT_WORKSPACE_REMOVAL: EventKind(_prepare_workspace_removal)}
+{%- endif %}
 
 {%- else %}
 """Project service - requires use_pydantic_deep and use_jwt."""

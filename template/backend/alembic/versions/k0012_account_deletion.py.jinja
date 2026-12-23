@@ -120,6 +120,16 @@ $$ SELECT CASE
 """
 
 
+def _without_projects(rule: str) -> str:
+{%- if use_pydantic_deep and use_jwt %}
+    from app.db.tenancy import PROJECT_CONVERSATION
+
+    return rule.replace(" AND " + PROJECT_CONVERSATION, "")
+{%- else %}
+    return rule
+{%- endif %}
+
+
 def downgrade() -> None:
     # What the previous schema cannot hold (see the module docstring).
     op.execute("DELETE FROM conversations WHERE author_deleted")
@@ -139,7 +149,8 @@ def downgrade() -> None:
     # The policies of conversations as k0011 left them: the insert rule without author_deleted,
     # applied before the column goes (a policy that reads a column keeps it from being dropped).
     previous = [
-        replace(policy, check=policy.check.replace("NOT author_deleted AND ", ""), requires=())
+        # Keelstone (#88): nor the projects, which come later (k0023).
+        replace(policy, check=_without_projects(policy.check.replace("NOT author_deleted AND ", "")), requires=())
         if policy.requires
         else policy
         for policy in POLICIES["conversations"]

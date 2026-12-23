@@ -79,8 +79,16 @@ alone.
 Avatar files are removed before the commit; removing them again is harmless.
 
 An organization of which the user is still the only owner while it has other members (it
-gained them during the grace period) passes to another member: an active one not scheduled for
-deletion first, then the oldest admin, then the oldest member. The transfer is audited, with the user's pseudonym as actor.
+gained them during the grace period) passes to another member: one in force, active and not
+scheduled for deletion first, then the oldest admin, member and viewer, in this order. The transfer is audited, with the user's pseudonym as actor.
+
+The account's memberships then end on the path of every membership's end (a removal, leaving):
+each project of the `pydantic_deep` answer the user owns in an organization that stays passes,
+when someone else is in it, to that organization's successor (a member in force and available
+first, then the oldest owner, admin, member, viewer), audited under the user's pseudonym; the
+other members' conversations in it stay. A project nobody else is in is deleted with its
+conversations, and its workspace removed by the worker. The deletion of an account never deletes
+a project by itself (`projects.owner_id` is `RESTRICT`).
 
 | Data | What the purge does |
 | --- | --- |
@@ -95,6 +103,7 @@ deletion first, then the oldest admin, then the oldest member. The transfer is a
 | Invitations sent by the user | Pending ones deleted (at the request); the others kept without their inviter |
 | Invitations received by the user | Pending ones deleted; the others kept, the address replaced by the user's pseudonym (also those accepted under an earlier address) |
 | Organizations created by the user that stay | Kept without their creator |
+| Projects the user owns in organizations that stay | Passed to the organization's successor when someone else is in them; deleted with their conversations otherwise |
 | Audit log | Kept and pseudonymised (below) |
 | Outbox events of the user | Deleted, finished and abandoned ones included, except the pending notice of the deletion, which is still sent |
 | Avatar | Deleted |

@@ -43,6 +43,7 @@ from app.api.deps import ActiveOrganizationWS
 from app.agents.pydantic_deep_assistant import PydanticDeepContext, get_agent
 from app.api.deps import get_conversation_service, get_project_service
 from app.core.exceptions import AuthorizationError, NotFoundError
+from app.db.models.project import PROJECT_WRITER
 from app.db.session import get_db_context
 from app.schemas.conversation import ConversationCreate
 from app.services.agent import TurnRefused, in_turn, persist_assistant_turn, persist_user_turn, send_refusal
@@ -218,9 +219,16 @@ async def project_chat_websocket(
             project_service = get_project_service(db)
             try:
 {%- if websocket_auth_jwt %}
-                # Keelstone (#88): the project is reached in the connection's organization only.
+                # Keelstone (#88): the project is reached in the connection's organization only, and
+                # its chat by who may write in it (a viewer of the project or of the organization
+                # reads only).
                 await project_service.get(
-                    project_id, user_id=user.id{% if enable_teams and use_postgresql %}, organization_id=organization_id{% endif %}
+                    project_id,
+                    user_id=user.id,
+{%- if enable_teams and use_postgresql %}
+                    organization_id=organization_id,
+{%- endif %}
+                    min_role=PROJECT_WRITER,
                 )
 {%- else %}
                 await project_service.get(project_id)
@@ -236,14 +244,20 @@ async def project_chat_websocket(
         # otherwise a new one (in the active organization), whose id the client gets and every
         # later write uses. Upstream created the new one but kept writing to the path's id, and
         # took any error for a missing conversation.
+        existing = None
         async with get_db_context() as db:
             try:
-                await get_conversation_service(db).get_conversation(
+                existing = await get_conversation_service(db).get_conversation(
                     conversation_id{% if websocket_auth_jwt %}, user_id=user.id{% endif %}
                 )
                 created = False
             except NotFoundError:
                 created = True
+        # Keelstone (#88): the conversation of the path is one of this project's, or none: a chat of
+        # another project (or of no project) is not continued here.
+        if existing is not None and existing.project_id != project_id:
+            await websocket.close(code=4004, reason="Conversation not found")
+            return
 {%- if enable_teams and use_postgresql and websocket_auth_jwt %}
         # Keelstone: a conversation of another organization where the user may continue it is
         # hidden here by row level security, but not replaced by a new one: each turn is refused

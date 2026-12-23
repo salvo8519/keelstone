@@ -378,6 +378,94 @@ class TestMigrations:
             self._sql("DELETE FROM organizations WHERE id IN (:a, :b)", a=kept_org, b=empty_org)
             self._sql("DELETE FROM users WHERE id IN (:a, :b)", a=users[0], b=users[1])
 
+    def test_personal_resources_migration_moves_data_and_stops_on_an_orphan(self):
+        """Keelstone (#88, k0023): a conversation without an organization goes, with its messages, to
+        its author's personal organization; a kept one without a reader goes; a personal knowledge
+        base goes to its owner's personal organization; a conversation whose author has no personal
+        organization stops the upgrade, which leaves the version as it was; then it completes, and
+        the downgrade and the upgrade run again."""
+        import subprocess
+        import sys
+        import uuid
+
+        before = "k0022_usage_events"
+        self._alembic("upgrade", "head")
+        self._alembic("downgrade", before)
+        user, orphan_author, personal, team = (uuid.uuid4() for _ in range(4))
+        legacy, kept, orphan, message, kb = (uuid.uuid4() for _ in range(5))
+        rag = bool(self._sql("SELECT 1 FROM information_schema.tables WHERE table_name = 'knowledge_bases'"))
+        try:
+            for author in (user, orphan_author):
+                self._sql(
+                    "INSERT INTO users (id, email, is_active, role, is_app_admin) VALUES (:id, :email, true, 'user', false)",
+                    id=author,
+                    email=f"{author}@example.com",
+                )
+            for org, personal_flag in ((personal, True), (team, False)):
+                self._sql(
+                    "INSERT INTO organizations (id, name, slug, is_personal, created_by_user_id)"
+                    " VALUES (:id, 'o', :slug, :p, :u)",
+                    id=org,
+                    slug=str(org),
+                    p=personal_flag,
+                    u=user,
+                )
+            self._sql(
+                "INSERT INTO conversations (id, user_id, is_archived, is_demo) VALUES (:c, :u, false, false)",
+                c=legacy,
+                u=user,
+            )
+            self._sql(
+                "INSERT INTO messages (id, conversation_id, role, content) VALUES (:m, :c, 'user', 'hi')",
+                m=message,
+                c=legacy,
+            )
+            self._sql(
+                "INSERT INTO conversations (id, is_archived, is_demo, author_deleted) VALUES (:c, false, false, true)",
+                c=kept,
+            )
+            self._sql(
+                "INSERT INTO conversations (id, user_id, is_archived, is_demo) VALUES (:c, :u, false, false)",
+                c=orphan,
+                u=orphan_author,
+            )
+            if rag:
+                self._sql(
+                    "INSERT INTO knowledge_bases (id, name, scope, collection_name, is_default, owner_user_id,"
+                    " organization_id) VALUES (:k, 'kb', 'personal', :n, false, :u, :o)",
+                    k=kb,
+                    n=f"kb_{kb.hex[:12]}",
+                    u=user,
+                    o=team,
+                )
+
+            failed = subprocess.run(
+                [sys.executable, "-m", "alembic", "upgrade", "head"], capture_output=True, text=True, cwd="."
+            )
+            assert failed.returncode != 0 and "1 conversation(s) have no organization" in failed.stderr
+            assert self._sql("SELECT version_num FROM alembic_version") == [(before,)]
+            assert self._sql("SELECT organization_id FROM conversations WHERE id = :c", c=legacy) == [(None,)]
+
+            self._sql("DELETE FROM conversations WHERE id = :c", c=orphan)
+            self._alembic("upgrade", "head")
+
+            assert self._sql("SELECT organization_id FROM conversations WHERE id = :c", c=legacy) == [(personal,)]
+            assert self._sql("SELECT conversation_id FROM messages WHERE id = :m", m=message) == [(legacy,)]
+            assert self._sql("SELECT id FROM conversations WHERE id = :c", c=kept) == []
+            if rag:
+                assert self._sql("SELECT organization_id FROM knowledge_bases WHERE id = :k", k=kb) == [(personal,)]
+            self._alembic("downgrade", before)
+            self._alembic("upgrade", "head")
+            assert self._sql("SELECT organization_id FROM conversations WHERE id = :c", c=legacy) == [(personal,)]
+        finally:
+            self._sql("DELETE FROM conversations WHERE id = :c", c=orphan)
+            self._alembic("upgrade", "head")
+            if rag:
+                self._sql("DELETE FROM knowledge_bases WHERE id = :k", k=kb)
+            self._sql("DELETE FROM conversations WHERE id IN (:a, :b, :c)", a=legacy, b=kept, c=orphan)
+            self._sql("DELETE FROM organizations WHERE id IN (:a, :b)", a=personal, b=team)
+            self._sql("DELETE FROM users WHERE id IN (:a, :b)", a=user, b=orphan_author)
+
     def test_organization_lock_migration_and_its_downgrade(self):
         """Keelstone (issue #21, k0013): the function that locks an organization before a change
         of membership comes with the migration and goes with its downgrade."""

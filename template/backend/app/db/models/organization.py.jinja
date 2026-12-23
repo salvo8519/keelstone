@@ -240,10 +240,23 @@ class InvitationStatus(enum.StrEnum):
     REVOKED = "revoked"
 
 
+# Keelstone (#88): the unique index of personal organizations (k0023).
+PERSONAL_ORGANIZATION_INDEX = "organizations_personal_creator_key"
+
+
 class Organization(Base, TimestampMixin):
     """Organization — the primary multi-tenant unit. Every user gets a Personal org on signup."""
 
     __tablename__ = "organizations"
+    # Keelstone (#88): one personal organization per user, where their personal resources live.
+    __table_args__ = (
+        Index(
+            PERSONAL_ORGANIZATION_INDEX,
+            "created_by_user_id",
+            unique=True,
+            postgresql_where=text("is_personal"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(128), nullable=False)

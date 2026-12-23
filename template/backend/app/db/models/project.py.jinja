@@ -106,12 +106,23 @@ class ProjectMember(SQLModel, table=True):
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, String, Text
+from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, String, Text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
 from app.db.base import Base, TimestampMixin
+
+# Keelstone (#88): the roles of a project, in increasing order (project_members holds the first
+# three; the owner is implicit). The effective role never exceeds the organization role: a viewer
+# of the organization is at most a viewer of its projects (app/db/tenancy.py, project_role).
+PROJECT_MEMBER_ROLES = ("viewer", "editor", "admin")
+PROJECT_OWNER = "owner"
+PROJECT_ROLES = (*PROJECT_MEMBER_ROLES, PROJECT_OWNER)
+# Who changes a project and its members, and who writes in its chats.
+PROJECT_MANAGER_ROLES = (PROJECT_OWNER, "admin")
+PROJECT_WRITER = "editor"
+PROJECT_WRITER_ROLES = (PROJECT_OWNER, "admin", PROJECT_WRITER)
 
 
 class Project(Base, TimestampMixin):
@@ -126,9 +137,11 @@ class Project(Base, TimestampMixin):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
+    # Keelstone (#88): RESTRICT, not CASCADE: an account's deletion never takes other members'
+    # work with it; the end of the owner's membership decides (hand_over_projects).
     owner_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="CASCADE"),
+        ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=False,
         index=True,
     )
@@ -174,6 +187,13 @@ class ProjectMember(Base):
     """
 
     __tablename__ = "project_members"
+    # Keelstone (#88): a project member holds one of the member roles (the owner is implicit).
+    __table_args__ = (
+        CheckConstraint(
+            "role IN (" + ", ".join(f"'{role}'" for role in PROJECT_MEMBER_ROLES) + ")",
+            name="role",
+        ),
+    )
 
     project_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
