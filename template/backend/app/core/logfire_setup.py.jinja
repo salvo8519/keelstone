@@ -1,6 +1,7 @@
 {%- if enable_logfire %}
 """Logfire observability configuration."""
 
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -12,6 +13,7 @@ from app.core.telemetry_context import (
     FIELD_OF_ATTRIBUTE,
     ContextSpanProcessor,
     configure_propagation,
+    trace_sampler,
     truncate_client_address,
     valid_identifier,
 )
@@ -37,6 +39,15 @@ def setup_logfire(extra_span_processors: Sequence[SpanProcessor] = ()) -> None:
     # Keelstone: W3C trace context only, read from callers only behind a trusted gateway; set
     # before Logfire, which wraps the global propagator.
     configure_propagation(settings.TRUST_INBOUND_TRACE_CONTEXT)
+    # Keelstone: OTEL_EXPORTER_OTLP_ENDPOINT reaches Logfire, which reads it from the process
+    # environment only, also when it is set in .env; Logfire then sends traces, metrics and logs
+    # to that collector as well. A value of the environment wins, as in the settings. Written to
+    # the environment rather than passed as extra exporters: Compose already puts it there, and
+    # Logfire would then export everything twice. Child processes inherit it (forked workers,
+    # which are this application); it is an address, not a secret, and the backend starts no
+    # other program that reads it.
+    if settings.OTEL_EXPORTER_OTLP_ENDPOINT:
+        os.environ.setdefault("OTEL_EXPORTER_OTLP_ENDPOINT", settings.OTEL_EXPORTER_OTLP_ENDPOINT)
     logfire.configure(
         token=settings.LOGFIRE_TOKEN,
         service_name=settings.LOGFIRE_SERVICE_NAME,
@@ -49,6 +60,8 @@ def setup_logfire(extra_span_processors: Sequence[SpanProcessor] = ()) -> None:
         # is ignored unless the deployment trusts its callers.
         add_baggage_to_attributes=False,
         distributed_tracing=settings.TRUST_INBOUND_TRACE_CONTEXT,
+        # Keelstone: OTEL_TRACES_SAMPLE_RATIO with the sampler of the OpenTelemetry path.
+        sampling=logfire.SamplingOptions(head=trace_sampler(settings.OTEL_TRACES_SAMPLE_RATIO)),
     )
 
 

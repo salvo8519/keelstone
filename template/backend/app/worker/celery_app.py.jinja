@@ -20,7 +20,8 @@ celery_app.conf.update(
     task_serializer="json",
     accept_content=["json"],
     result_serializer="json",
-    timezone="{{ timezone }}",
+    # Keelstone: the hours of beat_schedule are in TIMEZONE (upstream fixed the answer here).
+    timezone=settings.TIMEZONE,
     task_acks_late=True,
     task_reject_on_worker_lost=True,
     result_expires=3600,

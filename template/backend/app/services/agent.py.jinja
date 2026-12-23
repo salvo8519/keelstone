@@ -33,7 +33,7 @@ from pydantic_ai.messages import (
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 {%- endif %}
 
-from app.core.config import settings
+from app.core.config import THINKING_EFFORTS, settings
 from app.db.results import refused_by_database
 from app.core.i18n import N_, gettext
 from app.core.telemetry_context import agent_turn, bind as bind_telemetry, current as telemetry
@@ -76,7 +76,6 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
-THINKING_EFFORTS = frozenset({"low", "medium", "high"})
 # Frames that are not turns: they control the one running (app/services/agent_session.py).
 CONTROL_FRAME_TYPES = frozenset({"stop", "ask_user_response", "resume"})
 # Keelstone: the control frames that let a paused turn go on, to more model calls: an answer to

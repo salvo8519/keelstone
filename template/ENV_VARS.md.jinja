@@ -15,7 +15,7 @@ group is for and which are required vs optional.
 | `DEBUG` | optional | `false` | When `true`, FastAPI returns full tracebacks; refused in staging and production |
 | `ENVIRONMENT` | optional | `local` | `local`, `development`, `staging` or `production`; the last two refuse development secrets and debug |
 | `FORWARDED_ALLOW_IPS` | optional | `127.0.0.1` | Addresses whose `X-Forwarded-*` headers Uvicorn trusts; the production Compose stack sets it to the proxy network (`PROXY_NETWORK_SUBNET`, default `{{ proxy_network_subnet }}`) |
-| `TIMEZONE` | optional | `{{ timezone }}` | IANA TZ name (e.g. `Europe/Warsaw`) |
+| `TIMEZONE` | optional | `{{ timezone }}` | IANA time zone of the hours of the scheduled jobs (e.g. `Europe/Rome`); an unknown zone stops the start |
 | `FRONTEND_URL` | optional | `http://localhost:{{ frontend_port }}` | Used by password-reset / magic-link emails |
 
 ## Secrets in staging and production
@@ -41,15 +41,21 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 | `API_KEY_HEADER` | optional | `X-API-Key` | Header of the organization API keys |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | optional | `30` | JWT access token lifetime |
 | `REFRESH_TOKEN_EXPIRE_MINUTES` | optional | `10080` | JWT refresh token lifetime (7 days) |
-{%- if enable_oauth_google %}
-| `GOOGLE_OAUTH_CLIENT_ID` | required | — | From Google Cloud Console → OAuth credentials |
-| `GOOGLE_OAUTH_CLIENT_SECRET` | required | — | jw |
+{%- if enable_oauth %}
+| `OIDC_PROVIDERS` | optional | `[]` | Single sign-on providers (OpenID Connect: Google, Microsoft Entra ID, Keycloak or any issuer), a JSON list; empty turns single sign-on off |
+| `PUBLIC_API_URL` | optional | `http://localhost:{{ backend_port }}` | Public URL of this API; providers send users back to `<PUBLIC_API_URL>/api/v1/oauth/<name>/callback` |
 {%- endif %}
 
 ## Database
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `DATABASE_URL` | **required** | `postgresql+asyncpg://...` | Full async connection string |
+| `POSTGRES_HOST` | optional | `localhost` | Database host |
+| `POSTGRES_PORT` | optional | `5432` | Database port |
+| `POSTGRES_USER` | optional | `postgres` | Owner of the tables: runs the migrations and the system work |
+| `POSTGRES_PASSWORD` | **required in prod** | — | Password of `POSTGRES_USER` |
+| `POSTGRES_DB` | optional | `{{ project_slug }}` | Database name |
+| `POSTGRES_APP_USER` | optional | `{{ project_slug }}_app` | Application login, under row level security |
+| `POSTGRES_APP_PASSWORD` | **required in prod** | — | Password of `POSTGRES_APP_USER` |
 | `DB_POOL_SIZE` | optional | `{{ db_pool_size }}` | Number of long-lived connections |
 | `DB_MAX_OVERFLOW` | optional | `{{ db_max_overflow }}` | Burst capacity above pool size |
 
@@ -121,7 +127,10 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `REDIS_URL` | **required** | `redis://localhost:6379/0` | Used by{% if enable_caching %} cache,{% endif %}{% if use_celery %} Celery broker,{% endif %}{% if enable_rate_limiting %} rate-limiter,{% endif %} session store |
+| `REDIS_HOST` | optional | `localhost` | Redis host; used by{% if enable_caching %} cache,{% endif %}{% if use_celery %} Celery broker,{% endif %}{% if enable_rate_limiting %} rate-limiter,{% endif %} session store |
+| `REDIS_PORT` | optional | `6379` | Redis port |
+| `REDIS_PASSWORD` | optional | — | Redis password |
+| `REDIS_DB` | optional | `0` | Redis database number |
 {%- if enable_rate_limiting %}
 | `RATE_LIMITS_DISABLED` | optional | `false` | `true` switches every rate limit off, for an end-to-end test run (`frontend/tests`) on a developer's machine or a CI runner; refused in staging and production, accepted with `ENVIRONMENT` `local` or `development`: a development server reachable from a network runs with staging settings or leaves it unset |
 {%- endif %}
@@ -193,11 +202,11 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 |---|---|---|---|
 | `LOG_LEVEL` | optional | `INFO` | Level of the API and worker logs |
 | `LOG_FORMAT` | optional | `json` | `json` (one object per line) or `text` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | optional | — | OTLP/HTTP collector; traces are exported only when it is set{% if enable_logfire %} (Logfire sends its traces, metrics and logs there too){% endif %} |
 {%- if not enable_logfire %}
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | optional | — | OTLP/HTTP collector; traces are exported only when it is set |
 | `OTEL_SERVICE_NAME` | optional | `{{ project_name }}` | Service name of the spans |
-| `OTEL_TRACES_SAMPLE_RATIO` | optional | `1.0` | Share of traces recorded, decided from the trace id |
 {%- endif %}
+| `OTEL_TRACES_SAMPLE_RATIO` | optional | `1.0` | Share of traces recorded, decided from the trace id{% if enable_logfire %}; Logfire samples with it too{% endif %} |
 | `TRUST_INBOUND_TRACE_CONTEXT` | optional | `false` | Read the `traceparent` header of incoming requests. Turn it on only behind a gateway that starts the traces and drops the header from outside callers: otherwise a client chooses its trace id and the sampling decision. Jobs continue the request's trace either way |
 
 {%- if enable_prometheus %}

@@ -5,21 +5,20 @@ DeepAgents is a framework for building agentic coding assistants.
 It uses LangGraph under the hood and comes with built-in tools for:
 - File operations: ls, read_file, write_file, edit_file, glob, grep
 - Task management: write_todos, task (subagent spawning)
-- Shell execution: execute (when sandbox backend is enabled)
+- Shell execution: execute (only with a sandbox backend; the in-memory backend has none)
 
 Human-in-the-loop (HITL) support:
 - Configure tools requiring approval via DEEPAGENTS_INTERRUPT_TOOLS
 - Allowed decisions: approve, edit, reject
 - Interrupts are returned via stream/run and can be resumed with decisions
 
-Backend types (DEEPAGENTS_BACKEND_TYPE):
-- "state"  — in-memory, ephemeral per WebSocket connection (default)
+Backend: StateBackend, in-memory and ephemeral per WebSocket connection. Keelstone: the file,
+to-do and subagent tools are always on (create_deep_agent adds them); the settings that claimed
+to switch them, and the backend type, changed nothing and are not rendered.
 
 Configuration via settings:
-- DEEPAGENTS_BACKEND_TYPE: Backend type (state)
 - DEEPAGENTS_MEMORY_PATHS: Comma-separated AGENTS.md memory file paths
 - DEEPAGENTS_SKILLS_PATHS: Comma-separated skill paths
-- DEEPAGENTS_ENABLE_EXECUTE: Enable shell execution (default: False)
 - DEEPAGENTS_INTERRUPT_TOOLS: Tools requiring human approval
 - DEEPAGENTS_ALLOWED_DECISIONS: Allowed decisions (approve,edit,reject)
 """
@@ -284,7 +283,7 @@ class DeepAgentsAssistant:
         self.thinking_effort = (
             thinking_effort
             if thinking_effort is not None
-            else (settings.AI_THINKING_EFFORT if settings.AI_THINKING_ENABLED else None)
+            else settings.default_thinking_effort
         )
 {%- if enable_rag %}
         self.system_prompt = system_prompt or get_system_prompt_with_rag()
@@ -349,9 +348,8 @@ class DeepAgentsAssistant:
             )
 
             logger.info(
-                "DeepAgents initialized: model=%s backend=%s skills=%s memory=%s interrupt_on=%s",
+                "DeepAgents initialized: model=%s backend=state skills=%s memory=%s interrupt_on=%s",
                 self.model_name,
-                settings.DEEPAGENTS_BACKEND_TYPE,
                 self.skills,
                 self.memory,
                 list(self.interrupt_on.keys()) if self.interrupt_on else None,
