@@ -147,7 +147,13 @@ class PydanticDeepAssistant:
         workspace_documents: MutableMapping[str, StateBackend] | None = None,
     ):
         self.model_name = model_name or settings.AI_MODEL
-        self.thinking_effort = thinking_effort
+        # Keelstone: the configured thinking applies when the turn does not choose one, as with
+        # the other frameworks (upstream ignored AI_THINKING_ENABLED and AI_THINKING_EFFORT here).
+        self.thinking_effort = (
+            thinking_effort
+            if thinking_effort is not None
+            else settings.default_thinking_effort
+        )
         self.conversation_id = conversation_id
         self.user_id = user_id
         self.user_name = user_name
@@ -275,8 +281,10 @@ class PydanticDeepAssistant:
             summarization_model=model,
             # Cost tracking
             cost_tracking=True,
-            # Thinking effort — "auto" lets pydantic-ai resolve per-provider
-            thinking=self.thinking_effort or "auto",
+            # Keelstone: without an effort pydantic-deep adds no thinking capability, so the model
+            # keeps its default, as with the other frameworks. Upstream passed "auto", which is not
+            # a thinking level of Pydantic AI (True, False or an effort such as "medium").
+            thinking=self.thinking_effort or False,
             # Extra tools (e.g. RAG search)
             **({"tools": extra_tools} if extra_tools else {}),
         )
