@@ -1,9 +1,9 @@
 # Release gate of the Keelstone repository: every check, on a tag, on demand and every night.
 # It calls the pull request gate (ci.yml) with `full: true`, which runs the whole render matrix,
 # every check of the default project on PostgreSQL (API contract included), the type check of
-# the other answers and the checks that read external services; it resolves the backend of every
-# combination of the answers at the dependency cutoff; then it starts the default project's
-# production stack and runs its end-to-end suite, both of which pull container images. A failure
+# the other answers, the production stack of the default project (job compose) and the checks
+# that read external services; it resolves the backend of every combination of the answers at
+# the dependency cutoff, and runs the end-to-end suite of the default project. A failure
 # on main opens one issue labelled ci-nightly, or comments on the open one; the next green run
 # of main closes it. docs/en/project/ci.md describes both gates.
 name: Release gate
@@ -56,43 +56,6 @@ jobs:
           enable-cache: false
       - run: uv sync --all-groups --locked
       - run: uv run just backend-resolve
-
-  compose:
-    # The default project's production stack starts: images built, migrations applied, the API
-    # healthy and ready, the frontend served. The steps are the generated project's own (the
-    # prod-local targets of its Makefile, the same its CI runs), on the default render.
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    permissions:
-      contents: read
-    defaults:
-      run:
-        working-directory: .generated/default
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: ${{ env.UV_VERSION }}
-          python-version: "3.13"
-          enable-cache: false
-      - name: Render the default project
-        working-directory: .
-        run: |
-          uv sync --locked
-          uv run just render
-      - name: Build and start the production stack, apply the migrations
-        run: make prod-local
-      - name: Check that the stack answers
-        run: make prod-local-check
-      - name: Logs of the stack
-        if: failure()
-        run: make prod-local-logs
-      - name: Remove the stack and its volumes
-        if: always()
-        run: make prod-local-clean
 
   e2e:
     # The Playwright suite of the default project against its development stack, as the
@@ -151,7 +114,7 @@ jobs:
     # One issue for a failing release gate of main: opened on the first failure, commented on
     # the next ones, closed by the first green run of main. A tag or a manual run of another
     # branch at most comments on the open issue.
-    needs: [checks, release-versions, compose, e2e]
+    needs: [checks, release-versions, e2e]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

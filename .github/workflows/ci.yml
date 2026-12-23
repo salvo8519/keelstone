@@ -1,7 +1,8 @@
-# Pull request gate of the Keelstone repository: fast jobs, each with a time limit, none that
-# pulls a container image or waits on a service outside GitHub at run time. The release gate
-# (release.yml) calls this workflow with `full: true`, which runs every check of the generated
-# project instead of the ones the change affects, and the checks that read external services.
+# Pull request gate of the Keelstone repository: fast jobs, each with a time limit. Only the
+# compose job pulls container images, and only when the change reaches the deployment. The
+# release gate (release.yml) calls this workflow with `full: true`, which runs every check of
+# the generated project instead of the ones the change affects, the production stack always,
+# and the checks that read external services.
 # docs/en/project/ci.md describes both gates. The CI of generated projects lives in
 # template/.github/workflows (GitHub) and template/.gitlab-ci.yml.jinja (GitLab).
 name: CI
@@ -130,6 +131,56 @@ jobs:
           else
             uv run just test-affected HEAD^1
           fi
+
+  compose:
+    # The production stack of the default project starts: images built, migrations applied, the
+    # API healthy and ready, the frontend served (the prod-local targets of its Makefile, the same
+    # its CI runs). On a pull request it runs when the change reaches the deploy check of
+    # scripts/affected.py (Dockerfiles, Compose files, deployment manifests, lock files, the
+    # Makefile, shared infrastructure); otherwise it says so and succeeds. The release gate
+    # always runs it. The job keeps the name the ruleset of main requires.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: .generated/default
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # Copier renders from the git history; the parent gives the paths
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.13"
+          enable-cache: ${{ !inputs.full }}
+      - name: Does the change reach the deployment
+        id: deploy
+        working-directory: .
+        run: |
+          uv sync --all-groups --locked
+          if [ "$FULL" = "true" ]; then
+            echo "affected=true" >> "$GITHUB_OUTPUT"
+            echo "Release gate: the production stack is always verified."
+          else
+            uv run python scripts/affected.py affects deploy --base HEAD^1
+          fi
+      - name: Render the default project
+        if: steps.deploy.outputs.affected == 'true'
+        working-directory: .
+        run: uv run just render
+      - name: Build and start the production stack, apply the migrations
+        if: steps.deploy.outputs.affected == 'true'
+        run: make prod-local
+      - name: Check that the stack answers
+        if: steps.deploy.outputs.affected == 'true'
+        run: make prod-local-check
+      - name: Logs of the stack
+        if: failure() && steps.deploy.outputs.affected == 'true'
+        run: make prod-local-logs
+      - name: Remove the stack and its volumes
+        if: always() && steps.deploy.outputs.affected == 'true'
+        run: make prod-local-clean
 
   security:
     # Secrets in the history (gitleaks) and the supply chain of the agent skills: pinned

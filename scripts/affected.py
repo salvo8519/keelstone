@@ -5,6 +5,7 @@ pull request gate (docs/en/project/ci.md). The release gate runs every check.
     python scripts/affected.py plan --files a.py b.py       # what a list of paths would run
     python scripts/affected.py run --base origin/main       # render and run it (pytest)
     python scripts/affected.py run --all                    # every check, as the release gate
+    python scripts/affected.py affects deploy --base HEAD^1 # whether one check is affected
 
 A check is a test of tests/test_generated.py (CHECKS). The backend tests are chosen from the
 imports of the rendered backend: a test runs when it imports, directly or through other
@@ -126,8 +127,10 @@ SHARED = (
 TEMPLATE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("template/frontend/src/client/*", ("frontend", "contract")),
     ("template/frontend/openapi-ts.config.ts", ("frontend", "contract")),
-    ("template/frontend/package.json", ("frontend", "contract")),
-    ("template/frontend/bun.lock", ("frontend", "contract")),
+    ("template/frontend/package.json", ("frontend", "contract", "deploy")),
+    ("template/frontend/bun.lock", ("frontend", "contract", "deploy")),
+    ("template/frontend/Dockerfile*", ("frontend", "deploy")),
+    ("template/frontend/nginx.conf", ("frontend", "deploy")),
     ("template/frontend/*", ("frontend",)),
     ("template/scripts/openapi*", ("contract",)),
     ("template/scripts/generate-client.sh", ("contract",)),
@@ -495,13 +498,16 @@ def _summary(result: Plan) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=["plan", "run"])
+    parser.add_argument("command", choices=["plan", "run", "affects"])
+    parser.add_argument("check", nargs="?", choices=list(CHECKS), help="for affects")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--base", help="the branch against its merge base with this revision")
     source.add_argument("--files", nargs="+", help="these paths, as if they had changed")
     source.add_argument("--all", action="store_true", help="every check (the release gate)")
     parser.add_argument("--json", action="store_true", help="print the plan as JSON")
     args = parser.parse_args(argv)
+    if (args.command == "affects") != (args.check is not None):
+        parser.error("a check name goes with the affects command, and only with it")
 
     if args.all:
         result = Plan()
@@ -510,6 +516,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         changed = args.files or _git.changed(args.base) + _git.changed(untracked=True)
         result = plan(changed)
+    if args.command == "affects":
+        return _affects(result, args.check)
     text = json.dumps(result.as_dict(), indent=2) if args.json else _summary(result)
     print(text)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -523,6 +531,21 @@ def main(argv: list[str] | None = None) -> int:
         env[BACKEND_TESTS_ENV] = json.dumps(sorted(result.backend_tests))
     command = [sys.executable, "-m", "pytest", "-m", "generated", *result.node_ids()]
     return subprocess.run(command, cwd=ROOT, env=env, check=False).returncode
+
+
+def _affects(result: Plan, check: str) -> int:
+    """Print whether the change affects `check`, and write `affected=true|false` to the step
+    outputs of GitHub Actions (the compose job of the pull request gate)."""
+    affected = check in result.checks
+    if affected:
+        print(f"The change affects the {check} check:")
+        print("\n".join(f"  {reason}" for reason in result.reasons))
+    else:
+        print(f"No {check}-related file changed: the {check} check has nothing to verify.")
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with Path(output).open("a", encoding="utf-8") as out:
+            out.write(f"affected={str(affected).lower()}\n")
+    return 0
 
 
 if __name__ == "__main__":

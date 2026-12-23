@@ -1,8 +1,9 @@
 # Continuous integration
 
-Keelstone runs two gates. The pull request gate is fast and depends on nothing outside GitHub
-at run time, so a red result means a defect in the change. The release gate runs every check,
-including the slow ones and the ones that pull container images, before a tag and every night.
+Keelstone runs two gates. The pull request gate is fast and, except for the production stack
+of a change that reaches the deployment, depends on nothing outside GitHub at run time, so a
+red result means a defect in the change. The release gate runs every check, including the slow
+ones and the ones that pull container images, before a tag and every night.
 
 ## Pull request gate
 
@@ -17,6 +18,7 @@ Bun caches are restored between runs.
 | `generated` | The default project, rendered: lint, types, message catalogs, and the checks the change affects | 3 to 15 minutes |
 | `security` | Secrets in the whole history (gitleaks, a cached archive checked against its digest); the agent skills, when their lock or installer changes | about 1 minute |
 | `docs` | Both documentation sites, strict | about 1 minute |
+| `compose` | The production stack of the default project builds and starts (`make prod-local`, then `make prod-local-check`), when the change reaches the deploy check below; otherwise the job prints that no deploy-related file changed and succeeds | 10 to 20 minutes, or seconds |
 
 The jobs run in parallel: a pull request is green in about 5 minutes when it touches
 documentation or the frontend, and in about 15 minutes when it touches shared infrastructure.
@@ -33,7 +35,7 @@ documentation or the frontend, and in about 15 minutes when it touches shared in
 | A backend test, or a helper of the tests | That test, and the tests that import the helper |
 | A module the router or a schema loads, the generated client, the frontend packages | The API contract check, and the documentation build that publishes the contract |
 | The frontend | Biome, translations, unit tests and the build of the frontend |
-| Compose files, Kubernetes manifests, the Makefile | The deployment checks (Compose configurations, deployed secrets) |
+| Compose files, Kubernetes manifests, the Makefile, Dockerfiles, the frontend lock files | The deployment checks (Compose configurations, deployed secrets) and the production stack (job `compose`) |
 | Documentation of the template | The documentation build of the generated project |
 | Backend code that renders differently with other answers, or a module that such code imports | The type check of the other answers (`TYPE_CHECKED_ANSWERS`) |
 | Shared infrastructure | Every check of the default project, the whole backend suite with coverage |
@@ -62,9 +64,8 @@ schedule is in the workflow). It runs without caches.
 
 | Job | What it checks |
 | --- | --- |
-| `checks` | The pull request gate with `full: true`: every check of the default project (the whole backend suite on PostgreSQL with coverage, frontend, API contract, documentation, deployment), the type check of the other answers with the agent tests of Pydantic Deep, the same tests after `uv lock --upgrade` at today's index (never on a pull request: a new upstream release can fail it whatever the change), the online audits of the workflows and the agent skills fetched from their sources |
+| `checks` | The pull request gate with `full: true`: every check of the default project (the whole backend suite on PostgreSQL with coverage, frontend, API contract, documentation, deployment), the production stack (`compose`, always), the type check of the other answers with the agent tests of Pydantic Deep, the same tests after `uv lock --upgrade` at today's index (never on a pull request: a new upstream release can fail it whatever the change), the online audits of the workflows and the agent skills fetched from their sources |
 | `release-versions` | Every combination of the answers resolves its backend at the dependency cutoff, and the cutoff is at most 45 days old (`just backend-resolve`): nightly, an old cutoff is a warning well before the tag |
-| `compose` | The production stack of the default project builds and starts (`make prod-local`) |
 | `e2e` | The Playwright suite of the default project against its development stack |
 | `report` | A failure on `main` opens one issue labelled `ci-nightly`, or comments on the open one; the next green run of `main` closes it. A tag or a manual run of another branch only comments on an open issue |
 
@@ -85,8 +86,10 @@ A release is tagged only when:
 ## Required checks
 
 The branch protection of `main` requires the jobs of the pull request gate: `check`,
-`render`, `generated`, `security` and `docs`. The jobs of the release gate are not required on
-pull requests; a failure of them is an issue to fix before the next tag.
+`render`, `generated`, `security`, `docs` and `compose`. The job `compose` keeps its name
+because the ruleset of `main` requires it; it is a real check, which starts the production
+stack whenever the change reaches the deployment. The jobs of the release gate are not
+required on pull requests; a failure of them is an issue to fix before the next tag.
 
 ## Generated projects
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from fnmatch import fnmatch
+from pathlib import Path
 
 import _git
 import pytest
@@ -15,6 +16,7 @@ from affected import (
     TEMPLATE_RULES,
     TYPE_CHECKED_ANSWERS,
     answer_axes,
+    main,
     module_of,
     plan,
 )
@@ -203,3 +205,50 @@ def test_the_release_only_checks_never_run_on_a_pull_request() -> None:
     """The lock upgrade test reads today's index: a pull request must not fail for it."""
     every_path = _git.ls_files(others=True, cwd=ROOT)
     assert not set(RELEASE_ONLY) & plan(every_path).checks
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "template/docker-compose.prod.yml.jinja",
+        "template/backend/Dockerfile.jinja",
+        "template/frontend/Dockerfile.jinja",
+        "template/frontend/bun.lock",
+        "template/kubernetes/secret.yaml.jinja",
+        "template/Makefile.jinja",
+        "template/backend/pyproject.toml.jinja",
+        "template/backend/alembic/env.py.jinja",
+        "template/_post_gen.py.jinja",
+        "copier.yml",
+        "uv.lock",
+    ],
+)
+def test_the_compose_job_runs_when_the_deployment_changes(path: str) -> None:
+    """The compose job of the pull request gate starts the production stack for these."""
+    assert "deploy" in plan([path]).checks
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/en/index.md",
+        "template/frontend/src/routes/_layout/admin.tsx",
+        "template/backend/tests/test_ssrf.py",
+        "template/docs/en/getting-started.md",
+    ],
+)
+def test_the_compose_job_skips_when_the_deployment_is_untouched(path: str) -> None:
+    assert "deploy" not in plan([path]).checks
+
+
+@pytest.mark.parametrize(
+    ("path", "affected"),
+    [("template/docker-compose.yml.jinja", "true"), ("docs/en/index.md", "false")],
+)
+def test_affects_writes_the_step_output(
+    path: str, affected: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    assert main(["affects", "deploy", "--files", path]) == 0
+    assert output.read_text(encoding="utf-8") == f"affected={affected}\n"
