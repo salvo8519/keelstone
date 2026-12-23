@@ -154,6 +154,13 @@ ai_framework:
     Deep Agents (experimental in Keelstone): deepagents
     Pydantic Deep (experimental in Keelstone): pydantic_deep
   default: pydantic_ai
+  # Pydantic Deep needs redis 7.4 or later (through pydantic-ai-todo), and every ARQ release caps
+  # redis below 6: the backend of the pair cannot be installed (scripts/backend_versions.py).
+  validator: >-
+    {% if ai_framework == 'pydantic_deep' and task_backend == 'arq' %}
+    Pydantic Deep cannot run with ARQ (they need incompatible redis releases): choose Taskiq or
+    Celery.
+    {% endif %}
 
 llm_provider:
   type: str
@@ -221,6 +228,23 @@ oasdiff_version:
   # Single source of the oasdiff release that checks the API contract for breaking changes in
   # both CI providers (scripts/openapi-breaking.sh verifies its published checksum).
   default: "1.35.0"
+
+dependency_cutoff:
+  type: str
+  when: false
+  # Single source of the date, in UTC, at which the backend of a new project is resolved
+  # (`uv lock --exclude-newer`, in _post_gen.py): every project of a Keelstone release gets the
+  # versions its tests ran with, whatever the day. Moved by `uv run just backend-cutoff`;
+  # decision record 0004.
+  default: "2026-12-18T00:00:00Z"
+
+dependency_cooldown_days:
+  type: int
+  when: false
+  # Single source of how long a new release waits before it is proposed: the cooldown of
+  # Dependabot and Renovate in generated projects, and the age `just backend-cutoff` leaves
+  # between today and the dependency cutoff (scripts/backend_versions.py).
+  default: 7
 
 # --- Reverse proxy ---------------------------------------------------------------
 proxy_network_subnet:

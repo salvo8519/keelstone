@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/security-controls.md source_hash: a1a52a54c550 -->
+<!-- i18n source: concepts/security-controls.md source_hash: f8f024c666cd -->
 # Controlli di sicurezza e conformità
 
 Questa pagina collega i controlli della ISO/IEC 27001:2022 (Annex A) e i Trust Services
@@ -58,7 +58,7 @@ Ogni riga indica la sua evidenza. I test girano nella pipeline del progetto, qui
 | Test di sicurezza | A.8.29 | CC7.1 | Test di attacco su un PostgreSQL reale, test-trappola sui log, test di autenticazione | i test citati sopra |
 | Vulnerabilità tecniche | A.8.8 | CC7.1 | Verifica delle dipendenze (pip-audit, e bun audit con un frontend), scansione dell'immagine del container (Trivy); un fallimento ferma la pipeline | workflow di CI |
 | Segreti nel repository | A.8.12 | CC6.1 | L'intera storia è scansionata alla ricerca di segreti (gitleaks) | workflow di CI |
-| Catena di fornitura | A.5.21 | CC6.8, CC9.2 | Distinta dei componenti software (CycloneDX); action di CI vincolate allo SHA del commit, uv, Bun e oasdiff vincolati a una release (oasdiff verificato con il checksum pubblicato), dipendenze installate solo dai file di lock (`uv sync --locked`, `bun install --frozen-lockfile`); Dependabot (GitHub) o Renovate (GitLab) propongono gli aggiornamenti dopo un periodo di attesa di sette giorni; skill degli agenti vincolate al digest del contenuto e scansionate prima dell'installazione | workflow di CI, `.github/dependabot.yml` o `renovate.json`, `scripts/agent_skills.py`, `skills.lock.toml` |
+| Catena di fornitura | A.5.21 | CC6.8, CC9.2 | Distinta dei componenti software (CycloneDX); action di CI vincolate allo SHA del commit, uv, Bun e oasdiff vincolati a una release (oasdiff verificato con il checksum pubblicato), dipendenze installate solo dai file di lock (`uv sync --locked`, `bun install --frozen-lockfile`); il lock del backend di un nuovo progetto risolto alla data limite delle dipendenze della release del template; Dependabot (GitHub) o Renovate (GitLab) propongono gli aggiornamenti dopo un periodo di attesa di sette giorni, tranne la manutenzione settimanale dei file di lock di Renovate per le dipendenze indirette, che non ne ha (Renovate non può passarlo a uv o Bun); skill degli agenti vincolate al digest del contenuto e scansionate prima dell'installazione | workflow di CI, `.github/dependabot.yml` o `renovate.json`, `scripts/agent_skills.py`, `skills.lock.toml` |
 
 ## Cosa resta all'organizzazione
 

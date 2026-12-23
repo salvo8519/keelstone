@@ -1,6 +1,6 @@
 ---
 source: reference/questions.md
-source_hash: 7b6a1e93a714
+source_hash: 547cb75f6cfe
 ---
 # Domande
 
@@ -28,7 +28,8 @@ Le domande poste da Copier, con il valore predefinito. Le risposte sono registra
 | `logfire` | `false` | Pydantic Logfire |
 
 `openrouter` e `openai_compatible` richiedono `pydantic_ai` o `pydantic_deep`; Copier rifiuta
-le altre combinazioni. `openai_compatible` copre server on-premise come Ollama e vLLM.
+le altre combinazioni. `pydantic_deep` non funziona con `arq`: richiedono release di redis
+incompatibili. `openai_compatible` copre server on-premise come Ollama e vLLM.
 
 `all` installa tutti i provider, e il modello si sceglie durante l'esecuzione, conversazione per
 conversazione, con ogni framework per agenti. I modelli si indicano come `<provider>/<model>`
