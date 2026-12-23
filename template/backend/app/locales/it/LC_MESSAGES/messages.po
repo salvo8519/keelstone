@@ -632,6 +632,15 @@ msgstr "L'elaborazione del documento si è interrotta prima della fine, per esem
 msgid "The sync stopped before it finished, for example because the worker restarted. Start it again."
 msgstr "La sincronizzazione si è interrotta prima della fine, per esempio perché il worker è stato riavviato. Avviala di nuovo."
 
+msgid "The processing of the document took longer than its time limit. Retry it, or split the file."
+msgstr "L'elaborazione del documento ha superato il suo limite di tempo. Riprova, oppure dividi il file."
+
+msgid "The sync took longer than its time limit. Start it again, or sync fewer files at a time."
+msgstr "La sincronizzazione ha superato il suo limite di tempo. Avviala di nuovo, oppure sincronizza meno file alla volta."
+
+msgid "A sync of this source is already running"
+msgstr "Una sincronizzazione di questa sorgente è già in corso"
+
 msgid "The webhook URL must be a public http or https address"
 msgstr "L'URL del webhook deve essere un indirizzo http o https pubblico"
 

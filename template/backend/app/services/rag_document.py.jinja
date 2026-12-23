@@ -251,7 +251,11 @@ class RAGDocumentService:
         Keelstone: the task backends get ids only; the worker reads the file name from the
         document, since the backends log the arguments of tasks (``filename`` serves the
         in-process ingestion, which logs none).
+
+        The document is committed first: a worker that took the task before the request ended
+        found no document, or one not yet processing, and ingested nothing.
         """
+        await self.db.commit()
 {%- if use_celery %}
         from app.worker.tasks.rag_tasks import ingest_document_task
         ingest_document_task.delay(

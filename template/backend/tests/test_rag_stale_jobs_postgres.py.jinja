@@ -3,8 +3,8 @@
 
 A worker stopped by a hard time limit, a lack of memory or a restart leaves its document
 processing and its sync running; the sweeper (``app/services/rag/stale_jobs.py``) marks them
-failed once they are older than the longest run of their task backend plus a margin, and never
-before. Against a real PostgreSQL, as the worker runs it.
+failed when their last attempt, or all their runs, last longer than their task backend allows
+plus a margin, and never before. Against a real PostgreSQL, as the worker runs it.
 """
 
 import asyncio
@@ -36,8 +36,10 @@ from tests.postgres import SegregatedDatabase, insert_row, require_postgres, seg
 pytestmark = pytest.mark.anyio
 
 NOW = datetime.now(UTC)
+# Runs started before these are ended (the cap); attempts started before the others too.
 DOCUMENT_CUTOFF = NOW - stale_jobs.stale_after(limits.DOCUMENT_LONGEST_RUN)
 SYNC_CUTOFF = NOW - stale_jobs.stale_after(limits.SYNC_LONGEST_RUN)
+DOCUMENT_ATTEMPT_CUTOFF = NOW - stale_jobs.stale_after(limits.DOCUMENT_ATTEMPT_LONGEST)
 MINUTE = timedelta(minutes=1)
 
 
@@ -69,9 +71,11 @@ async def _document(
     database: SegregatedDatabase,
     *,
     status: str = "processing",
-    created_at: datetime = NOW,
+    started_at: datetime = NOW,
     updated_at: datetime | None = None,
 ) -> uuid.UUID:
+    """A document uploaded or retried at ``started_at``, its last attempt started at
+    ``updated_at`` (None: not started)."""
     async with database.system() as session:
         owner = await insert_row(session, "users", email=f"{uuid.uuid4().hex}@example.com")
         original = StoredObject(
@@ -93,18 +97,20 @@ async def _document(
         await session.execute(
             update(RAGDocument)
             .where(RAGDocument.id == document.id)
-            .values(created_at=created_at, updated_at=updated_at)
+            .values(started_at=started_at, updated_at=updated_at)
         )
         await session.commit()
         return document.id
 
 
-async def _sync_log(database: SegregatedDatabase, *, started_at: datetime) -> uuid.UUID:
+async def _sync_log(
+    database: SegregatedDatabase, *, started_at: datetime, updated_at: datetime | None = None
+) -> uuid.UUID:
     async with database.system() as session:
         log = SyncLog(source="local", collection_name="kb", mode="full")
         session.add(log)
         await session.flush()
-        await session.execute(update(SyncLog).where(SyncLog.id == log.id).values(started_at=started_at, updated_at=None))
+        await session.execute(update(SyncLog).where(SyncLog.id == log.id).values(started_at=started_at, updated_at=updated_at))
         await session.commit()
         return log.id
 
@@ -123,14 +129,25 @@ def _minutes(duration: timedelta) -> int:
 def test_the_threshold_covers_the_longest_run_of_the_task_backend() -> None:
     margin = stale_jobs.stale_after(timedelta(0))
     assert margin >= timedelta(minutes=5)
-    # The durations of docs/en/concepts/document-storage.md.
+    # The durations of docs/en/concepts/document-storage.md: an attempt, then all the runs.
+    durations = [
+        _minutes(duration)
+        for duration in (
+            limits.DOCUMENT_ATTEMPT_LONGEST,
+            limits.SYNC_ATTEMPT_LONGEST,
+            limits.DOCUMENT_LONGEST_RUN,
+            limits.SYNC_LONGEST_RUN,
+        )
+    ]
 {%- if use_celery %}
-    assert (_minutes(limits.DOCUMENT_LONGEST_RUN), _minutes(limits.SYNC_LONGEST_RUN)) == (85, 110)
+    assert durations == [67, 73, 85, 110]
 {%- elif use_taskiq %}
-    assert (_minutes(limits.DOCUMENT_LONGEST_RUN), _minutes(limits.SYNC_LONGEST_RUN)) == (6, 12)
+    assert durations == [6, 12, 6, 12]
 {%- elif use_arq %}
-    assert (_minutes(limits.DOCUMENT_LONGEST_RUN), _minutes(limits.SYNC_LONGEST_RUN)) == (37, 37)
+    assert durations == [13, 13, 37, 37]
 {%- endif %}
+    assert limits.DOCUMENT_ATTEMPT_LONGEST <= limits.DOCUMENT_LONGEST_RUN
+    assert limits.SYNC_ATTEMPT_LONGEST <= limits.SYNC_LONGEST_RUN
 {%- if use_celery %}
     attempts = limits.INGESTION_MAX_RETRIES + 1
     assert limits.DOCUMENT_LONGEST_RUN >= timedelta(
@@ -144,10 +161,14 @@ def test_the_threshold_covers_the_longest_run_of_the_task_backend() -> None:
     assert rag_tasks.ingest_document_task.max_retries == limits.INGESTION_MAX_RETRIES
     assert rag_tasks.sync_collection_task.time_limit == limits.SYNC_TIME_LIMIT
     assert rag_tasks.sync_single_source_task.max_retries == limits.SOURCE_SYNC_MAX_RETRIES
+    # A worker lost to a lack of memory is retried after the delay the bounds count.
+    assert rag_tasks.ingest_document_task.default_retry_delay == limits.INGESTION_RETRY_DELAY
+    assert rag_tasks.sync_single_source_task.default_retry_delay == limits.SYNC_RETRY_DELAY
 
     from app.worker.celery_app import celery_app
 
     assert celery_app.conf.broker_transport_options["visibility_timeout"] == limits.VISIBILITY_TIMEOUT
+    assert celery_app.conf.task_retry_on_worker_lost is True
 {%- elif use_taskiq %}
     assert limits.DOCUMENT_LONGEST_RUN >= timedelta(seconds=limits.INGESTION_TIME_LIMIT)
     assert limits.SYNC_LONGEST_RUN >= timedelta(seconds=limits.SYNC_TIME_LIMIT)
@@ -167,8 +188,18 @@ def test_the_threshold_covers_the_longest_run_of_the_task_backend() -> None:
     )
     assert jobs["sync_collection_task"].timeout_s == limits.SYNC_TIME_LIMIT
     assert jobs["sync_single_source_task"].max_tries == limits.SOURCE_SYNC_MAX_RETRIES + 1
-    in_progress = max(limits.ARQ_JOB_TIMEOUT, limits.INGESTION_TIME_LIMIT, limits.SYNC_TIME_LIMIT) + 10
-    assert limits.DOCUMENT_LONGEST_RUN >= timedelta(seconds=(limits.INGESTION_MAX_RETRIES + 1) * in_progress)
+    # ARQ runs again the job of a dead worker after its in-progress key expires: the bounds use
+    # that time, as the worker computes it.
+    from arq.worker import Worker
+
+    worker = Worker(
+        functions=WorkerSettings.functions,
+        job_timeout=WorkerSettings.job_timeout,
+        redis_settings=WorkerSettings.redis_settings,
+        handle_signals=False,
+    )
+    assert worker.in_progress_timeout_s == limits.ARQ_IN_PROGRESS
+    assert limits.DOCUMENT_ATTEMPT_LONGEST == timedelta(seconds=limits.ARQ_IN_PROGRESS)
 {%- endif %}
 
 
@@ -190,17 +221,18 @@ def test_a_parser_stops_before_the_soft_time_limit_of_the_ingestion() -> None:
 async def test_a_document_processing_beyond_the_threshold_fails_and_can_be_retried(
     database: SegregatedDatabase, caplog: pytest.LogCaptureFixture, published: list[Any]
 ) -> None:
-    stuck = await _document(database, created_at=DOCUMENT_CUTOFF - MINUTE)
+    stuck = await _document(database, started_at=DOCUMENT_CUTOFF - MINUTE)
 
     with caplog.at_level(logging.WARNING, logger=stale_jobs.logger.name):
         report = await stale_jobs.sweep(lambda: _sessions(database), now=NOW)
 
     assert report.documents == [stuck]
     assert await _status(database, RAGDocument, stuck) == ("error", IngestionFailure.INTERRUPTED)
-    # Its owner can retry it: the retry takes only failed documents.
+    # Its owner can retry it: the retry takes only failed documents, and starts the clocks again.
     async with database.system() as session:
         assert await rag_document_repo.start_retry(session, stuck) is not None
         await session.commit()
+    assert (await stale_jobs.sweep(lambda: _sessions(database), now=NOW)).documents == []
     # Identifiers and counts only: no file name in the log.
     (record,) = [r for r in caplog.records if r.getMessage() == "stale_rag_jobs_failed"]
     assert record.documents == 1 and record.document_ids == [str(stuck)]  # type: ignore[attr-defined]
@@ -210,19 +242,44 @@ async def test_a_document_processing_beyond_the_threshold_fails_and_can_be_retri
 
 
 async def test_a_document_within_the_threshold_or_finished_is_untouched(database: SegregatedDatabase) -> None:
-    recent = await _document(database, created_at=DOCUMENT_CUTOFF + MINUTE)
-    # Retried just now: measured from the retry, not from the upload.
-    retried = await _document(database, created_at=DOCUMENT_CUTOFF - MINUTE, updated_at=DOCUMENT_CUTOFF + MINUTE)
-    finished = await _document(database, status="done", created_at=DOCUMENT_CUTOFF - MINUTE)
-    failed = await _document(database, status="error", created_at=DOCUMENT_CUTOFF - MINUTE)
+    recent = await _document(database, started_at=DOCUMENT_CUTOFF + MINUTE)
+    # Its attempt started recently, its runs within the cap.
+    attempting = await _document(
+        database, started_at=DOCUMENT_CUTOFF + MINUTE, updated_at=DOCUMENT_ATTEMPT_CUTOFF + MINUTE
+    )
+    finished = await _document(database, status="done", started_at=DOCUMENT_CUTOFF - MINUTE)
+    failed = await _document(database, status="error", started_at=DOCUMENT_CUTOFF - MINUTE)
 
     report = await stale_jobs.sweep(lambda: _sessions(database), now=NOW)
 
     assert report.documents == []
     assert (await _status(database, RAGDocument, recent))[0] == "processing"
-    assert (await _status(database, RAGDocument, retried))[0] == "processing"
+    assert (await _status(database, RAGDocument, attempting))[0] == "processing"
     assert (await _status(database, RAGDocument, finished))[0] == "done"
     assert (await _status(database, RAGDocument, failed))[0] == "error"
+
+
+async def test_an_attempt_older_than_an_attempt_can_last_fails(database: SegregatedDatabase) -> None:
+    """Its worker died: no next attempt started within the bound of an attempt."""
+    dead = await _document(database, started_at=DOCUMENT_CUTOFF + MINUTE, updated_at=DOCUMENT_ATTEMPT_CUTOFF - MINUTE)
+
+    report = await stale_jobs.sweep(lambda: _sessions(database), now=NOW)
+
+    assert report.documents == [dead]
+
+
+async def test_a_document_requeued_for_ever_is_ended_by_the_cap(database: SegregatedDatabase) -> None:
+    """A Celery task requeued each time its worker runs out of memory starts again and again:
+    every attempt is recent, but all of them together outlast the cap."""
+    looping = await _document(database, started_at=DOCUMENT_CUTOFF - MINUTE)
+    for _ in range(2):  # two redeliveries, each starting an attempt
+        async with _sessions(database) as session:
+            assert await rag_document_repo.start_attempt(session, looping) is not None
+
+    report = await stale_jobs.sweep(lambda: _sessions(database), now=NOW)
+
+    assert report.documents == [looping]
+    assert await _status(database, RAGDocument, looping) == ("error", IngestionFailure.INTERRUPTED)
 
 
 async def test_a_sync_running_beyond_the_threshold_fails_and_a_recent_one_is_untouched(
@@ -242,7 +299,7 @@ async def test_a_sync_running_beyond_the_threshold_fails_and_a_recent_one_is_unt
 
 
 async def test_two_sweeps_at_once_change_each_row_once(database: SegregatedDatabase) -> None:
-    documents = {await _document(database, created_at=DOCUMENT_CUTOFF - MINUTE) for _ in range(3)}
+    documents = {await _document(database, started_at=DOCUMENT_CUTOFF - MINUTE) for _ in range(3)}
     syncs = {await _sync_log(database, started_at=SYNC_CUTOFF - MINUTE) for _ in range(2)}
 
     first, second = await asyncio.gather(
@@ -257,10 +314,11 @@ async def test_two_sweeps_at_once_change_each_row_once(database: SegregatedDatab
 
 
 async def test_a_sweep_waits_for_a_concurrent_one_and_then_changes_nothing(database: SegregatedDatabase) -> None:
-    stuck = await _document(database, created_at=DOCUMENT_CUTOFF - MINUTE)
+    stuck = await _document(database, started_at=DOCUMENT_CUTOFF - MINUTE)
+    bounds = {"attempt_before": DOCUMENT_ATTEMPT_CUTOFF, "started_before": DOCUMENT_CUTOFF}
     async with database.system() as first, database.system() as second:
-        taken = await rag_document_repo.fail_stale(first, before=DOCUMENT_CUTOFF, error_message="a")
-        late = asyncio.create_task(rag_document_repo.fail_stale(second, before=DOCUMENT_CUTOFF, error_message="b"))
+        taken = await rag_document_repo.fail_stale(first, **bounds, error_message="a")
+        late = asyncio.create_task(rag_document_repo.fail_stale(second, **bounds, error_message="b"))
         await asyncio.sleep(0.3)
         assert not late.done(), "the second update waits for the rows of the first"
         await first.commit()
@@ -296,8 +354,8 @@ async def test_an_ingestion_of_a_document_no_longer_processing_writes_nothing(
 async def test_a_started_ingestion_is_measured_from_its_start_not_from_its_upload(
     database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Queued past the threshold, then started: the sweeper leaves it running."""
-    document = await _document(database, created_at=DOCUMENT_CUTOFF - MINUTE)
+    """Queued longer than an attempt lasts, then started: the sweeper leaves it running."""
+    document = await _document(database, started_at=DOCUMENT_CUTOFF + MINUTE, updated_at=DOCUMENT_ATTEMPT_CUTOFF - MINUTE)
     ingestion = _no_ingestion(database, monkeypatch)
     ingestion.ingest_file.side_effect = RuntimeError("stop after the start")
     monkeypatch.setattr(StoredObjectService, "copy_to_file", AsyncMock())
@@ -315,8 +373,9 @@ async def test_a_sync_is_measured_from_its_start_and_a_swept_one_does_not_run(
 ) -> None:
     from app.services.rag_sync import RAGSyncService
 
-    started = await _sync_log(database, started_at=SYNC_CUTOFF - MINUTE)
-    swept = await _sync_log(database, started_at=SYNC_CUTOFF - MINUTE)
+    old_attempt = NOW - stale_jobs.stale_after(limits.SYNC_ATTEMPT_LONGEST) - MINUTE
+    started = await _sync_log(database, started_at=SYNC_CUTOFF + MINUTE, updated_at=old_attempt)
+    swept = await _sync_log(database, started_at=SYNC_CUTOFF + MINUTE, updated_at=old_attempt)
     async with database.system() as session:
         await session.execute(update(SyncLog).where(SyncLog.id == swept).values(status="error"))
         await session.commit()

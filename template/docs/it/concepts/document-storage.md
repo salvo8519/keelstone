@@ -1,6 +1,6 @@
 ---
 source: concepts/document-storage.md
-source_hash: a4ca660d2f43
+source_hash: c0b481cd481d
 ---
 # Archiviazione dei documenti
 
@@ -149,37 +149,48 @@ annunciato sullo stream di stato della sua organizzazione (`GET /api/v1/rag/stat
 i risultati del worker.
 
 Ogni backend dei task esegue un'ingestione per al massimo 6 minuti e una sincronizzazione per al
-massimo 12, limiti definiti una sola volta in `app/worker/limits.py`. Un job viene chiuso solo
-quando è più vecchio dell'esecuzione più lunga consentita dal suo backend dei task, più
-`RAG_STALE_JOB_MARGIN_MINUTES` (15 per impostazione predefinita):
+massimo 12, limiti definiti una sola volta in `app/worker/limits.py`. Il worker registra l'avvio
+di ogni tentativo sul documento o sulla sincronizzazione. Un job viene chiuso, ogni volta più
+`RAG_STALE_JOB_MARGIN_MINUTES` (15 per impostazione predefinita), quando il suo ultimo tentativo
+è partito da più tempo di quanto un tentativo possa durare fino all'avvio del successivo, o
+quando le sue esecuzioni sono partite da più tempo di quanto possano durare tutte insieme: un
+tentativo in corso non viene mai chiuso. Le esecuzioni di un documento partono dal caricamento
+o dall'ultimo nuovo tentativo, quelle di una sincronizzazione dal momento in cui viene messa in
+coda; il secondo limite ferma un job che riparte all'infinito, come un task Celery rimesso in
+coda ogni volta che il suo worker esaurisce la memoria.
 
-| Backend dei task | Esecuzione più lunga di un'ingestione | Esecuzione più lunga di una sincronizzazione | Perché |
-| --- | --- | --- | --- |
-| Taskiq | 6 minuti | 12 minuti | Il `timeout` del task; un task non viene ripetuto. |
-| Celery | 85 minuti | 110 minuti | Ogni tentativo al suo limite rigido con la sua attesa prima del nuovo tentativo, e l'ora dopo la quale il broker passa il task di un worker morto a un altro (`visibility_timeout`), che esegue di nuovo il tentativo in corso. |
-| ARQ | 37 minuti | 37 minuti | Fino a tre esecuzioni (due per una sincronizzazione locale), ognuna avviata al più 12 minuti e 10 secondi dopo la precedente: ARQ esegue di nuovo un job il cui worker è morto quando è passato il suo timeout più lungo. |
+| Backend dei task | Tentativo di un'ingestione | Tentativo di una sincronizzazione | Tutte le esecuzioni di un'ingestione | Tutte le esecuzioni di una sincronizzazione | Perché |
+| --- | --- | --- | --- | --- | --- |
+| Taskiq | 6 minuti | 12 minuti | 6 minuti | 12 minuti | Il `timeout` del task; un task non viene ripetuto. |
+| Celery | 67 minuti | 73 minuti | 85 minuti | 110 minuti | Un tentativo al suo limite rigido, poi la sua attesa prima del nuovo tentativo o l'ora dopo la quale il broker passa il task di un worker morto a un altro (`visibility_timeout`); in tutto, ogni tentativo con la sua attesa e una riconsegna. |
+| ARQ | 13 minuti | 13 minuti | 37 minuti | 37 minuti | ARQ esegue di nuovo un job il cui worker è morto quando sono passati il suo timeout più lungo (12 minuti) e 10 secondi, fino a tre esecuzioni (due per una sincronizzazione locale). |
 
-L'età di un job si conta dall'avvio del suo ultimo tentativo: il worker lo registra sul documento
-o sulla sincronizzazione quando parte. Prima del primo tentativo si conta dal caricamento, dal
-nuovo tentativo o dal momento in cui la sincronizzazione è stata messa in coda, quindi un job
-ancora in coda oltre la soglia conta come perso. Quando viene eseguito trova il documento o la
-sincronizzazione falliti e non fa nulla; il proprietario lo riprova. Aumentare il margine quando
-la coda può trattenere i caricamenti più a lungo. Distinguere un job ancora in coda da uno perso
-prima di partire richiede una colonna per l'avvio di ogni tentativo, prevista dopo la migrazione
-`k0023`.
+Un job ancora in coda oltre il limite di tutte le sue esecuzioni conta come perso. Quando viene
+eseguito trova il documento o la sincronizzazione falliti e non fa nulla; il proprietario lo
+riprova. Aumentare il margine quando la coda può trattenere i caricamenti più a lungo.
+Distinguere un job ancora in coda da uno perso prima di partire richiede una colonna per l'avvio
+di ogni tentativo, prevista dopo la migrazione `k0023`.
 
 Lo sweep è un solo aggiornamento condizionale per tabella, quindi due sweep contemporanei
 cambiano ogni riga una volta sola; registra nei log il numero e gli identificativi delle righe
-cambiate (`stale_rag_jobs_failed`), mai un nome di file.
+cambiate (`stale_rag_jobs_failed`), mai un nome di file. I limiti confrontano l'orologio del
+worker con quello del database; il margine copre la differenza fra i due.
 
-### Sincronizzazioni pianificate
+### Mettere in coda una sincronizzazione
+
+Un'esecuzione viene messa in coda solo dopo il commit del suo log di sincronizzazione, o del suo
+documento, così il worker lo trova sempre. Di una sorgente gira una sola sincronizzazione alla
+volta: una sincronizzazione manuale di una sorgente già in sincronizzazione risponde
+`409 Conflict` ("Una sincronizzazione di questa sorgente è già in corso").
 
 Lo scheduler controlla le sorgenti pianificate ogni minuto. Apre il log di sincronizzazione di
 un'esecuzione quando la mette in coda e salta una sorgente con una sincronizzazione in corso,
 quindi una sincronizzazione più lunga di un minuto non viene rimessa in coda; due scheduler
-contemporanei mettono in coda una sorgente una volta sola (la sorgente viene bloccata e il
-secondo scheduler la salta). Un log di sincronizzazione fallito per opera dello sweeper consente
-di rimettere in coda la sorgente.
+contemporanei mettono in coda una sorgente una volta sola (la sorgente viene bloccata, il
+secondo scheduler la salta e la riga viene riletta sotto il blocco). Un'esecuzione che il broker
+non accetta chiude subito il suo log di sincronizzazione come fallito, e le altre sorgenti
+vengono messe in coda comunque; un log fallito per opera dello sweeper consente di rimettere in
+coda la sorgente.
 
 ## Limiti
 

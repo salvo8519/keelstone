@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any, NamedTuple
 from uuid import UUID
 
-from sqlalchemy import delete as sql_delete, func, select, update as sql_update
+from sqlalchemy import delete as sql_delete, func, or_, select, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.rag_document import RAGDocument
@@ -106,6 +106,9 @@ async def start_retry(db: AsyncSession, doc_id: UUID) -> RAGDocument | None:
     None when no row changed: the document is gone, has not failed or keeps no original, or a
     concurrent retry took it first (the second update waits for the first and then finds the
     document processing). Only the caller that gets the row queues the ingestion.
+
+    The retry starts the clocks of the sweeper again (``fail_stale``): ``started_at`` is the
+    start of its runs, and ``updated_at`` is cleared until its first attempt starts.
     """
     result = await db.execute(
         sql_update(RAGDocument)
@@ -114,7 +117,7 @@ async def start_retry(db: AsyncSession, doc_id: UUID) -> RAGDocument | None:
             RAGDocument.status == "error",
             RAGDocument.stored_object_id.is_not(None),
         )
-        .values(status="processing", error_message="")
+        .values(status="processing", error_message="", started_at=func.now(), updated_at=None)
         .returning(RAGDocument)
         .execution_options(populate_existing=True)
     )
@@ -146,19 +149,22 @@ class StaleDocument(NamedTuple):
     filename: str
 
 
-async def fail_stale(db: AsyncSession, *, before: datetime, error_message: str) -> list[StaleDocument]:
-    """Keelstone: mark failed the documents processing since before ``before``.
+async def fail_stale(
+    db: AsyncSession, *, attempt_before: datetime, started_before: datetime, error_message: str
+) -> list[StaleDocument]:
+    """Keelstone: mark failed the documents processing whose last attempt started before
+    ``attempt_before`` or whose runs started before ``started_before``.
 
-    One conditional update: a concurrent sweep waits for the rows this one changed and then
-    finds them failed, so each row changes once. A document enters processing when it is
-    created (``created_at``) or retried (``updated_at``), and its worker touches ``updated_at``
-    when an attempt starts (``start_attempt``).
+    ``started_at`` is set by the upload and by a retry (``start_retry``), ``updated_at`` by the
+    start of each attempt (``start_attempt``; cleared by a retry). The second bound caps a
+    document whose attempts start again for ever. One conditional update: a concurrent sweep
+    waits for the rows this one changed and then finds them failed, so each row changes once.
     """
     result = await db.execute(
         sql_update(RAGDocument)
         .where(
             RAGDocument.status == "processing",
-            func.coalesce(RAGDocument.updated_at, RAGDocument.created_at) < before,
+            or_(RAGDocument.updated_at < attempt_before, RAGDocument.started_at < started_before),
         )
         .values(status="error", error_message=error_message)
         .returning(RAGDocument.id, RAGDocument.organization_id, RAGDocument.filename)

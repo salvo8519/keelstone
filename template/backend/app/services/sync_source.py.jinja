@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.crypto import decrypt_secret, encrypt_secret, is_encrypted, rotate_secret
-from app.core.exceptions import BadRequestError, NotFoundError
+from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.db.models.knowledge_base import KBScope
 from app.db.models.sync_log import SyncLog
 from app.db.models.sync_source import SyncSource
@@ -380,9 +380,15 @@ class SyncSourceService:
         """Trigger a manual sync (of a source of ``organization_id`` when given) — persists a
         SyncLog and dispatches the task.
 
+        Keelstone: one sync of a source at a time. The source is locked, as the scheduler locks
+        it (``claim_due_syncs``), and a source with a sync running is refused; upstream started a
+        second run beside it. The sync log is committed before the run is queued, so the worker
+        finds it.
+
         Raises:
             NotFoundError: If sync source does not exist.
             BadRequestError: If source has no assigned collection.
+            ConflictError: If a sync of the source is already running.
         """
         source = await self._get(source_id, organization_id, manageable)
         if not source.collection_name:
@@ -390,7 +396,13 @@ class SyncSourceService:
                 message="Cannot sync a source without an assigned knowledge base collection.",
                 details={"source_id": source_id},
             )
+        await sync_source_repo.lock_for_sync(self.db, source.id, wait=True)
+        if await sync_log_repo.has_unfinished(self.db, source.id):
+            raise ConflictError(
+                message="A sync of this source is already running", details={"source_id": source_id}
+            )
         sync_log = await self._open_log(source)
+        await self.db.commit()
 {%- if use_celery %}
         from app.worker.tasks.rag_tasks import sync_single_source_task
         sync_single_source_task.delay(source_id, str(sync_log.id))
@@ -439,9 +451,14 @@ class SyncSourceService:
         are read after the lock: two schedulers at once queue it once.
         """
         claims: list[tuple[str, str]] = []
+        now = datetime.now(UTC)
         for due in await sync_source_repo.get_due_for_sync(self.db):
             source = await sync_source_repo.lock_for_sync(self.db, due.id)
-            if source is None or await sync_log_repo.has_unfinished(self.db, source.id):
+            # The list was read before the lock: the locked row, read again, must still be due
+            # (a sync that ended meanwhile moved its last sync forward).
+            if source is None or not sync_source_repo.is_due(source, now):
+                continue
+            if await sync_log_repo.has_unfinished(self.db, source.id):
                 continue
             log = await self._open_log(source)
             claims.append((str(source.id), str(log.id)))

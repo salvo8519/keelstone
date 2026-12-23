@@ -110,6 +110,9 @@ class IngestionFailure(StrEnum):
     # Set by the sweeper (app/services/rag/stale_jobs.py): the worker stopped before the end.
     INTERRUPTED = "interrupted"
     SYNC_INTERRUPTED = "sync_interrupted"
+    # Set by the task at its soft time limit (app/worker/limits.py).
+    TIMED_OUT = "timed_out"
+    SYNC_TIMED_OUT = "sync_timed_out"
 
 
 INGESTION_FAILURE_MESSAGES: dict[IngestionFailure, str] = {
@@ -130,6 +133,12 @@ INGESTION_FAILURE_MESSAGES: dict[IngestionFailure, str] = {
     ),
     IngestionFailure.SYNC_INTERRUPTED: N_(
         "The sync stopped before it finished, for example because the worker restarted. Start it again."
+    ),
+    IngestionFailure.TIMED_OUT: N_(
+        "The processing of the document took longer than its time limit. Retry it, or split the file."
+    ),
+    IngestionFailure.SYNC_TIMED_OUT: N_(
+        "The sync took longer than its time limit. Start it again, or sync fewer files at a time."
     ),
 }
 

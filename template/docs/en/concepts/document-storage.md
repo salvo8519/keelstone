@@ -137,33 +137,42 @@ status stream of its organization (`GET /api/v1/rag/status/stream`), as the resu
 worker are.
 
 Every task backend runs an ingestion for at most 6 minutes and a sync for at most 12, limits
-defined once in `app/worker/limits.py`. A job is ended only when it is older than the longest
-run its task backend allows, plus `RAG_STALE_JOB_MARGIN_MINUTES` (15 by default):
+defined once in `app/worker/limits.py`. The worker records the start of each attempt on the
+document or the sync. A job is ended, each time plus `RAG_STALE_JOB_MARGIN_MINUTES` (15 by
+default), when its last attempt started longer ago than an attempt can last until the next one
+starts, or when its runs started longer ago than all of them can last: a running attempt is
+never ended. The runs of a document start at its upload or its last retry, those of a sync when
+it is queued; the second bound caps a job that starts again for ever, such as a Celery task
+requeued each time its worker runs out of memory.
 
-| Task backend | Longest run of an ingestion | Longest run of a sync | Why |
-| --- | --- | --- | --- |
-| Taskiq | 6 minutes | 12 minutes | The `timeout` of the task; a task is not retried. |
-| Celery | 85 minutes | 110 minutes | Every attempt at its hard limit with its retry delay, and the hour after which the broker gives the task of a dead worker to another one (`visibility_timeout`), which runs its current attempt again. |
-| ARQ | 37 minutes | 37 minutes | Up to three runs (two for a local sync), each started at most 12 minutes and 10 seconds after the previous one: ARQ runs again a job whose worker died once its longest timeout has passed. |
+| Task backend | Attempt of an ingestion | Attempt of a sync | All the runs of an ingestion | All the runs of a sync | Why |
+| --- | --- | --- | --- | --- | --- |
+| Taskiq | 6 minutes | 12 minutes | 6 minutes | 12 minutes | The `timeout` of the task; a task is not retried. |
+| Celery | 67 minutes | 73 minutes | 85 minutes | 110 minutes | An attempt at its hard limit, then its retry delay or the hour after which the broker gives the task of a dead worker to another one (`visibility_timeout`); in all, every attempt with its retry delay and one redelivery. |
+| ARQ | 13 minutes | 13 minutes | 37 minutes | 37 minutes | ARQ runs again a job whose worker died once its longest timeout (12 minutes) and 10 seconds have passed, up to three runs (two for a local sync). |
 
-The age of a job is counted from the start of its last attempt: the worker records it on the
-document or the sync when it starts. Before the first attempt it is counted from the upload, the
-retry or the moment the sync was queued, so a job still waiting in the queue past the threshold
-counts as lost. When it runs, it finds its document or sync failed and does nothing; its owner
-retries it. Raise the margin when the queue can hold uploads for longer. Telling a job still
-queued from one lost before it started needs a column for the start of each attempt, planned
-after migration `k0023`.
+A job still waiting in the queue past the bound of all its runs counts as lost. When it runs, it
+finds its document or sync failed and does nothing; its owner retries it. Raise the margin when
+the queue can hold uploads for longer. Telling a job still queued from one lost before it
+started needs a column for the start of each attempt, planned after migration `k0023`.
 
 The sweep is one conditional update per table, so two sweeps at once change each row once; it
 logs the number and the identifiers of the rows it changed (`stale_rag_jobs_failed`), never a
-file name.
+file name. The bounds compare the clock of the worker with the clock of the database; the
+margin covers the difference between them.
 
-### Scheduled syncs
+### Queuing a sync
+
+A run is queued only once its sync log, or its document, is committed, so the worker always
+finds it. One sync of a source runs at a time: a manual sync of a source whose sync is running
+answers `409 Conflict` ("A sync of this source is already running").
 
 The scheduler checks the scheduled sources every minute. It opens the sync log of a run when it
 queues the run and skips a source with a sync running, so a sync longer than a minute is not
-queued again; two schedulers at once queue a source once (the source is locked, and a second
-scheduler skips it). A sync log the sweeper failed lets the source be queued again.
+queued again; two schedulers at once queue a source once (the source is locked, a second
+scheduler skips it, and the row is read again under the lock). A run the broker does not take
+ends its sync log at once, as failed, and the other sources are still queued; a sync log the
+sweeper failed lets the source be queued again.
 
 ## Limits
 

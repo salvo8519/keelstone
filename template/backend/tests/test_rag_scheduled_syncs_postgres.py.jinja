@@ -14,7 +14,7 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from unittest.mock import {% if not use_celery %}AsyncMock, {% endif %}MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import func, select, update
@@ -148,4 +148,46 @@ async def test_two_schedulers_at_once_queue_a_source_once(database: SegregatedDa
         assert await SyncSourceService(third).claim_due_syncs() == []
     assert [pair[0] for pair in claimed] == [str(source)]
     assert await _logs(database, source) == 1
+
+
+async def test_a_scheduler_that_read_the_due_list_before_a_sync_ended_does_not_queue_it_again(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second scheduler read the source as due; the first ran its sync to the end before
+    the second locked it. The locked row, read again, is no longer due."""
+    from app.repositories import sync_source as sync_source_repo
+
+    source = await _source(database)
+    sessions = _worker_sessions(database)
+    async with sessions() as late:
+        stale = await sync_source_repo.get_due_for_sync(late)
+        assert [row.id for row in stale] == [source]
+        async with sessions() as first:
+            assert len(await SyncSourceService(first).claim_due_syncs()) == 1
+        async with sessions() as worker:  # the run ends: its log done, its last sync now
+            await worker.execute(update(SyncLog).where(SyncLog.sync_source_id == source).values(status="done"))
+            await SyncSourceService(worker).update_after_sync(str(source), "done")
+        monkeypatch.setattr(sync_source_repo, "get_due_for_sync", AsyncMock(return_value=stale))
+
+        assert await SyncSourceService(late).claim_due_syncs() == []
+    assert await _logs(database, source) == 1
+
+
+async def test_a_run_the_broker_refuses_ends_its_sync_and_the_others_are_queued(
+    database: SegregatedDatabase, queued: MagicMock
+) -> None:
+    refused, accepted = await _source(database), await _source(database)
+
+    def send(*args: object) -> None:
+        if str(refused) in args:
+            raise ConnectionError("the broker is down")
+
+    queued.side_effect = send
+    await _tick()
+
+    assert sorted(run[0] for run in _runs(queued)) == sorted([str(refused), str(accepted)])
+    async with database.system() as session:
+        rows = (await session.execute(select(SyncLog.sync_source_id, SyncLog.status, SyncLog.error_message))).all()
+    states = {row[0]: (row[1], row[2]) for row in rows}
+    assert states[refused] == ("error", "sync") and states[accepted] == ("running", None)
 {%- endif %}

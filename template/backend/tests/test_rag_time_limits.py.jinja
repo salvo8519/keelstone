@@ -1,0 +1,93 @@
+{%- if enable_rag and (use_celery or use_taskiq or use_arq) %}
+"""An ingestion or a sync past its time limit fails at once, with its reason (Keelstone).
+
+The hard limit of Taskiq and ARQ cancels the task and leaves its document processing until the
+sweeper; the soft limit inside the task, shorter, marks it failed at once. A synchronous parse
+ran on the worker's event loop, which then could neither run other tasks nor end it.
+"""
+
+import asyncio
+import time
+from pathlib import Path
+{%- if use_taskiq or use_arq %}
+from unittest.mock import AsyncMock
+{%- endif %}
+
+import pytest
+
+from app.services.rag import documents
+{%- if use_taskiq or use_arq %}
+from app.services.rag.file_logs import FileTaskError
+from app.services.rag.models import IngestionFailure
+from app.worker.tasks import rag_tasks
+{%- endif %}
+
+pytestmark = pytest.mark.anyio
+
+
+async def test_a_synchronous_parse_leaves_the_event_loop_free() -> None:
+    async def parse(path: Path) -> object:
+        time.sleep(2)  # PyMuPDF, python-docx: no await inside
+        return path
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.1):
+            await documents._off_loop(parse, Path("report.pdf"))  # type: ignore[arg-type]
+
+    # Inline, the limit could not interrupt the parse: the loop was blocked for two seconds.
+    assert time.monotonic() - started < 1.5
+{%- if use_taskiq or use_arq %}
+
+
+async def _slow(*_: object, **__: object) -> dict[str, object]:
+    await asyncio.sleep(5)
+    return {}
+
+
+async def _broken(*_: object, **__: object) -> dict[str, object]:
+    raise RuntimeError("the vector store is down")
+
+
+@pytest.mark.parametrize(("run", "reason"), [(_slow, IngestionFailure.TIMED_OUT), (_broken, IngestionFailure.INTERNAL)])
+async def test_an_ingestion_past_its_soft_limit_fails_at_once_with_its_reason(
+    monkeypatch: pytest.MonkeyPatch, run: object, reason: IngestionFailure
+) -> None:
+    monkeypatch.setattr(rag_tasks, "INGESTION_SOFT_TIME_LIMIT", 0.05)
+    monkeypatch.setattr(rag_tasks, "_run_ingestion", run)
+    update = AsyncMock()
+    monkeypatch.setattr(rag_tasks, "_update_status", update)
+
+    with pytest.raises(FileTaskError):
+        await rag_tasks._ingest_within_limit("doc-1", "kb", "object-1", False)
+
+    update.assert_awaited_once_with("doc-1", "error", error_message=reason)
+
+
+@pytest.mark.parametrize(("run", "reason"), [(_slow, IngestionFailure.SYNC_TIMED_OUT), (_broken, IngestionFailure.SYNC)])
+async def test_a_local_sync_past_its_soft_limit_fails_at_once_with_its_reason(
+    monkeypatch: pytest.MonkeyPatch, run: object, reason: IngestionFailure
+) -> None:
+    monkeypatch.setattr(rag_tasks, "SYNC_SOFT_TIME_LIMIT", 0.05)
+    monkeypatch.setattr(rag_tasks, "_run_sync", run)
+    update = AsyncMock()
+    monkeypatch.setattr(rag_tasks, "_update_sync_log", update)
+
+    with pytest.raises(FileTaskError):
+        await rag_tasks._sync_within_limit("sync-1", "local", "kb", "full", "/srv/corpus")
+
+    update.assert_awaited_once_with("sync-1", "error", error_message=reason)
+
+
+async def test_a_source_sync_past_its_soft_limit_fails_its_sync_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rag_tasks, "SYNC_SOFT_TIME_LIMIT", 0.05)
+    monkeypatch.setattr(rag_tasks, "_run_source_sync", _slow)
+    update = AsyncMock()
+    monkeypatch.setattr(rag_tasks, "_update_sync_log", update)
+
+    with pytest.raises(FileTaskError):
+        await rag_tasks._source_sync_within_limit("source-1", "sync-1")
+
+    update.assert_awaited_once_with("sync-1", "error", error_message=IngestionFailure.SYNC_TIMED_OUT)
+{%- endif %}
+{%- endif %}

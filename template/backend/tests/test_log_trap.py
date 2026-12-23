@@ -655,27 +655,28 @@ def test_keys_of_any_type_are_written_as_text() -> None:
 
 
 def _redaction_seconds(name: str) -> float:
-    """The best of three timings of the redaction of ``name``: the least disturbed by load."""
-    timings = []
-    for _ in range(3):
-        started = time.perf_counter()
-        scrub({name: "value"})
-        without_secrets([(name, "value")])
-        timings.append(time.perf_counter() - started)
-    return min(timings)
+    """The processor time of one redaction of ``name``: the work done, which the other processes
+    of a loaded machine do not stretch as they stretch wall time."""
+    started = time.process_time()
+    scrub({name: "value"})
+    without_secrets([(name, "value")])
+    return time.process_time() - started
 
 
 def test_a_huge_name_does_not_slow_logging_down() -> None:
     """The redaction of a name grows linearly with its length, not quadratically.
 
-    Measured as the ratio between two lengths in the same run, so a loaded machine slows both
-    alike: four times the length costs about four times the time when linear, sixteen when
-    quadratic; the bound sits between the two. A wall-clock bound failed under load (several suites at once on one machine).
+    Measured as the ratio between two lengths in the same run, so a slower machine slows both
+    alike: four times the length costs about four times the work when linear, sixteen when
+    quadratic; the bound sits between the two. The lengths alternate and the best of five
+    counts, in processor time: a wall-clock bound failed under load (several suites at once).
     """
-    short = _redaction_seconds("a_" * 125_000)
-    huge = _redaction_seconds("a_" * 500_000)
+    short, huge = [], []
+    for _ in range(5):
+        short.append(_redaction_seconds("a_" * 125_000))
+        huge.append(_redaction_seconds("a_" * 500_000))
     # The floor keeps a fast run (a few milliseconds, where noise dominates) from failing.
-    assert huge < 8 * max(short, 0.01)
+    assert min(huge) < 8 * max(min(short), 0.01)
 
 
 def _jwt_part(payload: dict[str, object]) -> str:

@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from typing import NamedTuple
+from uuid import UUID
 
 import redis.asyncio as aioredis
 import redis.exceptions
@@ -85,7 +86,7 @@ class RAGStatusService:
 class StatusEvent(NamedTuple):
     """A change of a document's status, for the stream of its organization."""
 
-    organization_id: object | None
+    organization_id: UUID | None
     document_id: str
     status: str
     filename: str
