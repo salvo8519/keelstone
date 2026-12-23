@@ -23,6 +23,14 @@ Logs are JSON lines on standard output, ready for Loki, Elasticsearch or CloudWa
 (`LOG_FORMAT=text` for a terminal). Each record carries `timestamp`, `level`, `logger`,
 `message`, any `extra=` fields, the `request_id` of the HTTP request and, when tracing is on,
 `trace_id` and `span_id`. E-mail addresses, tokens and passwords are redacted for every logger.
+Ingestion and sync never log a file's name, which is often personal data (a CV, a contract):
+their lines name the document by its id, or a file without a document by a reference to its
+path (`file-` and 16 hexadecimal digits of an HMAC-SHA256 keyed from `SECRET_KEY`, so a reader of
+the logs cannot confirm a guessed name). Their errors are logged as the type and the frames of
+the exception, without its message, and the tasks of the worker end with an error that names
+the document or the sync only. The same path keeps the same reference while `SECRET_KEY` stays
+the same: rotating `SECRET_KEY` breaks the correlation with older logs. The command line still
+prints names to the terminal of its operator.
 
 Each record also names the work it belongs to, with the fields known at that point:
 `organization_id`, `user_id`, `principal_type` (`user`, `api_key` or `workload`),

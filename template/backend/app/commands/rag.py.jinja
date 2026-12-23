@@ -224,8 +224,9 @@ async def ingest_path_async(
                 doc_id = str(rag_doc.id)
 
             try:
+                # Keelstone: the logs name the document by its id; the terminal keeps the name.
                 result = await ingestion.ingest_file(
-                    filepath=filepath, collection_name=collection, tenant=tenant, replace=replace
+                    filepath=filepath, collection_name=collection, tenant=tenant, replace=replace, ref=doc_id
                 )
                 async with system_session("command line: rag") as db:
                     # Keelstone: a failure is recorded with its reason; a document deleted
