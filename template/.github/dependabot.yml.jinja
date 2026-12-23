@@ -13,14 +13,14 @@ updates:
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: {{ dependency_cooldown_days }}
 
   - package-ecosystem: uv
     directory: /backend
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: {{ dependency_cooldown_days }}
 {%- if enable_docker %}
 
   - package-ecosystem: docker
@@ -32,14 +32,14 @@ updates:
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: {{ dependency_cooldown_days }}
 
   - package-ecosystem: docker-compose
     directory: /
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: {{ dependency_cooldown_days }}
 {%- endif %}
 {%- if use_frontend %}
 
@@ -48,5 +48,5 @@ updates:
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7
+      default-days: {{ dependency_cooldown_days }}
 {%- endif %}

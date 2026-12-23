@@ -38,8 +38,6 @@ COPIER = ROOT / "copier.yml"
 SOURCE = ROOT / "template" / "backend" / "pyproject.toml.jinja"
 CUTOFF = "dependency_cutoff"
 CUTOFF_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-# A release waits this long before projects get it, as the cooldown of Dependabot and Renovate.
-COOLDOWN_DAYS = 7
 # A release of Keelstone ships a cutoff at most this old: the release gate refuses an older one.
 MAX_AGE_DAYS = 45
 
@@ -177,6 +175,11 @@ def largest_sets(source: str) -> list[tuple[dict[str, Any], str]]:
     return [by_set[s] for s in largest]
 
 
+def cooldown_days() -> int:
+    """How long a release waits before projects get it (dependency_cooldown_days)."""
+    return int(questions()["dependency_cooldown_days"]["default"])
+
+
 def cutoff() -> datetime:
     return datetime.strptime(str(questions()[CUTOFF]["default"]), CUTOFF_FORMAT).replace(tzinfo=UTC)
 
@@ -240,13 +243,14 @@ def main() -> int:
     checker = sub.add_parser("check", help="the cutoff is a valid UTC time in the past")
     checker.add_argument("--max-age", type=int, help="fail when older than this many days")
     mover = sub.add_parser("cutoff", help="move the cutoff to today minus the cooldown")
-    mover.add_argument("--days", type=int, default=COOLDOWN_DAYS)
+    mover.add_argument("--days", type=int, help="default: dependency_cooldown_days")
     resolver = sub.add_parser("resolve", help="every answer resolves at the cutoff")
     resolver.add_argument("--jobs", type=int, default=8)
     args = parser.parse_args()
 
     if args.command == "cutoff":
-        print(f"{CUTOFF}: {move_cutoff(args.days)}")
+        days = cooldown_days() if args.days is None else args.days
+        print(f"{CUTOFF}: {move_cutoff(days)}")
         return 0
     errors = check(args.max_age if args.command == "check" else MAX_AGE_DAYS)
     if args.command == "resolve" and not errors:

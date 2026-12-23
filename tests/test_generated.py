@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -82,13 +83,31 @@ def test_other_answers_pass_lint_and_type_checks(
     _run(["uv", "run", "ty", "check"], backend)
 
 
+# The agent tests of Pydantic Deep: history across turns and resumed conversations (#92).
+PYDANTIC_DEEP_TESTS = ["tests/test_pydantic_deep_history.py", "tests/test_conversation_resume.py"]
+
+
 def test_pydantic_deep_agent_keeps_its_history(render: Render) -> None:
     """The agent tests of Pydantic Deep, which only the end-to-end run of its answers reaches."""
     answers = next(a for a in TYPE_CHECKED_ANSWERS if a.get("ai_framework") == "pydantic_deep")
     backend = render({"project_name": "acme_service", **answers}) / "backend"
     _run(SYNC, backend)
-    tests = ["tests/test_pydantic_deep_history.py", "tests/test_conversation_resume.py"]
-    _run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *tests], backend)
+    _run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *PYDANTIC_DEEP_TESTS], backend)
+
+
+def test_pydantic_deep_agent_survives_a_lock_upgrade(render: Render, tmp_path: Path) -> None:
+    """The bounds of the template hold after `uv lock --upgrade` at today's index.
+
+    Renovate lock maintenance, copier update and a moved cutoff all reach the newest releases the
+    bounds allow; pydantic-ai-harness 0.83 broke resumed conversations of pydantic-deep 0.3 (#92).
+    """
+    answers = next(a for a in TYPE_CHECKED_ANSWERS if a.get("ai_framework") == "pydantic_deep")
+    backend = render({"project_name": "acme_service", **answers}) / "backend"
+    upgraded = tmp_path / "backend"
+    shutil.copytree(backend, upgraded, ignore=shutil.ignore_patterns(".venv", "__pycache__"))
+    _run(["uv", "lock", "--quiet", "--upgrade"], upgraded)
+    _run(SYNC, upgraded)
+    _run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *PYDANTIC_DEEP_TESTS], upgraded)
 
 
 # Run in the generated backend: each secret of the Kubernetes manifest, alone on top of real

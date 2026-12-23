@@ -50,11 +50,11 @@ def test_an_old_cutoff_stops_the_release_only(copier_copy: Path) -> None:
 
 
 def test_moving_the_cutoff_leaves_the_cooldown(copier_copy: Path) -> None:
-    value = bv.move_cutoff(bv.COOLDOWN_DAYS)
+    value = bv.move_cutoff(bv.cooldown_days())
     bv.questions.cache_clear()
     assert bv.cutoff() == datetime.strptime(value, bv.CUTOFF_FORMAT).replace(tzinfo=UTC)
-    assert timedelta(days=bv.COOLDOWN_DAYS) <= datetime.now(UTC) - bv.cutoff()
-    assert datetime.now(UTC) - bv.cutoff() < timedelta(days=bv.COOLDOWN_DAYS + 1)
+    assert timedelta(days=bv.cooldown_days()) <= datetime.now(UTC) - bv.cutoff()
+    assert datetime.now(UTC) - bv.cutoff() < timedelta(days=bv.cooldown_days() + 1)
     assert bv.check() == []
 
 
@@ -76,9 +76,10 @@ def test_every_rendering_is_inside_a_resolved_set() -> None:
         assert any(requirements <= s for s in largest), answers
 
 
-def test_pydantic_deep_keeps_the_harness_below_1() -> None:
-    """pydantic-deep 0.3 imports FileStore, which pydantic-ai-harness 1.0 removed."""
+def test_pydantic_deep_keeps_the_harness_below_0_83() -> None:
+    """Harness 0.83 breaks resumed conversations of pydantic-deep 0.3 (#92); 1.0 its imports."""
     for answers, text in bv.renders(SOURCE):
         constraints = tomllib.loads(text).get("tool", {}).get("uv", {})
-        expected = ["pydantic-ai-harness<1"] if answers["ai_framework"] == "pydantic_deep" else []
+        deep = answers["ai_framework"] == "pydantic_deep"
+        expected = ["pydantic-ai-harness<0.83"] if deep else []
         assert constraints.get("constraint-dependencies", []) == expected

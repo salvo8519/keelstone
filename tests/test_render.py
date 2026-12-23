@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 import yaml
+from backend_versions import CUTOFF_FORMAT, cooldown_days, cutoff
 from check_style import FORBIDDEN
 from conftest import Render
 
@@ -215,9 +216,8 @@ def test_backend_lock_holds_the_versions_of_the_cutoff(render: Render, tmp_path:
     backend = render(answers("defaults")) / "backend"
     for name in ("pyproject.toml", "uv.lock"):
         (tmp_path / name).write_bytes((backend / name).read_bytes())
-    cutoff = _template_default("dependency_cutoff")
     subprocess.run(
-        ["uv", "lock", "--quiet", "--exclude-newer", cutoff, "--upgrade"],
+        ["uv", "lock", "--quiet", "--exclude-newer", f"{cutoff():{CUTOFF_FORMAT}}", "--upgrade"],
         cwd=tmp_path,
         check=True,
     )
@@ -403,15 +403,18 @@ def test_generated_pipelines_are_pinned(render: Render, case: str) -> None:
     assert f"ghcr.io/astral-sh/uv:{uv_version} " in dockerfile
     assert ".raise_for_status()" in dockerfile, "the health check fails on an error answer"
     assert not (project / "frontend" / "Dockerfile.playwright").exists()
+    cooldown = cooldown_days()
     if gitlab.is_file():
         assert (project / "renovate.json").is_file()
-        json.loads((project / "renovate.json").read_text(encoding="utf-8"))
+        renovate = json.loads((project / "renovate.json").read_text(encoding="utf-8"))
+        assert renovate["minimumReleaseAge"] == f"{cooldown} days"
     else:
         dependabot = yaml.safe_load(
             (project / ".github" / "dependabot.yml").read_text(encoding="utf-8")
         )
         ecosystems = {update["package-ecosystem"] for update in dependabot["updates"]}
         assert {"github-actions", "uv", "docker"} <= ecosystems
+        assert {u["cooldown"]["default-days"] for u in dependabot["updates"]} == {cooldown}
 
 
 @pytest.mark.parametrize("case", list(CASES))
