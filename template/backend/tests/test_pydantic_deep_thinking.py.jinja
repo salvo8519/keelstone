@@ -1,0 +1,44 @@
+{%- if use_pydantic_deep %}
+"""A Pydantic Deep agent thinks as configured, as the other frameworks do (Keelstone, issue 84).
+
+Upstream ignored AI_THINKING_ENABLED and AI_THINKING_EFFORT here, and asked for the effort
+"auto" when the turn chose none, which is not a thinking level of Pydantic AI.
+"""
+
+from typing import Any
+
+import pytest
+from pydantic_ai.models.test import TestModel
+
+from app.agents import pydantic_deep_assistant
+from app.agents.pydantic_deep_assistant import PydanticDeepAssistant
+from app.core.config import settings
+
+
+def _thinking(monkeypatch: pytest.MonkeyPatch, **options: Any) -> object:
+    """The thinking the assistant asks pydantic-deep for."""
+    seen: dict[str, Any] = {}
+
+    def create_deep_agent(**arguments: Any) -> object:
+        seen.update(arguments)
+        return object()
+
+    monkeypatch.setattr(pydantic_deep_assistant, "create_deep_agent", create_deep_agent)
+    monkeypatch.setattr(PydanticDeepAssistant, "_build_model", lambda self: TestModel())
+    PydanticDeepAssistant(**options)._build_agent_and_deps()
+    return seen["thinking"]
+
+
+@pytest.mark.parametrize(("enabled", "expected"), [(False, False), (True, "high")])
+def test_the_configured_thinking_applies(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, expected: object
+) -> None:
+    monkeypatch.setattr(settings, "AI_THINKING_ENABLED", enabled)
+    monkeypatch.setattr(settings, "AI_THINKING_EFFORT", "high")
+    assert _thinking(monkeypatch) == expected
+
+
+def test_the_effort_of_the_turn_wins(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "AI_THINKING_ENABLED", False)
+    assert _thinking(monkeypatch, thinking_effort="low") == "low"
+{%- endif %}

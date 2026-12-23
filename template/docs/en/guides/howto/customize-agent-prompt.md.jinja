@@ -94,4 +94,6 @@ def get_prompt(persona: str = "default") -> str:
 - Keep prompts concise — shorter prompts = faster, cheaper responses
 - Test with real user queries, not just ideal cases
 - Include example outputs in the prompt for consistent formatting
+{%- if use_langchain or use_langgraph or use_deepagents %}
 - Use the temperature setting (`AI_TEMPERATURE` in `.env`) to control creativity
+{%- endif %}

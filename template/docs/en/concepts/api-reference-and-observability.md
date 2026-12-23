@@ -62,6 +62,14 @@ or the answer; the other frameworks have no model spans yet.
 `OTEL_TRACES_SAMPLE_RATIO` samples a share of the traces, decided from the trace id; the jobs
 of a sampled request are sampled with it. Without an endpoint nothing is instrumented.
 
+In a project generated with Pydantic Logfire, Logfire configures OpenTelemetry instead. The same
+two settings apply: with `OTEL_EXPORTER_OTLP_ENDPOINT` set, Logfire also sends its traces,
+metrics and logs to that collector (with or without a Logfire token), and
+`OTEL_TRACES_SAMPLE_RATIO` samples its traces with the same rule. The service is named by
+`LOGFIRE_SERVICE_NAME`, so `OTEL_SERVICE_NAME` is not rendered.
+The endpoint is written to the process environment, where Logfire reads it, so the processes
+the application starts inherit it, as they would when it is set in the environment.
+
 Incoming trace context is not read by default: each request starts its own trace, so a client
 can neither choose its trace id (and with it the sampling decision) nor attach its requests to
 another trace. Behind a gateway that starts the traces and removes the `traceparent` header

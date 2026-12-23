@@ -3,12 +3,14 @@
 
 import logging
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from arq import cron
 {%- if enable_rag %}
 from arq.worker import func
 {%- endif %}
 
+from app.core.config import settings
 from app.worker.arq_pool import REDIS_SETTINGS
 from app.worker.limits import (
     ARQ_JOB_TIMEOUT,
@@ -123,6 +125,9 @@ class WorkerSettings:
         cron(traced(cleanup_usage_events_task), weekday=0, hour=3, minute=0),
 {%- endif %}
     ]
+
+    # Keelstone: the hours of cron_jobs are in TIMEZONE (ARQ uses the server's zone otherwise).
+    timezone = ZoneInfo(settings.TIMEZONE)
 
     on_startup = startup
     on_shutdown = shutdown

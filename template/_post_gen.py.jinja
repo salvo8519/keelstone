@@ -732,20 +732,36 @@ _render_only = os.environ.get("FASTAPI_FULLSTACK_RENDER_ONLY") == "1"
 backend_dir = os.path.join(os.getcwd(), "backend")
 if os.path.exists(backend_dir) and not _render_only:
     uv_cmd = shutil.which("uv")
+    # Keelstone: a new project is resolved at the dependency cutoff of the template release
+    # (dependency_cutoff in copier.yml, decision record 0004), so it gets the versions the
+    # release was tested with, whatever the day. The second lock drops the cutoff from uv.lock
+    # and keeps every version, so later updates (uv lock, Dependabot, Renovate) are not held
+    # back. An existing lock (copier update) is only brought in line with the dependencies.
+    fresh_lock = not os.path.exists(os.path.join(backend_dir, "uv.lock"))
+    lock_commands = [["uv", "lock"]]
+    if fresh_lock:
+        lock_commands.insert(0, ["uv", "lock", "--exclude-newer", "{{ dependency_cutoff }}"])
+    # Keelstone: the exact commands to run by hand, as the hook would have run them.
+    lock_recovery = "cd backend && " + " && ".join(" ".join(c) for c in lock_commands)
     if uv_cmd:
         print("Generating uv.lock for backend...")
-        result = subprocess.run(
-            [uv_cmd, "lock"],
-            cwd=backend_dir,
-            capture_output=True,
-            check=False,
-        )
+        for step, command in enumerate(lock_commands):
+            result = subprocess.run([uv_cmd, *command[1:]], cwd=backend_dir, capture_output=True, text=True, check=False)
+            if result.returncode != 0:
+                break
         if result.returncode == 0:
             print("uv.lock generated successfully.")
         else:
-            print("Warning: Failed to generate uv.lock. Run 'uv lock' in backend/ directory.")
+            # Keelstone: upstream dropped uv's message, so a project could start without a lock
+            # and nobody knew why.
+            print(result.stderr.strip()[-3000:])
+            if step > 0:
+                print("Warning: backend/uv.lock still carries the dependency cutoff, which holds updates back.")
+                print("Run: cd backend && uv lock")
+            else:
+                print(f"Warning: Failed to generate uv.lock. Run: {lock_recovery}")
     else:
-        print("Warning: uv not found. Run 'uv lock' in backend/ to generate lock file.")
+        print(f"Warning: uv not found. Install uv, then run: {lock_recovery}")
 
 if os.path.exists(backend_dir) and not _render_only:
     ruff_cmd = None

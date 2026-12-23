@@ -1,6 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Keelstone: version updates for every pinned dependency (uv.lock, bun.lock, base images, CI images). Base images are pinned by digest on the first run; a release waits seven days before it is proposed.",
+  "description": "Keelstone: version updates for every pinned dependency (uv.lock, bun.lock, base images, CI images). Base images are pinned by digest on the first run; a release waits {{ dependency_cooldown_days }} days before it is proposed. Weekly lock file maintenance refreshes the indirect dependencies of uv.lock and bun.lock, which start at the versions the template release was tested with; Renovate cannot pass the cooldown to uv or Bun, so those refreshes have none.",
   "extends": ["config:recommended", "docker:pinDigests"],
-  "minimumReleaseAge": "7 days"
+  "minimumReleaseAge": "{{ dependency_cooldown_days }} days",
+  "lockFileMaintenance": { "enabled": true, "minimumReleaseAge": null }
 }
