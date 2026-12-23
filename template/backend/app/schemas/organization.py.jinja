@@ -8,7 +8,7 @@ from uuid import UUID
 from pydantic import EmailStr, Field, field_validator
 
 from app.schemas.api_key import ApiKeyRead
-from app.schemas.base import BaseSchema, TimestampSchema
+from app.schemas.base import BaseSchema, StoredText, TimestampSchema
 from app.schemas.user import IdentityProof, UserRead
 
 _ID = UUID
@@ -19,7 +19,7 @@ class OrganizationDeletion(IdentityProof):
 
 
 class OrganizationCreate(BaseSchema):
-    name: str = Field(min_length=2, max_length=128)
+    name: StoredText = Field(min_length=2, max_length=128)
     slug: str | None = Field(default=None, min_length=2, max_length=64)
 
     @field_validator("slug")
@@ -35,7 +35,7 @@ class OrganizationCreate(BaseSchema):
 class OrganizationUpdate(BaseSchema):
     # Keelstone: no avatar_url. The avatar is set by its upload only: upstream let an admin write
     # any path here, then serve or delete it (another organization's files).
-    name: str | None = Field(default=None, min_length=2, max_length=128)
+    name: StoredText | None = Field(default=None, min_length=2, max_length=128)
     # Keelstone: language for members who have not chosen one (app/core/i18n.py).
     default_locale: str | None = Field(default=None, max_length=8)
 

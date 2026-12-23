@@ -6,26 +6,26 @@ from uuid import UUID
 
 from pydantic import Field, HttpUrl
 
-from app.schemas.base import BaseSchema
+from app.schemas.base import BaseSchema, StoredText
 
 
 class WebhookCreate(BaseSchema):
     """Schema for creating a webhook."""
 
-    name: str = Field(..., min_length=1, max_length=255)
+    name: StoredText = Field(..., min_length=1, max_length=255)
     url: HttpUrl
     events: list[str] = Field(..., min_length=1)
-    description: str | None = None
+    description: StoredText | None = None
 
 
 class WebhookUpdate(BaseSchema):
     """Schema for updating a webhook."""
 
-    name: str | None = Field(None, min_length=1, max_length=255)
+    name: StoredText | None = Field(None, min_length=1, max_length=255)
     url: HttpUrl | None = None
     events: list[str] | None = Field(None, min_length=1)
     is_active: bool | None = None
-    description: str | None = None
+    description: StoredText | None = None
 
 
 class WebhookRead(BaseSchema):

@@ -72,13 +72,13 @@ class MessageBase(BaseSchema):
 
     role: Literal["user", "assistant", "system"] = Field(..., description="Message role")
     content: StoredText = Field(..., description="Message content")
-    thinking: str | None = Field(default=None, description="Reasoning trace (assistant turns)")
+    thinking: StoredText | None = Field(default=None, description="Reasoning trace (assistant turns)")
 
 
 class MessageCreate(MessageBase):
     """Schema for creating a message."""
 
-    model_name: str | None = Field(default=None, max_length=100, description="AI model used")
+    model_name: StoredText | None = Field(default=None, max_length=100, description="AI model used")
     tokens_used: int | None = Field(default=None, ge=0, description="Token count")
 
 
@@ -136,7 +136,7 @@ class ConversationCreate(ConversationBase):
     user_id: UUID | None = Field(default=None, description="Owner user ID")
 {%- endif %}
 {%- if use_external_user_id_in_conversations %}
-    external_user_id: str | None = Field(
+    external_user_id: StoredText | None = Field(
         default=None,
         max_length=255,
         description="Denormalized IdP `sub` for client-side lookup",

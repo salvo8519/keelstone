@@ -16,14 +16,10 @@ from app.db.models.user import User
 from app.db.models.project import PROJECT_WRITER, PROJECT_WRITER_ROLES
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
-from app.db.models.organization import OrgRole
 from app.db.session import REQUEST_SESSION
 {%- endif %}
 {%- endif %}
 from app.repositories import conversation_repo
-{%- if enable_teams and use_postgresql and use_jwt %}
-from app.repositories import member_repo
-{%- endif %}
 {%- if use_pydantic_deep and use_jwt and enable_teams and use_postgresql %}
 from app.repositories import project_repo
 {%- endif %}
@@ -44,6 +40,9 @@ from app.schemas.conversation import (
 )
 {%- if use_jwt %}
 from app.schemas.conversation_share import AdminConversationList, AdminConversationRead
+{%- endif %}
+{%- if enable_teams and use_postgresql and use_jwt %}
+from app.services.member import require_writer
 {%- endif %}
 
 
@@ -401,12 +400,7 @@ class ConversationService:
         # and starts none (the database refuses it too).
         organization_id = getattr(data, "organization_id", None)
         if self.db.info.get(REQUEST_SESSION) is True and organization_id is not None and data.user_id is not None:
-            membership = await member_repo.get(self.db, organization_id=organization_id, user_id=data.user_id)
-            if membership is not None and membership.role == OrgRole.VIEWER.value:
-                raise AuthorizationError(
-                    message="Viewers read the organization's conversations and do not write in them",
-                    details={"organization_id": str(organization_id)},
-                )
+            await require_writer(self.db, organization_id=organization_id, user_id=data.user_id)
 {%- endif %}
 {%- if use_pydantic_deep and use_jwt and enable_teams and use_postgresql %}
         if data.project_id is not None and self.db.info.get(REQUEST_SESSION) is True:

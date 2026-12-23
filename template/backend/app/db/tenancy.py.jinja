@@ -262,6 +262,22 @@ def _kb_writable(alias: str = "") -> str:
 
 
 _KB_WRITABLE = _kb_writable()
+# Keelstone (#88, maintainer decision): viewers are read only everywhere, so new chat files and
+# stored objects of an organization are written by its owners, admins and members only.
+_FILE_CREATED_HERE = (
+    f"CASE WHEN organization_id IS NULL THEN {ACTING_PERSONALLY} ELSE {_org_writer('organization_id')} END"
+)
+_OBJECT_NEW = f"{_OBJECT_KEY} AND previous_key IS NULL AND previous_backend IS NULL"
+_OBJECT_CREATOR = (
+    f"(organization_id IS NULL AND user_id = {ME} AND {ACTING_PERSONALLY})"
+    f" OR (organization_id IS NOT NULL AND {_org_writer('organization_id')})"
+)
+# A user's own rating, of a message they read; changed only in an organization they may write in.
+_OWN_RATING = f"user_id = {ME} AND EXISTS (SELECT 1 FROM messages m WHERE m.id = message_id)"
+_RATING_WRITABLE = (
+    f"{_OWN_RATING} AND EXISTS (SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id"
+    f" WHERE m.id = message_id AND {_org_writer('c.organization_id')})"
+)
 # Content of a knowledge base follows the knowledge base, not the organization stored on the
 # row: an upload into a personal knowledge base carries the active organization, and the other
 # members of that organization must not read it. Content outside any knowledge base follows
@@ -462,9 +478,7 @@ POLICIES: dict[str, list[Policy]] = {
             f" AND {S}.conversation_access(m.conversation_id) IN ('owner', 'edit'))"
         ),
     ],
-    "message_ratings": _all(
-        f"user_id = {ME} AND EXISTS (SELECT 1 FROM messages m WHERE m.id = message_id)"
-    ),
+    "message_ratings": [Policy("SELECT", using=_OWN_RATING), *_writes(_RATING_WRITABLE)],
     # Keelstone (block B): a file attached to a message belongs where the message is: it is read
     # through the message only (conversation_access), so a member suspended or removed from the
     # organization, its uploader included, no longer reads it. A file not yet attached is its
@@ -476,7 +490,7 @@ POLICIES: dict[str, list[Policy]] = {
             using=f"CASE WHEN message_id IS NULL THEN user_id = {ME} AND {_FILE_HERE} ELSE {_MESSAGE_VISIBLE} END",
             requires=("organization_id",),
         ),
-        Policy("INSERT", check=f"user_id = {ME} AND {_FILE_HERE}", requires=("organization_id",)),
+        Policy("INSERT", check=f"user_id = {ME} AND {_FILE_CREATED_HERE}", requires=("organization_id",)),
         Policy("UPDATE", using=_OWN_FILE, check=_OWN_FILE, requires=("organization_id",)),
         Policy("DELETE", using=_OWN_FILE, requires=("organization_id",)),
     ],
@@ -491,7 +505,7 @@ POLICIES: dict[str, list[Policy]] = {
         Policy("SELECT", using=_OBJECT_VISIBLE),
         Policy(
             "INSERT",
-            check=f"({_OBJECT_OWNER}) AND {_OBJECT_KEY} AND previous_key IS NULL AND previous_backend IS NULL",
+            check=f"({_OBJECT_CREATOR}) AND {_OBJECT_NEW}",
         ),
         Policy("UPDATE", using=_OBJECT_OWNER, check=_OBJECT_OWNER),
         Policy("DELETE", using=_OBJECT_OWNER),
@@ -951,12 +965,18 @@ def _functions(schema: str) -> list[str]:
                 LIMIT 1 $$""",
         # Keelstone (#88): deletes the shares and public links ``member`` made on the conversations of
         # ``project``, once they have no role in it (removed from it, or no longer its owner): a
-        # link must not keep showing a project chat its creator can no longer read. Nothing without
-        # the project tables.
+        # link must not keep showing a project chat its creator can no longer read. Nothing while
+        # they still have one (the owner, or a project member: a hand-over makes a member the
+        # owner), nor without the project tables.
         f"""CREATE OR REPLACE FUNCTION {S}.drop_project_shares_of(project uuid, member uuid) RETURNS void
             LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
             $$ BEGIN
                 IF {project_tables_missing} THEN
+                    RETURN;
+                END IF;
+                IF EXISTS (SELECT 1 FROM {_t('projects')} p WHERE p.id = project AND p.owner_id = member)
+                   OR EXISTS (SELECT 1 FROM {_t('project_members')} pm
+                              WHERE pm.project_id = project AND pm.user_id = member) THEN
                     RETURN;
                 END IF;
                 DELETE FROM {_t('conversation_shares')} s USING {_t('conversations')} c
@@ -1031,8 +1051,10 @@ def _functions(schema: str) -> list[str]:
                         END IF;
                     END IF;
                     IF successor IS NOT NULL THEN
-                        DELETE FROM {_t('project_members')} WHERE project_id = project.id AND user_id = successor;
+                        -- The owner first: the end of the successor's project membership then
+                        -- leaves their links and shares (drop_project_shares_of).
                         UPDATE {_t('projects')} SET owner_id = successor WHERE id = project.id;
+                        DELETE FROM {_t('project_members')} WHERE project_id = project.id AND user_id = successor;
                         PERFORM {S}.drop_project_shares_of(project.id, departed);
                         INSERT INTO {_t('app_admin_audit_logs')}
                             (id, actor_user_id, action, organization_id, target_type, target_id, details)

@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 6b61757d379d -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: d2a2f1ac91b7 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -17,7 +17,7 @@ dell'utente: ogni richiesta agisce in una sola organizzazione.
 | Owner | Tutto ciò che fa un admin, e assegna o trasferisce il ruolo owner. |
 | Admin | Gestisce membri e viewer, inviti e API key, e lavora come un member. |
 | Member | Apre conversazioni e usa la chat con l'agente, crea progetti e modifica le knowledge base dell'organizzazione. |
-| Viewer | Solo lettura ovunque: legge ciò che gli è condiviso e le knowledge base dell'organizzazione, e non scrive nulla. La chat con l'agente rifiuta un viewer all'apertura (codice di chiusura `4003`) e a ogni turno; creare una conversazione o un messaggio risponde `403`, anche in una conversazione scritta prima; il database rifiuta le stesse scritture. |
+| Viewer | Solo lettura ovunque: legge ciò che gli è condiviso e le knowledge base dell'organizzazione, e non scrive nulla. La chat con l'agente rifiuta un viewer all'apertura (codice di chiusura `4003`) e a ogni turno; creare una conversazione, un messaggio, una valutazione, una condivisione o un link, o caricare un file risponde `403` con il codice `READ_ONLY`, anche in una conversazione scritta prima; il database rifiuta le stesse scritture. Un viewer non rinomina, non archivia e non elimina nemmeno le sue conversazioni: la cancellazione dei suoi dati personali passa dalla cancellazione dell'account. |
 
 Il database separa i tenant in base all'appartenenza e all'organizzazione attiva: le richieste
 di un utente leggono le righe dell'organizzazione attiva, come membro attivo, e le sue risorse
@@ -89,7 +89,7 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   ha un ruolo, a un progetto sconosciuto o di un'altra organizzazione, anche quando si crea una
   conversazione in un progetto. Una condivisione o un link pubblico di una conversazione di
   progetto funziona solo finché il suo autore ha un ruolo nel progetto: uscire dal progetto, o
-  cederlo, elimina quelli che ha creato. Il container e il volume di un progetto prendono il nome dal suo id
+  cederlo, elimina quelli che ha creato, e il membro che riceve il progetto conserva i suoi. Il container e il volume di un progetto prendono il nome dal suo id
   (`pd-<id>`, `pd-vol-<id>`), mai scelto da un client.
 - Un'organizzazione personale la crea il sistema, una per utente; nessuno rende personale
   un'organizzazione né cambia di chi è.

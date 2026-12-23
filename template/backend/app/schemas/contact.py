@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import EmailStr, Field
 
-from app.schemas.base import BaseSchema
+from app.schemas.base import BaseSchema, StoredText
 
 ContactTopic = Literal["support", "sales", "partnerships", "press"]
 
@@ -16,10 +16,10 @@ class ContactSubmissionCreate(BaseSchema):
     (logs + best-effort notification) unless validation fails.
     """
 
-    name: str = Field(..., min_length=1, max_length=255)
+    name: StoredText = Field(..., min_length=1, max_length=255)
     email: EmailStr = Field(..., description="Reply-to address")
     topic: ContactTopic = Field(default="support", description="Routing hint")
-    message: str = Field(..., min_length=1, max_length=5000)
+    message: StoredText = Field(..., min_length=1, max_length=5000)
 
 
 class ContactSubmissionRead(BaseSchema):

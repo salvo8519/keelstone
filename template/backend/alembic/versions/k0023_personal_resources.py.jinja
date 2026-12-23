@@ -82,6 +82,8 @@ CONVERSATIONS_FKEY = "conversations_organization_id_fkey"
 CONVERSATIONS_WITH_ORGANIZATION = "conversations_organization_id_not_null"
 CHAT_FILES = "chat_files"
 OBJECTS = "stored_objects"
+# Ratings: written only where the rater may write (viewers are read only everywhere).
+RATINGS = "message_ratings"
 {%- if use_pydantic_deep and use_jwt %}
 PROJECTS = "projects"
 PROJECT_MEMBERS = "project_members"
@@ -90,6 +92,7 @@ PROJECT_MEMBERS = "project_members"
 SEGREGATED = {
     CHAT_FILES,
     OBJECTS,
+    RATINGS,
     "knowledge_bases",
     "rag_documents",
     "sync_sources",
@@ -303,10 +306,13 @@ def downgrade() -> None:
     earlier[CONVERSATIONS] = [tenancy.without_projects(policy) for policy in earlier[CONVERSATIONS]]
     earlier[CHAT_FILES] = PREVIOUS_CHAT_FILES
     # Stored objects were read by their owners only (attached_object goes with this revision).
-    earlier[OBJECTS] = [
-        previous(tenancy.Policy("SELECT", using=tenancy._OBJECT_OWNER)) if policy.command == "SELECT" else policy
-        for policy in earlier[OBJECTS]
-    ]
+    # and were created by any member of their organization, viewers included.
+    earlier_objects = {
+        "SELECT": previous(tenancy.Policy("SELECT", using=tenancy._OBJECT_OWNER)),
+        "INSERT": previous(tenancy.Policy("INSERT", check=f"({tenancy._OBJECT_OWNER}) AND {tenancy._OBJECT_NEW}")),
+    }
+    earlier[OBJECTS] = [earlier_objects.get(policy.command, previous(policy)) for policy in tenancy.POLICIES[OBJECTS]]
+    earlier[RATINGS] = tenancy._all(tenancy._OWN_RATING)
     frozen = {CHAT_FILES: ()}
 {%- if use_pydantic_deep and use_jwt %}
     tables = _existing(SEGREGATED - {PROJECTS, PROJECT_MEMBERS}) | {CONVERSATIONS}

@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.schemas.base import BaseSchema, TimestampSchema
+from app.schemas.base import BaseSchema, StoredText, TimestampSchema
 
 # Slug-style names: lowercase letters, digits, hyphens. Matches the palette
 # matcher in the frontend; rejects anything that wouldn't survive `/<name>`.
@@ -14,14 +14,14 @@ NAME_PATTERN = r"^[a-z0-9][a-z0-9-]{0,31}$"
 
 
 class UserSlashCommandBase(BaseSchema):
-    name: str = Field(..., min_length=1, max_length=32, pattern=NAME_PATTERN)
+    name: StoredText = Field(..., min_length=1, max_length=32, pattern=NAME_PATTERN)
     is_enabled: bool = True
 
 
 class UserSlashCommandCustomCreate(UserSlashCommandBase):
     """Create a user-defined custom command (with prompt body)."""
 
-    prompt: str = Field(..., min_length=1, max_length=10_000)
+    prompt: StoredText = Field(..., min_length=1, max_length=10_000)
 
     @field_validator("prompt")
     @classmethod
@@ -36,8 +36,8 @@ class UserSlashCommandUpdate(BaseSchema):
     """Patch a custom command. ``prompt`` only applies to custom commands;
     built-in overrides accept just ``is_enabled``."""
 
-    name: str | None = Field(default=None, min_length=1, max_length=32, pattern=NAME_PATTERN)
-    prompt: str | None = Field(default=None, min_length=1, max_length=10_000)
+    name: StoredText | None = Field(default=None, min_length=1, max_length=32, pattern=NAME_PATTERN)
+    prompt: StoredText | None = Field(default=None, min_length=1, max_length=10_000)
     is_enabled: bool | None = None
 
 

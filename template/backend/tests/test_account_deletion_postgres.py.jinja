@@ -1365,24 +1365,39 @@ def test_a_pseudonym_is_one_per_person_and_depends_on_the_key(monkeypatch: pytes
 
 async def test_a_viewer_of_the_organization_reads_its_conversations_and_writes_none(client, database) -> None:
     """Keelstone (#88, maintainer decision): an organization viewer is read only everywhere: it
-    starts no conversation and adds no message, also to a conversation it wrote before its
-    demotion (403, from the service and from the database rule), and still reads it."""
+    starts no conversation, adds no message, rating, share or file, also in a conversation it
+    wrote before its demotion (403 READ_ONLY from the services, and the database rule refuses the
+    same writes), and still reads it."""
     ada, bob = await _user(database, "ada@example.com"), await _user(database, "bob@example.com")
     team = await _team(database, "Team", owner=ada.id, members={bob.id: "viewer"})
     async with database.system() as s:
         earlier = await insert_row(s, "conversations", user_id=bob.id, organization_id=team, title="before")
+        answer = await insert_row(s, "messages", conversation_id=earlier, role="assistant", content="hi")
         await s.commit()
     headers = {**await _bearer(database, bob), "X-Organization-Id": str(team)}
     message = {"role": "user", "content": "hello"}
 
+    def code(response: Any) -> tuple[int, str | None]:
+        return response.status_code, response.json().get("code")
+
     assert (await client.post(f"{API}/conversations", json={}, headers=headers)).status_code == 403
     assert (await client.post(f"{API}/conversations/{earlier}/messages", json=message, headers=headers)).status_code == 403
+    rate = f"{API}/conversations/{earlier}/messages/{answer}/rate"
+    assert code(await client.post(rate, json={"rating": 1}, headers=headers)) == (403, "READ_ONLY")
+    shares = f"{API}/conversations/{earlier}/shares"
+    assert code(await client.post(shares, json={"generate_link": True}, headers=headers)) == (403, "READ_ONLY")
+    upload = {"file": ("note.txt", b"hello", "text/plain")}
+    assert code(await client.post(f"{API}/files/upload", files=upload, headers=headers)) == (403, "READ_ONLY")
     assert (await client.get(f"{API}/conversations/{earlier}/messages", headers=headers)).status_code == 200
-    assert await _rows(database, "SELECT id FROM messages WHERE conversation_id = :c", c=earlier) == []
+    assert await _rows(database, "SELECT id FROM messages WHERE conversation_id = :c", c=earlier) == [(answer,)]
+    for table in ("message_ratings", "conversation_shares", "chat_files"):
+        assert await _rows(database, f"SELECT id FROM {table} WHERE {'shared_by' if table == 'conversation_shares' else 'user_id'} = :u",
+                           u=bob.id) == []
     await _execute(database, "UPDATE organization_members SET role = 'member' WHERE organization_id = :o AND user_id = :u",
                    o=team, u=bob.id)
     assert (await client.post(f"{API}/conversations", json={}, headers=headers)).status_code == 201
     assert (await client.post(f"{API}/conversations/{earlier}/messages", json=message, headers=headers)).status_code == 201
+    assert (await client.post(rate, json={"rating": 1}, headers=headers)).status_code == 201
 {%- if use_pydantic_deep and use_jwt %}
 
 

@@ -17,10 +17,16 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from sqlalchemy.exc import DBAPIError
 
-from app.core.exceptions import AppException, AuthorizationError, DatabaseBusyError, DatabaseConflictError
+from app.core.exceptions import (
+    AppException,
+    AuthorizationError,
+    DatabaseBusyError,
+    DatabaseConflictError,
+    ValidationError,
+)
 from app.core.i18n import N_
 from app.core.problems import problem_response
-from app.db.results import refused_by_database, sqlstate
+from app.db.results import refused_by_database, sqlstate, unstorable_text
 
 # Keelstone: messages of the framework's own errors, so that they are translated too.
 FRAMEWORK_MESSAGES = (
@@ -159,6 +165,11 @@ async def database_exception_handler(request: HTTPConnection, exc: DBAPIError) -
     # do it (403), not a failure of the server; a service check should have answered first.
     if refused_by_database(exc):
         return await app_exception_handler(request, AuthorizationError(message="Your role does not allow this action"))
+    # Keelstone (#88): the net behind StoredText: a text the database cannot hold is the client's.
+    if unstorable_text(exc):
+        return await app_exception_handler(
+            request, ValidationError(message="The text contains a character that cannot be stored")
+        )
     return await unhandled_exception_handler(request, exc)
 
 

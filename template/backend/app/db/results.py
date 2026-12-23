@@ -16,8 +16,10 @@ def affected_rows(result: Result[*tuple[Any, ...]]) -> int:
     return cast(CursorResult[Any], result).rowcount
 
 
-# Keelstone (#88): the SQLSTATE of a refusal of row level security or of a privilege.
+# Keelstone (#88): the SQLSTATE of a refusal of row level security or of a privilege, and of a
+# character PostgreSQL text cannot hold (NUL).
 INSUFFICIENT_PRIVILEGE = "42501"
+CHARACTER_NOT_IN_REPERTOIRE = "22021"
 
 
 def sqlstate(error: BaseException) -> str | None:
@@ -29,3 +31,8 @@ def sqlstate(error: BaseException) -> str | None:
 def refused_by_database(error: BaseException) -> bool:
     """Whether the database refused the statement (row level security, a privilege), not failed it."""
     return sqlstate(error) == INSUFFICIENT_PRIVILEGE or "row-level security" in str(error)
+
+
+def unstorable_text(error: BaseException) -> bool:
+    """Whether the database refused a text it cannot hold (a NUL character): the client's error."""
+    return sqlstate(error) == CHARACTER_NOT_IN_REPERTOIRE

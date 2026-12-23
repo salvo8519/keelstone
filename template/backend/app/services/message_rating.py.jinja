@@ -22,6 +22,9 @@ from app.schemas.message_rating import (
     RatingSummary,
     RatingValue,
 )
+{%- if enable_teams and use_postgresql %}
+from app.services.member import require_writer
+{%- endif %}
 
 
 @dataclass
@@ -66,12 +69,16 @@ class MessageRatingService:
             )
 
     async def _validate_conversation_ownership(
-        self, conversation_id: UUID, user_id: UUID
+        self, conversation_id: UUID, user_id: UUID{% if enable_teams and use_postgresql %}, *, write: bool = False{% endif %}
     ) -> None:
         """Validate that the conversation belongs to the specified user.
 
         Raises:
             NotFoundError: If conversation doesn't exist or belongs to a different user
+{%- if enable_teams and use_postgresql %}
+            AuthorizationError: ``write`` by a viewer of the conversation's organization (#88,
+                read only everywhere; row level security refuses it too).
+{%- endif %}
         """
         conv = await conversation_repo.get_conversation_by_id(self.db, conversation_id)
         if not conv or conv.user_id != user_id:
@@ -79,6 +86,10 @@ class MessageRatingService:
                 message="Conversation not found",
                 details={"conversation_id": str(conversation_id)},
             )
+{%- if enable_teams and use_postgresql %}
+        if write and conv.organization_id is not None:
+            await require_writer(self.db, organization_id=conv.organization_id, user_id=user_id)
+{%- endif %}
 
     async def rate_message(
         self,
@@ -102,7 +113,7 @@ class MessageRatingService:
             ValidationError: If trying to rate a non-assistant message
             NotFoundError: If message doesn't exist or not in the specified conversation
         """
-        await self._validate_conversation_ownership(conversation_id, user_id)
+        await self._validate_conversation_ownership(conversation_id, user_id{% if enable_teams and use_postgresql %}, write=True{% endif %})
         await self._validate_message_in_conversation(message_id, conversation_id)
 
         message_role = await self._get_message_role(message_id)
@@ -160,7 +171,7 @@ class MessageRatingService:
         Raises:
             NotFoundError: If message doesn't exist, not in conversation, or no rating exists
         """
-        await self._validate_conversation_ownership(conversation_id, user_id)
+        await self._validate_conversation_ownership(conversation_id, user_id{% if enable_teams and use_postgresql %}, write=True{% endif %})
         await self._validate_message_in_conversation(message_id, conversation_id)
 
         rating = await rating_repo.get_rating_by_message_and_user(

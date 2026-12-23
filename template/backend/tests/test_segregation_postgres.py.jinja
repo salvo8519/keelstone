@@ -983,6 +983,33 @@ async def _chat_file(world: World, user: uuid.UUID, stored: uuid.UUID, org: uuid
                        filename="x.pdf", mime_type="application/pdf", size=1, file_type="pdf")
 
 
+async def test_a_viewer_writes_no_file_object_or_rating_in_the_organization(world: World) -> None:
+    """Keelstone (#88, maintainer decision): viewers are read only everywhere, also in the database:
+    a viewer creates no chat file, stored object or rating of the organization, and a member does."""
+    message = await _seed(world, "messages", conversation_id=world.conv_a2, role="assistant", content="hi")
+
+    def stored_object() -> dict[str, object]:
+        own = uuid.uuid4()
+        return {"id": own, "organization_id": world.org_a, "size": 1, "content_type": "text/plain",
+                "backend": "local", "storage_key": f"org/{world.org_a}/{own}", "status": "pending"}
+
+    def chat_file() -> dict[str, object]:
+        return {"user_id": world.a2, "organization_id": world.org_a, "stored_object_id": world.objects["org_a"],
+                "filename": "x.pdf", "mime_type": "application/pdf", "size": 1, "file_type": "pdf"}
+
+    rating = {"message_id": message, "user_id": world.a2, "rating": 1}
+    await _system(world, "UPDATE organization_members SET role = 'viewer' WHERE user_id = :u AND organization_id = :o",
+                  u=world.a2, o=world.org_a)
+    viewer = _user(world, world.a2, world.org_a)
+    await _refused_insert(world, viewer, "stored_objects", **stored_object())
+    await _refused_insert(world, viewer, "chat_files", **chat_file())
+    await _refused_insert(world, viewer, "message_ratings", **rating)
+    await _system(world, "UPDATE organization_members SET role = 'member' WHERE user_id = :u AND organization_id = :o",
+                  u=world.a2, o=world.org_a)
+    for table, values in (("stored_objects", stored_object()), ("chat_files", chat_file()), ("message_ratings", rating)):
+        await _allowed_insert(world, viewer, table, **values)
+
+
 async def test_personal_resources_are_reached_in_the_personal_organization_only(world: World) -> None:
     """Keelstone (#88): a member of A and B reaches, acting in B, nothing of A and nothing of their
     personal organization; acting in the personal organization, their personal resources."""
@@ -1384,6 +1411,35 @@ async def test_a_link_of_a_project_chat_ends_with_its_creator_project_role(world
         for value in (token, stray):
             with pytest.raises(NotFoundError):
                 await ConversationShareService(session).get_by_token(value)
+
+
+async def test_the_successor_of_a_project_keeps_the_links_and_shares_they_made_in_it(world: World) -> None:
+    """Keelstone (#88): a hand-over makes a project member its owner; their project role never ends,
+    so the links and shares they made in the project stay, and those of the departed owner go."""
+    from app.services.conversation_share import ConversationShareService
+
+    project = await _project(world, world.a2)
+    await _system(world, "INSERT INTO project_members (project_id, user_id, role) VALUES (:p, :u, 'editor')",
+                  p=project, u=world.a1)
+    await _system(world, "INSERT INTO organization_members (id, organization_id, user_id, role) VALUES (:id, :o, :u, 'member')",
+                  id=uuid.uuid4(), o=world.org_a, u=world.c)
+    chat = await _seed(world, "conversations", user_id=world.a1, organization_id=world.org_a, project_id=project, title="t")
+    token = f"t{uuid.uuid4().hex}"
+    kept = {
+        await _seed(world, "conversation_shares", conversation_id=chat, shared_by=world.a1, shared_with=None,
+                    share_token=token, permission="view"),
+        await _seed(world, "conversation_shares", conversation_id=chat, shared_by=world.a1, shared_with=world.c,
+                    permission="view"),
+    }
+    departed = await _seed(world, "conversation_shares", conversation_id=chat, shared_by=world.a2, shared_with=None,
+                           share_token=f"t{uuid.uuid4().hex}", permission="view")
+    await _system(world, "DELETE FROM organization_members WHERE organization_id = :o AND user_id = :u",
+                  o=world.org_a, u=world.a2)
+    assert await _owner_of(world, project) == world.a1
+    rows = await _system(world, "SELECT id FROM conversation_shares WHERE conversation_id = :c", c=chat)
+    assert {row[0] for row in rows} == kept and departed not in kept
+    async with world.db.system() as session:
+        assert (await ConversationShareService(session).get_by_token(token))["conversation"]["id"] == str(chat)
 
 
 async def test_project_members_hold_a_member_role_and_are_checked_by_managers_only(world: World) -> None:

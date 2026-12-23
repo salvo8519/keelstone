@@ -13,8 +13,8 @@ from app.repositories import conversation_repo, conversation_share_repo, user_re
 from app.core.audit import record_audit
 from app.repositories import member_repo, organization_repo
 from app.db.models.conversation_share import ConversationShare
-from app.db.models.organization import OrgRole
-from app.services.member import ensure_in_force
+from app.db.models.organization import ORG_WRITER_ROLES, OrgRole
+from app.services.member import ensure_in_force, read_only_refusal
 {%- endif %}
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,10 @@ class ConversationShareService:
             ensure_in_force(author, organization_id)
             if author is None:
                 raise NotFoundError(message="Conversation not found", details={"conversation_id": str(conversation_id)})
+            # Keelstone (#88): a viewer is read only everywhere: an explicit refusal, not the 404 of
+            # the share the database would refuse.
+            if author.role not in ORG_WRITER_ROLES:
+                raise read_only_refusal(organization_id)
 {%- endif %}
 
         share_token = None

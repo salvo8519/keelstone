@@ -22,6 +22,9 @@ from app.services.file_storage import (
     iter_bytes,
 )
 from app.services.stored_object import ObjectOwner, StoredObjectService
+{%- if enable_teams and use_postgresql %}
+from app.services.member import require_writer
+{%- endif %}
 {%- if use_all_pdf_parsers or use_llamaparse %}
 from app.core.config import settings
 {%- endif %}
@@ -255,7 +258,15 @@ class FileUploadService:
 
         Raises:
             BadRequestError: If file type or size is invalid.
+{%- if enable_teams and use_postgresql %}
+            AuthorizationError: A viewer uploads in the organization (#88, read only everywhere;
+                row level security refuses it too).
+{%- endif %}
         """
+{%- if enable_teams and use_postgresql %}
+        if organization_id is not None:
+            await require_writer(self.db, organization_id=organization_id, user_id=user_id)
+{%- endif %}
         self.check_upload(content_type, len(file_data))
 
         file_type = self.classify_file(content_type or "", filename)

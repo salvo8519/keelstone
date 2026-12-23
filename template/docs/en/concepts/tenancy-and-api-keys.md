@@ -16,7 +16,7 @@ in exactly one organization.
 | Owner | Everything an administrator does, and grants or transfers the owner role. |
 | Admin | Manages members and viewers, invitations and API keys, and works as a member. |
 | Member | Starts conversations and chats with the agent, creates projects, and changes the organization's knowledge bases. |
-| Viewer | Read only everywhere: reads what is shared with them and the organization's knowledge bases, and writes nothing. The agent chat refuses a viewer on the handshake (close code `4003`) and at every turn; creating a conversation or a message answers `403`, also in a conversation they wrote before; the database refuses the same writes. |
+| Viewer | Read only everywhere: reads what is shared with them and the organization's knowledge bases, and writes nothing. The agent chat refuses a viewer on the handshake (close code `4003`) and at every turn; creating a conversation, a message, a rating, a share or a link, or uploading a file answers `403` with the code `READ_ONLY`, also in a conversation they wrote before; the database refuses the same writes. A viewer does not rename, archive or delete their own conversations either: the erasure of their personal data goes through the deletion of their account. |
 
 The database separates tenants by membership and by the active organization: a user's
 requests read the rows of the active organization, as a member in force, and their personal
@@ -84,7 +84,8 @@ names this principle "organization segregation". It has these consequences:
   answers `403` to a viewer's change and `404` to someone without a role, an unknown project or
   a project of another organization, also when a conversation is created in a project. A share
   or a public link of a project conversation works only while its creator has a role in the
-  project: leaving the project, or handing it over, deletes those they created. A
+  project: leaving the project, or handing it over, deletes those they created, and the member
+  who takes a project over keeps theirs. A
   project's container and volume are named after its id (`pd-<id>`, `pd-vol-<id>`), never
   chosen by a client.
 - A personal organization is created by the system, one per user; nobody makes an organization

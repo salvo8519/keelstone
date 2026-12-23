@@ -356,8 +356,11 @@ msgstr "Organizzazione personale non trovata: registrati di nuovo"
 msgid "Viewers cannot create projects"
 msgstr "I viewer non possono creare progetti"
 
-msgid "Viewers read the organization's conversations and do not write in them"
-msgstr "I viewer leggono le conversazioni dell'organizzazione e non vi scrivono"
+msgid "Viewers read the organization's content and change nothing in it"
+msgstr "I viewer leggono i contenuti dell'organizzazione e non vi modificano nulla"
+
+msgid "The text contains a character that cannot be stored"
+msgstr "Il testo contiene un carattere che non può essere salvato"
 
 msgid "Your project role does not allow this action"
 msgstr "Il tuo ruolo nel progetto non consente questa azione"

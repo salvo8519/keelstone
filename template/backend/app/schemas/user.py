@@ -8,7 +8,7 @@ from pydantic import ConfigDict, EmailStr, Field, field_validator
 
 # Keelstone: the role is the model's enum, one source for the database and the API.
 from app.db.models.user import UserRole
-from app.schemas.base import BaseSchema, TimestampSchema
+from app.schemas.base import BaseSchema, StoredText, TimestampSchema
 
 
 def _supported_locale(value: str | None) -> str | None:
@@ -27,7 +27,7 @@ class UserBase(BaseSchema):
     """Base user schema."""
 
     email: EmailStr = Field(max_length=255)
-    full_name: str | None = Field(default=None, max_length=255)
+    full_name: StoredText | None = Field(default=None, max_length=255)
     is_active: bool = True
 
     @field_validator("email")
@@ -74,7 +74,7 @@ class UserUpdate(BaseSchema):
 
     email: EmailStr | None = Field(default=None, max_length=255)
     password: str | None = Field(default=None, min_length=8, max_length=128)
-    full_name: str | None = Field(default=None, max_length=255)
+    full_name: StoredText | None = Field(default=None, max_length=255)
     is_active: bool | None = None
     role: UserRole | None = None
     onboarding_completed_at: datetime | None = Field(

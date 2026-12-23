@@ -9,7 +9,7 @@ from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.schemas.base import BaseSchema, TimestampSchema
+from app.schemas.base import BaseSchema, StoredText, TimestampSchema
 
 
 class RatingValue(IntEnum):
@@ -44,7 +44,7 @@ class MessageRatingBase(BaseSchema):
     """Base rating schema."""
 
     rating: RatingValue = Field(..., description="1 for like, -1 for dislike")
-    comment: str | None = Field(
+    comment: StoredText | None = Field(
         default=None,
         max_length=2000,
         description="Optional feedback comment",
