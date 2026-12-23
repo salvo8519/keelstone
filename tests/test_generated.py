@@ -14,6 +14,9 @@ from test_docs_site import assert_inter_is_served, google_font_references
 
 pytestmark = pytest.mark.generated
 
+# As the generated CI and the backend image install: from uv.lock only, which fails on drift.
+SYNC = ["uv", "sync", "--locked", "--quiet"]
+
 
 def _run(command: list[str], cwd: Path) -> str:
     result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, check=False)
@@ -25,7 +28,7 @@ def _run(command: list[str], cwd: Path) -> str:
 def test_default_project_backend_passes_its_checks(render: Render) -> None:
     """Lint, types, message catalogs and the backend test suite (PostgreSQL tests included)."""
     backend = render({"project_name": "acme_service"}) / "backend"
-    _run(["uv", "sync", "--quiet"], backend)
+    _run(SYNC, backend)
     _run(["uv", "run", "ruff", "check", "app", "tests", "cli"], backend)
     _run(["uv", "run", "ruff", "format", "--check", "app", "tests", "cli"], backend)
     # The type check of the generated CI (lint job): a break of it once reached a release.
@@ -42,7 +45,7 @@ def test_default_project_backend_passes_its_checks(render: Render) -> None:
 # With the default render, these cover every value of the task queue, agent framework, LLM
 # provider and vector database answers, and Logfire: code rendered only with one of them is
 # type checked before a release, not first in a generated project's CI.
-TYPE_CHECKED_ANSWERS = [
+TYPE_CHECKED_ANSWERS: list[dict[str, object]] = [
     {
         "task_backend": "celery",
         "ai_framework": "langgraph",
@@ -71,9 +74,21 @@ def test_other_answers_pass_lint_and_type_checks(
     render: Render, answers: dict[str, object]
 ) -> None:
     backend = render({"project_name": "acme_service", **answers}) / "backend"
-    _run(["uv", "sync", "--quiet"], backend)
+    _run(SYNC, backend)
+    # The application imports with the locked versions: a dependency release that breaks an
+    # import (pydantic-ai-harness 1.0 under pydantic-deep 0.3) fails here, not in a new project.
+    _run(["uv", "run", "python", "-c", "import app.main"], backend)
     _run(["uv", "run", "ruff", "check", "app", "tests", "cli"], backend)
     _run(["uv", "run", "ty", "check"], backend)
+
+
+def test_pydantic_deep_agent_keeps_its_history(render: Render) -> None:
+    """The agent tests of Pydantic Deep, which only the end-to-end run of its answers reaches."""
+    answers = next(a for a in TYPE_CHECKED_ANSWERS if a.get("ai_framework") == "pydantic_deep")
+    backend = render({"project_name": "acme_service", **answers}) / "backend"
+    _run(SYNC, backend)
+    tests = ["tests/test_pydantic_deep_history.py", "tests/test_conversation_resume.py"]
+    _run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *tests], backend)
 
 
 # Run in the generated backend: each secret of the Kubernetes manifest, alone on top of real
@@ -104,7 +119,7 @@ def test_kubernetes_secret_stand_ins_do_not_start_in_production(render: Render) 
     project = render({"project_name": "acme_service"})
     backend = project / "backend"
     shipped = yaml.safe_load((project / "kubernetes" / "secret.yaml").read_text(encoding="utf-8"))
-    _run(["uv", "sync", "--quiet"], backend)
+    _run(SYNC, backend)
     result = subprocess.run(
         ["uv", "run", "python", "-c", _K8S_SECRET_PROBE],
         cwd=backend,
@@ -148,7 +163,7 @@ def test_prod_local_secrets_start_in_production(render: Render) -> None:
         for line in (project / ".env.prod-local").read_text(encoding="utf-8").splitlines()
         if "=" in line and not line.startswith("#")
     )
-    _run(["uv", "sync", "--quiet"], backend)
+    _run(SYNC, backend)
     result = subprocess.run(
         ["uv", "run", "python", "-c", _PROD_LOCAL_PROBE],
         cwd=backend,
@@ -177,7 +192,7 @@ def test_default_project_frontend_passes_its_checks(render: Render) -> None:
 def test_default_project_documentation_builds(render: Render) -> None:
     """Zensical site of the generated project: reference from the code, strict build."""
     project = render({"project_name": "acme_service"})
-    _run(["uv", "sync", "--quiet"], project / "backend")
+    _run(SYNC, project / "backend")
     _run(["make", "openapi"], project)
     _run(["make", "docs-check"], project)
     _run(["make", "docs"], project)
@@ -198,7 +213,7 @@ def test_default_project_api_contract(render: Render) -> None:
     """openapi/openapi.json: the same on every export, and the committed client matches it."""
     project = render({"project_name": "acme_service"})
     backend, frontend = project / "backend", project / "frontend"
-    _run(["uv", "sync", "--quiet"], backend)
+    _run(SYNC, backend)
     _run(["make", "openapi"], project)
     _run(["make", "openapi-check"], project)
     client = frontend / "src" / "client"

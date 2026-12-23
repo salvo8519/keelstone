@@ -40,6 +40,7 @@ nav = [
       "project/decisions/0001-data-model-0-2-0.md",
       "project/decisions/0002-agent-event-protocol.md",
       "project/decisions/0003-threat-model-0-2-0.md",
+      "project/decisions/0004-backend-dependency-cutoff.md",
     ] },
     "project/provenance.md",
     "project/contributing.md",

@@ -734,15 +734,25 @@ if os.path.exists(backend_dir) and not _render_only:
     uv_cmd = shutil.which("uv")
     if uv_cmd:
         print("Generating uv.lock for backend...")
-        result = subprocess.run(
-            [uv_cmd, "lock"],
-            cwd=backend_dir,
-            capture_output=True,
-            check=False,
-        )
+        # Keelstone: a new project is resolved at the dependency cutoff of the template release
+        # (dependency_cutoff in copier.yml, decision record 0004), so it gets the versions the
+        # release was tested with, whatever the day. The second lock drops the cutoff from
+        # uv.lock and keeps every version, so later updates (uv lock, Dependabot, Renovate) are
+        # not held back. An existing lock (copier update) is only brought in line with the
+        # dependencies, keeping its versions.
+        commands = [[uv_cmd, "lock"]]
+        if not os.path.exists(os.path.join(backend_dir, "uv.lock")):
+            commands.insert(0, [uv_cmd, "lock", "--exclude-newer", "{{ dependency_cutoff }}"])
+        for command in commands:
+            result = subprocess.run(command, cwd=backend_dir, capture_output=True, text=True, check=False)
+            if result.returncode != 0:
+                break
         if result.returncode == 0:
             print("uv.lock generated successfully.")
         else:
+            # Keelstone: upstream dropped uv's message, so a project could start without a lock
+            # and nobody knew why.
+            print(result.stderr.strip()[-3000:])
             print("Warning: Failed to generate uv.lock. Run 'uv lock' in backend/ directory.")
     else:
         print("Warning: uv not found. Run 'uv lock' in backend/ to generate lock file.")

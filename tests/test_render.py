@@ -192,6 +192,38 @@ def test_keelstone_tooling_survives_the_upstream_hook(render: Render, case: str)
     assert not (project / "scripts" / "export_demo_html.py").exists()
 
 
+def _locked_versions(lock: Path) -> dict[str, str]:
+    packages = tomllib.loads(lock.read_text(encoding="utf-8")).get("package", [])
+    return {p["name"]: p["version"] for p in packages if "registry" in p.get("source", {})}
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_backend_lock_is_complete_and_free_of_the_cutoff(render: Render, case: str) -> None:
+    """Every project starts with a lock that installs as is and does not hold updates back."""
+    backend = render(answers(case)) / "backend"
+    lock = backend / "uv.lock"
+    assert lock.is_file(), "the post-generation task must write backend/uv.lock"
+    assert "exclude-newer" not in lock.read_text(encoding="utf-8")
+    result = subprocess.run(
+        ["uv", "lock", "--check", "--offline"], cwd=backend, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_backend_lock_holds_the_versions_of_the_cutoff(render: Render, tmp_path: Path) -> None:
+    """The lock of a new project is the resolution at the cutoff, whatever the day."""
+    backend = render(answers("defaults")) / "backend"
+    for name in ("pyproject.toml", "uv.lock"):
+        (tmp_path / name).write_bytes((backend / name).read_bytes())
+    cutoff = _template_default("dependency_cutoff")
+    subprocess.run(
+        ["uv", "lock", "--quiet", "--exclude-newer", cutoff, "--upgrade"],
+        cwd=tmp_path,
+        check=True,
+    )
+    assert _locked_versions(tmp_path / "uv.lock") == _locked_versions(backend / "uv.lock")
+
+
 @pytest.mark.parametrize(
     ("case", "present", "absent"),
     [
@@ -244,12 +276,23 @@ def test_skills_follow_the_components(render: Render, case: str, expected: set[s
         assert "shadcn" not in names
 
 
-def test_provider_requires_a_compatible_framework(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="requires Pydantic AI"):
+# Combinations Copier refuses: the provider needs a Pydantic AI framework; Pydantic Deep and ARQ
+# need incompatible redis releases, so the backend of the pair could not be installed.
+REFUSED_ANSWERS = [
+    ({"ai_framework": "langgraph", "llm_provider": "openrouter"}, "requires Pydantic AI"),
+    ({"ai_framework": "pydantic_deep", "task_backend": "arq"}, "Pydantic Deep cannot run with ARQ"),
+]
+
+
+@pytest.mark.parametrize(("data", "message"), REFUSED_ANSWERS)
+def test_incompatible_answers_are_refused(
+    tmp_path: Path, data: dict[str, str], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
         run_copy(
             str(ROOT),
             tmp_path,
-            data={"ai_framework": "langgraph", "llm_provider": "openrouter"},
+            data=data,
             defaults=True,
             unsafe=True,
             vcs_ref="HEAD",

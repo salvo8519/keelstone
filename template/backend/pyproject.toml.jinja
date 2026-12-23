@@ -339,6 +339,15 @@ dev = [
     "pre-commit>=4.0.0",
 {%- endif %}
 ]
+{%- if use_pydantic_deep %}
+
+[tool.uv]
+# Keelstone: pydantic-deep 0.3 imports FileStore, which pydantic-ai-harness 1.0 removed, and
+# declares no upper bound; a resolver that prefers the newest harness picks that pair and the
+# application does not start. The bound keeps uv lock, Dependabot and Renovate away from it until
+# the floor of pydantic-deep moves to a release that supports harness 1.
+constraint-dependencies = ["pydantic-ai-harness<1"]
+{%- endif %}
 
 [project.scripts]
 {{ project_slug }} = "cli.commands:main"
