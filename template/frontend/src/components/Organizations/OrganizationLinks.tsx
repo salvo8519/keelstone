@@ -1,25 +1,16 @@
 // Keelstone (block B): the public links of the active organization's conversations, for its owners
 // and administrators, who revoke any of them (audited by the API). Only the conversation's title
 // and the link's creator are shown, never the messages.
-import {
-  keepPreviousData,
-  useMutation,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query"
+import { useMutation, useQueryClient } from "@tanstack/react-query"
 import type { ColumnDef } from "@tanstack/react-table"
-import { useState } from "react"
 
 import { MembersService, type OrganizationLinkRead } from "@/client"
-import {
-  DataTable,
-  type DataTableFeatures,
-} from "@/components/Common/DataTable"
+import type { DataTableFeatures } from "@/components/Common/DataTable"
+import { ServerDataTable } from "@/components/Common/ServerDataTable"
 import { LoadingButton } from "@/components/ui/loading-button"
 import useCustomToast from "@/hooks/useCustomToast"
 import { t } from "@/i18n"
 import { formatDateTime } from "@/lib/dates"
-import { firstPage, offsetQuery } from "@/lib/pagination"
 import { handleError } from "@/utils"
 
 const linksKey = (organizationId: string) =>
@@ -88,31 +79,17 @@ export const OrganizationLinks = ({
   organizationId,
 }: {
   organizationId: string
-}) => {
-  const [pagination, setPagination] = useState(firstPage)
-  const query = offsetQuery(pagination)
-  const { data, isPlaceholderData } = useQuery({
-    queryKey: [...linksKey(organizationId), query],
-    queryFn: async () =>
+}) => (
+  <ServerDataTable
+    columns={linkColumns(organizationId)}
+    queryKey={linksKey(organizationId)}
+    fetchPage={async (query) =>
       (
         await MembersService.listOrganizationLinks({
           path: { org_id: organizationId },
           query,
         })
-      ).data,
-    placeholderData: keepPreviousData,
-  })
-  return (
-    <DataTable
-      columns={linkColumns(organizationId)}
-      data={data?.items ?? []}
-      serverPagination={{
-        pagination,
-        onPaginationChange: setPagination,
-        rowCount: data?.total ?? 0,
-        loading: isPlaceholderData,
-        pending: data === undefined,
-      }}
-    />
-  )
-}
+      ).data
+    }
+  />
+)

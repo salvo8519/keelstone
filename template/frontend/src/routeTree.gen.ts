@@ -20,6 +20,7 @@ import { Route as LayoutAdminRouteImport } from './routes/_layout/admin'
 import { Route as LayoutApiKeysRouteImport } from './routes/_layout/api-keys'
 import { Route as LayoutOrganizationsRouteImport } from './routes/_layout/organizations'
 import { Route as LayoutSettingsRouteImport } from './routes/_layout/settings'
+import { Route as LayoutUsageRouteImport } from './routes/_layout/usage'
 import { Route as AuthCallbackRouteImport } from './routes/auth/callback'
 import { Route as AuthMagicLinkRouteImport } from './routes/auth/magic-link'
 import { Route as InvitationsIndexRouteImport } from './routes/invitations/index'
@@ -79,6 +80,11 @@ const LayoutSettingsRoute = LayoutSettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => LayoutRoute,
 } as any)
+const LayoutUsageRoute = LayoutUsageRouteImport.update({
+  id: '/usage',
+  path: '/usage',
+  getParentRoute: () => LayoutRoute,
+} as any)
 const AuthCallbackRoute = AuthCallbackRouteImport.update({
   id: '/auth/callback',
   path: '/auth/callback',
@@ -111,6 +117,7 @@ export interface FileRoutesByFullPath {
   '/api-keys': typeof LayoutApiKeysRoute
   '/organizations': typeof LayoutOrganizationsRoute
   '/settings': typeof LayoutSettingsRoute
+  '/usage': typeof LayoutUsageRoute
   '/auth/callback': typeof AuthCallbackRoute
   '/auth/magic-link': typeof AuthMagicLinkRoute
   '/invitations/$token': typeof InvitationsTokenRoute
@@ -126,6 +133,7 @@ export interface FileRoutesByTo {
   '/api-keys': typeof LayoutApiKeysRoute
   '/organizations': typeof LayoutOrganizationsRoute
   '/settings': typeof LayoutSettingsRoute
+  '/usage': typeof LayoutUsageRoute
   '/auth/callback': typeof AuthCallbackRoute
   '/auth/magic-link': typeof AuthMagicLinkRoute
   '/invitations/$token': typeof InvitationsTokenRoute
@@ -144,6 +152,7 @@ export interface FileRoutesById {
   '/_layout/api-keys': typeof LayoutApiKeysRoute
   '/_layout/organizations': typeof LayoutOrganizationsRoute
   '/_layout/settings': typeof LayoutSettingsRoute
+  '/_layout/usage': typeof LayoutUsageRoute
   '/auth/callback': typeof AuthCallbackRoute
   '/auth/magic-link': typeof AuthMagicLinkRoute
   '/invitations/$token': typeof InvitationsTokenRoute
@@ -163,6 +172,7 @@ export interface FileRouteTypes {
     | '/api-keys'
     | '/organizations'
     | '/settings'
+    | '/usage'
     | '/auth/callback'
     | '/auth/magic-link'
     | '/invitations/$token'
@@ -178,6 +188,7 @@ export interface FileRouteTypes {
     | '/api-keys'
     | '/organizations'
     | '/settings'
+    | '/usage'
     | '/auth/callback'
     | '/auth/magic-link'
     | '/invitations/$token'
@@ -195,6 +206,7 @@ export interface FileRouteTypes {
     | '/_layout/api-keys'
     | '/_layout/organizations'
     | '/_layout/settings'
+    | '/_layout/usage'
     | '/auth/callback'
     | '/auth/magic-link'
     | '/invitations/$token'
@@ -294,6 +306,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof LayoutSettingsRouteImport
       parentRoute: typeof LayoutRoute
     }
+    '/_layout/usage': {
+      id: '/_layout/usage'
+      path: '/usage'
+      fullPath: '/usage'
+      preLoaderRoute: typeof LayoutUsageRouteImport
+      parentRoute: typeof LayoutRoute
+    }
     '/auth/callback': {
       id: '/auth/callback'
       path: '/auth/callback'
@@ -330,6 +349,7 @@ interface LayoutRouteChildren {
   LayoutApiKeysRoute: typeof LayoutApiKeysRoute
   LayoutOrganizationsRoute: typeof LayoutOrganizationsRoute
   LayoutSettingsRoute: typeof LayoutSettingsRoute
+  LayoutUsageRoute: typeof LayoutUsageRoute
   LayoutIndexRoute: typeof LayoutIndexRoute
 }
 
@@ -338,6 +358,7 @@ const LayoutRouteChildren: LayoutRouteChildren = {
   LayoutApiKeysRoute: LayoutApiKeysRoute,
   LayoutOrganizationsRoute: LayoutOrganizationsRoute,
   LayoutSettingsRoute: LayoutSettingsRoute,
+  LayoutUsageRoute: LayoutUsageRoute,
   LayoutIndexRoute: LayoutIndexRoute,
 }
 

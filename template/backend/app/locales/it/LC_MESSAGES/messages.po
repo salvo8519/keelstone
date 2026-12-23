@@ -688,3 +688,18 @@ msgstr "Solo un Owner o un Admin può gestire i link pubblici"
 
 msgid "The change conflicted with another one in progress. Try again."
 msgstr "La modifica è entrata in conflitto con un'altra in corso. Riprova."
+
+msgid "The period starts after it ends"
+msgstr "Il periodo inizia dopo la sua fine"
+
+msgid "The period is too long"
+msgstr "Il periodo è troppo lungo"
+
+msgid "The period ends in the future"
+msgstr "Il periodo termina nel futuro"
+
+msgid "The period is out of range"
+msgstr "Il periodo è fuori dall'intervallo ammesso"
+
+msgid "The period starts before the oldest usage kept"
+msgstr "Il periodo inizia prima dei consumi più vecchi conservati"

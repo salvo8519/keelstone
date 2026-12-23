@@ -85,6 +85,9 @@ from app.api.routes.v1 import admin_stats
 {%- if enable_rag and enable_teams and use_jwt %}
 from app.api.routes.v1 import org_integrations
 {%- endif %}
+{%- if enable_teams and use_postgresql and use_jwt %}
+from app.api.routes.v1 import usage
+{%- endif %}
 
 v1_router = APIRouter()
 
@@ -187,6 +190,11 @@ v1_router.include_router(invitations_token_router, tags=["invitations"])
 v1_router.include_router(api_keys.router, prefix="/api-keys", tags=["api-keys"])
 v1_router.include_router(workload.router, prefix="/auth", tags=["auth"])
 {%- endif %}
+{%- endif %}
+{%- if enable_teams and use_postgresql and use_jwt %}
+
+v1_router.include_router(usage.router, prefix="/usage", tags=["usage"])
+v1_router.include_router(usage.admin_router, prefix="/admin/usage/{organization_id}", tags=["admin:usage"])
 {%- endif %}
 {%- if enable_teams and enable_rag and use_jwt %}
 

@@ -18,7 +18,9 @@ from app.db.models.knowledge_base import KBScope
 from app.repositories import knowledge_base_repo
 {%- endif %}
 from app.schemas.rag import RAGSyncLogItem, RAGSyncLogList
-{%- if use_celery or use_taskiq %}
+{%- if use_celery %}
+from app.worker.tasks.rag_tasks import sync_collection_task, sync_kwargsrepr
+{%- elif use_taskiq %}
 from app.worker.tasks.rag_tasks import sync_collection_task
 {%- elif use_arq %}
 from app.worker.telemetry import enqueue
@@ -168,13 +170,16 @@ class RAGSyncService:
             mode=mode,
         )
 {%- if use_celery %}
-        sync_collection_task.delay(
-            sync_log_id=str(sync_log.id),
-            source="local",
-            collection_name=collection_name,
-            mode=mode,
-            path=path,
-        )
+        task_kwargs = {
+            "sync_log_id": str(sync_log.id),
+            "source": "local",
+            "collection_name": collection_name,
+            "mode": mode,
+            "path": path,
+        }
+        # Keelstone: Celery logs the arguments of a task; the directory is shown by the sync
+        # log's id instead (kwargsrepr, also on retries).
+        sync_collection_task.apply_async(kwargs=task_kwargs, kwargsrepr=sync_kwargsrepr(task_kwargs))
 {%- elif use_taskiq %}
         await sync_collection_task.kiq(
             sync_log_id=str(sync_log.id),
