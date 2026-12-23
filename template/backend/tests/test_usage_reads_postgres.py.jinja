@@ -8,7 +8,7 @@ an API key read nothing; the platform administration reads any organization.
 """
 
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
@@ -41,7 +41,9 @@ pytestmark = pytest.mark.anyio
 
 API = settings.API_V1_STR
 PASSWORD = "usage-reads-password-1"
-TODAY = datetime.now(UTC).date()
+def _today() -> date:
+    """Today in UTC, read at use: a run that crosses midnight must not test yesterday's limits."""
+    return datetime.now(UTC).date()
 NOW = datetime.now(UTC)
 READS = ("summary", "days", "users", "conversations")
 
@@ -50,7 +52,7 @@ READS = ("summary", "days", "users", "conversations")
 async def database() -> AsyncIterator[SegregatedDatabase]:
     await require_postgres("usage reads")
     async with segregated_database() as database:
-        month = month_of(TODAY)
+        month = month_of(_today())
         async with database.system() as db:
             for statement in (
                 partition_statement(add_months(month, -1)),
@@ -161,14 +163,14 @@ async def test_owners_and_admins_read_their_organizations_usage(client: AsyncCli
     summary = (await client.get(f"{API}/usage/summary", headers=headers)).json()
     assert (summary["calls"], summary["input_tokens"], summary["output_tokens"]) == (4, 170, 85)
     assert (summary["cached_tokens"], summary["estimated_calls"]) == (4, 1)
-    assert summary["end"] == TODAY.isoformat()
-    assert summary["start"] == (TODAY - timedelta(days=29)).isoformat()
+    assert summary["end"] == _today().isoformat()
+    assert summary["start"] == (_today() - timedelta(days=29)).isoformat()
 
     days = (await client.get(f"{API}/usage/days", headers=headers)).json()
     rows = {(row["day"], row["model"]): (row["calls"], row["input_tokens"], row["estimated_calls"]) for row in days["items"]}
-    assert rows[(TODAY.isoformat(), "m1")] == (2, 140, 1)
-    assert rows[(TODAY.isoformat(), "m2")] == (1, 20, 0)
-    assert days["total"] == 3 and days["items"][0]["day"] == TODAY.isoformat()
+    assert rows[(_today().isoformat(), "m1")] == (2, 140, 1)
+    assert rows[(_today().isoformat(), "m2")] == (1, 20, 0)
+    assert days["total"] == 3 and days["items"][0]["day"] == _today().isoformat()
 
     users = (await client.get(f"{API}/usage/users", headers=headers)).json()
     by_id = {row["user_id"]: row for row in users["items"]}
@@ -189,10 +191,10 @@ async def test_owners_and_admins_read_their_organizations_usage(client: AsyncCli
 
 async def test_a_period_and_pages_select_the_rows(client: AsyncClient, company: Company) -> None:
     headers = company.headers("owner")
-    start = (TODAY - timedelta(days=45)).isoformat()
+    start = (_today() - timedelta(days=45)).isoformat()
     summary = (await client.get(f"{API}/usage/summary", params={"start": start}, headers=headers)).json()
     assert summary["calls"] == 5
-    yesterday = (TODAY - timedelta(days=1)).isoformat()
+    yesterday = (_today() - timedelta(days=1)).isoformat()
     only = (await client.get(f"{API}/usage/users", params={"start": yesterday, "end": yesterday}, headers=headers)).json()
     assert [row["user_id"] for row in only["items"]] == [str(company.users["former"].id)]
     page = (await client.get(f"{API}/usage/users", params={"skip": 1, "limit": 1}, headers=headers)).json()
@@ -200,25 +202,25 @@ async def test_a_period_and_pages_select_the_rows(client: AsyncClient, company: 
 
 
 @pytest.mark.parametrize(
-    "params",
+    "params_of",
     [
-        {"start": TODAY.isoformat(), "end": (TODAY - timedelta(days=1)).isoformat()},
-        {"start": (TODAY - timedelta(days=USAGE_MAX_DAYS)).isoformat(), "end": TODAY.isoformat()},
-        {"limit": USAGE_PAGE + 1},
+        lambda today: {"start": today.isoformat(), "end": (today - timedelta(days=1)).isoformat()},
+        lambda today: {"start": (today - timedelta(days=USAGE_MAX_DAYS)).isoformat(), "end": today.isoformat()},
+        lambda today: {"limit": USAGE_PAGE + 1},
         # Edge dates and offsets answer 422, not 500.
-        {"end": "9999-12-31"},
-        {"end": (TODAY + timedelta(days=2)).isoformat()},
-        {"end": "0001-01-01"},
-        {"start": "0001-01-01", "end": TODAY.isoformat()},
-        {"start": (usage_kept_from(TODAY) - timedelta(days=1)).isoformat()},
-        {"skip": USAGE_MAX_SKIP + 1},
-        {"skip": 10**19},
+        lambda today: {"end": "9999-12-31"},
+        lambda today: {"end": (today + timedelta(days=2)).isoformat()},
+        lambda today: {"end": "0001-01-01"},
+        lambda today: {"start": "0001-01-01", "end": today.isoformat()},
+        lambda today: {"start": (usage_kept_from(today) - timedelta(days=1)).isoformat()},
+        lambda today: {"skip": USAGE_MAX_SKIP + 1},
+        lambda today: {"skip": 10**19},
     ],
 )
 async def test_a_backwards_too_long_or_out_of_range_period_and_a_large_page_are_refused(
-    client: AsyncClient, company: Company, params: dict[str, object]
+    client: AsyncClient, company: Company, params_of: Callable[[date], dict[str, str | int]]
 ) -> None:
-    response = await client.get(f"{API}/usage/users", params=params, headers=company.headers("owner"))
+    response = await client.get(f"{API}/usage/users", params=params_of(_today()), headers=company.headers("owner"))
     assert response.status_code == 422, response.text
 
 
