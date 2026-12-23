@@ -1,0 +1,51 @@
+{%- if enable_rag and (use_celery or use_taskiq or use_arq) %}
+"""Sweep of the ingestions and syncs a killed worker left unfinished (Keelstone).
+
+Runs every ``STALE_SWEEP_EVERY_MINUTES`` (``app/worker/limits.py``) on the scheduler of the task
+backend. The work itself is in ``app/services/rag/stale_jobs.py``.
+"""
+
+{%- if use_celery %}
+import asyncio
+{%- endif %}
+from typing import Any
+
+{%- if use_celery %}
+from celery import shared_task
+{%- elif use_taskiq %}
+from app.worker.taskiq_app import broker
+{%- endif %}
+
+from app.db.session import worker_sessions
+from app.services.rag import stale_jobs
+
+
+async def _sweep() -> dict[str, Any]:
+    async with worker_sessions() as sessions:
+        report = await stale_jobs.sweep(sessions)
+    return {"documents": len(report.documents), "syncs": len(report.syncs)}
+
+{%- if use_celery %}
+
+
+@shared_task(ignore_result=True)
+def sweep_stale_rag_jobs_task() -> dict[str, Any]:
+    """Mark failed the documents and syncs a killed worker left unfinished."""
+    return asyncio.run(_sweep())
+
+{%- elif use_taskiq %}
+
+
+@broker.task
+async def sweep_stale_rag_jobs_task() -> dict[str, Any]:
+    """Mark failed the documents and syncs a killed worker left unfinished."""
+    return await _sweep()
+
+{%- elif use_arq %}
+
+
+async def sweep_stale_rag_jobs_task(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Mark failed the documents and syncs a killed worker left unfinished."""
+    return await _sweep()
+{%- endif %}
+{%- endif %}

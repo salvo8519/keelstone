@@ -1,0 +1,97 @@
+{%- if enable_rag and (use_celery or use_taskiq or use_arq) %}
+"""The sweeper of ingestions and syncs a killed worker left unfinished (Keelstone).
+
+A worker stopped by a hard time limit, a lack of memory or a restart, or a retry the broker did
+not take, leaves its document processing or its sync log running for ever, and a document is
+retried only once it has failed. A scheduled task (``app/worker/tasks/rag_sweep_tasks.py``)
+marks them failed with a reason of their own, ``IngestionFailure.INTERRUPTED`` or
+``SYNC_INTERRUPTED``, so that their owner can retry them.
+
+A row is changed only when, beyond the bounds of its task backend (``app/worker/limits.py``)
+plus ``RAG_STALE_JOB_MARGIN_MINUTES``, its last attempt started longer ago than an attempt can
+last until the next one starts, or its runs started (upload, retry, queuing of a sync) longer
+ago than all its attempts can last: a running attempt is never ended. The worker records the
+start of each attempt, so the time a job waited in the queue does not count once it runs; the
+second bound caps a job that starts again for ever (a Celery task requeued each time its worker
+runs out of memory). A job still waiting in the queue past the second bound counts as lost: when
+it runs, it finds its row failed and does nothing, and its owner retries it. Telling a job still
+queued from one lost before it started needs a column for the start of the attempt (after
+migration k0023).
+
+Each swept document is announced on the status stream of its organization. The run is one
+conditional update per table in a system session (the worker's owner login), safe with two
+sweepers at once; it logs counts and identifiers only. The bounds compare the worker's clock with
+the database's: the margin, minutes long, covers the difference between them.
+"""
+
+import logging
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+from app.core.config import settings
+from app.db.session import SessionFactory
+from app.repositories import rag_document_repo, sync_log_repo
+from app.services.rag.models import IngestionFailure
+from app.services.rag_status import StatusEvent, publish_statuses
+from app.worker.limits import (
+    DOCUMENT_ATTEMPT_LONGEST,
+    DOCUMENT_LONGEST_RUN,
+    SYNC_ATTEMPT_LONGEST,
+    SYNC_LONGEST_RUN,
+)
+
+logger = logging.getLogger(__name__)
+
+# Identifiers named in the log line of a run; the counts are always complete.
+LOGGED_IDS = 50
+
+
+def stale_after(longest_run: timedelta) -> timedelta:
+    """How long a job stays unfinished before the sweeper ends it."""
+    return longest_run + timedelta(minutes=settings.RAG_STALE_JOB_MARGIN_MINUTES)
+
+
+@dataclass
+class SweepReport:
+    """The documents and sync logs a run marked failed."""
+
+    documents: list[UUID] = field(default_factory=list)
+    syncs: list[UUID] = field(default_factory=list)
+
+
+async def sweep(sessions: SessionFactory, *, now: datetime | None = None) -> SweepReport:
+    """Mark failed the documents processing and the syncs running for too long."""
+    now = now or datetime.now(UTC)
+    report = SweepReport()
+    async with sessions() as db:
+        documents = await rag_document_repo.fail_stale(
+            db,
+            attempt_before=now - stale_after(DOCUMENT_ATTEMPT_LONGEST),
+            started_before=now - stale_after(DOCUMENT_LONGEST_RUN),
+            error_message=IngestionFailure.INTERRUPTED,
+        )
+        report.syncs = await sync_log_repo.fail_stale(
+            db,
+            attempt_before=now - stale_after(SYNC_ATTEMPT_LONGEST),
+            started_before=now - stale_after(SYNC_LONGEST_RUN),
+            error_message=IngestionFailure.SYNC_INTERRUPTED,
+        )
+    report.documents = [document.id for document in documents]
+    # After the commit: the stream of each organization hears its documents fail, as it hears
+    # the worker's results (the name is the stream's, never the log's).
+    await publish_statuses(
+        StatusEvent(document.organization_id, str(document.id), "error", document.filename) for document in documents
+    )
+    if report.documents or report.syncs:
+        logger.warning(
+            "stale_rag_jobs_failed",
+            extra={
+                "documents": len(report.documents),
+                "syncs": len(report.syncs),
+                "document_ids": [str(doc_id) for doc_id in report.documents[:LOGGED_IDS]],
+                "sync_ids": [str(sync_id) for sync_id in report.syncs[:LOGGED_IDS]],
+            },
+        )
+    return report
+{%- endif %}

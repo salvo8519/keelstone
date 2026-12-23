@@ -2,14 +2,19 @@
 """RAG status streaming — Redis pub/sub fan-out for SSE clients."""
 
 import asyncio
+import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from typing import NamedTuple
+from uuid import UUID
 
 import redis.asyncio as aioredis
 import redis.exceptions
 from fastapi.sse import ServerSentEvent
 
+from app.core.config import settings
 from app.services.rag.config import rag_status_channel
+from app.services.rag.file_logs import log_file_error
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +81,35 @@ class RAGStatusService:
                 await pubsub.unsubscribe(self.channel)
             except Exception as exc:
                 logger.debug("RAG SSE cleanup error: %s", exc)
+
+
+class StatusEvent(NamedTuple):
+    """A change of a document's status, for the stream of its organization."""
+
+    organization_id: UUID | None
+    document_id: str
+    status: str
+    filename: str
+
+
+async def publish_statuses(events: Iterable[StatusEvent]) -> None:
+    """Keelstone: publish status events from a worker, on one connection, each on the channel
+    of its organization. Best effort: a failure is logged, never raised."""
+    batch = list(events)
+    if not batch:
+        return
+    try:
+        client = aioredis.from_url(f"redis://{settings.REDIS_HOST}:{settings.REDIS_PORT}/{settings.REDIS_DB}")  # type: ignore[no-untyped-call]
+        try:
+            for event in batch:
+                await client.publish(
+                    rag_status_channel(event.organization_id),
+                    json.dumps({"document_id": event.document_id, "status": event.status, "filename": event.filename}),
+                )
+        finally:
+            await client.aclose()
+    except Exception:
+        log_file_error(logger, "Failed to send the status of %d document(s)", len(batch), level=logging.WARNING)
 
 
 async def _allowed(still_allowed: Callable[[], Awaitable[bool]]) -> bool:

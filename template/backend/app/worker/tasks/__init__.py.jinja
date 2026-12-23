@@ -50,6 +50,9 @@ from app.worker.tasks.rag_tasks import (
 )
 {%- endif %}
 {%- endif %}
+{%- if enable_rag and not use_prefect %}
+from app.worker.tasks.rag_sweep_tasks import sweep_stale_rag_jobs_task
+{%- endif %}
 {%- if enable_teams and use_postgresql and not use_prefect %}
 from app.worker.tasks.account_deletion_tasks import purge_deleted_accounts_task
 from app.worker.tasks.outbox_tasks import drain_outbox_task, prune_outbox_task
@@ -79,6 +82,7 @@ __all__ = [
     "sync_collection_task",
 {%- endif %}
     "sync_single_source_task",
+    "sweep_stale_rag_jobs_task",
 {%- endif %}
 {%- endif %}
 {%- if enable_credits_system %}
