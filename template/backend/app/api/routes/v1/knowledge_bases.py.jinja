@@ -13,7 +13,8 @@ from uuid import UUID
 from fastapi import APIRouter, File, Query, UploadFile, status
 
 from app.api.deps import ActiveOrg, CurrentUser, KnowledgeBaseSvc, KnowledgeBaseWriter
-from app.api.deps import IngestionSvc, PlatformWrites, RAGDocumentSvc, RequireMemberPlus
+from app.api.deps import DocumentWriter, IngestionSvc, PlatformWrites, RAGDocumentSvc, ReadsKnowledge, RequireMemberPlus
+from app.api.deps import WritesKnowledge
 from app.api.deps import SyncSourceSvc, VectorStoreSvc, is_platform_admin
 from app.core.exceptions import NotFoundError
 from app.db.models.knowledge_base import KBScope
@@ -41,13 +42,12 @@ router = APIRouter()
 @router.get("", response_model=KnowledgeBaseList)
 async def list_knowledge_bases(
     service: KnowledgeBaseSvc,
-    current_user: CurrentUser,
-    active_org: ActiveOrg,
+    caller: ReadsKnowledge,
 ) -> Any:
-    """List all Knowledge Bases accessible to the current user in this org context."""
+    """List all Knowledge Bases accessible to the caller in this org context."""
     items = await service.list_accessible(
-        user_id=current_user.id,
-        organization_id=active_org.id,
+        user_id=caller.user_id,
+        organization_id=caller.organization_id,
     )
     return KnowledgeBaseList(items=items, total=len(items))
 
@@ -81,14 +81,13 @@ async def create_knowledge_base(
 async def get_knowledge_base(
     kb_id: UUID,
     service: KnowledgeBaseSvc,
-    current_user: CurrentUser,
-    active_org: ActiveOrg,
+    caller: ReadsKnowledge,
 ) -> Any:
     """Get a Knowledge Base by ID."""
     return await service.get(
         kb_id,
-        user_id=current_user.id,
-        organization_id=active_org.id,
+        user_id=caller.user_id,
+        organization_id=caller.organization_id,
     )
 
 
@@ -133,13 +132,12 @@ async def list_kb_documents(
     kb_id: UUID,
     service: KnowledgeBaseSvc,
     rag_doc_service: RAGDocumentSvc,
-    current_user: CurrentUser,
-    active_org: ActiveOrg,
+    caller: ReadsKnowledge,
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
 ) -> Any:
     """List documents ingested into a Knowledge Base."""
-    await service.get(kb_id, user_id=current_user.id, organization_id=active_org.id)
+    await service.get(kb_id, user_id=caller.user_id, organization_id=caller.organization_id)
     return await rag_doc_service.list_for_kb(kb_id=kb_id, skip=skip, limit=limit)
 
 
@@ -150,10 +148,9 @@ async def list_kb_documents(
 )
 async def upload_kb_document(
     kb_id: UUID,
-    writer: KnowledgeBaseWriter,
+    writer: DocumentWriter,
     vector_store: VectorStoreSvc,
-    current_user: CurrentUser,
-    active_org: ActiveOrg,
+    caller: WritesKnowledge,
     file: UploadFile = File(...),
     replace: bool = Query(False),
 ) -> Any:
@@ -161,15 +158,15 @@ async def upload_kb_document(
 
     Needs write access to the KB, not only read access: the owner of a personal KB, an owner,
     admin or member of the KB's organization, a platform administrator for the application's
-    KBs.
+    KBs, an API key with ``knowledge:write`` for its organization's KBs.
     """
     kb = writer.kb
     # Keelstone: the file is streamed into a stored object, never read whole into memory. A
     # personal knowledge base keeps its files as the user's; the others as the organization's.
     owner = (
-        ObjectOwner.user(current_user.id)
-        if kb.scope == KBScope.PERSONAL.value
-        else ObjectOwner.organization(active_org.id)
+        ObjectOwner.user(caller.user.id)
+        if kb.scope == KBScope.PERSONAL.value and caller.user is not None
+        else ObjectOwner.organization(caller.organization_id)
     )
     return await writer.documents.dispatch_upload(
         collection_name=kb.collection_name,
@@ -178,7 +175,7 @@ async def upload_kb_document(
         replace=replace,
         vector_store=vector_store,
         owner=owner,
-        organization_id=active_org.id,
+        organization_id=caller.organization_id,
         knowledge_base_id=kb.id,
     )
 

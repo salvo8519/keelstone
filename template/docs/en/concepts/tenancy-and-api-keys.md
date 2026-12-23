@@ -255,26 +255,85 @@ the API keys page or at `/api/v1/api-keys`.
 | --- | --- |
 | Format | `key_` and 12 characters (the prefix, shown in the interface) followed by a secret |
 | Storage | Only an HMAC of the secret with the server's `SECRET_KEY`; the token is shown once |
-| Scopes | Each key holds a set of scopes; routes require them with `require_api_scopes` |
+| Scopes | Each key holds a set of scopes (below); a route open to keys requires one, in the database too |
 | Expiry | Optional date after which the key stops working |
 | Rotation | A replacement key with the same scopes; the old one works for a grace period |
 | Revocation | Immediate |
 | Limits | Requests are limited per key and per organization |
-| Audit | Creation, rotation, revocation and refused uses are recorded in the audit log |
+| Audit | Creation, rotation and revocation are recorded with the member who acted; a refused use with the key as its actor |
+| Usage | Model calls of a key are counted for its organization, with the key on every row |
 
-A request authenticated by a key acts as a service principal of the key's organization (see
-the table above), under row level security like a user request. To protect a route with a key:
+A request authenticated by a key acts as a service principal of the key's organization, under
+row level security like a user request, with the key's scopes in the transaction. A key
+belongs to its organization, not to the member who created it: it keeps working when that
+member is suspended, removed or becomes a viewer, or leaves. A suspension, a removal and a change
+of role list the keys the member created, and the list of keys says for each whether its creator
+is still a member in force (`creator_in_force`), so that an owner or administrator decides on
+it. When the creator of keys that still work leaves the organization by themselves, or is
+demoted below administrator, the active owners and administrators in force, except the member who
+made the change, get an e-mail that names the keys (with e-mail enabled, through the
+transactional outbox, within a minute), at most one a day per creator and kind of change; it says
+whether the creator is still a member when it is sent, and it is not sent if the keys were
+revoked or expired meanwhile, if the creator manages the organization again, or if the recipient
+no longer does. A notice not sent for one of these reasons is due again if the same change
+happens again the same day. Its rights are its scopes, never more. One exception: while its creator's account deletion is
+scheduled, a key is suspended; a cancellation brings it back, the purge deletes it.
+
+The keys of one organization are isolated from each other: a key reads, lists and writes only
+the conversations of its integration, so the key of an HR integration does not see those of the
+accounting one. The integration is the key's lineage (`api_keys.lineage_id`): a new key begins
+its own, and a rotation passes it to the replacement, so every key of the lineage, before and
+after a rotation and whoever made it, shares the same conversations (`conversations.api_key_lineage_id`;
+`conversations.api_key_id` keeps the key that created each one). A key continues a lineage of
+its own organization only. The organization's people, owners and administrators included, read
+no conversation of a key, as members read no private conversation of each other. Rotating a key
+gives the new secret the whole history of that integration: rotation, audited as `rotated` with
+the member who made it, is how an owner or administrator reaches a key's conversations. When the
+last key of a lineage is deleted (the purge of its creator), its conversations are deleted with
+it ([data lifecycle](data-lifecycle.md)). A workload credential is no key and is refused the
+conversation routes (403).
+`GET /api/v1/api-keys/introspect` returns the scopes a key was granted (`granted_scopes`) and
+those it acts with (`scopes`, with the ones they imply).
+
+### Scopes
+
+`Scope` in `app/core/api_keys.py` is the one list. Routes, row level security, the tools of the
+agent, the key creation API (`GET /api/v1/api-keys/scopes`) and the tests read it.
+
+| Scope | Routes | Database |
+| --- | --- | --- |
+| `conversations:read` | `GET /conversations`, `GET /conversations/{id}`, `GET /conversations/{id}/messages` | Reads the conversations of the key's lineage: those it created and those of the keys it replaced or that replaced it |
+| `conversations:write` | `POST /conversations`, `POST /conversations/{id}/messages`; implies `conversations:read` | Creates and writes them |
+| `knowledge:read` | `GET /kb`, `GET /kb/{id}`, `GET /kb/{id}/documents`, `POST /rag/search` | Reads the organization's and the application's knowledge bases, their documents and the stored objects of the organization's documents |
+| `knowledge:write` | `POST /kb/{id}/documents`; implies `knowledge:read` | Uploads documents into the organization's knowledge bases and writes their stored objects; never changes a knowledge base, never reaches a chat attachment |
+| `agent:run` | Reserved for the agent endpoint of API keys | None |
+
+Deny by default: a route without a scope dependency refuses every key (401), a key without the
+scope gets 403 with the missing scopes in `details`, and a key that names another organization in
+`X-Organization-Id` gets 404. A request sends a key or a session, not both. No key reads the sync
+sources of its organization, which hold the credentials of its integrations, its organization's
+row or its memberships. A client, person or key, adds user messages only: assistant and system
+messages, the model, the token count and the reasoning trace are written by the server.
+
+A turn of the agent run with a key is offered only the tools its scopes allow (`TOOL_SCOPES`):
+`search_documents` needs `knowledge:read`, and a tool no scope names (web search, page fetch,
+code execution, the files of Pydantic Deep) is not offered. A person's turn is not filtered.
+Every agent factory takes the principal of its turns (`PERSON` or `KeyScopes`) as a required
+argument; LangChain, LangGraph and Deep Agents refuse a turn of a key (403) until they filter
+their tools.
+
+To open a route to keys, declare its scope once with one of the caller dependencies; the route
+then serves people and keys alike, and reads the caller's organization from the caller:
 
 ```python
-from fastapi import Depends
-
-from app.api.deps import CurrentApiKey, require_api_scopes
+from app.api.deps import ReadsKnowledge
 
 
-@router.post("/agent/run", dependencies=[Depends(require_api_scopes("agent:run"))])
-async def run(principal: CurrentApiKey) -> ...:
-    ...
+@router.get("/things")
+async def list_things(caller: ReadsKnowledge) -> Any:
+    return await service.list(user_id=caller.user_id, organization_id=caller.organization_id)
 ```
 
-New scopes are added to `SCOPES` in `app/core/api_keys.py`, with a description shown in the
-interface.
+A route for keys only uses `require_api_scopes`. A new scope is added to `Scope` and `SCOPES`
+together, with a description shown in the interface, and to the rules of `app/db/tenancy.py`
+that it opens (`key_holds`), in a migration.

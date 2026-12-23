@@ -1,14 +1,18 @@
 {%- if enable_teams and use_postgresql %}
 """ApiKey repository (Keelstone)."""
 
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import delete, select, text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.db.models.api_key import ApiKey
+from app.db.models.conversation import Conversation
+from app.db.results import affected_rows
 from app.db.models.user import User
+from app.db.tenancy import ROTATED_LINEAGE_SETTING
 
 
 async def create(db: AsyncSession, **fields: Any) -> ApiKey:
@@ -34,11 +38,24 @@ async def creator_deletion_scheduled(db: AsyncSession, key: ApiKey) -> bool:
     return result.scalar_one_or_none() is not None
 
 
-async def get_for_org(db: AsyncSession, *, organization_id: UUID, key_id: UUID) -> ApiKey | None:
-    result = await db.execute(
-        select(ApiKey).where(ApiKey.id == key_id, ApiKey.organization_id == organization_id)
-    )
+async def get_for_org(db: AsyncSession, *, organization_id: UUID, key_id: UUID, lock: bool = False) -> ApiKey | None:
+    """The key of the organization; with ``lock``, its row locked (FOR UPDATE) and read again, so
+    that two rotations of one key take turns (Keelstone, block C)."""
+    query = select(ApiKey).where(ApiKey.id == key_id, ApiKey.organization_id == organization_id)
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    result = await db.execute(query)
     return result.scalar_one_or_none()
+
+
+async def continue_lineage(db: AsyncSession, lineage_id: UUID | None) -> None:
+    """Keelstone (block C): the next key inserted in this transaction continues ``lineage_id`` (a
+    rotation); None ends that permission. The database refuses any other lineage than a new one
+    (KEY_LINEAGE_TRIGGER in app/db/tenancy.py)."""
+    await db.execute(
+        text("SELECT set_config(:name, :value, true)"),
+        {"name": ROTATED_LINEAGE_SETTING, "value": str(lineage_id or "")},
+    )
 
 
 async def list_for_org(db: AsyncSession, organization_id: UUID) -> list[ApiKey]:
@@ -58,6 +75,23 @@ async def list_created_by(db: AsyncSession, organization_id: UUID, user_id: UUID
         .order_by(ApiKey.created_at.desc())
     )
     return list(result.scalars().all())
+
+
+async def delete_conversations_unheld_since(db: AsyncSession | AsyncConnection, *, before: datetime) -> int:
+    """Keelstone (block C): delete the conversations of the lineages that no key could use after
+    ``before`` (every key revoked or expired before it; a lineage with no key left is caught too),
+    with their messages; the number deleted. Run by the retention task with
+    ``INTEGRATION_CONVERSATION_RETENTION_DAYS``: data that no integration can read any more is not kept."""
+    held = select(ApiKey.id).where(
+        ApiKey.lineage_id == Conversation.api_key_lineage_id,
+        ApiKey.organization_id == Conversation.organization_id,
+        (ApiKey.revoked_at.is_(None)) | (ApiKey.revoked_at > before),
+        (ApiKey.expires_at.is_(None)) | (ApiKey.expires_at > before),
+    )
+    result = await db.execute(
+        delete(Conversation).where(Conversation.api_key_lineage_id.is_not(None), ~held.exists())
+    )
+    return affected_rows(result)
 
 
 async def update(db: AsyncSession, key: ApiKey, **fields: Any) -> ApiKey:

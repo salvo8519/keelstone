@@ -25,6 +25,16 @@ def is_in_force(membership: OrganizationMember) -> bool:
     return membership.suspended_at is None
 
 
+async def in_force_user_ids(db: AsyncSession, organization_id: UUID) -> set[UUID]:
+    """Keelstone (block C): the users holding a membership in force in the organization."""
+    result = await db.execute(
+        select(OrganizationMember.user_id).where(
+            OrganizationMember.organization_id == organization_id, OrganizationMember.suspended_at.is_(None)
+        )
+    )
+    return set(result.scalars().all())
+
+
 async def get(
     db: AsyncSession,
     *,

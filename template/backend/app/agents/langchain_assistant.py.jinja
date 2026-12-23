@@ -30,6 +30,7 @@ from app.agents.tools.rag_tool import search_knowledge_base
 {%- if enable_charts %}
 from app.agents.tools.chart_tool import create_chart_tool as _create_chart_tool_fn
 {%- endif %}
+from app.core.api_keys import ToolPrincipal, refuse_key_turn
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -271,9 +272,12 @@ class LangChainAssistant:
 
 
 def get_agent(
+    principal: ToolPrincipal,
     model_name: str | None = None,
     thinking_effort: str | None = None,
 ) -> LangChainAssistant:
+    # Keelstone (block C): its tools are not filtered by the scopes of an API key yet.
+    refuse_key_turn(principal, "langchain")
     return LangChainAssistant(model_name=model_name, thinking_effort=thinking_effort)
 
 
@@ -281,8 +285,10 @@ async def run_agent(
     user_input: str,
     history: list[dict[str, str]],
     context: AgentContext | None = None,
+    *,
+    principal: ToolPrincipal,
 ) -> tuple[str, list[Any], AgentContext]:
-    agent = get_agent()
+    agent = get_agent(principal)
     return await agent.run(user_input, history, context)
 {%- else %}
 """LangChain Assistant agent - not configured."""

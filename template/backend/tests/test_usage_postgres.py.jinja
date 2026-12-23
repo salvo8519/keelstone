@@ -22,6 +22,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from app.core.api_keys import PERSON
 from app.core.config import settings
 from app.db.models.usage_event import (
     DEFAULT_PARTITION,
@@ -228,6 +229,39 @@ async def test_daily_totals_and_ended_sessions_past_their_retention_are_deleted(
 {%- endif %}
 
 
+async def test_the_conversations_of_a_lineage_no_key_could_use_past_their_retention_are_deleted(
+    database: SegregatedDatabase,
+) -> None:
+    """Keelstone (block C, maintainer decision): once every key of a lineage is revoked or expired,
+    its conversations are kept for ``INTEGRATION_CONVERSATION_RETENTION_DAYS``, then deleted."""
+    now = datetime.now(UTC)
+    old = now - timedelta(days=settings.INTEGRATION_CONVERSATION_RETENTION_DAYS + 1)
+    recent = now - timedelta(days=settings.INTEGRATION_CONVERSATION_RETENTION_DAYS - 1)
+    user, org = await _people(database)
+    lineages = {
+        "revoked long ago": {"revoked_at": old},
+        "expired long ago": {"expires_at": old},
+        "revoked recently": {"revoked_at": recent},
+        "in force": {},
+    }
+    async with database.system() as db:
+        conversations = {}
+        for kind, values in lineages.items():
+            key = await insert_row(db, "api_keys", organization_id=org, name=kind, prefix=f"key_{uuid.uuid4().hex[:12]}",
+                                   secret_hash="0" * 64, scopes=[], **values)
+            conversations[kind] = await insert_row(db, "conversations", organization_id=org, api_key_id=key,
+                                                   api_key_lineage_id=key)
+        people = await insert_row(db, "conversations", organization_id=org, user_id=user)
+        await db.commit()
+
+    result = await usage_metering.maintain(_engine(database), today=TODAY)
+
+    async with database.system() as db:
+        left = set((await db.execute(text("SELECT id FROM conversations"))).scalars())
+    assert left == {conversations["revoked recently"], conversations["in force"], people}
+    assert result["key_conversations_deleted"] == 2
+
+
 # --- Who reads and who writes ----------------------------------------------------------------
 
 
@@ -366,6 +400,21 @@ async def test_the_administrator_of_an_impersonation_is_named_on_the_usage(datab
             usage_metering.start_call("a", provider="p", model="m", input_characters=4)
             usage_metering.end_call("a", provider=None, model=None, input_tokens=1, output_tokens=1)
     assert await _count(database, where=f"user_id = '{user}' AND actor_user_id = '{admin}'") == 1
+
+
+async def test_a_call_of_an_api_key_is_counted_for_its_organization_and_the_key(database: SegregatedDatabase) -> None:
+    """Keelstone (block C): the organization pays for its keys; the row names the key, not a person."""
+    _, org = await _people(database)
+    async with database.system() as db:
+        key = await insert_row(db, "api_keys", organization_id=org, name="erp", prefix=f"key_{uuid.uuid4().hex[:12]}",
+                               secret_hash="0" * 64, scopes=["agent:run"])
+        await db.commit()
+    with _system_sessions(database):
+        async with usage_metering.metered_turn(uuid.uuid4()):
+            usage_metering.attribute(organization_id=org, api_key_id=key)
+            usage_metering.start_call("a", provider="p", model="m", input_characters=4)
+            usage_metering.end_call("a", provider=None, model=None, input_tokens=1, output_tokens=1)
+    assert await _count(database, where=f"organization_id = '{org}' AND api_key_id = '{key}' AND user_id IS NULL") == 1
 
 
 # --- Retention runs ------------------------------------------------------------------------
@@ -1196,7 +1245,7 @@ async def test_the_calls_of_subagents_and_summaries_are_metered_with_the_turn(
     _deep_model(monkeypatch)
     monkeypatch.setattr(settings, "PYDANTIC_DEEP_INCLUDE_SUBAGENTS", True)
     user, org = await _people(database)
-    assistant = PydanticDeepAssistant(conversation_id=str(uuid.uuid4()))
+    assistant = PydanticDeepAssistant(conversation_id=str(uuid.uuid4()), principal=PERSON)
     root = assistant.agent._root_capability
     summaries = next(cap for cap in root.capabilities if isinstance(cap, ContextManagerCapability))
     with _system_sessions(database):

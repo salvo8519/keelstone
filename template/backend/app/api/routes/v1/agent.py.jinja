@@ -12,6 +12,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect{%- if websocket_auth_api_key %}, Query{%- endif %}
 
+from app.core.api_keys import PERSON
 from app.core.config import settings
 {%- if websocket_auth_jwt %}
 from app.core.i18n import LanguageSource, negotiate, set_language
@@ -286,6 +287,7 @@ async def project_chat_websocket(
             )
 
         assistant = get_agent(
+            principal=PERSON,
             conversation_id=str(conversation_id),
             user_id=context.get("user_id"),
             user_name=context.get("user_name"),

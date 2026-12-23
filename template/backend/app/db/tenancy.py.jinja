@@ -36,9 +36,14 @@ The rules (``POLICIES``) mirror the application's access model:
   organization (``ACTING_PERSONALLY``): they are no bridge between the user's organizations;
 * organization data (organization stored objects included) is visible to the organization's
   members in force, and to its API keys, while it is the active organization
-  (``ACTIVE_ORGANIZATION``); a conversation without an author belongs to the API keys of its
-  organization, unless its author's account was deleted (``author_deleted``: kept only for the
-  members it was shared with, app/services/account_deletion.py);
+  (``ACTIVE_ORGANIZATION``); a conversation without an author belongs to the API key that
+  created it (``api_key_id``) and to its successors by rotation, never to the organization's
+  other keys (``KEY_REACHES``), unless its author's account was deleted (``author_deleted``:
+  kept only for the members it was shared with, app/services/account_deletion.py);
+* an API key reaches no more than its scopes (``key_holds``, block C): conversations with
+  ``conversations:read`` or ``conversations:write``, knowledge bases and their documents with
+  ``knowledge:read``, and it uploads documents into its organization's knowledge bases with
+  ``knowledge:write``; it reads no sync source;
 * managing API keys, members and invitations needs the owner or admin role, in the database too;
 * a suspended membership (``MEMBERSHIP_IN_FORCE``) grants nothing in its organization;
 * an organization's knowledge bases, documents and sync sources are changed by its owners,
@@ -76,12 +81,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.core.api_keys import Scope as KeyScope
 from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION, SUBJECT_DETAIL
-from app.db.models.organization import ORG_WRITER_ROLES, OrgRole
+from app.db.models.organization import ORG_MANAGER_ROLES, ORG_WRITER_ROLES, OrgRole
 {%- if use_pydantic_deep and use_jwt %}
 from app.db.models.project import PROJECT_MANAGER_ROLES, PROJECT_MEMBER_ROLES, PROJECT_WRITER_ROLES
 {%- endif %}
-from app.db.models.stored_object import ORGANIZATION_PREFIX, USER_PREFIX
+from app.db.models.stored_object import ORGANIZATION_PREFIX, USER_PREFIX, StoredObjectPurpose
 from app.db.session import REQUEST_SESSION
 
 # Group role of the application login (no login of its own). Roles are cluster-wide in
@@ -93,6 +99,21 @@ SECURITY_SCHEMA = "app_security"
 USER_SETTING = "app.current_user_id"
 ORGANIZATION_SETTING = "app.current_organization_id"
 PRINCIPAL_SETTING = "app.current_principal"
+# Keelstone (block C): the effective scopes of the acting API key, comma separated.
+SCOPES_SETTING = "app.current_scopes"
+# Keelstone (block C, maintainer decision): the acting API key and its lineage (``api_keys.lineage_id``,
+# the same for a key and every key that replaces it by rotation). A key reaches the conversations
+# of its lineage only.
+API_KEY_SETTING = "app.current_api_key"
+API_KEY_LINEAGE_SETTING = "app.current_api_key_lineage"
+# The column of a conversation that names the lineage of the key that created it.
+KEY_LINEAGE_COLUMN = "api_key_lineage_id"
+# Keelstone (block C): the lineage a rotation continues, set for the insert of the replacement
+# only (``api_key_repo.continue_lineage``); a key inserted without it begins a lineage of its own.
+ROTATED_LINEAGE_SETTING = "app.rotated_lineage"
+# Keelstone (block C): the prefix of the advisory lock that serialises the deletions of the keys of
+# one lineage, so that the last one deleted sees the others gone (KEY_LINEAGE_LOCK_TRIGGER).
+KEY_LINEAGE_LOCK = "keelstone.key_lineage:"
 POLICY_PREFIX = "keelstone_"
 # Tables the application login must not touch at all (no privilege), with the reason.
 CLOSED_TABLES: dict[str, str] = {
@@ -111,6 +132,45 @@ SUCCESSOR_ROLES = (OrgRole.OWNER.value, OrgRole.ADMIN.value, OrgRole.MEMBER.valu
 # the organization's successor, and the outbox event that removes the workspace of one deleted.
 PROJECT_OWNERSHIP_TRANSFERRED = "project.ownership_transferred"
 PROJECT_WORKSPACE_REMOVAL = "project.remove_workspace"
+# Keelstone (block C): the trigger of a demotion (with e-mail, below), dropped by the downgrade of
+# k0024 in every project.
+DEMOTION_TRIGGER = f"{POLICY_PREFIX}demotion_notifies_owners"
+# Keelstone (block C): the triggers of the lineage of API keys (k0024): the lineage a new key
+# takes, and the deletion of the conversations of a lineage whose last key goes.
+KEY_LINEAGE_TRIGGER = f"{POLICY_PREFIX}key_lineage_of_organization"
+KEY_LINEAGE_END_TRIGGER = f"{POLICY_PREFIX}lineage_end_drops_conversations"
+KEY_LINEAGE_LOCK_TRIGGER = f"{POLICY_PREFIX}key_deletion_locks_lineage"
+# Keelstone (block C): the functions only the triggers of the lineage use, dropped by the
+# downgrade of k0024.
+KEY_LINEAGE_FUNCTIONS = (
+    "key_lineage_of_organization()", "lock_key_lineage()", "drop_conversations_of_ended_lineages()",
+    "current_api_key_lineage()",
+)
+{%- if enable_email %}
+# Keelstone (block C, maintainer decision): an API key keeps its scopes whatever its creator's
+# role, so the owners and administrators in force of its organization (who manage its keys) are
+# told, by e-mail, when the creator of keys
+# leaves it by themselves or falls below the manager roles (ORG_MANAGER_ROLES); they decide
+# whether to revoke them. The outbox kind the database writes (queue_key_creator_notices; sent
+# by app/services/account_emails.py). A removal or a suspension answers the owner or
+# administrator who makes it with the keys instead.
+KEY_CREATOR_NOTICE = "api_key.creator_changed"
+KEY_CREATOR_LEFT = "left"
+KEY_CREATOR_DEMOTED = "demoted"
+# The column whose revision (k0024) brings the notices: before it, and through the downgrades, the
+# queueing does nothing and the trigger of a demotion is not created.
+KEY_NOTICES_COLUMN = ("conversations", KEY_LINEAGE_COLUMN)
+
+
+def _key_notices_present(schema: str) -> str:
+    table, column = KEY_NOTICES_COLUMN
+    return (
+        f"EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = '{schema}'"
+        f" AND table_name = '{table}' AND column_name = '{column}')"
+    )
+
+
+{%- endif %}
 # Keelstone (#88): the prefix of the advisory lock that serialises the exits of one organization.
 EXIT_LOCK = "keelstone.membership_end:"
 # Keelstone (#88): functions of the security schema that only the system runs (the membership-end
@@ -125,6 +185,9 @@ SYSTEM_FUNCTIONS = (
     "drop_project_shares_of(uuid, uuid)",
 {%- if use_pydantic_deep and use_jwt %}
     "project_role_of(uuid, uuid)",
+{%- endif %}
+{%- if enable_email %}
+    "queue_key_creator_notices(uuid, uuid, text)",
 {%- endif %}
 )
 # Keelstone (#88): the trigger on project_members that ends what a member leaves behind there.
@@ -184,6 +247,52 @@ def _in_active(column: str) -> str:
     return f"{S}.in_organization({column}) AND {ACTIVE_ORGANIZATION.format(column=column)}"
 
 
+# Keelstone (block C): an API key reaches no more than its scopes. ``key_holds`` grants to a key
+# holding the scope; ``_within_scope`` limits a rule that a key passes to the keys holding it, and
+# leaves people to their roles. The downgrade of k0024 makes ``key_holds`` false.
+KEY_HOLDS = "@.key_holds('{scope}')"
+
+
+def _key_holds(scope: KeyScope) -> str:
+    return KEY_HOLDS.format(scope=scope.value)
+
+
+def _within_scope(scope: KeyScope) -> str:
+    return f"(NOT {S}.is_service() OR {_key_holds(scope)})"
+
+
+def _key_writer(column: str) -> str:
+    """The acting API key uploads into the organization ``column``: its own, active, with
+    ``knowledge:write``."""
+    return f"({_key_holds(KeyScope.KNOWLEDGE_WRITE)} AND {_in_active(column)})"
+
+
+# Keelstone (block C, maintainer decision): the API keys of one organization are isolated from
+# each other. A key reaches a conversation of the lineage in ``{column}`` only if it is its own
+# (API_KEY_LINEAGE_SETTING): the key that created it and every key that replaced that one by
+# rotation; false, never NULL, for a conversation of no lineage. The downgrades below k0024 make it
+# "true" (``without_key_owners`` strips it from the policies).
+KEY_REACHES = "@.key_reaches({column})"
+
+
+def _key_reaches(column: str) -> str:
+    return KEY_REACHES.format(column=column)
+
+
+# A conversation is created in the acting key's own name and lineage.
+KEY_CREATES = (
+    f"(api_key_id = @.current_api_key_id() AND {KEY_LINEAGE_COLUMN} = @.current_api_key_lineage()) IS TRUE"
+)
+
+# Keelstone (block C): a conversation of the acting API key (an author-less one, as
+# conversation_access has it) read from its columns, so that the row an insert returns is visible
+# to the key that created it.
+_KEY_CONVERSATION = (
+    f"(user_id IS NULL AND NOT author_deleted AND {_key_holds(KeyScope.CONVERSATIONS_READ)}"
+    f" AND {_key_reaches(KEY_LINEAGE_COLUMN)})"
+)
+
+
 # Keelstone (block B, k0021): an organization that never had a member (``populated`` is set by a
 # trigger at its first membership and never cleared). Its creator sees it and becomes its first
 # owner while it is in this state only: a creator removed later can neither read it nor add itself
@@ -219,10 +328,11 @@ _FILE_HERE = (
 )
 _OWN_FILE = f"user_id = {ME} AND {_FILE_HERE} AND (message_id IS NULL OR {_MESSAGE_VISIBLE})"
 # Keelstone (#88): personal objects are their user's in the personal organization only;
-# an organization's, its members' and API keys' while it is the active organization.
+# an organization's, its members' while it is the active organization. Keelstone (block C): an
+# API key reaches only the documents of its organization (_KEY_OBJECT), never a chat file.
 _OBJECT_OWNER = (
     f"(organization_id IS NULL AND user_id = {ME} AND {ACTING_PERSONALLY})"
-    f" OR (organization_id IS NOT NULL AND {_in_active('organization_id')})"
+    f" OR (organization_id IS NOT NULL AND NOT {S}.is_service() AND {_in_active('organization_id')})"
 )
 # A personal object attached to a message before #88 is still read by its uploader with the
 # message (chat_files: the conversation decides), wherever the conversation is.
@@ -234,9 +344,9 @@ _OBJECT_KEY = (
 )
 _KB_VISIBLE = (
     f"(scope = 'personal' AND owner_user_id = {ME} AND {ACTING_PERSONALLY})"
-    f" OR (scope = 'org' AND {_in_active('organization_id')})"
+    f" OR (scope = 'org' AND {_in_active('organization_id')} AND {_within_scope(KeyScope.KNOWLEDGE_READ)})"
     # The application's knowledge bases are for every authenticated principal, not anyone.
-    f" OR (scope = 'app' AND ({ME} IS NOT NULL OR {S}.is_service()))"
+    f" OR (scope = 'app' AND ({ME} IS NOT NULL OR {_key_holds(KeyScope.KNOWLEDGE_READ)}))"
 )
 _WRITER_ROLES = "ARRAY[" + ", ".join(f"'{role}'" for role in ORG_WRITER_ROLES) + "]"
 
@@ -272,6 +382,15 @@ _OBJECT_CREATOR = (
     f"(organization_id IS NULL AND user_id = {ME} AND {ACTING_PERSONALLY})"
     f" OR (organization_id IS NOT NULL AND {_org_writer('organization_id')})"
 )
+
+
+def _key_object(scope: KeyScope) -> str:
+    """Keelstone (block C): a document's object of the active organization, for an API key
+    holding ``scope`` (``purpose``, frozen, says what an object holds)."""
+    return (
+        f"{_key_holds(scope)} AND purpose = '{StoredObjectPurpose.DOCUMENT.value}'"
+        f" AND organization_id IS NOT NULL AND {_in_active('organization_id')}"
+    )
 # A user's own rating, of a message they read; changed only in an organization they may write in.
 _OWN_RATING = f"user_id = {ME} AND EXISTS (SELECT 1 FROM messages m WHERE m.id = message_id)"
 _RATING_WRITABLE = (
@@ -284,7 +403,7 @@ _RATING_WRITABLE = (
 # its organization.
 _DOCUMENT_VISIBLE = (
     f"CASE WHEN knowledge_base_id IS NULL"
-    f" THEN organization_id IS NOT NULL AND {_in_active('organization_id')}"
+    f" THEN organization_id IS NOT NULL AND {_in_active('organization_id')} AND {_within_scope(KeyScope.KNOWLEDGE_READ)}"
     " ELSE EXISTS (SELECT 1 FROM knowledge_bases k WHERE k.id = knowledge_base_id) END"
 )
 # A document is written with its knowledge base, in that knowledge base's collection (the
@@ -292,14 +411,19 @@ _DOCUMENT_VISIBLE = (
 _DOCUMENT_WRITABLE = (
     "(organization_id IS NULL OR {in_org})"
     " AND CASE WHEN knowledge_base_id IS NULL"
-    " THEN organization_id IS NOT NULL AND {writer}"
+    " THEN organization_id IS NOT NULL AND ({writer} OR {key_writer})"
     " ELSE EXISTS (SELECT 1 FROM knowledge_bases k WHERE k.id = knowledge_base_id"
-    " AND k.collection_name = rag_documents.collection_name AND ({kb}))"
+    " AND k.collection_name = rag_documents.collection_name AND ({kb}"
+    # Keelstone (block C): an API key writes the documents of its organization's knowledge bases,
+    # never the knowledge bases themselves.
+    " OR (k.scope = 'org' AND {key_kb})))"
     " END"
 ).format(
     in_org=_in_active("organization_id"),
     writer=_org_writer("organization_id"),
+    key_writer=_key_writer("organization_id"),
     kb=_kb_writable("k."),
+    key_kb=_key_writer("k.organization_id"),
 )
 
 
@@ -313,19 +437,21 @@ def _source_knowledge_base(rule: str) -> str:
     )
 
 
+# Keelstone (block C): an API key reads no sync source (they hold the credentials of the
+# integrations, and no scope grants them).
 _SYNC_SOURCE_VISIBLE = (
-    f"organization_id IS NOT NULL AND {_in_active('organization_id')}"
+    f"NOT {S}.is_service() AND organization_id IS NOT NULL AND {_in_active('organization_id')}"
     f" AND {_source_knowledge_base('true')}"
 )
 _SYNC_SOURCE_WRITABLE = (
     f"organization_id IS NOT NULL AND {_org_writer('organization_id')}"
     f" AND {_source_knowledge_base(_kb_writable('k.'))}"
 )
-{%- if use_pydantic_deep and use_jwt %}
 
 
 def _sql_list(values: tuple[str, ...]) -> str:
     return "(" + ", ".join(f"'{value}'" for value in values) + ")"
+{%- if use_pydantic_deep and use_jwt %}
 
 
 # Keelstone (#88): how the acting user may use a project ('owner', 'admin', 'editor', 'viewer' or
@@ -342,7 +468,27 @@ PROJECT_CONVERSATION = f"(project_id IS NULL OR {S}.project_role(project_id) IN 
 # Keelstone (#88): and its author reads it from its columns only while they have a role in the
 # project (the row an insert returns is read so).
 PROJECT_READABLE = f"(project_id IS NULL OR {S}.project_role(project_id) IS NOT NULL)"
+# Keelstone (block C): an API key's conversations are outside every project.
+KEY_WITHOUT_PROJECT = " AND project_id IS NULL"
 {%- endif %}
+
+
+def without_key_owners(policy: Policy) -> Policy:
+    """Keelstone (block C): ``policy`` without the conditions on the API key of conversations, for
+    the downgrades that leave a schema without ``conversations.api_key_id`` (k0024 and below);
+    they also make ``KEY_REACHES`` "true" for the functions."""
+
+    def strip(rule: str | None) -> str | None:
+        if rule is None:
+            return None
+        return rule.replace(f" AND {_key_reaches(KEY_LINEAGE_COLUMN)}", "").replace(f" AND {KEY_CREATES}", "")
+
+    return Policy(
+        policy.command,
+        using=strip(policy.using),
+        check=strip(policy.check),
+        requires=tuple(column for column in policy.requires if column != KEY_LINEAGE_COLUMN),
+    )
 
 
 def without_projects(policy: Policy) -> Policy:
@@ -355,7 +501,7 @@ def without_projects(policy: Policy) -> Policy:
             return None
         return rule.replace(" AND " + PROJECT_CONVERSATION, "").replace(
             f"(user_id = {ME} AND {PROJECT_READABLE})", f"user_id = {ME}"
-        )
+        ).replace(KEY_WITHOUT_PROJECT, "")
 
     return Policy(
         policy.command,
@@ -380,7 +526,8 @@ POLICIES: dict[str, list[Policy]] = {
         # force only.
         Policy(
             "SELECT",
-            using=f"{S}.in_organization(id) OR (created_by_user_id = {ME} AND {_never_populated()})",
+            # Keelstone (block C): not an API key, which acts for its organization without reading it.
+            using=f"NOT {S}.is_service() AND ({S}.in_organization(id) OR (created_by_user_id = {ME} AND {_never_populated()}))",
             requires=("populated",),
         ),
         # Keelstone (block B): a new organization is created unpopulated (the column is frozen for
@@ -400,7 +547,8 @@ POLICIES: dict[str, list[Policy]] = {
         Policy("DELETE", using=f"{S}.has_org_role(id, ARRAY['owner'])"),
     ],
     "organization_members": [
-        Policy("SELECT", using=f"user_id = {ME} OR {S}.in_organization(organization_id)"),
+        # Keelstone (block C): an API key reads no membership (who the members are and their roles).
+        Policy("SELECT", using=f"NOT {S}.is_service() AND (user_id = {ME} OR {S}.in_organization(organization_id))"),
         # An organization's creator becomes its first owner, once: a creator removed later
         # cannot add itself back (created_organization: an organization that never had a
         # member). Everyone else is added by an owner or admin, or through an invitation (system
@@ -417,19 +565,22 @@ POLICIES: dict[str, list[Policy]] = {
     "api_keys": _all(_ORG_ADMIN),
     "conversations": [
         # Keelstone: conversation_access is the one rule of who reads a conversation, the API
-        # keys of its organization included (a conversation without an author is theirs unless
-        # its author's account was deleted: author_deleted). Its author too: a suspended or
-        # removed author no longer reads the conversations of that organization.
+        # key that created it included (a conversation without an author is that key's, with its
+        # successors by rotation, unless its author's account was deleted: author_deleted). Its
+        # author too: a suspended or removed author no longer reads the conversations of that
+        # organization.
         # The author's own row is read from its columns: the row an insert returns is not yet
         # visible to conversation_access.
         Policy(
             "SELECT",
 {%- if use_pydantic_deep and use_jwt %}
             using=f"{_in_active('organization_id')} AND ((user_id = {ME} AND {PROJECT_READABLE})"
-            f" OR {S}.conversation_access(id) IS NOT NULL)",
-            requires=("project_id",),
+            f" OR ({_KEY_CONVERSATION}{KEY_WITHOUT_PROJECT}) OR {S}.conversation_access(id) IS NOT NULL)",
+            requires=("author_deleted", "project_id", KEY_LINEAGE_COLUMN),
 {%- else %}
-            using=f"{_in_active('organization_id')} AND (user_id = {ME} OR {S}.conversation_access(id) IS NOT NULL)",
+            using=f"{_in_active('organization_id')} AND (user_id = {ME} OR {_KEY_CONVERSATION}"
+            f" OR {S}.conversation_access(id) IS NOT NULL)",
+            requires=("author_deleted", KEY_LINEAGE_COLUMN),
 {%- endif %}
         ),
         # A public demo is shown to anonymous visitors: only the platform administration marks
@@ -441,13 +592,14 @@ POLICIES: dict[str, list[Policy]] = {
             # Keelstone (#88): in the active organization (every conversation has one, k0023).
             # Keelstone (#88): and only by a writer of the organization (a viewer reads only).
             f"(user_id = {ME} AND {_org_writer('organization_id')})"
-            f" OR (user_id IS NULL AND {S}.is_service() AND {_in_active('organization_id')}))"
+            f" OR (user_id IS NULL AND {_key_holds(KeyScope.CONVERSATIONS_WRITE)} AND {_in_active('organization_id')}"
+            f" AND {KEY_CREATES}))"
 {%- if use_pydantic_deep and use_jwt %}
             f" AND {PROJECT_CONVERSATION}",
-            requires=("author_deleted", "project_id"),
+            requires=("author_deleted", "project_id", KEY_LINEAGE_COLUMN),
 {%- else %}
             ,
-            requires=("author_deleted",),
+            requires=("author_deleted", KEY_LINEAGE_COLUMN),
 {%- endif %}
         ),
         Policy(
@@ -509,6 +661,12 @@ POLICIES: dict[str, list[Policy]] = {
         ),
         Policy("UPDATE", using=_OBJECT_OWNER, check=_OBJECT_OWNER),
         Policy("DELETE", using=_OBJECT_OWNER),
+        # Keelstone (block C): the policies of API keys, once the column they read exists (k0024).
+        Policy("SELECT", using=_key_object(KeyScope.KNOWLEDGE_READ), requires=("purpose",)),
+        Policy("INSERT", check=f"{_key_object(KeyScope.KNOWLEDGE_WRITE)} AND {_OBJECT_NEW}", requires=("purpose",)),
+        Policy("UPDATE", using=_key_object(KeyScope.KNOWLEDGE_WRITE), check=_key_object(KeyScope.KNOWLEDGE_WRITE),
+               requires=("purpose",)),
+        Policy("DELETE", using=_key_object(KeyScope.KNOWLEDGE_WRITE), requires=("purpose",)),
     ],
     "knowledge_bases": [
         Policy("SELECT", using=_KB_VISIBLE),
@@ -619,7 +777,13 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
         "email", "email_verified", "deletion_requested_at", "purge_started_at",
     ),
     # Keelstone (#88): and its project, set at its creation.
-    "conversations": ("user_id", "organization_id", "is_demo", "author_deleted", "project_id"),
+    # Keelstone (block C): and the API key that created it, with its lineage.
+    "conversations": (
+        "user_id", "organization_id", "is_demo", "author_deleted", "project_id", "api_key_id", KEY_LINEAGE_COLUMN
+    ),
+    # Keelstone (block C): a key stays in its organization and its lineage (set by
+    # KEY_LINEAGE_TRIGGER at its creation).
+    "api_keys": ("organization_id", "lineage_id"),
     "conversation_shares": ("shared_by",),
     # Keelstone (#88): where a chat file lives is set at its upload.
     "chat_files": ("user_id", "organization_id", "stored_object_id"),
@@ -628,7 +792,7 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     "organizations": ("populated", "is_personal", "created_by_user_id"),
     "organization_members": ("organization_id", "user_id"),
     "stored_objects": (
-        "organization_id", "user_id", "backend", "storage_key", "previous_backend", "previous_key"
+        "organization_id", "user_id", "backend", "storage_key", "previous_backend", "previous_key", "purpose"
     ),
     # The tenant of a knowledge base's vectors follows from these (app/services/rag/tenancy.py).
     "knowledge_bases": ("scope", "organization_id", "owner_user_id", "collection_name", "is_default"),
@@ -717,6 +881,60 @@ def _functions(schema: str) -> list[str]:
             $$ SELECT NULLIF(current_setting('{ORGANIZATION_SETTING}', true), '')::uuid $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.is_service() RETURNS boolean LANGUAGE sql STABLE AS
             $$ SELECT current_setting('{PRINCIPAL_SETTING}', true) = 'service' $$""",
+        # Keelstone (block C): whether the acting principal is an API key holding ``scope``.
+        f"""CREATE OR REPLACE FUNCTION {S}.key_holds(scope text) RETURNS boolean LANGUAGE sql STABLE AS
+            $$ SELECT {S}.is_service() AND COALESCE(scope = ANY (string_to_array(
+                NULLIF(current_setting('{SCOPES_SETTING}', true), ''), ',')), false) $$""",
+        # Keelstone (block C): the acting API key and its lineage (NULL for anyone else, and for a
+        # workload credential, which has none), and whether ``lineage`` is the acting key's.
+        f"""CREATE OR REPLACE FUNCTION {S}.current_api_key_id() RETURNS uuid LANGUAGE sql STABLE AS
+            $$ SELECT CASE WHEN {S}.is_service() THEN
+                NULLIF(current_setting('{API_KEY_SETTING}', true), '')::uuid END $$""",
+        f"""CREATE OR REPLACE FUNCTION {S}.current_api_key_lineage() RETURNS uuid LANGUAGE sql STABLE AS
+            $$ SELECT CASE WHEN {S}.is_service() THEN
+                NULLIF(current_setting('{API_KEY_LINEAGE_SETTING}', true), '')::uuid END $$""",
+        f"""CREATE OR REPLACE FUNCTION {S}.key_reaches(lineage uuid) RETURNS boolean LANGUAGE sql STABLE AS
+            $$ SELECT COALESCE(lineage = {S}.current_api_key_lineage(), false) $$""",
+        # Keelstone (block C): trigger of KEY_LINEAGE_TRIGGER. A key begins its own lineage, or
+        # continues one of its organization (a rotation, ApiKeyService.rotate): a key never takes
+        # the conversations of another organization's key. SQLSTATE 42501, a refusal.
+        f"""CREATE OR REPLACE FUNCTION {S}.key_lineage_of_organization() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                NEW.lineage_id := COALESCE(NEW.lineage_id, NEW.id);
+                IF NEW.lineage_id = NEW.id THEN
+                    -- A new lineage: never the id of a lineage that exists (a deleted origin key).
+                    IF EXISTS (SELECT 1 FROM {_t('api_keys')} k WHERE k.lineage_id = NEW.id) THEN
+                        RAISE EXCEPTION 'an API key begins a lineage of its own' USING ERRCODE = '42501';
+                    END IF;
+                ELSIF NEW.lineage_id::text IS DISTINCT FROM
+                        NULLIF(current_setting('{ROTATED_LINEAGE_SETTING}', true), '')
+                      OR NOT EXISTS (SELECT 1 FROM {_t('api_keys')} k
+                                     WHERE k.lineage_id = NEW.lineage_id AND k.organization_id = NEW.organization_id) THEN
+                    RAISE EXCEPTION 'an API key continues a lineage of its own organization only, by a rotation'
+                        USING ERRCODE = '42501';
+                END IF;
+                RETURN NEW;
+            END $$""",
+        # Keelstone (block C): trigger of KEY_LINEAGE_LOCK_TRIGGER: the deletions of the keys of one
+        # lineage wait for each other.
+        f"""CREATE OR REPLACE FUNCTION {S}.lock_key_lineage() RETURNS trigger LANGUAGE plpgsql AS
+            $$ BEGIN
+                PERFORM pg_advisory_xact_lock(hashtextextended('{KEY_LINEAGE_LOCK}' || OLD.lineage_id::text, 0));
+                RETURN OLD;
+            END $$""",
+        # Keelstone (block C): trigger of KEY_LINEAGE_END_TRIGGER. The conversations of a lineage
+        # with no key left are reached by nobody: they are deleted with its last key, whatever
+        # deletes it (the purge of its creator, the deletion of the organization).
+        f"""CREATE OR REPLACE FUNCTION {S}.drop_conversations_of_ended_lineages() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                DELETE FROM {_t('conversations')} c
+                 WHERE c.{KEY_LINEAGE_COLUMN} IN (SELECT DISTINCT g.lineage_id FROM gone g)
+                   AND NOT EXISTS (SELECT 1 FROM {_t('api_keys')} k
+                                   WHERE k.lineage_id = c.{KEY_LINEAGE_COLUMN} AND k.organization_id = c.organization_id);
+                RETURN NULL;
+            END $$""",
         f"""CREATE OR REPLACE FUNCTION {S}.is_member(org uuid) RETURNS boolean {definer} AS
             $$ {member} $$""",
         # A user belongs to an organization through membership; an API key acts for its own.
@@ -803,7 +1021,7 @@ def _functions(schema: str) -> list[str]:
                 WHERE p.id = project AND m.user_id = member AND {_in_force('m')}) $$""",
 {%- endif %}
         # 'owner', 'edit', 'view' or NULL: how the acting principal may use a conversation. A
-        # conversation without an author belongs to the API keys of its organization, unless its
+        # conversation without an author belongs to the API key that created it, unless its
         # author's account was deleted (kept for the members it was shared with, k0012).
         # Keelstone (block B, organization segregation): a conversation of an organization is
         # reached only by a principal in force in it (in_organization: an active membership, or an
@@ -830,7 +1048,10 @@ def _functions(schema: str) -> list[str]:
                 WHEN NOT ({_in_active('c.organization_id')}) THEN NULL
                 WHEN c.user_id IS NOT NULL AND c.user_id = {S}.current_user_id() THEN 'owner'
                 WHEN c.user_id IS NULL AND NOT c.author_deleted AND {S}.is_service()
-                    AND c.organization_id = {S}.current_organization_id() THEN 'owner'
+                    AND c.organization_id = {S}.current_organization_id()
+                    AND {_key_reaches('c.' + KEY_LINEAGE_COLUMN)} THEN CASE
+                        WHEN {_key_holds(KeyScope.CONVERSATIONS_WRITE)} THEN 'owner'
+                        WHEN {_key_holds(KeyScope.CONVERSATIONS_READ)} THEN 'view' END
                 ELSE (SELECT s.permission::text FROM conversation_shares s
                       WHERE s.conversation_id = c.id AND s.shared_with = {S}.current_user_id()
                       ORDER BY (s.permission::text = 'edit') DESC LIMIT 1)
@@ -934,6 +1155,12 @@ def _functions(schema: str) -> list[str]:
                 PERFORM {S}.hand_over_projects(org, departed)
                     FROM (SELECT DISTINCT organization_id AS org, user_id AS departed FROM ended
                           ORDER BY organization_id, user_id) gone;
+{%- if enable_email %}
+                -- Keelstone (block C): a member who leaves by themselves (not a removal, which
+                -- answers its author with the keys, nor the purge, which deletes them).
+                PERFORM {S}.queue_key_creator_notices(e.organization_id, e.user_id, '{KEY_CREATOR_LEFT}')
+                    FROM ended e WHERE NOT {S}.is_service() AND e.user_id = {S}.current_user_id();
+{%- endif %}
                 RETURN NULL;
             END $$""",
         # Keelstone (#88): deletes the project members of ``org``'s projects who hold no membership
@@ -1076,6 +1303,47 @@ def _functions(schema: str) -> list[str]:
                 UPDATE organizations SET populated = true WHERE id = NEW.organization_id AND NOT populated;
                 RETURN NULL;
             END $$""",
+{%- if enable_email %}
+        # Keelstone (block C): one notice per active owner and administrator in force of ``org``
+        # (who manage its keys) but the acting user (who reads the keys in the answer), when
+        # ``creator`` created API keys there. The worker sends
+        # it only if some of them still authenticate then (ApiKeyService.usable_created_by, the
+        # one rule of a usable key) and the creator does not manage the organization again.
+        # Called by the triggers of a membership's end and of a demotion: a system function.
+        f"""CREATE OR REPLACE FUNCTION {S}.queue_key_creator_notices(org uuid, creator uuid, change text)
+            RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                IF NOT {_key_notices_present(schema)} OR NOT EXISTS (SELECT 1 FROM {_t('api_keys')} k
+                               WHERE k.organization_id = org AND k.created_by_user_id = creator) THEN
+                    RETURN;
+                END IF;
+                INSERT INTO {_t('outbox_events')} AS e (id, kind, payload, idempotency_key)
+                SELECT gen_random_uuid(), '{KEY_CREATOR_NOTICE}',
+                    jsonb_build_object('user_id', m.user_id, 'organization_id', org, 'creator_id', creator,
+                                       'change', change),
+                    -- One notice per organization, creator, recipient, change and UTC day: repeated
+                    -- demotions and promotions do not flood the managers (the e-mail reads the
+                    -- state when it is sent).
+                    concat_ws(':', '{KEY_CREATOR_NOTICE}', org, creator, m.user_id, change,
+                              to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
+                  FROM {_t('organization_members')} m JOIN {_t('users')} u ON u.id = m.user_id
+                 WHERE m.organization_id = org AND m.role::text IN {_sql_list(ORG_MANAGER_ROLES)}
+                   AND {_in_force('m')} AND u.is_active AND m.user_id IS DISTINCT FROM {S}.current_user_id()
+                -- The same notice the same day is not repeated, unless it ended unsent (discarded:
+                -- the creator managed again, the keys were revoked): then it is due again.
+                ON CONFLICT (idempotency_key) DO UPDATE
+                    SET payload = EXCLUDED.payload, attempts = 0, next_attempt_at = now(), first_attempt_at = NULL,
+                        finished_at = NULL, last_error = NULL
+                    WHERE e.sent_at IS NULL AND e.finished_at IS NOT NULL;
+            END $$""",
+        # Keelstone (block C): trigger of DEMOTION_TRIGGER.
+        f"""CREATE OR REPLACE FUNCTION {S}.demotion_notifies_owners() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                PERFORM {S}.queue_key_creator_notices(NEW.organization_id, NEW.user_id, '{KEY_CREATOR_DEMOTED}');
+                RETURN NULL;
+            END $$""",
+{%- endif %}
         f"""CREATE OR REPLACE FUNCTION {S}.lock_own_membership(org uuid) RETURNS boolean
             {definer_clause(schema, "VOLATILE")} AS
             $$ SELECT EXISTS (SELECT 1 FROM (SELECT m.id FROM organization_members m
@@ -1296,6 +1564,8 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
         statements.append(_membership_triggers_statement(schema))
     if table == "project_members":
         statements.append(_project_member_trigger_statement(schema))
+    if table == "api_keys":
+        statements.append(_key_lineage_triggers_statement(schema))
     return statements
 
 
@@ -1307,6 +1577,7 @@ def _membership_triggers_statement(schema: str) -> str:
         DO $$ BEGIN
             DROP TRIGGER IF EXISTS {MEMBERSHIP_END_TRIGGER} ON "organization_members";
             DROP TRIGGER IF EXISTS {POPULATED_TRIGGER} ON "organization_members";
+            DROP TRIGGER IF EXISTS {DEMOTION_TRIGGER} ON "organization_members";
             IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = '{schema}'
                        AND table_name = 'organizations' AND column_name = 'populated') THEN
                 CREATE TRIGGER {MEMBERSHIP_END_TRIGGER} AFTER DELETE ON "organization_members"
@@ -1314,6 +1585,41 @@ def _membership_triggers_statement(schema: str) -> str:
                     FOR EACH STATEMENT EXECUTE FUNCTION {S}.membership_end_drops_shares();
                 CREATE TRIGGER {POPULATED_TRIGGER} AFTER INSERT ON "organization_members"
                     FOR EACH ROW EXECUTE FUNCTION {S}.mark_populated();
+{%- if enable_email %}
+                IF {_key_notices_present(schema)} THEN
+                    CREATE TRIGGER {DEMOTION_TRIGGER} AFTER UPDATE OF role ON "organization_members"
+                        FOR EACH ROW WHEN (OLD.role::text IN {_sql_list(ORG_MANAGER_ROLES)}
+                                           AND NEW.role::text NOT IN {_sql_list(ORG_MANAGER_ROLES)})
+                        EXECUTE FUNCTION {S}.demotion_notifies_owners();
+                END IF;
+{%- endif %}
+            END IF;
+        END $$
+        """,
+        schema,
+    )
+
+
+def _key_lineage_triggers_statement(schema: str) -> str:
+    """The triggers of ``KEY_LINEAGE_TRIGGER`` and ``KEY_LINEAGE_END_TRIGGER`` (Keelstone, block
+    C), once the lineage exists (k0024; earlier migrations apply the policies of api_keys too)."""
+    return _resolve(
+        f"""
+        DO $$ BEGIN
+            DROP TRIGGER IF EXISTS {KEY_LINEAGE_TRIGGER} ON "api_keys";
+            DROP TRIGGER IF EXISTS {KEY_LINEAGE_END_TRIGGER} ON "api_keys";
+            DROP TRIGGER IF EXISTS {KEY_LINEAGE_LOCK_TRIGGER} ON "api_keys";
+            IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = '{schema}'
+                       AND table_name = 'api_keys' AND column_name = 'lineage_id')
+               AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = '{schema}'
+                       AND table_name = 'conversations' AND column_name = '{KEY_LINEAGE_COLUMN}') THEN
+                CREATE TRIGGER {KEY_LINEAGE_TRIGGER} BEFORE INSERT ON "api_keys"
+                    FOR EACH ROW EXECUTE FUNCTION {S}.key_lineage_of_organization();
+                CREATE TRIGGER {KEY_LINEAGE_LOCK_TRIGGER} BEFORE DELETE ON "api_keys"
+                    FOR EACH ROW EXECUTE FUNCTION {S}.lock_key_lineage();
+                CREATE TRIGGER {KEY_LINEAGE_END_TRIGGER} AFTER DELETE ON "api_keys"
+                    REFERENCING OLD TABLE AS gone
+                    FOR EACH STATEMENT EXECUTE FUNCTION {S}.drop_conversations_of_ended_lineages();
             END IF;
         END $$
         """,
@@ -1471,6 +1777,11 @@ class Principal:
     user_id: UUID | None = None
     organization_id: UUID | None = None
     service: bool = False
+    # Keelstone (block C): the effective scopes of an API key (app/core/api_keys.py).
+    scopes: frozenset[str] = frozenset()
+    # Keelstone (block C): the acting API key and its lineage (none for a workload credential).
+    api_key: UUID | None = None
+    api_key_lineage: UUID | None = None
 
 
 _principal: ContextVar[Principal | None] = ContextVar("keelstone_principal", default=None)
@@ -1480,12 +1791,21 @@ def current_principal() -> Principal | None:
     return _principal.get()
 
 
+def acting_as_service() -> bool:
+    """Keelstone (block C): the request acts as an API key (bound by ``bind_service``)."""
+    principal = _principal.get()
+    return principal is not None and principal.service
+
+
 def _settings(principal: Principal | None) -> dict[str, str]:
     principal = principal or Principal()
     return {
         USER_SETTING: str(principal.user_id or ""),
         ORGANIZATION_SETTING: str(principal.organization_id or ""),
         PRINCIPAL_SETTING: "service" if principal.service else ("user" if principal.user_id else ""),
+        SCOPES_SETTING: ",".join(sorted(principal.scopes)) if principal.service else "",
+        API_KEY_SETTING: str(principal.api_key or "") if principal.service else "",
+        API_KEY_LINEAGE_SETTING: str(principal.api_key_lineage or "") if principal.service else "",
     }
 
 
@@ -1524,12 +1844,22 @@ async def bind_organization(session: AsyncSession | None, organization_id: UUID)
     await _set(session, replace(current, organization_id=organization_id))
 
 
-async def bind_service(session: AsyncSession | None, organization_id: UUID) -> None:
-    """The request acts as an API key of ``organization_id`` (a service, not a person)."""
+async def bind_service(
+    session: AsyncSession | None,
+    organization_id: UUID,
+    scopes: frozenset[str],
+    api_key: UUID | None = None,
+    api_key_lineage: UUID | None = None,
+) -> None:
+    """The request acts as an API key of ``organization_id`` (a service, not a person), with its
+    effective ``scopes``, its id and its lineage (none for a workload)."""
     current = _principal.get()
     if current is not None and (current.user_id is not None or current.organization_id not in (None, organization_id)):
         raise ValueError("request already bound to another principal")
-    await _set(session, Principal(organization_id=organization_id, service=True))
+    principal = Principal(
+        organization_id=organization_id, service=True, scopes=scopes, api_key=api_key, api_key_lineage=api_key_lineage
+    )
+    await _set(session, principal)
 
 
 class PrincipalScope:

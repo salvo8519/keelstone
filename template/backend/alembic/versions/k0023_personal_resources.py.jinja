@@ -304,6 +304,8 @@ def downgrade() -> None:
     earlier[CONVERSATIONS] = [unbound(policy) for policy in tenancy.POLICIES[CONVERSATIONS]]
     # Without the projects, no rule of conversations reads them.
     earlier[CONVERSATIONS] = [tenancy.without_projects(policy) for policy in earlier[CONVERSATIONS]]
+    # Keelstone (block C): nor their API key, which comes later (k0024).
+    earlier[CONVERSATIONS] = [tenancy.without_key_owners(policy) for policy in earlier[CONVERSATIONS]]
     earlier[CHAT_FILES] = PREVIOUS_CHAT_FILES
     # Stored objects were read by their owners only (attached_object goes with this revision).
     # and were created by any member of their organization, viewers included.
@@ -324,6 +326,7 @@ def downgrade() -> None:
         patch.dict(tenancy.FROZEN_COLUMNS, frozen),
         # The functions (conversation_access) with the earlier fallback too.
         patch.object(tenancy, "ACTIVE_ORGANIZATION", tenancy.ACTIVE_ORGANIZATION_K0022),
+        patch.object(tenancy, "KEY_REACHES", "true"),
     ):
         op.execute("SET LOCAL check_function_bodies = off")
         for statement in segregation_statements(tables):

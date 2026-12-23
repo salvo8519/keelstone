@@ -4,7 +4,8 @@ retention setting and a scheduled task that enforces it.
 
 Runs every day on the scheduler of the task backend: creates the monthly partitions of the usage
 events ahead of time and drops those past ``USAGE_RETENTION_MONTHS``, deletes the daily usage
-totals past it, and deletes the sessions ended longer ago than ``SESSION_RETENTION_DAYS``. The
+totals past it, deletes the sessions ended longer ago than ``SESSION_RETENTION_DAYS``, and the
+conversations of API key lineages no key could use for ``INTEGRATION_CONVERSATION_RETENTION_DAYS``. The
 work itself is in ``app/services/usage_metering.py``.
 """
 

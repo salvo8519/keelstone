@@ -79,6 +79,7 @@ async def introspect_api_key(principal: CurrentApiKey) -> Any:
     return ApiKeyIntrospection(
         organization_id=principal.organization_id,
         prefix=principal.key.prefix if principal.key else principal.label,
+        granted_scopes=sorted(principal.granted),
         scopes=sorted(principal.scopes),
         expires_at=principal.expires_at,
     )

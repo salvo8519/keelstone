@@ -138,7 +138,7 @@ The project supports two authentication methods, both always available:
 2. **Organization API keys** -- Used for server-to-server and programmatic access.
    - Created, rotated and revoked per organization through `/api/v1/api-keys`.
    - Passed via the `X-API-Key` header (configurable via `API_KEY_HEADER`).
-   - Stored as a keyed hash, limited to their scopes (`require_api_scopes`) and audited.
+   - Stored as a keyed hash, limited to their scopes (`Scope`, in the routes and in row level security) and audited.
 {%- endif %}
 
 ### Roles

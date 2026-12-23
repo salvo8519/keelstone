@@ -24,7 +24,7 @@ from app.api.deps import CurrentAdmin, CurrentUser
 {%- endif %}
 {%- if enable_teams and use_jwt %}
 from app.services.stored_object import ObjectOwner
-from app.api.deps import ActiveOrg, KnowledgeBaseSvc
+from app.api.deps import ActiveOrg, KnowledgeBaseSvc, ReadsKnowledge
 {%- if use_postgresql %}
 from app.api.deps import AdminKnowledgeBaseSvc, AdminRAGDocumentSvc, AdminRAGSyncSvc, AdminSyncSourceSvc
 {%- endif %}
@@ -197,13 +197,16 @@ async def list_documents(
 @router.post("/search", response_model=RAGSearchResponse)
 async def search_documents(
     request: RAGSearchRequest,
-    retrieval_service: RetrievalSvc,
 {%- if enable_teams and use_jwt %}
-    user: CurrentUser,
-    active_org: ActiveOrg,
+    # First: the caller and its scope are checked before the retrieval services are built.
+    caller: ReadsKnowledge,
+    retrieval_service: RetrievalSvc,
     kb_svc: KnowledgeBaseSvc,
 {%- elif use_jwt %}
+    retrieval_service: RetrievalSvc,
     user: CurrentUser,
+{%- else %}
+    retrieval_service: RetrievalSvc,
 {%- endif %}
 {%- if enable_reranker %}
     use_reranker: bool = Query(False, description="Whether to use reranking (if configured)"),
@@ -212,7 +215,7 @@ async def search_documents(
     """Search for relevant document chunks. Supports multi-collection search."""
     # Keelstone: second barrier, in the vector store: only vectors of the reader's tenants.
 {%- if enable_teams and use_jwt %}
-    tenants = TenantFilter.for_reader(user.id, active_org.id, personal=active_org.is_personal_of(user.id))
+    tenants = TenantFilter.for_reader(caller.user_id, caller.organization_id, personal=caller.personal)
 {%- elif use_jwt %}
     tenants = TenantFilter.for_reader(user.id, None, personal=True)
 {%- else %}
@@ -223,7 +226,7 @@ async def search_documents(
     # organization. Upstream searched any collection by name, so a user of one organization
     # could read the documents of another (the vector store has no row level security).
     requested = request.collection_names or [request.collection_name]
-    accessible = set(await kb_svc.list_accessible_collection_names(user.id, active_org.id))
+    accessible = set(await kb_svc.list_accessible_collection_names(caller.user_id, caller.organization_id))
     if not set(requested) <= accessible:
         raise NotFoundError(message="Collection not found")
 {%- endif %}

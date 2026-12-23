@@ -152,6 +152,9 @@ must also satisfy the rule of [Secrets in staging and production](#secrets-in-st
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `API_KEY_HEADER` | `X-API-Key` | Header of the organization API keys (`/api/v1/api-keys`) |
+{%- if enable_teams and use_postgresql %}
+| `INTEGRATION_CONVERSATION_RETENTION_DAYS` | `30` | Days the conversations of an API key's lineage are kept once none of its keys can be used (all revoked or expired); the daily retention task then deletes them (1 to 3650) |
+{%- endif %}
 {%- endif %}
 
 {%- if enable_oauth_google %}

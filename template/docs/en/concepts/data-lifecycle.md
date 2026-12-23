@@ -103,7 +103,7 @@ a project by itself (`projects.owner_id` is `RESTRICT`).
 | Files attached in the chat | Deleted; the messages stay without the attachment |
 | Personal knowledge bases | Deleted with their documents and vectors |
 | Knowledge bases and documents of organizations that stay | Kept |
-| API keys created by the user | Deleted |
+| API keys created by the user | Deleted; the conversations of a key's integration (its lineage) stay with the keys of that lineage that remain, and are deleted with the last one |
 | Invitations sent by the user | Pending ones deleted (at the request); the others kept without their inviter |
 | Invitations received by the user | Pending ones deleted; the others kept, the address replaced by the user's pseudonym (also those accepted under an earlier address) |
 | Organizations created by the user that stay | Kept without their creator |
@@ -115,11 +115,20 @@ a project by itself (`projects.owner_id` is `RESTRICT`).
 | Refresh tokens and counters in Redis | Expire by themselves; the raised session version already refuses them |
 
 A conversation kept without its author has no user, like a conversation of an API key. It never
-becomes one: the database rule that gives an organization's API keys its conversations without
-an author (`conversation_access` in `app/db/tenancy.py`) excludes those whose author was
-deleted, and no API key can create such a conversation. Only the members it was shared with
+becomes one: the database rule that gives an API key the conversations of its lineage
+(`conversation_access` in `app/db/tenancy.py`) excludes those whose author was deleted, and no
+API key can create such a conversation. Only the members it was shared with
 keep reading it. When the last of them is gone (purged in turn, left the organization, removed
 from it, or gave the share up), the conversation is deleted in the same transaction.
+
+The conversations of an API key belong to its lineage: the key that created them and every key
+that replaced it by rotation. When the last key of a lineage is deleted, by the purge of its
+creator or with its organization, its conversations would be reached by nobody: they are deleted
+in the same transaction, with their messages (`KEY_LINEAGE_END_TRIGGER`). Keeping data no one can
+read would only lengthen its retention. A revoked or expired key is not deleted: once no key of a
+lineage can be used (every one revoked or expired), its conversations are kept for
+`INTEGRATION_CONVERSATION_RETENTION_DAYS` from the end of its last key, then the daily retention task
+deletes them ([below](#retention)).
 
 ## Deleting an organization {#deleting-an-organization}
 
@@ -267,9 +276,12 @@ members, other organizations and API keys read nothing. The platform administrat
 organization at `/api/v1/admin/usage/{organization_id}/...`.
 
 The session registry keeps an ended session (signed out, revoked, expired or idle past its
-lifetime) for `SESSION_RETENTION_DAYS` after its end, then the task deletes it.
+lifetime) for `SESSION_RETENTION_DAYS` after its end, then the task deletes it. The same task
+deletes the conversations of an API key lineage none of whose keys could be used for
+`INTEGRATION_CONVERSATION_RETENTION_DAYS`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `USAGE_RETENTION_MONTHS` | `13` | Months token usage is kept (1 to 120) |
 | `SESSION_RETENTION_DAYS` | `30` | Days an ended session is kept (1 to 3650) |
+| `INTEGRATION_CONVERSATION_RETENTION_DAYS` | `30` | Days the conversations of an API key lineage are kept once none of its keys can be used (1 to 3650) |

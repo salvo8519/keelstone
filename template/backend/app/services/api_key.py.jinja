@@ -18,10 +18,11 @@ from app.core.audit import record_audit, record_refusal
 from app.services.rate_limit.service import first_in_window
 {%- endif %}
 from app.core.config import settings
-from app.core.exceptions import AuthenticationError, BadRequestError, NotFoundError
+from app.core.exceptions import AuthenticationError, BadRequestError, ConflictError, NotFoundError
 from app.db.models.api_key import ApiKey
-from app.repositories import api_key_repo
-from app.schemas.api_key import ApiKeyCreate
+from app.db.models.audit_log import ACTOR_KEY_DETAIL
+from app.repositories import api_key_repo, member_repo
+from app.schemas.api_key import ApiKeyCreate, ApiKeyRead
 
 logger = logging.getLogger(__name__)
 
@@ -45,27 +46,35 @@ class ApiKeyService:
         if actor is None:
             logger.warning("api_key_event_without_actor", extra={"action": action, "key": key.prefix})
             return
-        # The keyword arguments of record_audit (and record_refusal, which forwards them).
-        entry: dict[str, Any] = {
-            "actor_user_id": actor,
-            "action": f"api_key.{action}",
-            "organization_id": key.organization_id,
-            "target_type": AUDIT_TARGET,
-            "target_id": str(key.id),
-            "details": {"prefix": key.prefix, **details},
-        }
-        if action == "denied":
-            # The refusal raises next and the request's transaction is rolled back, so it is
-            # written in a session of its own: at most once a minute per key, so that refused
-            # requests cannot flood the log or the system connections.
+        await record_audit(
+            self.db,
+            actor_user_id=actor,
+            action=f"api_key.{action}",
+            organization_id=key.organization_id,
+            target_type=AUDIT_TARGET,
+            target_id=str(key.id),
+            details={"prefix": key.prefix, **details},
+        )
+
+    async def _audit_denial(self, key: ApiKey, **details: object) -> None:
+        """A refused use of ``key``, with the key as its actor (Keelstone, block C): the key acted,
+        not the member who created it, and the entry is written also once that member's account is
+        gone. The refusal raises next and the request's transaction is rolled back, so it is
+        written in a session of its own: at most once a minute per key, so that refused requests
+        cannot flood the log or the system connections."""
 {%- if enable_rate_limiting %}
-            if await first_in_window(f"audit:api_key_denied:{key.prefix}", REFUSAL_AUDIT_SECONDS):
-                await record_refusal(f"audit: api key {key.prefix} denied", **entry)
-{%- else %}
-            await record_refusal(f"audit: api key {key.prefix} denied", **entry)
+        if not await first_in_window(f"audit:api_key_denied:{key.prefix}", REFUSAL_AUDIT_SECONDS):
+            return
 {%- endif %}
-        else:
-            await record_audit(self.db, **entry)
+        await record_refusal(
+            f"audit: api key {key.prefix} denied",
+            actor_user_id=None,
+            action="api_key.denied",
+            organization_id=key.organization_id,
+            target_type=AUDIT_TARGET,
+            target_id=str(key.id),
+            details={"prefix": key.prefix, ACTOR_KEY_DETAIL: str(key.id), **details},
+        )
 
     async def _issue(
         self,
@@ -75,10 +84,14 @@ class ApiKeyService:
         name: str,
         scopes: list[str],
         expires_at: datetime | None,
+        lineage_id: UUID | None = None,
     ) -> tuple[ApiKey, str]:
         prefix, secret, token = api_keys.generate()
         key = await api_key_repo.create(
             self.db,
+            # Keelstone (block C): a new key begins its own lineage (KEY_LINEAGE_TRIGGER), a
+            # replacement continues the one of the key it replaces.
+            lineage_id=lineage_id,
             organization_id=organization_id,
             name=name,
             prefix=prefix,
@@ -104,8 +117,14 @@ class ApiKeyService:
         await self._audit(key, "created", user_id, scopes=key.scopes)
         return key, token
 
-    async def list_for_organization(self, organization_id: UUID) -> list[ApiKey]:
-        return await api_key_repo.list_for_org(self.db, organization_id)
+    async def list_for_organization(self, organization_id: UUID) -> list[ApiKeyRead]:
+        """The keys of the organization, each saying whether its creator is still a member in force."""
+        keys = await api_key_repo.list_for_org(self.db, organization_id)
+        members = await member_repo.in_force_user_ids(self.db, organization_id)
+        return [
+            ApiKeyRead.model_validate(key).model_copy(update={"creator_in_force": key.created_by_user_id in members})
+            for key in keys
+        ]
 
     async def usable_created_by(self, organization_id: UUID, user_id: UUID) -> list[ApiKey]:
         """Keelstone (block B): the keys of the organization created by ``user_id`` that still
@@ -115,9 +134,9 @@ class ApiKeyService:
         keys = await api_key_repo.list_created_by(self.db, organization_id, user_id)
         return [key for key in keys if key.usable_at(now)]
 
-    async def _get(self, organization_id: UUID, key_id: UUID) -> ApiKey:
+    async def _get(self, organization_id: UUID, key_id: UUID, *, lock: bool = False) -> ApiKey:
         key = await api_key_repo.get_for_org(
-            self.db, organization_id=organization_id, key_id=key_id
+            self.db, organization_id=organization_id, key_id=key_id, lock=lock
         )
         if key is None:
             raise NotFoundError(message="API key not found", details={"key_id": str(key_id)})
@@ -135,21 +154,26 @@ class ApiKeyService:
         self, *, organization_id: UUID, key_id: UUID, user_id: UUID, grace: timedelta
     ) -> tuple[ApiKey, str]:
         """Issue a replacement with the same name and scopes; the old key ends after ``grace``."""
-        old = await self._get(organization_id, key_id)
+        # Keelstone (block C): the row is locked, so a second rotation of the same key waits for
+        # the first and is refused (409) instead of issuing a second replacement.
+        old = await self._get(organization_id, key_id, lock=True)
         now = _now()
         if not old.usable_at(now):
             raise BadRequestError(message="A revoked or expired key cannot be rotated")
         if old.replaced_by_id is not None:
-            raise BadRequestError(message="This key has already been rotated")
+            raise ConflictError(message="This key has already been rotated", details={"key_id": str(key_id)})
         if grace > api_keys.MAX_ROTATION_GRACE:
             raise BadRequestError(message="Grace period too long")
+        await api_key_repo.continue_lineage(self.db, old.lineage_id)
         new, token = await self._issue(
             organization_id=organization_id,
             user_id=user_id,
             name=old.name,
             scopes=list(old.scopes),
             expires_at=old.expires_at,
+            lineage_id=old.lineage_id,
         )
+        await api_key_repo.continue_lineage(self.db, None)
         await api_key_repo.update(self.db, old, revoked_at=now + grace, replaced_by_id=new.id)
         await self._audit(new, "rotated", user_id, previous=old.prefix, grace_seconds=int(grace.total_seconds()))
         return new, token
@@ -164,21 +188,31 @@ class ApiKeyService:
         if key is None:
             raise AuthenticationError(message="Invalid API key")
         if not api_keys.secret_matches(secret, key.secret_hash, settings.SECRET_KEY):
-            await self._audit(key, "denied", None, reason="wrong secret")
+            await self._audit_denial(key, reason="wrong secret")
             raise AuthenticationError(message="Invalid API key")
         now = _now()
         if not key.usable_at(now):
-            await self._audit(key, "denied", None, reason="revoked or expired")
+            await self._audit_denial(key, reason="revoked or expired")
             raise AuthenticationError(message="API key revoked or expired")
         # Keelstone: the keys an account created stop with its scheduled deletion; a cancellation
         # brings them back, the purge deletes them (app/services/account_deletion.py).
         if await api_key_repo.creator_deletion_scheduled(self.db, key):
-            await self._audit(key, "denied", None, reason="creator deletion scheduled")
+            await self._audit_denial(key, reason="creator deletion scheduled")
             raise AuthenticationError(message="API key suspended: its creator's account is scheduled for deletion")
         if key.last_used_at is None or now - key.last_used_at >= api_keys.LAST_USED_RESOLUTION:
             key = await api_key_repo.update(self.db, key, last_used_at=now)
         return key
 
     async def record_scope_denial(self, key: ApiKey, missing: list[str]) -> None:
-        await self._audit(key, "denied", None, reason="missing scope", missing=missing)
+        await self._audit_denial(key, reason="missing scope", missing=missing)
+
+
+async def record_workload_denial(label: str, missing: list[str]) -> None:
+    """Keelstone (block C): a workload credential refused for a missing scope, logged at most once
+    a minute per workload, as the refusals of keys are audited."""
+{%- if enable_rate_limiting %}
+    if not await first_in_window(f"log:workload_denied:{label}", REFUSAL_AUDIT_SECONDS):
+        return
+{%- endif %}
+    logger.warning("workload_scope_denied", extra={"workload": label, "missing": missing})
 {%- endif %}

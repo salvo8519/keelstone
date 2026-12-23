@@ -591,8 +591,10 @@ RequireAdminPlus = Annotated[
 # Keelstone: the roles that change the organization's content (viewers read it).
 RequireMemberPlus = Annotated[Organization, Depends(RequireOrgRole(*ORG_WRITER_ROLES))]
 {%- if enable_rag and use_jwt and use_postgresql %}
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
+
+from fastapi import Request
 
 from app.db.models.knowledge_base import KBScope, KnowledgeBase
 
@@ -632,9 +634,9 @@ class KnowledgeBaseWrite:
 
 async def get_knowledge_base_write(
     kb_id: UUID,
+    request: Request,
     user: CurrentUser,
     active_org: ActiveOrg,
-    platform: PlatformWrites,
     knowledge_bases: KnowledgeBaseSvc,
     documents: RAGDocumentSvc,
     sync_sources: SyncSourceSvc,
@@ -646,13 +648,31 @@ async def get_knowledge_base_write(
     row level security. The application's are changed through the system session, by platform
     administrators only.
     """
+    services = (knowledge_bases, documents, sync_sources)
+    async with knowledge_base_write(kb_id, request, user, active_org.id, *services) as write:
+        yield write
+
+
+@asynccontextmanager
+async def knowledge_base_write(
+    kb_id: UUID,
+    request: Request,
+    user: User | None,
+    organization_id: UUID,
+    knowledge_bases: KnowledgeBaseService,
+    documents: RAGDocumentService,
+    sync_sources: SyncSourceService,
+) -> AsyncGenerator[KnowledgeBaseWrite, None]:
+    """Keelstone: the write check of ``get_knowledge_base_write`` for a person or, with ``user``
+    None, an API key of ``organization_id`` (its organization's knowledge bases only)."""
     kb = await knowledge_bases.get_writable(
-        kb_id, user_id=user.id, organization_id=active_org.id, is_app_admin=is_platform_admin(user)
+        kb_id, user_id=user.id if user else None, organization_id=organization_id,
+        is_app_admin=user is not None and is_platform_admin(user),
     )
-    if kb.scope != KBScope.APP.value:
+    if kb.scope != KBScope.APP.value or user is None:
         yield KnowledgeBaseWrite(kb, knowledge_bases, documents, sync_sources)
         return
-    async with platform.open() as db:
+    async with PlatformSession(request, user).open() as db:
         yield KnowledgeBaseWrite(kb, KnowledgeBaseService(db), RAGDocumentService(db), SyncSourceService(db))
 
 
@@ -992,11 +1012,10 @@ from datetime import datetime
 
 from fastapi import Request
 
-import logging
-
 from app.core import workload_identity
+from app.core.api_keys import KEY_OWNED_SCOPES, Scope, effective_scopes
 from app.db.models.api_key import ApiKey
-from app.services.api_key import ApiKeyService
+from app.services.api_key import ApiKeyService, record_workload_denial
 {%- if enable_rate_limiting %}
 from app.services.rate_limit import RateLimitCategory, check_rate_limit, client_ip
 {%- endif %}
@@ -1013,8 +1032,12 @@ class ApiKeyPrincipal:
     key: ApiKey | None
     label: str
     organization_id: UUID
+    # Keelstone (block C): what it acts with (``effective_scopes``) and what it was granted.
     scopes: frozenset[str]
     expires_at: datetime | None
+    granted: frozenset[str] = frozenset()
+    # Keelstone (block C): the lineage of the key (``ApiKey.lineage_id``; none for a workload).
+    api_key_lineage: UUID | None = None
 
 
 def get_api_key_service(db: DBSession) -> ApiKeyService:
@@ -1032,6 +1055,12 @@ async def get_api_key_principal(
     """Authenticate the request by its API key and bind it to the key's organization."""
     if api_key is None:
         raise AuthenticationError(message="API key header missing")
+    return await authenticate_api_key(request, db, api_key)
+
+
+async def authenticate_api_key(request: Request, db: AsyncSession, api_key: str) -> ApiKeyPrincipal:
+    """Keelstone: the principal of an API key or a workload credential, bound to its organization
+    with its effective scopes (``effective_scopes``), which row level security reads too."""
     workload_trust: str | None = None
     if api_key.startswith(workload_identity.CREDENTIAL_PREFIX):
         workload = workload_identity.read(api_key, settings.SECRET_KEY, settings.WORKLOAD_IDENTITIES)
@@ -1042,8 +1071,9 @@ async def get_api_key_principal(
             key=None,
             label=f"workload:{workload.trust}",
             organization_id=workload.organization_id,
-            scopes=workload.scopes,
+            scopes=effective_scopes(workload.scopes),
             expires_at=workload.expires_at,
+            granted=frozenset(workload.scopes),
         )
     else:
         # Keelstone: the key is found by its prefix before anyone is known: a system lookup.
@@ -1062,11 +1092,19 @@ async def get_api_key_principal(
             key=key,
             label=f"api_key:{key.id}",
             organization_id=key.organization_id,
-            scopes=frozenset(key.scopes),
+            scopes=effective_scopes(key.scopes),
             expires_at=key.expires_at,
+            granted=frozenset(key.scopes),
+            api_key_lineage=key.lineage_id,
         )
     # The request acts as the organization (a service principal, not a person).
-    await bind_service(db, principal.organization_id)
+    await bind_service(
+        db,
+        principal.organization_id,
+        principal.scopes,
+        api_key=principal.key.id if principal.key is not None else None,
+        api_key_lineage=principal.api_key_lineage,
+    )
     bind_telemetry(
         organization_id=principal.organization_id,
         principal_type=PrincipalType.API_KEY if principal.key is not None else PrincipalType.WORKLOAD,
@@ -1101,21 +1139,127 @@ def require_api_scopes(*scopes: str):
         raise ValueError(f"unknown scopes {unknown}: add them to app.core.api_keys.SCOPES")
 
     async def _check(principal: CurrentApiKey, service: ApiKeySvc) -> ApiKeyPrincipal:
-        missing = sorted(set(scopes) - principal.scopes)
-        if missing:
-            if principal.key is not None:
-                await service.record_scope_denial(principal.key, missing)
-            else:
-                logging.getLogger(__name__).warning(
-                    "workload_scope_denied",
-                    extra={"workload": principal.label, "missing": missing},
-                )
-            raise AuthorizationError(
-                message="API key lacks the required scopes", details={"missing": missing}
-            )
+        await require_key_scopes(principal, scopes, service)
         return principal
 
     return _check
+
+
+async def require_key_scopes(principal: ApiKeyPrincipal, scopes: tuple[str, ...], service: ApiKeyService) -> None:
+    """Keelstone: refuse (403, audited) a key that lacks one of ``scopes``."""
+    missing = sorted(set(scopes) - principal.scopes)
+    if not missing:
+        return
+    if principal.key is not None:
+        await service.record_scope_denial(principal.key, missing)
+    else:
+        await record_workload_denial(principal.label, missing)
+    raise AuthorizationError(message="API key lacks the required scopes", details={"missing": missing})
+{%- if use_jwt %}
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Keelstone (block C): who calls a route open to people and API keys, and the organization
+    the request acts in. A person keeps the rules of their role; an API key acts in its own
+    organization only, within its scopes (``caller_with``), in the database too."""
+
+    organization_id: UUID
+    user: User | None = None
+    organization: Organization | None = None
+    key: ApiKeyPrincipal | None = None
+
+    @property
+    def user_id(self) -> UUID | None:
+        return self.user.id if self.user is not None else None
+
+    @property
+    def api_key_lineage(self) -> UUID | None:
+        """The lineage whose conversations an API key reaches (``ApiKey.lineage_id``); None for a
+        person, whose conversations are found by their author."""
+        return self.key.api_key_lineage if self.key is not None else None
+
+    @property
+    def api_key_id(self) -> UUID | None:
+        """The API key that calls, the author of the conversations it creates."""
+        return self.key.key.id if self.key is not None and self.key.key is not None else None
+
+    @property
+    def personal(self) -> bool:
+        """The request acts in its user's own personal organization (never for an API key)."""
+        return self.user is not None and self.organization is not None and self.organization.is_personal_of(self.user.id)
+
+
+async def get_caller(
+    request: Request,
+    db: DBSession,
+    user_service: UserSvc,
+    bearer: Annotated[str | None, Depends(oauth2_scheme)],
+    api_key: Annotated[str | None, Depends(api_key_header)],
+    x_organization_id: UUID | None = Header(None),
+) -> Caller:
+    """A person signed in (Bearer token or session cookie) or an API key, never both: a request
+    acts for one principal. An API key that names another organization is refused like a person
+    who is not a member of it."""
+    if api_key is None:
+        claims = await get_access_claims(request, bearer)
+        user = await get_current_user(request, claims, user_service)
+        org = await get_active_organization(user, db, x_organization_id)
+        return Caller(organization_id=org.id, user=user, organization=org)
+    if bearer is not None or ACCESS_COOKIE in request.cookies:
+        raise AuthenticationError(message="Send an API key or a session, not both")
+    principal = await authenticate_api_key(request, db, api_key)
+    if x_organization_id is not None and x_organization_id != principal.organization_id:
+        raise NotFoundError(
+            message="Organization not found or access denied", details={"org_id": str(x_organization_id)}
+        )
+    return Caller(organization_id=principal.organization_id, key=principal)
+
+
+def caller_with(*scopes: Scope):
+    """Dependency factory of a route open to API keys: a key must hold every scope in ``scopes``
+    (403 otherwise, audited); a person passes to the rules of the route. Declared once per route,
+    through the aliases below; a route without one refuses API keys."""
+
+    async def _check(caller: Annotated[Caller, Depends(get_caller)], service: ApiKeySvc) -> Caller:
+        if caller.key is not None:
+            await require_key_scopes(caller.key, tuple(scopes), service)
+            # Keelstone (block C, maintainer decision): a conversation belongs to the key that
+            # created it; a workload credential is no key and has none.
+            if caller.key.key is None and KEY_OWNED_SCOPES.intersection(scopes):
+                raise AuthorizationError(
+                    message="A workload credential has no conversations", details={"principal": caller.key.label}
+                )
+        return caller
+
+    return _check
+
+
+ReadsConversations = Annotated[Caller, Depends(caller_with(Scope.CONVERSATIONS_READ))]
+WritesConversations = Annotated[Caller, Depends(caller_with(Scope.CONVERSATIONS_WRITE))]
+ReadsKnowledge = Annotated[Caller, Depends(caller_with(Scope.KNOWLEDGE_READ))]
+WritesKnowledge = Annotated[Caller, Depends(caller_with(Scope.KNOWLEDGE_WRITE))]
+{%- if enable_rag %}
+
+
+async def get_document_write(
+    kb_id: UUID,
+    request: Request,
+    caller: WritesKnowledge,
+    knowledge_bases: KnowledgeBaseSvc,
+    documents: RAGDocumentSvc,
+    sync_sources: SyncSourceSvc,
+) -> AsyncGenerator[KnowledgeBaseWrite, None]:
+    """Keelstone (block C): ``get_knowledge_base_write`` for the routes that change documents only,
+    open to API keys with ``knowledge:write``: a key never changes a knowledge base itself."""
+    services = (knowledge_bases, documents, sync_sources)
+    async with knowledge_base_write(kb_id, request, caller.user, caller.organization_id, *services) as write:
+        yield write
+
+
+DocumentWriter = Annotated[KnowledgeBaseWrite, Depends(get_document_write, scope="function")]
+{%- endif %}
+{%- endif %}
 {%- endif %}
 {%- endif %}
 

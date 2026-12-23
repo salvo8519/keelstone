@@ -282,6 +282,10 @@ export type ApiKeyCreated = {
      */
     created_by_user_id?: string | null;
     /**
+     * Creator In Force
+     */
+    creator_in_force?: boolean | null;
+    /**
      * Token
      */
     token: string;
@@ -302,7 +306,15 @@ export type ApiKeyIntrospection = {
      */
     prefix: string;
     /**
+     * Granted Scopes
+     *
+     * The scopes the key was granted.
+     */
+    granted_scopes: Array<string>;
+    /**
      * Scopes
+     *
+     * The scopes it acts with: those granted and those they imply.
      */
     scopes: Array<string>;
     /**
@@ -355,6 +367,10 @@ export type ApiKeyRead = {
      * Created By User Id
      */
     created_by_user_id?: string | null;
+    /**
+     * Creator In Force
+     */
+    creator_in_force?: boolean | null;
 };
 
 /**
@@ -477,6 +493,29 @@ export type BuiltinOverrideUpsert = {
      * Is Enabled
      */
     is_enabled: boolean;
+};
+
+/**
+ * ClientMessageCreate
+ *
+ * A message a client adds to a conversation (Keelstone, block C): a user message only.
+ *
+ * Assistant and system messages, the model, the token count and the reasoning trace are written
+ * by the server: a system message from a client would reach the model as an instruction.
+ */
+export type ClientMessageCreate = {
+    /**
+     * Role
+     *
+     * Message role: user only
+     */
+    role?: 'user';
+    /**
+     * Content
+     *
+     * Message content
+     */
+    content: string;
 };
 
 /**
@@ -1442,44 +1481,6 @@ export type MemberRemovalRead = {
      * Api Keys
      */
     api_keys?: Array<ApiKeyRead>;
-};
-
-/**
- * MessageCreate
- *
- * Schema for creating a message.
- */
-export type MessageCreate = {
-    /**
-     * Role
-     *
-     * Message role
-     */
-    role: 'user' | 'assistant' | 'system';
-    /**
-     * Content
-     *
-     * Message content
-     */
-    content: string;
-    /**
-     * Thinking
-     *
-     * Reasoning trace (assistant turns)
-     */
-    thinking?: string | null;
-    /**
-     * Model Name
-     *
-     * AI model used
-     */
-    model_name?: string | null;
-    /**
-     * Tokens Used
-     *
-     * Token count
-     */
-    tokens_used?: number | null;
 };
 
 /**
@@ -5080,7 +5081,7 @@ export type conversationsListMessagesResponses = {
 export type conversationsListMessagesResponse = conversationsListMessagesResponses[keyof conversationsListMessagesResponses];
 
 export type conversationsAddMessageData = {
-    body: MessageCreate;
+    body: ClientMessageCreate;
     headers?: {
         /**
          * X-Organization-Id
@@ -6881,7 +6882,7 @@ export type membersUpdateMemberRoleResponses = {
     /**
      * Successful Response
      */
-    200: OrganizationMemberRead;
+    200: MemberAccessRead;
 };
 
 export type membersUpdateMemberRoleResponse = membersUpdateMemberRoleResponses[keyof membersUpdateMemberRoleResponses];

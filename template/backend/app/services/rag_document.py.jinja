@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.exceptions import BadRequestError, ExternalServiceError, NotFoundError
 from app.db.models.rag_document import RAGDocument
+from app.db.models.stored_object import StoredObjectPurpose
 from app.services.rag.config import get_supported_formats
 from app.services.rag.models import IngestionFailure, IngestionResult
 from app.repositories import rag_document_repo
@@ -198,6 +199,7 @@ class RAGDocumentService:
                 owner=owner,
                 chunks=iter_readable(upload),
                 content_type=content_type_of(ext.lstrip(".")),
+                purpose=StoredObjectPurpose.DOCUMENT,
                 max_size=max_size,
             )
         except ObjectTooLargeError:

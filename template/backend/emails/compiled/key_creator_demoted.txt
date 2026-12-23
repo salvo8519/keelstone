@@ -1,0 +1,12 @@
+Subject: API keys of [[org_name]] to review on [[app_name]]
+
+Hi [[name]],
+
+[[member_name]] no longer has the owner or admin role in [[org_name]]. The API keys they created still work, with the scopes they were granted:
+
+[[keys]]
+
+Review them, and revoke those the organization no longer needs:
+[[keys_url]]
+
+— The [[app_name]] Team

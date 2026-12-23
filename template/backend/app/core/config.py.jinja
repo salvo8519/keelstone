@@ -977,6 +977,10 @@ class Settings(BaseSettings):
     # from its end, before the daily task deletes it.
     SESSION_RETENTION_DAYS: int = Field(default=30, ge=1, le=3650)
 {%- endif %}
+    # Keelstone (block C): days the conversations of an API key's lineage (its integration) are
+    # kept once no key of the lineage can be used (all revoked or expired), before the daily task
+    # deletes them. Not named KEY_...: such a name reads as a secret (is_secret_name).
+    INTEGRATION_CONVERSATION_RETENTION_DAYS: int = Field(default=30, ge=1, le=3650)
 
     # Keelstone: days between the request to delete an account and its purge
     # (app/services/account_deletion.py). The account is inactive meanwhile and an administrator

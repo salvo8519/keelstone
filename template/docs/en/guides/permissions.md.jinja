@@ -237,9 +237,10 @@ For programmatic access, an organization administrator creates an API key
 X-API-Key: <key>
 ```
 
-A key acts for its organization only, within its scopes: routes declare them
-with `require_api_scopes`. Keys can be rotated and revoked, and every use that is
-refused is audited.
+A key acts for its organization only, within its scopes: the conversation,
+knowledge base and retrieval routes declare the scope they need, and row level
+security applies the same scopes (see Tenancy and API keys). Keys can be rotated
+and revoked, and every use that is refused is audited.
 {%- endif %}
 
 ## Creating Users

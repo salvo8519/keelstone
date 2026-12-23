@@ -36,8 +36,11 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import EMAIL_CHANGE_TTL, MAGIC_LINK_TTL, PASSWORD_RESET_TTL, create_email_change_token
+from app.db.models.organization import ORG_MANAGER_ROLES
 from app.db.models.user import User
-from app.repositories import user_repo
+from app.db.tenancy import KEY_CREATOR_NOTICE
+from app.repositories import member_repo, organization_repo, user_repo
+from app.services.api_key import ApiKeyService
 from app.services.email.providers.base import SendResult
 from app.services.email.service import EmailKey, EmailService, frontend_link, frontend_page, get_email_service
 from app.services.outbox import HANDLER_TIMEOUT, NOTICE_MAX_ATTEMPTS, Delivery, Discard, EventKind, Send, enqueue
@@ -303,6 +306,53 @@ async def _prepare_account_deletion_scheduled(db: AsyncSession, delivery: Delive
     return send
 
 
+async def _prepare_key_creator_changed(db: AsyncSession, delivery: Delivery) -> Send:
+    """Keelstone (block C): the notice the database writes when the creator of API keys leaves an
+    organization or is demoted (``queue_key_creator_notices`` in app/db/tenancy.py), at most one a
+    day per creator and recipient. Read at sending time, which also decides what it says (no
+    longer a member, or a member below the manager roles): only to an active owner or administrator in force
+    (``member_repo.get``, the rule of a membership in force), only about keys that still
+    authenticate, and not once the creator manages the organization again."""
+    event = delivery.payload
+    organization_id, creator_id = UUID(event["organization_id"]), UUID(event["creator_id"])
+    manager = await user_repo.get_by_id(db, UUID(event["user_id"]))
+    membership = (
+        await member_repo.get(db, organization_id=organization_id, user_id=manager.id) if manager is not None else None
+    )
+    if manager is None or not manager.is_active or membership is None or membership.role not in ORG_MANAGER_ROLES:
+        raise Discard("the recipient no longer manages the organization in force")
+    # A suspended creator is still a member: the e-mail says what the membership is.
+    creator_membership = await member_repo.get(
+        db, organization_id=organization_id, user_id=creator_id, include_suspended=True
+    )
+    if creator_membership is not None and creator_membership.role in ORG_MANAGER_ROLES:
+        raise Discard("the creator of the keys manages the organization again")
+    keys = await ApiKeyService(db).usable_created_by(organization_id, creator_id)
+    organization = await organization_repo.get_by_id(db, organization_id)
+    if not keys or organization is None:
+        raise Discard("no key of the creator still authenticates")
+    creator = await user_repo.get_by_id(db, creator_id)
+    member_name = (creator.full_name or creator.email) if creator is not None else str(creator_id)
+    recipient = _recipient(manager)
+
+    async def send() -> None:
+        _accepted(
+            await get_email_service().send_key_creator_changed(
+                to=recipient["to"],
+                name=recipient["name"],
+                language=recipient["language"],
+                delivery_id=str(delivery.id),
+                member=creator_membership is not None,
+                member_name=member_name,
+                org_name=organization.name,
+                keys=", ".join(sorted(key.name for key in keys)),
+                keys_url=frontend_page("/api-keys"),
+            )
+        )
+
+    return send
+
+
 EVENT_KINDS: dict[str, EventKind] = {
     kind(EmailKey.WELCOME): EventKind(_prepare_welcome),
     kind(EmailKey.ACCOUNT_EXISTS): EventKind(_prepare_account_exists),
@@ -314,5 +364,7 @@ EVENT_KINDS: dict[str, EventKind] = {
     kind(EmailKey.EMAIL_CHANGED): EventKind(_prepare_email_changed, NOTICE_MAX_ATTEMPTS),
     # The owner learns that the account was deactivated, and how long a cancellation is possible.
     DELETION_NOTICE_KIND: EventKind(_prepare_account_deletion_scheduled, NOTICE_MAX_ATTEMPTS),
+    # The managers decide on keys that outlive their creator's role: retried for days.
+    KEY_CREATOR_NOTICE: EventKind(_prepare_key_creator_changed, NOTICE_MAX_ATTEMPTS),
 }
 {%- endif %}

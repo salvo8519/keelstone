@@ -67,6 +67,34 @@ def test_expiry_must_be_in_the_future_and_is_read_as_utc() -> None:
     assert expires_at.tzinfo is UTC
 
 
+def test_every_scope_is_described_once_and_implications_name_known_scopes() -> None:
+    """Keelstone (block C): ``Scope`` is the one list; the descriptions and the implications follow it."""
+    assert set(api_keys.SCOPES) == {scope.value for scope in api_keys.Scope}
+    implied = {scope for scopes in api_keys.IMPLIED_SCOPES.values() for scope in scopes}
+    assert implied | set(api_keys.IMPLIED_SCOPES) <= set(api_keys.SCOPES)
+    assert {scope for scopes in api_keys.TOOL_SCOPES.values() for scope in scopes} <= set(api_keys.SCOPES)
+
+
+def test_a_key_acts_with_what_it_was_granted_and_what_that_implies_only() -> None:
+    Scope = api_keys.Scope
+    assert api_keys.effective_scopes([Scope.CONVERSATIONS_WRITE]) == {Scope.CONVERSATIONS_WRITE, Scope.CONVERSATIONS_READ}
+    assert api_keys.effective_scopes([Scope.KNOWLEDGE_READ]) == {Scope.KNOWLEDGE_READ}
+    assert api_keys.effective_scopes(["removed:scope", Scope.AGENT_RUN]) == {Scope.AGENT_RUN}, (
+        "a scope taken out of the list grants nothing to the keys that hold it"
+    )
+
+
+def test_a_key_is_offered_only_the_tools_its_scopes_allow() -> None:
+    """Decision record 0003: a key without knowledge:read gets no retrieval tool."""
+    Scope, KeyScopes = api_keys.Scope, api_keys.KeyScopes
+    without = KeyScopes(api_keys.effective_scopes([Scope.AGENT_RUN, Scope.CONVERSATIONS_WRITE]))
+    assert not api_keys.tool_allowed("search_documents", without)
+    assert api_keys.tool_allowed("search_documents", KeyScopes(api_keys.effective_scopes([Scope.KNOWLEDGE_READ])))
+    assert api_keys.tool_allowed("current_datetime", without)
+    assert not api_keys.tool_allowed("web_search", KeyScopes(frozenset(api_keys.SCOPES))), "deny by default"
+    assert api_keys.tool_allowed("web_search", api_keys.PERSON), "a person's turn is not filtered"
+
+
 def test_require_api_scopes_refuses_undeclared_scopes() -> None:
     with pytest.raises(ValueError, match="unknown scopes"):
         deps.require_api_scopes("not:declared")

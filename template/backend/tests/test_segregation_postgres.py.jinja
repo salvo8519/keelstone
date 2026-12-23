@@ -7,6 +7,7 @@ against a real PostgreSQL, through the role of the application login: two organi
 their members, an outsider, an API key, and a request with no principal at all.
 """
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,9 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.db.models  # noqa: F401  (registers every table on the metadata)
+from app.core.api_keys import SCOPES, Scope, effective_scopes
 from app.db.base import Base
+from app.repositories import api_key_repo
 from app.db.tenancy import (
     CLOSED_TABLES,
     POLICIES,
@@ -31,6 +34,9 @@ from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_po
 {%- if use_pydantic_deep and use_jwt %}
 from tests.postgres import project_values
 {%- endif %}
+
+# Keelstone (block C): an API key with every scope, for the rules that do not depend on one.
+ALL_SCOPES = frozenset(SCOPES)
 
 pytestmark = pytest.mark.anyio
 
@@ -201,6 +207,10 @@ async def test_only_the_application_login_executes_the_security_functions(world:
     system_only = {
         "hand_over_projects", "queue_workspace_removal", "drop_project_members_outside_organization",
         "organization_successor", "drop_project_shares_of",
+{%- if enable_email %}
+        # Keelstone (block C): the notice to the owners when the creator of keys leaves or is demoted.
+        "queue_key_creator_notices",
+{%- endif %}
 {%- if use_pydantic_deep and use_jwt %}
         # The project role of someone else, which a public link of a project chat needs.
         "project_role_of",
@@ -219,6 +229,10 @@ async def test_only_the_application_login_executes_the_security_functions(world:
     ):
         await _refused(world, _user(world, world.c), call, o=world.org_a, u=world.c)
     await _refused(world, _user(world, world.c), f"SELECT {security}.queue_workspace_removal(:o)", o=world.org_a)
+{%- if enable_email %}
+    await _refused(world, _user(world, world.a1, world.org_a),
+                   f"SELECT {security}.queue_key_creator_notices(:o, :u, 'left')", o=world.org_a, u=world.a2)
+{%- endif %}
 
 
 async def test_a_request_without_principal_sees_nothing(world: World) -> None:
@@ -395,7 +409,7 @@ async def test_the_audit_log_is_append_only_for_the_application(world: World) ->
     await _refused(world, acting, "DELETE FROM app_admin_audit_logs")
     forged = "INSERT INTO app_admin_audit_logs (id, actor_user_id, action) VALUES (:id, :u, 'x')"
     await _refused(world, acting, forged, id=uuid.uuid4(), u=world.b1)
-    service = Principal(organization_id=world.org_a, service=True)
+    service = Principal(organization_id=world.org_a, service=True, scopes=ALL_SCOPES)
     await _refused(
         world,
         service,
@@ -423,8 +437,9 @@ async def test_stored_objects_are_visible_to_their_owner_only(world: World) -> N
         objects["org_b"]
     }
     assert await _ids(world, _user(world, world.c), "stored_objects") == set()
-    service = Principal(organization_id=world.org_a, service=True)
-    assert await _ids(world, service, "stored_objects") == {objects["org_a"]}
+    service = Principal(organization_id=world.org_a, service=True, scopes=ALL_SCOPES)
+    # Keelstone (block C): an API key reads the objects of documents only, not this file.
+    assert await _ids(world, service, "stored_objects") == set()
 
 
 async def test_an_own_object_cannot_point_at_another_owners_bytes(world: World) -> None:
@@ -474,8 +489,15 @@ async def test_nobody_creates_changes_or_deletes_another_owners_object(world: Wo
 # --- API keys act for their organization, not for a person -------------------------------
 
 
+async def _new_key(world: World, org: uuid.UUID) -> uuid.UUID:
+    """Keelstone (block C): an API key row of ``org``, for the rules that name the acting key."""
+    return await _seed(world, "api_keys", organization_id=org, name="erp", prefix=f"key_{uuid.uuid4().hex[:12]}",
+                       secret_hash="0" * 64, scopes=list(ALL_SCOPES))
+
+
 async def test_an_api_key_sees_its_organization_and_no_personal_data(world: World) -> None:
-    service = Principal(organization_id=world.org_a, service=True)
+    key = await _new_key(world, world.org_a)
+    service = Principal(organization_id=world.org_a, service=True, scopes=ALL_SCOPES, api_key=key, api_key_lineage=key)
 {%- if enable_rag %}
     assert await _ids(world, service, "knowledge_bases", "name") == {"kb_org_a", "kb_app"}
 {%- endif %}
@@ -484,10 +506,92 @@ async def test_an_api_key_sees_its_organization_and_no_personal_data(world: Worl
     created = uuid.uuid4()
     with acting_as(service):
         async with world.db.app() as session:
-            await _insert(session, "conversations", id=created, organization_id=world.org_a)
+            await _insert(session, "conversations", id=created, organization_id=world.org_a, api_key_id=key, api_key_lineage_id=key)
             await session.commit()
     assert await _ids(world, service, "conversations") == {created}
-    assert await _ids(world, Principal(organization_id=world.org_b, service=True), "conversations") == set()
+    other = Principal(organization_id=world.org_b, service=True, scopes=ALL_SCOPES, api_key=key, api_key_lineage=key)
+    assert await _ids(world, other, "conversations") == set()
+
+
+def _key(
+    world: World,
+    *scopes: Scope,
+    org: uuid.UUID | None = None,
+    key: uuid.UUID | None = None,
+    lineage: uuid.UUID | None = None,
+) -> Principal:
+    """Keelstone (block C): an API key of ``org`` (A by default) with ``scopes``, as authentication
+    binds it (their effective scopes), with its id and its lineage (its own id by default)."""
+    return Principal(organization_id=org or world.org_a, service=True, scopes=effective_scopes(scopes),
+                     api_key=key, api_key_lineage=lineage or key)
+
+
+async def test_an_api_key_reaches_no_more_than_its_scopes(world: World) -> None:
+    """Keelstone (block C, decision record 0003): row level security does not grant a key more than
+    its scopes, whatever route or query reaches the database."""
+    key = await _new_key(world, world.org_a)
+    async with world.db.system() as s:
+        by_key = await _insert(s, "conversations", organization_id=world.org_a, title="key", api_key_id=key, api_key_lineage_id=key)
+        await _insert(s, "messages", conversation_id=by_key, role="user", content="hello")
+        await s.commit()
+    nothing = _key(world, key=key)
+    for table in ("conversations", "messages", "stored_objects"{% if enable_rag %}, "knowledge_bases", "rag_documents"{% endif %}):
+        assert await _ids(world, nothing, table) == set(), f"a key without scopes reads {table}"
+    await _refused_insert(world, nothing, "conversations", organization_id=world.org_a)
+
+    reader = _key(world, Scope.CONVERSATIONS_READ, key=key)
+    assert await _ids(world, reader, "conversations") == {by_key}
+    assert await _ids(world, reader, "messages", "conversation_id") == {by_key}
+    assert await _ids(world, reader, "stored_objects") == set(), "conversations:read opens no document"
+    await _refused_insert(world, reader, "conversations", organization_id=world.org_a, api_key_id=key, api_key_lineage_id=key)
+    await _refused(world, reader, "UPDATE conversations SET title = 'x' WHERE id = :c", c=by_key)
+    await _refused(world, reader, "INSERT INTO messages (id, conversation_id, role, content) VALUES (:i, :c, 'user', 'x')",
+                   i=uuid.uuid4(), c=by_key)
+
+    writer = _key(world, Scope.CONVERSATIONS_WRITE, key=key)
+    await _allowed_insert(world, writer, "conversations", organization_id=world.org_a, api_key_id=key, api_key_lineage_id=key)
+    await _allowed(world, writer, "UPDATE conversations SET title = 'x' WHERE id = :c", c=by_key)
+    await _refused_insert(world, writer, "conversations", organization_id=world.org_b, api_key_id=key, api_key_lineage_id=key)
+    assert await _ids(world, _key(world, *Scope, org=world.org_b, key=key), "conversations") == set()
+    everything = _key(world, *Scope)
+    for table in ("organizations", "organization_members"):
+        assert await _ids(world, everything, table) == set(), f"a key reads no {table}"
+{%- if enable_rag %}
+
+    knowledge = _key(world, Scope.KNOWLEDGE_READ)
+    assert await _ids(world, knowledge, "knowledge_bases", "name") == {"kb_org_a", "kb_app"}
+    document = uuid.uuid4()
+    await _seed(world, "stored_objects", id=document, organization_id=world.org_a, size=1, content_type="text/plain",
+                backend="local", storage_key=f"org/{world.org_a}/{document}", status="available", purpose="document")
+    assert await _ids(world, knowledge, "stored_objects") == {document}, "a document, never a chat file"
+    assert await _ids(world, knowledge, "conversations") == set(), "knowledge:read opens no conversation"
+    await _refused(world, knowledge, "DELETE FROM stored_objects WHERE id = :o", o=document)
+    # The probe of the security review: a key that writes documents deletes no chat attachment.
+    attachment = world.objects["org_a"]
+    await _refused(world, everything, "DELETE FROM stored_objects WHERE id = :o", o=attachment)
+    await _refused(world, everything, "UPDATE stored_objects SET status = 'available' WHERE id = :o", o=attachment)
+    await _refused(world, everything, "UPDATE stored_objects SET purpose = 'document' WHERE id = :o", o=attachment)
+    assert await _ids(world, _key(world, *Scope), "sync_sources") == set(), "no scope opens the credentials"
+    kb_org_a = await _kb_id(world, "kb_org_a")
+    await _refused_insert(world, knowledge, "rag_documents", **_document("kb_org_a", kb_org_a, world.org_a))
+    uploader = _key(world, Scope.KNOWLEDGE_WRITE)
+    await _allowed_insert(world, uploader, "rag_documents", **_document("kb_org_a", kb_org_a, world.org_a))
+    for name, org in (("kb_org_b", world.org_b), ("kb_app", None), ("kb_a1", world.personal_a1)):
+        await _refused_insert(world, uploader, "rag_documents", **_document(name, await _kb_id(world, name), org))
+    await _refused(world, uploader, "UPDATE knowledge_bases SET name = 'x' WHERE id = :k", k=kb_org_a)
+    await _refused(world, uploader, "DELETE FROM knowledge_bases WHERE id = :k", k=kb_org_a)
+    own = uuid.uuid4()
+    await _allowed_insert(world, uploader, "stored_objects", id=own, organization_id=world.org_a, size=1,
+                          content_type="text/plain", backend="local", storage_key=f"org/{world.org_a}/{own}",
+                          status="pending", purpose="document")
+    await _allowed(world, uploader, "DELETE FROM stored_objects WHERE id = :o", o=own)
+    other = uuid.uuid4()
+    await _refused_insert(world, uploader, "stored_objects", id=other, organization_id=world.org_a, size=1,
+                          content_type="text/plain", backend="local", storage_key=f"org/{world.org_a}/{other}",
+                          status="pending", purpose="file")
+    await _refused_insert(world, knowledge, "stored_objects", organization_id=world.org_a, size=1,
+                          content_type="text/plain", backend="local", status="pending")
+{%- endif %}
 
 
 async def test_a_conversation_without_its_deleted_author_is_not_a_service_conversation(world: World) -> None:
@@ -497,9 +601,10 @@ async def test_a_conversation_without_its_deleted_author_is_not_a_service_conver
         kept = await _insert(s, "conversations", organization_id=world.org_a, author_deleted=True, title="kept")
         await _insert(s, "messages", conversation_id=kept, role="user", content="private words")
         await _insert(s, "conversation_shares", conversation_id=kept, shared_with=world.a2, permission="view")
-        by_key = await _insert(s, "conversations", organization_id=world.org_a, title="key")
         await s.commit()
-    service = Principal(organization_id=world.org_a, service=True)
+    key = await _new_key(world, world.org_a)
+    by_key = await _seed(world, "conversations", organization_id=world.org_a, title="key", api_key_id=key, api_key_lineage_id=key)
+    service = Principal(organization_id=world.org_a, service=True, scopes=ALL_SCOPES, api_key=key, api_key_lineage=key)
 
     assert await _ids(world, service, "conversations") == {by_key}
     assert await _ids(world, service, "messages", "conversation_id") == set()
@@ -512,7 +617,8 @@ async def test_a_conversation_without_its_deleted_author_is_not_a_service_conver
     with acting_as(service):
         async with world.db.app() as session:
             with pytest.raises(DBAPIError, match="row-level security"):
-                await _insert(session, "conversations", organization_id=world.org_a, author_deleted=True)
+                await _insert(session, "conversations", organization_id=world.org_a, author_deleted=True,
+                              api_key_id=key, api_key_lineage_id=key)
                 await session.commit()
     # Nobody gives a conversation away by marking it: the flag is the system's, and an author
     # cannot be kept with it.
@@ -523,6 +629,114 @@ async def test_a_conversation_without_its_deleted_author_is_not_a_service_conver
             with pytest.raises(DBAPIError, match=r"deleted_author_has_no_user|row-level security"):
                 await _insert(session, "conversations", user_id=world.a1, organization_id=world.org_a, author_deleted=True)
                 await session.commit()
+
+
+def _key_row(org: uuid.UUID, **values: object) -> dict:
+    return {"organization_id": org, "name": "erp", "prefix": f"key_{uuid.uuid4().hex[:12]}", "secret_hash": "0" * 64,
+            "scopes": list(ALL_SCOPES), **values}
+
+
+async def _rotated_key(world: World, principal: Principal, lineage: uuid.UUID) -> uuid.UUID:
+    """A key inserted by ``principal`` as a rotation does it: continuing ``lineage``."""
+    with acting_as(principal):
+        async with world.db.app() as session:
+            await api_key_repo.continue_lineage(session, lineage)
+            created = await _insert(session, "api_keys", **_key_row(world.org_a, lineage_id=lineage))
+            await session.commit()
+    return created
+
+
+async def test_a_key_continues_a_lineage_of_its_organization_by_a_rotation_only(world: World) -> None:
+    """Keelstone (block C): the application login cannot merge two lineages of one organization,
+    take a lineage of another, or begin a lineage with the id of a deleted origin key."""
+    owner = _user(world, world.a1, world.org_a)
+    hr, accounting = await _new_key(world, world.org_a), await _new_key(world, world.org_a)
+    foreign = await _new_key(world, world.org_b)
+    for allowed, lineage in ((None, accounting), (accounting, hr), (foreign, foreign)):
+        with acting_as(owner):
+            async with world.db.app() as session:
+                await api_key_repo.continue_lineage(session, allowed)
+                with pytest.raises(DBAPIError, match="lineage of its own organization only, by a rotation"):
+                    await _insert(session, "api_keys", **_key_row(world.org_a, lineage_id=lineage))
+                    await session.commit()
+    replacement = await _rotated_key(world, owner, hr)
+    await _system(world, "DELETE FROM api_keys WHERE id = :k", k=hr)
+    with acting_as(owner):
+        async with world.db.app() as session:
+            with pytest.raises(DBAPIError, match="begins a lineage of its own"):
+                await _insert(session, "api_keys", **_key_row(world.org_a, id=hr))
+                await session.commit()
+    assert await _system(world, "SELECT lineage_id FROM api_keys WHERE id = :k", k=replacement) == [(hr,)]
+
+
+async def test_concurrent_deletions_of_the_last_keys_of_a_lineage_delete_its_conversations(world: World) -> None:
+    """Keelstone (block C): the deletions of the keys of one lineage take turns, so the last one sees
+    the others gone and deletes the lineage's conversations (two sessions at once)."""
+    owner = _user(world, world.a1, world.org_a)
+    first = await _new_key(world, world.org_a)
+    second = await _rotated_key(world, owner, first)
+    conversation = await _seed(world, "conversations", organization_id=world.org_a, api_key_id=first,
+                               api_key_lineage_id=first)
+    async with world.db.system() as one, world.db.system() as other:
+        await one.execute(text("DELETE FROM api_keys WHERE id = :k"), {"k": first})
+        waiting = asyncio.create_task(other.execute(text("DELETE FROM api_keys WHERE id = :k"), {"k": second}))
+        await asyncio.sleep(0.5)
+        assert not waiting.done(), "the second deletion of the lineage waits for the first"
+        await one.commit()
+        await waiting
+        await other.commit()
+    assert await _system(world, "SELECT id FROM conversations WHERE id = :c", c=conversation) == []
+
+
+async def test_an_api_key_reaches_only_the_conversations_it_created(world: World) -> None:
+    """Keelstone (block C, maintainer decision): the API keys of one organization are isolated from
+    each other (the key of an HR integration does not read those of the accounting one). A key
+    reaches the conversations of its lineage: those it created and those of the keys of the same
+    integration, before and after a rotation; people reach none of them, as before; the
+    conversations of a lineage are deleted with its last key."""
+    hr, accounting = await _new_key(world, world.org_a), await _new_key(world, world.org_a)
+    first, second = _key(world, *Scope, key=hr), _key(world, *Scope, key=accounting)
+    by_hr = {"api_key_id": hr, "api_key_lineage_id": hr}
+    payroll = await _allowed_insert(world, first, "conversations", organization_id=world.org_a, **by_hr)
+    await _seed(world, "messages", conversation_id=payroll, role="user", content="salaries")
+    assert await _ids(world, first, "conversations") == {payroll}
+    assert await _ids(world, second, "conversations") == set()
+    assert await _ids(world, second, "messages", "conversation_id") == set()
+    await _refused(world, second, "UPDATE conversations SET title = 'x' WHERE id = :c", c=payroll)
+    await _refused(world, second, "DELETE FROM conversations WHERE id = :c", c=payroll)
+    await _refused(world, second, "INSERT INTO messages (id, conversation_id, role, content) VALUES (:i, :c, 'user', 'x')",
+                   i=uuid.uuid4(), c=payroll)
+    # A key creates a conversation in its own name only, and never gives one away.
+    await _refused_insert(world, second, "conversations", organization_id=world.org_a, **by_hr)
+    await _refused_insert(world, second, "conversations", organization_id=world.org_a, api_key_id=accounting,
+                          api_key_lineage_id=hr)
+    await _refused_insert(world, second, "conversations", organization_id=world.org_a)
+    await _refused(world, first, "UPDATE conversations SET api_key_id = :k WHERE id = :c", k=accounting, c=payroll)
+    await _refused(world, first, "UPDATE conversations SET api_key_lineage_id = :k WHERE id = :c", k=accounting,
+                   c=payroll)
+    # A principal without a key (a workload credential) reaches none.
+    assert await _ids(world, _key(world, *Scope), "conversations") == set()
+    await _refused_insert(world, _key(world, *Scope), "conversations", organization_id=world.org_a)
+    # People: the owner reads no conversation of a key, and creates none in a key's name.
+    owner = _user(world, world.a1, world.org_a)
+    assert payroll not in await _ids(world, owner, "conversations")
+    with acting_as(owner):
+        async with world.db.app() as session:
+            with pytest.raises(DBAPIError, match=r"one_principal|row-level security"):
+                await _insert(session, "conversations", user_id=world.a1, organization_id=world.org_a, **by_hr)
+                await session.commit()
+    await _refused(world, owner, "UPDATE api_keys SET lineage_id = :l WHERE id = :k", l=hr, k=accounting)
+    # The replacement of a rotated key acts with its lineage, also once the key it replaced is gone.
+    rotated = await _rotated_key(world, owner, hr)
+    assert await _ids(world, _key(world, *Scope, key=rotated, lineage=hr), "conversations") == {payroll}
+    await _system(world, "DELETE FROM api_keys WHERE id = :k", k=hr)
+    assert await _system(world, "SELECT api_key_id, api_key_lineage_id FROM conversations WHERE id = :c",
+                         c=payroll) == [(None, hr)]
+    assert await _ids(world, _key(world, *Scope, key=rotated, lineage=hr), "conversations") == {payroll}
+    # A lineage with no key left: its conversations are reached by nobody, and deleted with it.
+    await _system(world, "DELETE FROM api_keys WHERE id = :k", k=rotated)
+    assert await _system(world, "SELECT id FROM conversations WHERE id = :c", c=payroll) == []
+    assert await _system(world, "SELECT count(*) FROM messages WHERE conversation_id = :c", c=payroll) == [(0,)]
 
 
 async def test_a_temporary_table_does_not_stand_in_for_a_table_of_the_rules(world: World) -> None:
@@ -708,7 +922,7 @@ async def _seed(world: World, table: str, **values: object) -> uuid.UUID:
 async def test_only_the_system_writes_audit_entries_without_an_actor(world: World) -> None:
     """Keelstone (block B): an entry without an actor is the system's own and names its user; an
     API key of the organization cannot write one."""
-    key = Principal(organization_id=world.org_a, service=True)
+    key = Principal(organization_id=world.org_a, service=True, scopes=ALL_SCOPES)
     await _refused_insert(world, key, "app_admin_audit_logs", actor_user_id=None, action="session.ended",
                           organization_id=world.org_a, details={"user_id": str(world.a1)})
     await _allowed_insert(world, key, "app_admin_audit_logs", actor_user_id=world.a1, action="api_key.used",
@@ -839,7 +1053,7 @@ async def test_a_conversation_is_not_created_as_a_public_demo(world: World) -> N
     """Demos are shown to anonymous visitors: only the platform administration marks them."""
     for principal, owner in (
         (_user(world, world.a1, world.org_a), world.a1),
-        (Principal(organization_id=world.org_a, service=True), None),
+        (Principal(organization_id=world.org_a, service=True, scopes=ALL_SCOPES), None),
     ):
         await _refused_insert(world, principal, "conversations", user_id=owner,
                               organization_id=world.org_a, is_demo=True)

@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from app.schemas.base import BaseSchema, StoredText, TimestampSchema
 
@@ -80,6 +80,18 @@ class MessageCreate(MessageBase):
 
     model_name: StoredText | None = Field(default=None, max_length=100, description="AI model used")
     tokens_used: int | None = Field(default=None, ge=0, description="Token count")
+
+
+class ClientMessageCreate(BaseSchema):
+    """A message a client adds to a conversation (Keelstone, block C): a user message only.
+
+    Assistant and system messages, the model, the token count and the reasoning trace are written
+    by the server: a system message from a client would reach the model as an instruction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user"] = Field(default="user", description="Message role: user only")
+    content: StoredText = Field(..., description="Message content")
 
 
 class MessageFileRead(BaseSchema):

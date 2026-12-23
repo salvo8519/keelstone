@@ -82,8 +82,10 @@ def test_other_answers_pass_lint_and_type_checks(
     _run(["uv", "run", "python", "-c", "import app.main"], backend)
     _run(["uv", "run", "ruff", "check", "app", "tests", "cli"], backend)
     _run(["uv", "run", "ty", "check"], backend)
-    # Every setting rendered with these answers has an effect (issue 84): seconds, no database.
-    _run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_settings.py"], backend)
+    # Every setting rendered with these answers has an effect (issue 84), and every agent
+    # framework says who its turns run for (block C): seconds, no database.
+    quick = ["tests/test_settings.py", "tests/test_agent_principal.py"]
+    _run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *quick], backend)
 
 
 # The agent tests of Pydantic Deep: history across turns and resumed conversations (#92).

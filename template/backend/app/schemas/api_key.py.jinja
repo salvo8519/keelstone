@@ -61,6 +61,10 @@ class ApiKeyRead(BaseSchema):
     replaced_by_id: UUID | None = None
     # Keelstone (block B): who created the key (None once that account is deleted).
     created_by_user_id: UUID | None = None
+    # Keelstone (block C): whether its creator is still a member in force (the list of keys only).
+    # A key outlives its creator's suspension, removal or departure: owners and admins see it here
+    # and decide on it.
+    creator_in_force: bool | None = None
 
 
 class ApiKeyCreated(ApiKeyRead):
@@ -79,6 +83,7 @@ class ApiKeyIntrospection(BaseSchema):
 
     organization_id: UUID
     prefix: str
-    scopes: list[str]
+    granted_scopes: list[str] = Field(description="The scopes the key was granted.")
+    scopes: list[str] = Field(description="The scopes it acts with: those granted and those they imply.")
     expires_at: datetime | None = None
 {%- endif %}

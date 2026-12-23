@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AlreadyExistsError, AuthorizationError, BadRequestError, NotFoundError
 from app.db.models.knowledge_base import KBScope, KnowledgeBase
 from app.db.models.organization import ORG_WRITER_ROLES
+from app.db.tenancy import acting_as_service
 from app.repositories import conversation_repo, knowledge_base_repo, member_repo, organization_repo
 from app.repositories import sync_source as sync_source_repo
 from app.schemas.knowledge_base import KnowledgeBaseCreate, KnowledgeBaseUpdate
@@ -140,7 +141,7 @@ class KnowledgeBaseService:
 
     async def list_accessible(
         self,
-        user_id: UUID,
+        user_id: UUID | None,
         organization_id: UUID | None = None,
     ) -> list[KnowledgeBase]:
         return await knowledge_base_repo.get_accessible(
@@ -149,7 +150,7 @@ class KnowledgeBaseService:
 
     async def list_accessible_collection_names(
         self,
-        user_id: UUID,
+        user_id: UUID | None,
         organization_id: UUID | None = None,
     ) -> list[str]:
         """Return the distinct collection names of all KBs visible to this user.
@@ -276,9 +277,10 @@ class KnowledgeBaseService:
         self,
         kb_id: UUID,
         *,
-        user_id: UUID,
+        user_id: UUID | None,
         organization_id: UUID | None = None,
     ) -> KnowledgeBase:
+        """A knowledge base the caller reads (``user_id`` None: an API key of ``organization_id``)."""
         kb = await knowledge_base_repo.get_by_id(self.db, kb_id)
         if not kb:
             raise NotFoundError(message="Knowledge base not found", details={"kb_id": str(kb_id)})
@@ -289,11 +291,12 @@ class KnowledgeBaseService:
         self,
         kb_id: UUID,
         *,
-        user_id: UUID,
+        user_id: UUID | None,
         organization_id: UUID | None,
         is_app_admin: bool,
     ) -> KnowledgeBase:
-        """A knowledge base the user may change (Keelstone: reading one is not enough).
+        """A knowledge base the user may change (Keelstone: reading one is not enough). With
+        ``user_id`` None, an API key: its organization's knowledge bases only (block C).
 
         Raises:
             NotFoundError: The knowledge base does not exist or is not visible to the user.
@@ -459,7 +462,7 @@ class KnowledgeBaseService:
         self,
         kb: KnowledgeBase,
         *,
-        user_id: UUID,
+        user_id: UUID | None,
         organization_id: UUID | None,
     ) -> None:
         if kb.scope == KBScope.APP.value:
@@ -499,7 +502,7 @@ class KnowledgeBaseService:
         self,
         kb: KnowledgeBase,
         *,
-        user_id: UUID,
+        user_id: UUID | None,
         organization_id: UUID | None,
         is_app_admin: bool,
     ) -> None:
@@ -516,6 +519,12 @@ class KnowledgeBaseService:
             return
         if not organization_id or str(kb.organization_id) != str(organization_id):
             raise AuthorizationError(message="Not a member of this knowledge base's organization")
+        if user_id is None:
+            # Keelstone (block C): an API key of the organization; its scope (knowledge:write) is
+            # checked by the route and by row level security.
+            if not acting_as_service():
+                raise AuthorizationError(message="Not a member of this knowledge base's organization")
+            return
         await self._check_org_writer(organization_id, user_id)
 
     async def _check_create_permission(

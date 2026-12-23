@@ -49,16 +49,20 @@ async def list_members(
     return OrganizationMemberList(items=items, total=total)
 
 
-@router.patch("/{org_id}/members/{target_user_id}", response_model=OrganizationMemberRead)
+@router.patch("/{org_id}/members/{target_user_id}", response_model=MemberAccessRead)
 async def update_member_role(
     org_id: UUID,
     target_user_id: UUID,
     data: OrganizationMemberUpdate,
     service: MemberSvc,
+    api_keys: ApiKeySvc,
     user: CurrentUser,
 ) -> Any:
-    """Change a member's role. Requires Owner or Admin."""
-    return _read(*await service.change_role(org_id, target_user_id, data.role, requester_id=user.id))
+    """Change a member's role. Requires Owner or Admin. The answer lists the organization's API
+    keys the member created that still authenticate: their scopes do not follow the new role."""
+    changed = await service.change_role(org_id, target_user_id, data.role, requester_id=user.id)
+    keys = await api_keys.usable_created_by(org_id, target_user_id)
+    return MemberAccessRead(**_read(*changed).model_dump(), api_keys=[ApiKeyRead.model_validate(key) for key in keys])
 
 
 async def _access_changed(
