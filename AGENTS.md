@@ -108,9 +108,23 @@ profile README, the portfolio site and the LinkedIn carousels.
 
 | Tier | Pull requests | Gate before merge |
 | --- | --- | --- |
-| Small | Documentation, tooling, CI | `just check`, green pipeline |
-| Substantial | Changes to `template/` | One review pass by an agent other than the author, render tests of the affected answers |
+| Small | Documentation, tooling, CI | `just check`, green pull request gate |
+| Substantial | Changes to `template/` | One review pass by an agent other than the author, render tests of the affected answers, the checks of the default project the change affects (`just test-affected`) |
 | Security | Authentication, tenancy, API keys, secrets | Review plus maintainer approval |
+
+The pull request gate (`.github/workflows/ci.yml`) is fast and runs only the checks of the
+generated project that a change reaches; the release gate (`.github/workflows/release.yml`)
+runs every check, the production stack and the end-to-end suite, on a tag, on demand and every
+night. A failing release gate opens an issue labelled `ci-nightly`. See
+`docs/en/project/ci.md`.
+
+## Before a release
+
+1. The release gate is green on the commit to tag (run it by hand if the nightly run is older).
+2. The default project has been used as a user would (`docs/en/project/ci.md`, Before a
+   release): stack started, sign-in, organization, invitation, API key, a conversation.
+3. The pipeline of a generated project is green on its own repository.
+4. The release notes are built from `changes/`.
 
 ## Commands
 
@@ -119,8 +133,9 @@ profile README, the portfolio site and the LinkedIn carousels.
 | Set up | `uv sync --all-groups` |
 | Full gate | `uv run just check` |
 | Render the template with the defaults | `uv run just render` |
-| Test the template (render matrix) | `uv run just test` |
-| Test a generated project end to end | `uv run just test-generated` |
+| Test the template (tooling unit tests and render matrix) | `uv run just test` |
+| Checks of the default project that the branch affects (pull request gate) | `uv run just test-affected` (plan only: `uv run just affected`) |
+| Every check of the generated project (release gate) | `uv run just test-generated` |
 | Format | `uv run just fmt` |
 | Build and preview the documentation | `uv run just docs` / `uv run just docs-serve [it]` |
 | Translation status | `uv run just i18n-status` |

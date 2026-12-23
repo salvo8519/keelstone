@@ -45,6 +45,7 @@ nav = [
     ] },
     "project/provenance.md",
     "project/contributing.md",
+    "project/ci.md",
     "project/mutation-testing.md",
     "project/release-notes.md",
     "project/changelog.md",

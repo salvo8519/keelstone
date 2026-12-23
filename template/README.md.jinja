@@ -99,8 +99,7 @@ make run
 | `make prod` | `docker-compose.prod.yml` | Production behind Traefik with TLS. Requires `backend/.env` with real secrets, `DOMAIN` and `ACME_EMAIL`. |
 
 Each has `-down` and `-logs` siblings (`make prod-local-down`). `make prod-local-check` proves
-that the rehearsal answers (API health and readiness{% if use_frontend %}, frontend{% endif %}), as CI does on every
-change, and `make prod-local-clean` removes it with its data. For Kubernetes, see `kubernetes/`.
+that the rehearsal answers (API health and readiness{% if use_frontend %}, frontend{% endif %}), as CI does, and `make prod-local-clean` removes it with its data. For Kubernetes, see `kubernetes/`.
 
 ---
 

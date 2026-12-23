@@ -274,7 +274,8 @@ assembled.
 ```bash
 uv sync --all-groups
 uv run just check            # house style, YAML, tooling, translations, render tests
-uv run just test-generated   # render the defaults and run the generated project's checks
+uv run just test-affected    # render the defaults and run the checks the branch affects
+uv run just test-generated   # every check of the generated project (the release gate)
 uv run just skills           # install the official component skills for agents
 uv run just docs             # build the documentation site with Zensical, both editions, strict
 ```

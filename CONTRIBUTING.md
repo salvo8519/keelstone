@@ -23,8 +23,10 @@ uv run just skills        # optional: official skills for coding agents
 4. Record every change to an imported file in the table of `PROVENANCE.md`.
 5. Write the test first where it pays: a render test in `tests/`, or a test of the generated
    backend in `template/backend/tests/`.
-6. Run `uv run just check`, and `uv run just test-generated` for changes to the backend or
-   frontend of the template.
+6. Run `uv run just check`, and `uv run just test-affected` for changes to the template: it
+   renders the default project and runs the checks the branch reaches, as the pull request
+   gate does (`docs/en/project/ci.md`). `uv run just test-generated` runs all of them, as the
+   release gate does.
 7. Open a pull request with the template in `.github/pull_request_template.md`. Commits follow
    Conventional Commits, in English; the pull request is squash-merged.
 
@@ -47,10 +49,12 @@ Every tool and action is pinned, in the repository and in generated projects. De
 and the template's frontend packages, each release after a seven-day cooldown. It cannot see
 the pins inside the template: the commit SHAs of the actions in
 `template/.github/workflows/ci.yml.jinja` and the tool versions in `copier.yml`
-(`uv_version`, `bun_version`, `oasdiff_version`, `garage_image`). Update those by hand: take
+(`uv_version`, `bun_version`, `oasdiff_version`, `gitleaks_version` with `gitleaks_sha256`,
+`garage_image`). Update those by hand: take
 the commit of a release tag with `git ls-remote https://github.com/<owner>/<repo>
 refs/tags/<tag>` (the `^{}` line for an annotated tag) and keep the version in the comment.
-`tests/test_render.py` keeps the uv and Bun versions of this pipeline equal to the template's.
+`tests/test_render.py` keeps the uv, Bun and gitleaks versions of this repository's workflows
+equal to the template's.
 
 The backend packages of generated projects are resolved at `dependency_cutoff` in `copier.yml`
 (decision record 0004). Move it with `uv run just backend-cutoff`, then run `uv run just test`

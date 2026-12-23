@@ -380,9 +380,20 @@ def test_pipelines_call_existing_make_targets(render: Render, case: str) -> None
 
 
 def test_repository_ci_uses_the_tool_versions_of_the_template() -> None:
-    env = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-    assert env["env"]["UV_VERSION"] == _template_default("uv_version")
-    assert env["env"]["BUN_VERSION"] == _template_default("bun_version")
+    expected = {
+        "UV_VERSION": _template_default("uv_version"),
+        "BUN_VERSION": _template_default("bun_version"),
+        "GITLEAKS_VERSION": _template_default("gitleaks_version"),
+        "GITLEAKS_SHA256": _template_default("gitleaks_sha256"),
+    }
+    seen = set()
+    for path in (ROOT / ".github" / "workflows").glob("*.yml"):
+        env = yaml.safe_load(path.read_text(encoding="utf-8")).get("env", {})
+        for name, version in expected.items():
+            if name in env:
+                assert env[name] == version, (path.name, name)
+                seen.add((path.name, name))
+    assert {("ci.yml", name) for name in expected} <= seen
 
 
 @pytest.mark.parametrize("case", list(CASES))

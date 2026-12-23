@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from affected import TYPE_CHECKED_ANSWERS, backend_tests_from_env
 from conftest import ROOT, Render
 from test_docs_site import assert_inter_is_served, google_font_references
 
@@ -35,36 +36,21 @@ def test_default_project_backend_passes_its_checks(render: Render) -> None:
     # The type check of the generated CI (lint job): a break of it once reached a release.
     _run(["uv", "run", "ty", "check"], backend)
     _run(["uv", "run", "python", "-m", "app.core.i18n_catalog", "check"], backend)
-    # With coverage, as the generated CI runs it: its threshold (fail_under) is a gate too.
     pytest = ["uv", "run", "pytest", "-q", "-rs", "-p", "no:cacheprovider"]
-    summary = _run([*pytest, "--cov=app", "--cov-report="], backend)
+    selected = backend_tests_from_env()  # the pull request gate (scripts/affected.py)
+    if selected is None:
+        # With coverage, as the generated CI runs it: its threshold (fail_under) is a gate too.
+        summary = _run([*pytest, "--cov=app", "--cov-report="], backend)
+    else:
+        # The selection comes from the template: files rendered only with other answers are not
+        # in this project, and their type check is the answers check.
+        present = [test for test in selected if (backend / test).is_file()]
+        if not present:
+            return
+        summary = _run([*pytest, *present], backend)
     # The PostgreSQL tests (row level security, API keys, migrations) skip themselves without a
     # database; here a skip means the check did not run.
     assert "skipped" not in summary.splitlines()[-1], summary[-3000:]
-
-
-# With the default render, these cover every value of the task queue, agent framework, LLM
-# provider and vector database answers, and Logfire: code rendered only with one of them is
-# type checked, and its settings checked for an effect, before a release, not first in a
-# generated project's CI.
-TYPE_CHECKED_ANSWERS: list[dict[str, object]] = [
-    {
-        "task_backend": "celery",
-        "ai_framework": "langgraph",
-        "llm_provider": "anthropic",
-        "vector_database": "pgvector",
-        "logfire": True,
-    },
-    {
-        "task_backend": "arq",
-        "ai_framework": "langchain",
-        "llm_provider": "google",
-        "vector_database": "none",
-    },
-    {"ai_framework": "deepagents", "llm_provider": "all"},
-    {"ai_framework": "pydantic_deep", "llm_provider": "openrouter"},
-    {"llm_provider": "openai_compatible", "vector_database": "pgvector"},
-]
 
 
 def _answers_id(answers: dict[str, object]) -> str:

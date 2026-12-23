@@ -59,9 +59,10 @@ Option 3.
   and that the default project's lock equals a fresh resolution at the cutoff. The generated
   tests install with `uv sync --locked`, import the application, run the Pydantic Deep agent
   tests, and run them again after `uv lock --upgrade` at today's index, so a bound that no
-  longer holds is found before a user's update finds it. The release gate (CI on tags, `just backend-resolve`) locks every
-  combination of the answers at the cutoff (84 largest dependency sets; a subset of a set that
-  resolves resolves too) and refuses a cutoff older than 45 days.
+  longer holds is found before a user's update finds it. The release gate (`release.yml`: tags,
+  nightly and on demand; `just backend-resolve`) locks every combination of the answers at the
+  cutoff (84 largest dependency sets; a subset of a set that resolves resolves too) and refuses
+  a cutoff older than 45 days.
 - **Combinations that cannot be installed are refused.** The first run of the release check found
   one: Pydantic Deep with ARQ. Copier now refuses it.
 

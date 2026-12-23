@@ -62,13 +62,30 @@ i18n:
 i18n-status:
     python scripts/i18n.py status
 
-# Render tests of the template (answer matrix, seconds per combination).
-test:
-    python -m pytest -m "not generated"
+# Tests of the template without a generated project: the tooling's unit tests and the render
+# matrix (seconds per combination).
+test: unit test-render
 
-# Render the default project and run its own test suite (minutes).
+# Unit tests of the repository's tooling (seconds).
+unit:
+    python -m pytest -m "not generated and not render"
+
+# Render tests of the template over the answer matrix (minutes).
+test-render:
+    python -m pytest -m render
+
+# Render the default project and run every check of it, the other answers included (the
+# release gate; tens of minutes).
 test-generated:
     python -m pytest -m generated
+
+# The checks of the default project that the branch affects, against its merge base with
+# `base` (the pull request gate; scripts/affected.py). `just affected` prints the plan only.
+test-affected base="origin/main":
+    python scripts/affected.py run --base {{base}}
+
+affected base="origin/main":
+    python scripts/affected.py plan --base {{base}}
 
 # Mutation testing of the security-critical modules of the default project (minutes, not in check).
 mutation *args:

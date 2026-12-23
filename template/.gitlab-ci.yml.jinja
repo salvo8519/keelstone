@@ -188,7 +188,7 @@ security-scan:
 secret-scan:
   stage: security
   image:
-    name: ghcr.io/gitleaks/gitleaks:v8.30.1
+    name: ghcr.io/gitleaks/gitleaks:v{{ gitleaks_version }}
     entrypoint: [""]
   variables:
     GIT_DEPTH: "0"
@@ -226,8 +226,18 @@ compose:
     - apk add --no-cache bash make python3 >/dev/null
     - if [ "$CI_JOB_STATUS" = "failed" ]; then make prod-local-logs; fi
     - make prod-local-clean
+  # Keelstone: on a merge request only when it changes what the images are built from, as in
+  # the GitHub workflow; always on the default branch.
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - "**/Dockerfile*"
+        - "**/pyproject.toml"
+        - "**/uv.lock"
+        - "**/package.json"
+        - "**/bun.lock"
+        - "docker-compose*.yml"
+        - Makefile
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 # =============================================================================

@@ -1,19 +1,35 @@
 {%- if use_github_actions %}
 name: CI
 
+# Keelstone: two gates. A pull request runs the fast jobs: lint, types, the test suites, the API
+# contract, the documentation and the security scans, plus the image build and scan (docker)
+# and the production stack (compose) when it changes what the images are built from. The default
+# branch, a nightly run and a manual run run every job, the end-to-end suite (e2e) included: the
+# slow jobs pull container images, so a registry outage blocks only the pull requests that need
+# them. GitHub disables scheduled runs after 60 days without activity in a public repository.
 on:
   push:
     branches: [main, master]
   pull_request:
     branches: [main, master]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
 
 # Keelstone: jobs get a read-only token unless they ask for more (the Pages deployment).
 permissions:
   contents: read
 
+# Keelstone: a new push to a pull request cancels the run it supersedes. Other runs are grouped
+# by commit, so a run of the default branch is never cancelled by a later one.
+concurrency:
+  group: ci-${{ '{{' }} github.event_name {{ '}}' }}-${{ '{{' }} github.event_name == 'pull_request' && github.ref || github.sha {{ '}}' }}
+  cancel-in-progress: ${{ '{{' }} github.event_name == 'pull_request' {{ '}}' }}
+
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,6 +60,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16-alpine
@@ -111,6 +128,7 @@ jobs:
     # Keelstone: the official React frontend (Biome, translations, unit tests, tsc and Vite). Its
     # Playwright suite needs a running stack: job e2e.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,7 +165,9 @@ jobs:
     # `make dev`, with Mailpit for the tests that open e-mails (password reset, address change,
     # sign-in link, invitation) and the rate limits switched off for the run
     # (RATE_LIMITS_DISABLED, refused in deployed environments). Expected duration: about 15
-    # minutes, most of it the build of the backend image and the start of the stack.
+    # minutes, most of it the build of the backend image and the start of the stack. Not on pull
+    # requests (see the triggers above).
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -195,6 +215,7 @@ jobs:
     # request must not break it (oasdiff, against the target branch), and the frontend client
     # must be generated from it. See the documentation, Reference > API.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -245,6 +266,7 @@ jobs:
     # Keelstone: the documentation site (Zensical). The API and settings reference is generated
     # from the code; the build is strict (broken links fail) and translations must be current.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -279,6 +301,7 @@ jobs:
     if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
     needs: [docs]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write
@@ -291,6 +314,7 @@ jobs:
   security:
     name: Security Scan
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -320,18 +344,40 @@ jobs:
         env:
           GH_TOKEN: ${{ '{{' }} github.token {{ '}}' }}
 
-      # Keelstone: secrets committed by mistake, in the whole history (gitleaks, pinned).
+      # Keelstone: secrets committed by mistake, in the whole history (gitleaks, pinned). The
+      # release archive is cached and checked against its digest before every use, so the scan
+      # pulls no container image.
+      - name: Restore the gitleaks archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitleaks
+          key: gitleaks-{{ gitleaks_version }}-{{ gitleaks_sha256 }}
+
       - name: Scan the history for secrets
+        env:
+          ARCHIVE: gitleaks_{{ gitleaks_version }}_linux_x64.tar.gz
         run: |
-          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 \
-            git /repo --redact --no-banner --exit-code 1
+          mkdir -p ~/.cache/gitleaks && cd ~/.cache/gitleaks
+          [ -f "$ARCHIVE" ] || curl --fail --silent --show-error --location --retry 3 \
+            --output "$ARCHIVE" "https://github.com/gitleaks/gitleaks/releases/download/v{{ gitleaks_version }}/$ARCHIVE"
+          echo "{{ gitleaks_sha256 }}  $ARCHIVE" | sha256sum --check --strict -
+          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP" gitleaks
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/gitleaks" git . --redact --no-banner --exit-code 1
 
       # Keelstone: agent skills are text an agent follows. Each one is pinned (commit and content
-      # digest) and scanned before it is installed; a blocking finding fails the job.
+      # digest) and scanned before it is installed; a blocking finding fails the job. A pull
+      # request fetches them only when the lock or the installer changes.
       - name: Verify and scan the agent skills
+        env:
+          EVENT: ${{ '{{' }} github.event_name {{ '}}' }}
         run: |
-          python3 scripts/agent_skills.py install
-          python3 scripts/agent_skills.py scan
+          if [ "$EVENT" != "pull_request" ] || ! git diff --quiet HEAD^1 HEAD -- skills.lock.toml scripts/agent_skills.py; then
+            python3 scripts/agent_skills.py install
+            python3 scripts/agent_skills.py scan
+          else
+            echo "The skills lock and the installer are unchanged: nothing new to fetch."
+          fi
 {%- if use_frontend %}
 
       - name: Setup Bun
@@ -357,11 +403,40 @@ jobs:
 
 {%- if enable_docker %}
 
+  images:
+    # Keelstone: whether this run builds the images. Always outside pull requests; on a pull
+    # request, when it changes what they are built from (Dockerfiles, Python and frontend
+    # dependencies, Compose files, the Makefile that drives them).
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ '{{' }} steps.paths.outputs.build {{ '}}' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - id: paths
+        env:
+          EVENT: ${{ '{{' }} github.event_name {{ '}}' }}
+        run: |
+          build=true
+          if [ "$EVENT" = "pull_request" ] && git diff --quiet HEAD^1 HEAD -- \
+              ':(glob)**/Dockerfile*' ':(glob)**/pyproject.toml' ':(glob)**/uv.lock' \
+              ':(glob)**/package.json' ':(glob)**/bun.lock' 'docker-compose*.yml' Makefile; then
+            build=false
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
   compose:
     # Keelstone: the production stack starts, as on a server: images built, migrations applied,
     # the API healthy and ready (database and Redis){% if use_frontend %}, the frontend served{% endif %}. The stack is the local
     # rehearsal of `make prod-local` (production settings, random secrets, no Traefik); the
     # Makefile holds the Compose files and the checks, so CI and a developer run the same steps.
+    # On a pull request only when the images change (job images).
+    needs: [images]
+    if: needs.images.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -385,8 +460,13 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
-    needs: [lint, test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint, test, images]
+    # Keelstone: on a pull request that changes the images (job images), and on the default
+    # branch, the nightly run included, so a vulnerability published after the last push is found.
+    if: >-
+      needs.images.outputs.build == 'true' && (github.event_name == 'pull_request'
+      || github.ref_name == 'main' || github.ref_name == 'master')
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

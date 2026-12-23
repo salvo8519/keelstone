@@ -1,4 +1,9 @@
-# Pipeline of the Keelstone repository. The CI of generated projects lives in
+# Pull request gate of the Keelstone repository: fast jobs, each with a time limit. Only the
+# compose job pulls container images, and only when the change reaches the deployment. The
+# release gate (release.yml) calls this workflow with `full: true`, which runs every check of
+# the generated project instead of the ones the change affects, the production stack always,
+# and the checks that read external services.
+# docs/en/project/ci.md describes both gates. The CI of generated projects lives in
 # template/.github/workflows (GitHub) and template/.gitlab-ci.yml.jinja (GitLab).
 name: CI
 
@@ -6,18 +11,21 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ["v*"]
+  workflow_call:
+    inputs:
+      full:
+        description: Every check, as the release gate runs them
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-# Caches: zizmor flags every job that restores a cache in a workflow that also runs on tags. Here
-# tags only run the checks again, and the only job whose output is published (docs) uses no
-# cache, so a poisoned cache cannot reach a release. The jobs that keep a cache carry an inline
-# ignore naming this note.
+# A new push to a pull request cancels the run it supersedes. Other runs are grouped by commit,
+# so a run of main or of the release gate is never cancelled by a later one.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   UV_LINK_MODE: copy
@@ -25,30 +33,48 @@ env:
   # copier.yml; tests/test_render.py keeps them equal).
   UV_VERSION: "0.13.10"
   BUN_VERSION: "1.4.4"
+  # gitleaks, from its GitHub release, verified against this digest of the archive before every
+  # use, the cached copy included.
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  # The release gate runs without caches: nothing restored from an earlier run reaches it.
+  FULL: ${{ inputs.full }}
 
 jobs:
   check:
+    # Lint, types, house style, YAML, translations, agent mirrors, workflows (zizmor) and the
+    # unit tests of the tooling.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # the parent of the commit, for the paths it changes
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
           python-version: "3.13"
-          enable-cache: true # zizmor: ignore[cache-poisoning] (see Caches above)
+          enable-cache: ${{ !inputs.full }}
       - run: uv sync --all-groups --locked
-      - run: uv run just style yaml python skills-lock agents i18n backend-versions
+      - run: uv run just style yaml python skills-lock agents i18n backend-versions workflows unit
       # The online audits of zizmor (impostor commits, known vulnerable actions) read the
-      # GitHub API with the job's read-only token; `just check` runs the offline ones.
-      - run: uv run just workflows
+      # GitHub API: on a change of a workflow, and in the release gate.
+      - name: Online audit of the workflows
         env:
           ZIZMOR_OFFLINE: "false"
           GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$FULL" = "true" ] || ! git diff --quiet HEAD^1 HEAD -- .github template/.github; then
+            uv run just workflows
+          else
+            echo "No workflow changed: the offline audit above is enough."
+          fi
 
   render:
+    # The template rendered over the answer matrix (tests/test_render.py).
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,32 +84,18 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: "3.13"
-          enable-cache: true # zizmor: ignore[cache-poisoning] (see Caches above)
+          enable-cache: ${{ !inputs.full }}
       - run: uv sync --all-groups --locked
-      - run: uv run just test
-
-  release-versions:
-    # Release gate (tags only): every combination of the answers resolves its backend at the
-    # dependency cutoff, and the cutoff is recent (scripts/backend_versions.py, decision 0004).
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: ${{ env.UV_VERSION }}
-          python-version: "3.13"
-          enable-cache: false # a release is checked without a shared cache
-      - run: uv sync --all-groups --locked
-      - run: uv run just backend-resolve
+      - run: uv run just test-render
 
   generated:
-    # The default project, rendered and tested end to end: backend suite against a real
-    # PostgreSQL (the row level security tests must run, not skip), frontend build.
+    # The default project, rendered: lint, types and the backend tests the change reaches, plus
+    # the frontend, contract, documentation and deployment checks its paths call for
+    # (scripts/affected.py; the plan is in the job summary). Shared infrastructure, or a path
+    # no rule knows, runs everything. The release gate runs every check, the other answers
+    # included. PostgreSQL is a service container: the row level security tests run, never skip.
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.full && 60 || 30 }}
     services:
       postgres:
         image: postgres:16-alpine
@@ -106,18 +118,27 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: "3.13"
-          enable-cache: true # zizmor: ignore[cache-poisoning] (see Caches above)
+          enable-cache: ${{ !inputs.full }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ env.BUN_VERSION }}
-          no-cache: false # zizmor: ignore[cache-poisoning] (see Caches above)
+          no-cache: ${{ inputs.full == true }}
       - run: uv sync --all-groups --locked
-      - run: uv run just test-generated
+      - name: The checks the change affects (every check in the release gate)
+        run: |
+          if [ "$FULL" = "true" ]; then
+            uv run just test-generated
+          else
+            uv run just test-affected HEAD^1
+          fi
 
   compose:
-    # The default project's production stack starts: images built, migrations applied, the API
-    # healthy and ready, the frontend served. The steps are the generated project's own (the
-    # prod-local targets of its Makefile, the same its CI runs), on the default render.
+    # The production stack of the default project starts: images built, migrations applied, the
+    # API healthy and ready, the frontend served (the prod-local targets of its Makefile, the same
+    # its CI runs). On a pull request it runs when the change reaches the deploy check of
+    # scripts/affected.py (Dockerfiles, Compose files, deployment manifests, lock files, the
+    # Makefile, shared infrastructure); otherwise it says so and succeeds. The release gate
+    # always runs it. The job keeps the name the ruleset of main requires.
     runs-on: ubuntu-latest
     timeout-minutes: 40
     defaults:
@@ -127,51 +148,88 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 0 # Copier renders from the git history; the parent gives the paths
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
           python-version: "3.13"
-          enable-cache: false
-      - name: Render the default project
+          enable-cache: ${{ !inputs.full }}
+      - name: Does the change reach the deployment
+        id: deploy
         working-directory: .
         run: |
-          uv sync --locked
-          uv run just render
+          uv sync --all-groups --locked
+          if [ "$FULL" = "true" ]; then
+            echo "affected=true" >> "$GITHUB_OUTPUT"
+            echo "Release gate: the production stack is always verified."
+          else
+            uv run python scripts/affected.py affects deploy --base HEAD^1
+          fi
+      - name: Render the default project
+        if: steps.deploy.outputs.affected == 'true'
+        working-directory: .
+        run: uv run just render
       - name: Build and start the production stack, apply the migrations
+        if: steps.deploy.outputs.affected == 'true'
         run: make prod-local
       - name: Check that the stack answers
+        if: steps.deploy.outputs.affected == 'true'
         run: make prod-local-check
       - name: Logs of the stack
-        if: failure()
+        if: failure() && steps.deploy.outputs.affected == 'true'
         run: make prod-local-logs
       - name: Remove the stack and its volumes
-        if: always()
+        if: always() && steps.deploy.outputs.affected == 'true'
         run: make prod-local-clean
 
   security:
-    # Secrets in the history (gitleaks, pinned) and the supply chain of the agent skills:
-    # pinned commits and content digests, content scan before install.
+    # Secrets in the history (gitleaks) and the supply chain of the agent skills: pinned
+    # commits and content digests, content scan before install. The skills are fetched from
+    # their sources only when the lock or the installer changes, and in the release gate.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Restore the gitleaks archive
+        if: inputs.full != true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitleaks
+          key: gitleaks-${{ env.GITLEAKS_VERSION }}-${{ env.GITLEAKS_SHA256 }}
       - name: Scan the history for secrets
         run: |
-          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 \
-            git /repo --config /repo/.gitleaks.toml --gitleaks-ignore-path /repo/.gitleaksignore --redact --verbose --no-banner --exit-code 1
+          archive="$HOME/.cache/gitleaks/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          if [ ! -f "$archive" ]; then
+            mkdir -p "$(dirname "$archive")"
+            curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+              "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$(basename "$archive")"
+          fi
+          echo "$GITLEAKS_SHA256  $archive" | sha256sum --check --strict -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git . --config .gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
+            --redact --verbose --no-banner --exit-code 1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
           python-version: "3.13"
-          enable-cache: true # zizmor: ignore[cache-poisoning] (see Caches above)
+          enable-cache: ${{ !inputs.full }}
       - run: uv sync --all-groups --locked
-      - run: uv run just skills skills-check skills-scan
+      - name: Verify and scan the agent skills
+        run: |
+          if [ "$FULL" = "true" ] || ! git diff --quiet HEAD^1 HEAD -- \
+              skills.lock.toml template/skills.lock.toml.jinja template/scripts/agent_skills.py; then
+            uv run just skills skills-check skills-scan
+          else
+            echo "The skills lock and the installer are unchanged: nothing new to fetch."
+          fi
 
   docs:
+    # Both documentation sites, strict. Published from main by pages.yml.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -180,24 +238,6 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: "3.13"
-          enable-cache: false # the site is published: built without a shared cache
+          enable-cache: ${{ !inputs.full }}
       - run: uv sync --all-groups --locked
       - run: uv run just docs
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        if: github.ref == 'refs/heads/main'
-        with:
-          path: site
-
-  pages:
-    if: github.ref == 'refs/heads/main'
-    needs: [docs]
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
