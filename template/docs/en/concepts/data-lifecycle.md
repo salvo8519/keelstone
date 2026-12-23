@@ -156,6 +156,7 @@ wait for each other in a cycle.
 | Memberships, invitations, API keys, integrations | Deleted |
 | Files of the organization (stored objects) | Deleted; the bytes are removed by the daily storage cleanup |
 | Avatar | Deleted by the worker after the commit, through the outbox, and retried while the storage fails; a deletion that fails keeps it |
+| Projects of the organization (`pydantic_deep` answer) | Deleted with their conversations; their workspaces (container and volume) are removed by the worker after the commit, through the outbox |
 | Audit log | Kept; one more entry (`organization.deleted`) records who deleted the organization and its name |
 
 The rule is the one of the purge of an account: what belongs to an organization goes with it.

@@ -121,6 +121,9 @@ async def delete_with_data(db: AsyncSession, organizations: Sequence[Organizatio
     await delete_knowledge(db, await account_deletion_repo.organization_knowledge_bases(db, ids), ids)
 {%- endif %}
     await account_deletion_repo.delete_organization_conversations(db, ids)
+    # Keelstone (#88): the projects go with the organizations by cascade; their workspaces through
+    # the outbox, written here, in the same transaction.
+    await account_deletion_repo.queue_workspace_removals(db, ids)
     for org in organizations:
         if org.avatar_url:
             await enqueue(db, AVATAR_KIND, {"organization_id": str(org.id), "avatar": org.avatar_url})

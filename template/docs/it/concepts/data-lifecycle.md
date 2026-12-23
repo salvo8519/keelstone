@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: df2284a41735
+source_hash: cd7386fa6042
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -171,6 +171,7 @@ non si attendono mai a vicenda in un ciclo.
 | Appartenenze, inviti, chiavi API, integrazioni | Eliminati |
 | File dell'organizzazione (oggetti archiviati) | Eliminati; i byte vengono rimossi dalla pulizia giornaliera dell'archivio |
 | Avatar | Eliminato dal worker dopo il commit, tramite l'outbox, e ritentato finché l'archivio non risponde; un'eliminazione fallita lo conserva |
+| Progetti dell'organizzazione (risposta `pydantic_deep`) | Eliminati con le loro conversazioni; i loro workspace (container e volume) vengono rimossi dal worker dopo il commit, tramite l'outbox |
 | Registro di audit | Mantenuto; una voce in più (`organization.deleted`) registra chi ha eliminato l'organizzazione e il suo nome |
 
 La regola è quella della cancellazione definitiva di un account: ciò che appartiene a

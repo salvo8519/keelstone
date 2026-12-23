@@ -281,6 +281,24 @@ async def delete_knowledge_content(
 {%- endif %}
 
 
+async def queue_workspace_removals(db: AsyncSession, organization_ids: Sequence[UUID]) -> None:
+    """Keelstone (#88): the outbox events that remove the workspaces of the organizations' projects,
+    which their deletion cascades to (``queue_workspace_removal`` in app/db/tenancy.py)."""
+{%- if use_pydantic_deep and use_jwt %}
+    if not organization_ids:
+        return
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    await db.execute(
+        text(
+            # The schema is the security schema's name (security_schema); the values are bound.
+            f'SELECT "{schema}".queue_workspace_removal(p.id) FROM projects p'  # noqa: S608
+            " WHERE p.organization_id = ANY(:ids)"
+        ),
+        {"ids": list(organization_ids)},
+    )
+{%- endif %}
+
+
 async def delete_organizations(db: AsyncSession, organization_ids: Sequence[UUID]) -> int:
     """Delete organizations, the number deleted; members, invitations, API keys, stored objects
     and integrations go with them (ON DELETE CASCADE). Their conversations, knowledge bases and

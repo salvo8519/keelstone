@@ -841,6 +841,24 @@ def _functions(schema: str) -> list[str]:
                     array_position(ARRAY[{", ".join(f"'{role}'" for role in SUCCESSOR_ROLES)}], m.role::text),
                     m.joined_at, m.user_id
                 LIMIT 1 $$""",
+        # Keelstone (#88): writes the outbox event that removes the workspace (container and volume)
+        # of a project about to be deleted, in the transaction that deletes it; the worker removes
+        # it after the commit (app/services/project.py). The one source of that event: used by
+        # hand_over_projects and by the deletion of an organization (organization_deletion.py).
+        # Idempotent; nothing without the project tables.
+        f"""CREATE OR REPLACE FUNCTION {S}.queue_workspace_removal(project uuid) RETURNS void
+            LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                IF to_regclass('projects') IS NULL THEN
+                    RETURN;
+                END IF;
+                INSERT INTO outbox_events (id, kind, payload, idempotency_key)
+                SELECT gen_random_uuid(), '{PROJECT_WORKSPACE_REMOVAL}',
+                    jsonb_build_object('container_name', p.container_name, 'volume_name', p.volume_name),
+                    '{PROJECT_WORKSPACE_REMOVAL}:' || p.id
+                  FROM projects p WHERE p.id = project
+                ON CONFLICT (idempotency_key) DO NOTHING;
+            END $$""",
         # Keelstone (#88): the projects of ``org`` that ``departed`` owned, once their membership has
         # ended (by any path: a removal, leaving, an account's purge): a project with other members
         # passes to the organization's successor, audited; one with nobody else is deleted with its
@@ -871,11 +889,7 @@ def _functions(schema: str) -> list[str]:
                             'project', project.id::text,
                             jsonb_build_object('{SUBJECT_DETAIL}', departed, 'new_owner_id', successor));
                     ELSE
-                        INSERT INTO outbox_events (id, kind, payload, idempotency_key)
-                        VALUES (gen_random_uuid(), '{PROJECT_WORKSPACE_REMOVAL}',
-                            jsonb_build_object('container_name', project.container_name,
-                                               'volume_name', project.volume_name),
-                            '{PROJECT_WORKSPACE_REMOVAL}:' || project.id);
+                        PERFORM {S}.queue_workspace_removal(project.id);
                         DELETE FROM projects WHERE id = project.id;
                     END IF;
                 END LOOP;
