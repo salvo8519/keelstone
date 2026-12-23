@@ -18,6 +18,7 @@ from app.db.models.knowledge_base import KBScope
 from app.repositories import knowledge_base_repo
 {%- endif %}
 from app.schemas.rag import RAGSyncLogItem, RAGSyncLogList
+from app.services.rag.models import IngestionFailure
 {%- if use_celery %}
 from app.worker.tasks.rag_tasks import sync_collection_task, sync_kwargsrepr
 {%- elif use_taskiq %}
@@ -124,6 +125,15 @@ class RAGSyncService:
             )
         return log
 
+    async def start_attempt(self, sync_id: str) -> bool:
+        """Keelstone: a worker starts the sync; False when it is no longer running (failed by the
+        sweeper of unfinished jobs, cancelled, finished) or gone, and must not run."""
+        return await sync_log_repo.start_attempt(self.db, UUID(sync_id))
+
+    async def abandon(self, sync_id: str) -> bool:
+        """Keelstone: end a sync still running whose run could not be queued (failed, to retry)."""
+        return await sync_log_repo.abandon(self.db, UUID(sync_id), error_message=IngestionFailure.SYNC)
+
     async def create_sync_log(
         self,
         *,
@@ -169,6 +179,9 @@ class RAGSyncService:
             collection_name=collection_name,
             mode=mode,
         )
+        # Keelstone: committed before the run is queued, so the worker finds the sync log (it
+        # skips a sync that is not running).
+        await self.db.commit()
 {%- if use_celery %}
         task_kwargs = {
             "sync_log_id": str(sync_log.id),

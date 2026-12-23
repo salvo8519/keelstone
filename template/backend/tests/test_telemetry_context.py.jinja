@@ -292,7 +292,7 @@ async def test_an_ingestion_job_runs_in_the_trace_of_its_upload(
     async def upload() -> trace.Span:
         telemetry_context.bind(organization_id=organization_id, principal_type=PrincipalType.USER)
         with trace.get_tracer(__name__).start_as_current_span("POST /rag/upload") as span:
-            await RAGDocumentService(MagicMock())._enqueue_ingestion(
+            await RAGDocumentService(MagicMock(commit=AsyncMock()))._enqueue_ingestion(
                 doc_id="d", collection_name="kb", stored_object_id="o", filename="a.txt", replace=False
             )
             return span

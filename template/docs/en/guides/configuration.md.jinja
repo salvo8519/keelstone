@@ -400,6 +400,9 @@ removed). OpenRouter serves the embeddings, with `OPENROUTER_API_KEY`, under the
 {%- endif %}
 | `RAG_HYBRID_SEARCH` | `false` | Enable BM25 + vector hybrid search |
 | `RAG_LOCAL_SYNC_ROOT` | (unset) | The only directory `POST /api/v1/rag/sync/local` may read; unset, local sync is refused in staging and production |
+{%- if use_celery or use_taskiq or use_arq %}
+| `RAG_STALE_JOB_MARGIN_MINUTES` | `15` | Minutes beyond the longest run of the task backend before a document left processing, or a sync left running, is marked failed (5 to 1440) |
+{%- endif %}
 {%- if rag_ocr %}
 | `RAG_ENABLE_OCR` | `false` | OCR fallback for scanned PDF pages |
 {%- endif %}
@@ -501,6 +504,39 @@ parser to configure.
 | `SLACK_APP_TOKEN` | (empty) | Slack app-level token (`xapp-...`) for Socket Mode (development only) |
 {%- endif %}
 
+{%- endif %}
+
+{%- if enable_rag and (use_celery or use_taskiq or use_arq) %}
+
+## Time limits of ingestion and sync jobs
+
+The limits are code, not settings: they are defined once in `app/worker/limits.py` and read by
+the task backend, the parsers and the sweeper of unfinished jobs
+(`docs/en/concepts/document-storage.md`). Every task backend applies the same ones:
+
+| Job | Soft limit | Hard limit |
+|-----|------------|------------|
+| Ingestion of a document | 5 minutes | 6 minutes |
+| Sync of a directory or a source | 10 minutes | 12 minutes |
+
+At the soft limit the attempt stops, with the reason "took longer than its time limit". On
+Taskiq and ARQ the task stops it with `asyncio.timeout` and marks its document or sync failed at
+once; files are parsed in a thread, so that the limit can stop a parse. On Celery the attempt
+raises, the task is retried, and the reason is recorded after its last attempt. The hard limit
+of the backend is the backstop: it ends a task that did not stop, and leaves its document or
+sync to the sweeper. On Taskiq the ingestion and sync tasks had no limit before, and on ARQ they
+had the 5 minutes of every job.
+{%- if use_liteparse or use_all_pdf_parsers %}
+
+`LITEPARSE_TIMEOUT_SECONDS` defaults to, and cannot exceed, a minute before the soft limit of the
+ingestion: a parse stops first, so its document fails with its reason instead of with the task.
+{%- endif %}
+
+{%- if use_celery %}
+
+A task whose worker process died (out of memory) is retried with its retries
+(`task_retry_on_worker_lost`, Celery 5.7) instead of being requeued at once for ever.
+{%- endif %}
 {%- endif %}
 
 {%- if use_celery %}

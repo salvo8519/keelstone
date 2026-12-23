@@ -21,7 +21,7 @@ from app.worker.tasks import rag_tasks
 def _service_with_stored_object(monkeypatch: pytest.MonkeyPatch) -> RAGDocumentService:
     stored = MagicMock(id=uuid4(), size=5)
     monkeypatch.setattr(module.StoredObjectService, "store", AsyncMock(return_value=stored))
-    return RAGDocumentService(MagicMock())
+    return RAGDocumentService(MagicMock(commit=AsyncMock()))
 
 
 def _task(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
@@ -68,7 +68,7 @@ async def test_upload_is_enqueued_on_the_task_backend(monkeypatch: pytest.Monkey
 async def test_retry_queues_the_document_again(monkeypatch: pytest.MonkeyPatch) -> None:
     """Upstream reset the status and queued nothing: the document stayed "processing"."""
     task = _task(monkeypatch)
-    service = RAGDocumentService(MagicMock())
+    service = RAGDocumentService(MagicMock(commit=AsyncMock()))
     failed = MagicMock(id=uuid4(), status="error", stored_object_id=uuid4(), collection_name="kb", filename="a.txt")
     monkeypatch.setattr(service, "get_document", AsyncMock(return_value=failed))
     monkeypatch.setattr(module.rag_document_repo, "start_retry", AsyncMock(return_value=failed))
@@ -79,7 +79,7 @@ async def test_retry_queues_the_document_again(monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.anyio
 async def test_retry_refuses_a_document_without_its_original(monkeypatch: pytest.MonkeyPatch) -> None:
-    service = RAGDocumentService(MagicMock())
+    service = RAGDocumentService(MagicMock(commit=AsyncMock()))
     synced = MagicMock(id=uuid4(), status="error", stored_object_id=None)
     monkeypatch.setattr(service, "get_document", AsyncMock(return_value=synced))
     with pytest.raises(BadRequestError):

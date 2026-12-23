@@ -110,6 +110,21 @@ class RAGDocumentService:
             )
         return doc
 
+    async def start_attempt(self, doc_id: str) -> tuple[RAGDocument, bool]:
+        """Keelstone: a worker starts ingesting the document; whether it is still processing.
+
+        A started attempt is recorded on the document, for the sweeper of unfinished jobs
+        (``app/services/rag/stale_jobs.py``). A document no longer processing is returned as it
+        is: the sweeper failed it, or another run ingested it.
+
+        Raises:
+            NotFoundError: If document does not exist.
+        """
+        started = await rag_document_repo.start_attempt(self.db, UUID(doc_id))
+        if started is not None:
+            return started, True
+        return await self.get_document(doc_id), False
+
     async def create_document(
         self,
         *,
@@ -236,7 +251,11 @@ class RAGDocumentService:
         Keelstone: the task backends get ids only; the worker reads the file name from the
         document, since the backends log the arguments of tasks (``filename`` serves the
         in-process ingestion, which logs none).
+
+        The document is committed first: a worker that took the task before the request ended
+        found no document, or one not yet processing, and ingested nothing.
         """
+        await self.db.commit()
 {%- if use_celery %}
         from app.worker.tasks.rag_tasks import ingest_document_task
         ingest_document_task.delay(

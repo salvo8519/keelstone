@@ -6,9 +6,24 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from arq import cron
+{%- if enable_rag %}
+from arq.worker import func
+{%- endif %}
 
 from app.core.config import settings
 from app.worker.arq_pool import REDIS_SETTINGS
+from app.worker.limits import (
+    ARQ_JOB_TIMEOUT,
+    ARQ_MAX_TRIES,
+{%- if enable_rag %}
+    INGESTION_MAX_RETRIES,
+    INGESTION_TIME_LIMIT,
+    SOURCE_SYNC_MAX_RETRIES,
+    STALE_SWEEP_EVERY_MINUTES,
+    SYNC_MAX_RETRIES,
+    SYNC_TIME_LIMIT,
+{%- endif %}
+)
 from app.worker.telemetry import setup_worker, shutdown_worker, traced
 {%- if enable_rag %}
 from app.worker.tasks.rag_tasks import (
@@ -17,6 +32,7 @@ from app.worker.tasks.rag_tasks import (
     sync_collection_task,
     sync_single_source_task,
 )
+from app.worker.tasks.rag_sweep_tasks import sweep_stale_rag_jobs_task
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
 from app.worker.tasks.account_deletion_tasks import purge_deleted_accounts_task
@@ -60,9 +76,12 @@ class WorkerSettings:
 {%- if enable_rag %}
         # Keelstone: the jobs the API enqueues by name are registered (upstream registered only
         # the sync of one source, so uploads and local syncs never ran).
-        traced(ingest_document_task),
-        traced(sync_collection_task),
-        traced(sync_single_source_task),
+        # Keelstone: with the time limits and runs of every backend (app/worker/limits.py), which
+        # the sweeper of unfinished jobs reads; upstream gave them the 300 seconds of every job.
+        func(traced(ingest_document_task), timeout=INGESTION_TIME_LIMIT, max_tries=INGESTION_MAX_RETRIES + 1),
+        func(traced(sync_collection_task), timeout=SYNC_TIME_LIMIT, max_tries=SYNC_MAX_RETRIES + 1),
+        func(traced(sync_single_source_task), timeout=SYNC_TIME_LIMIT, max_tries=SOURCE_SYNC_MAX_RETRIES + 1),
+        traced(sweep_stale_rag_jobs_task),
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
         traced(migrate_object_task),
@@ -86,6 +105,7 @@ class WorkerSettings:
     cron_jobs = [
 {%- if enable_rag %}
         cron(traced(check_scheduled_syncs)),
+        cron(traced(sweep_stale_rag_jobs_task), minute=set(range(0, 60, STALE_SWEEP_EVERY_MINUTES))),
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
         cron(traced(cleanup_storage_task), hour=4, minute=30),
@@ -113,7 +133,10 @@ class WorkerSettings:
     on_shutdown = shutdown
 
     max_jobs = 10
-    job_timeout = 300
+    # Keelstone: from app/worker/limits.py, which the sweeper of unfinished jobs reads (the
+    # ingestion and sync jobs have their own, above).
+    job_timeout = ARQ_JOB_TIMEOUT
+    max_tries = ARQ_MAX_TRIES
     keep_result = 3600
     poll_delay = 0.5
     queue_read_limit = 100

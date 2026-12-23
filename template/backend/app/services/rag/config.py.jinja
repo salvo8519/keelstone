@@ -4,6 +4,10 @@
 from enum import StrEnum
 
 from pydantic import BaseModel, Field, model_validator
+{%- if use_liteparse or use_all_pdf_parsers %}
+
+from app.worker.limits import PARSER_TIMEOUT
+{%- endif %}
 
 
 RAG_STATUS_CHANNEL = "rag_status"
@@ -134,7 +138,8 @@ class PdfParser(BaseModel):
     # Set to e.g. "http://easyocr:8000" to use an external OCR microservice.
     liteparse_ocr_server_url: str | None = None
     liteparse_ocr_language: str = "en"
-    liteparse_timeout_seconds: float = 600.0
+    # Keelstone: below the ingestion's soft time limit (app/worker/limits.py).
+    liteparse_timeout_seconds: float = PARSER_TIMEOUT
 {%- endif %}
 
 

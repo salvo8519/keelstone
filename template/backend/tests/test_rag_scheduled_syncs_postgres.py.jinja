@@ -1,0 +1,193 @@
+{%- if enable_rag and (use_celery or use_taskiq or use_arq) %}
+"""A scheduled source is queued once while its sync runs (Keelstone).
+
+The scheduler runs every minute. It queued every due source, and a source stays due until its
+sync finishes, so a sync longer than a minute ran several times at once; the task it queued
+also queued a second run. The scheduler now opens the sync log when it queues the run and skips
+a source with a sync running, under a lock that a second scheduler skips. Against a real
+PostgreSQL, through the scheduled task of the task backend.
+"""
+
+{% if use_celery -%}
+import asyncio
+{% endif -%}
+import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from app.core.config import settings
+from app.db.models.sync_log import SyncLog
+from app.db.session import _managed_session
+from app.services.sync_source import SyncSourceService
+from app.worker.tasks import rag_tasks
+from tests.postgres import SegregatedDatabase, insert_row, require_postgres, segregated_database
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+async def database() -> AsyncIterator[SegregatedDatabase]:
+    await require_postgres("scheduled syncs")
+    async with segregated_database() as database:
+        yield database
+
+
+def _worker_sessions(database: SegregatedDatabase) -> Callable[[], AbstractAsyncContextManager[AsyncSession]]:
+    """Worker sessions on the test schema, usable from any event loop (Celery runs its own)."""
+
+    @asynccontextmanager
+    async def session() -> AsyncIterator[AsyncSession]:
+        engine = create_async_engine(
+            settings.DATABASE_URL,
+            poolclass=NullPool,
+            connect_args={"server_settings": {"search_path": database.schema}},
+        )
+        try:
+            async with _managed_session(async_sessionmaker(engine, expire_on_commit=False)) as db:
+                yield db
+        finally:
+            await engine.dispose()
+
+    return session
+
+
+@pytest.fixture
+def queued(database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """The runs the scheduler queues, (source, sync log) each."""
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", _worker_sessions(database))
+{%- if use_celery %}
+    # The task itself: its proxy resolves in the app of the calling thread, and the check runs
+    # in a thread of its own (it calls asyncio.run).
+    task = MagicMock()
+    monkeypatch.setattr(rag_tasks, "sync_single_source_task", task)
+    runs = task.delay
+{%- elif use_taskiq %}
+    runs = AsyncMock()
+    monkeypatch.setattr(rag_tasks.sync_single_source_task, "kiq", runs)
+{%- elif use_arq %}
+    runs = AsyncMock()
+    monkeypatch.setattr(rag_tasks, "enqueue", runs)
+{%- endif %}
+    return runs
+
+
+async def _tick() -> None:
+    """One run of the scheduled check, as the scheduler of the task backend runs it."""
+{%- if use_celery %}
+    await asyncio.to_thread(rag_tasks.check_scheduled_syncs)
+{%- elif use_taskiq %}
+    await rag_tasks.check_scheduled_syncs()
+{%- elif use_arq %}
+    await rag_tasks.check_scheduled_syncs({})
+{%- endif %}
+
+
+def _runs(queued: MagicMock) -> list[tuple[str, ...]]:
+    return [tuple(str(arg) for arg in call.args if arg != "sync_single_source_task") for call in queued.call_args_list]
+
+
+async def _source(database: SegregatedDatabase) -> uuid.UUID:
+    async with database.system() as session:
+        source = await insert_row(
+            session,
+            "sync_sources",
+            name="drive",
+            connector_type="s3",
+            collection_name="kb",
+            config={},
+            schedule_minutes=60,
+        )
+        await session.commit()
+        return source
+
+
+async def _logs(database: SegregatedDatabase, source: uuid.UUID) -> int:
+    async with database.system() as session:
+        return (await session.execute(select(func.count()).where(SyncLog.sync_source_id == source))).scalar_one()
+
+
+async def test_two_ticks_during_a_running_sync_queue_it_once(database: SegregatedDatabase, queued: MagicMock) -> None:
+    source = await _source(database)
+
+    await _tick()
+    await _tick()
+
+    (run,) = _runs(queued)
+    assert run[0] == str(source), "queued with the sync log it runs under"
+    assert await _logs(database, source) == 1
+
+
+async def test_a_source_whose_sync_was_swept_is_queued_again(database: SegregatedDatabase, queued: MagicMock) -> None:
+    source = await _source(database)
+    await _tick()
+    async with database.system() as session:
+        await session.execute(update(SyncLog).where(SyncLog.sync_source_id == source).values(status="error"))
+        await session.commit()
+
+    await _tick()
+
+    assert len(_runs(queued)) == 2
+
+
+async def test_two_schedulers_at_once_queue_a_source_once(database: SegregatedDatabase) -> None:
+    source = await _source(database)
+    sessions = _worker_sessions(database)
+    async with sessions() as first:
+        claimed = await SyncSourceService(first).claim_due_syncs()
+        # The first holds the source's lock: the second skips it instead of waiting.
+        async with sessions() as second:
+            assert await SyncSourceService(second).claim_due_syncs() == []
+    # Once the first committed, a later scheduler finds its sync running.
+    async with sessions() as third:
+        assert await SyncSourceService(third).claim_due_syncs() == []
+    assert [pair[0] for pair in claimed] == [str(source)]
+    assert await _logs(database, source) == 1
+
+
+async def test_a_scheduler_that_read_the_due_list_before_a_sync_ended_does_not_queue_it_again(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second scheduler read the source as due; the first ran its sync to the end before
+    the second locked it. The locked row, read again, is no longer due."""
+    from app.repositories import sync_source as sync_source_repo
+
+    source = await _source(database)
+    sessions = _worker_sessions(database)
+    async with sessions() as late:
+        stale = await sync_source_repo.get_due_for_sync(late)
+        assert [row.id for row in stale] == [source]
+        async with sessions() as first:
+            assert len(await SyncSourceService(first).claim_due_syncs()) == 1
+        async with sessions() as worker:  # the run ends: its log done, its last sync now
+            await worker.execute(update(SyncLog).where(SyncLog.sync_source_id == source).values(status="done"))
+            await SyncSourceService(worker).update_after_sync(str(source), "done")
+        monkeypatch.setattr(sync_source_repo, "get_due_for_sync", AsyncMock(return_value=stale))
+
+        assert await SyncSourceService(late).claim_due_syncs() == []
+    assert await _logs(database, source) == 1
+
+
+async def test_a_run_the_broker_refuses_ends_its_sync_and_the_others_are_queued(
+    database: SegregatedDatabase, queued: MagicMock
+) -> None:
+    refused, accepted = await _source(database), await _source(database)
+
+    def send(*args: object) -> None:
+        if str(refused) in args:
+            raise ConnectionError("the broker is down")
+
+    queued.side_effect = send
+    await _tick()
+
+    assert sorted(run[0] for run in _runs(queued)) == sorted([str(refused), str(accepted)])
+    async with database.system() as session:
+        rows = (await session.execute(select(SyncLog.sync_source_id, SyncLog.status, SyncLog.error_message))).all()
+    states = {row[0]: (row[1], row[2]) for row in rows}
+    assert states[refused] == ("error", "sync") and states[accepted] == ("running", None)
+{%- endif %}

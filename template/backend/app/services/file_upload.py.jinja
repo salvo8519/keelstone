@@ -151,6 +151,8 @@ class FileUploadService:
         try:
             from liteparse import LiteParse
 
+            from app.worker.limits import PARSER_TIMEOUT
+
             with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
                 f.write(data)
                 temp_path = f.name
@@ -158,7 +160,7 @@ class FileUploadService:
                 parser = LiteParse()
                 ocr_url = getattr(settings, "LITEPARSE_OCR_SERVER_URL", "") or None
                 ocr_lang = getattr(settings, "LITEPARSE_OCR_LANGUAGE", "en")
-                timeout_s = float(getattr(settings, "LITEPARSE_TIMEOUT_SECONDS", 600.0))
+                timeout_s = float(getattr(settings, "LITEPARSE_TIMEOUT_SECONDS", PARSER_TIMEOUT))
                 result = await parser.parse_async(
                     temp_path,
                     ocr_enabled=getattr(settings, "RAG_ENABLE_OCR", False),

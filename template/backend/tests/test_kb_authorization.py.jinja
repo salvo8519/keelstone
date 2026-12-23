@@ -325,7 +325,7 @@ def _local_sync(monkeypatch: pytest.MonkeyPatch, root: Path | None, scope: str =
     monkeypatch.setattr(
         knowledge_base_repo, "get_by_collection_name", AsyncMock(return_value=MagicMock(scope=scope))
     )
-    service = RAGSyncService(MagicMock())
+    service = RAGSyncService(MagicMock(commit=AsyncMock()))
     service.create_sync_log = AsyncMock()  # type: ignore[method-assign]
     return service
 
