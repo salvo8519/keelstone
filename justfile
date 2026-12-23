@@ -12,7 +12,7 @@ default:
     @just --list
 
 # Full local gate: run before every pull request (CI runs the same checks).
-check: style yaml python workflows skills-lock agents i18n test
+check: style yaml python workflows skills-lock agents i18n backend-versions test
     @echo "All checks passed."
 
 # House style: no icons or emoji anywhere in the repository, the template included.
@@ -36,6 +36,18 @@ python:
 # The skills lock of the repository matches the one in the template.
 skills-lock:
     python scripts/skills_lock.py --check
+
+# The dependency cutoff of generated backends is a valid UTC time in the past (decision 0004).
+backend-versions:
+    python scripts/backend_versions.py check
+
+# Every combination of the answers resolves its backend at the cutoff (index needed; release gate).
+backend-resolve:
+    python scripts/backend_versions.py resolve
+
+# Move the dependency cutoff to today minus the cooldown; then run test and test-generated.
+backend-cutoff:
+    python scripts/backend_versions.py cutoff
 
 # Claude Code mirrors generated from .agents/.
 agents:

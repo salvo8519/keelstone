@@ -339,6 +339,17 @@ dev = [
     "pre-commit>=4.0.0",
 {%- endif %}
 ]
+{%- if use_pydantic_deep %}
+
+[tool.uv]
+# Keelstone: pydantic-deep 0.3 declares no upper bound on pydantic-ai-harness. Harness 0.83 puts the
+# memory snapshot in a block that pydantic-deep reads as the user's message, so a resumed
+# conversation loses its history (issue #92), and harness 1.0 removed FileStore, which
+# pydantic-deep 0.3 imports. pydantic-deep 0.5.1 declares the same bound. It keeps uv lock,
+# copier update, Dependabot and Renovate on a working harness until the floor of pydantic-deep
+# moves to a release that supports a newer one.
+constraint-dependencies = ["pydantic-ai-harness<0.83"]
+{%- endif %}
 
 [project.scripts]
 {{ project_slug }} = "cli.commands:main"
