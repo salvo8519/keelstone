@@ -250,7 +250,7 @@ async def test_a_failed_upload_ends_as_an_error_and_can_be_retried(monkeypatch: 
         monkeypatch.setattr(rag_tasks, "_notify_ws", AsyncMock())
         monkeypatch.setattr(StoredObjectService, "copy_to_file", copy_damaged)
 
-        result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), "a.pdf", False)
+        result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), False)
 
         assert result["status"] == "error"
         # The task's vector store is closed when the task ends, failed or not.
@@ -306,7 +306,7 @@ async def test_a_successful_upload_records_its_chunk_count(monkeypatch: pytest.M
         monkeypatch.setattr(rag_tasks, "_notify_ws", AsyncMock())
         monkeypatch.setattr(StoredObjectService, "copy_to_file", copy_text)
 
-        result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), "a.txt", False)
+        result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), False)
 
         written = store.insert_document.await_args.kwargs["document"]
         async with db.system() as session:

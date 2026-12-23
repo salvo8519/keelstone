@@ -28,6 +28,7 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
+from app.core.log_privacy import error_trace
 from app.core.sanitize import ip_prefix
 
 
@@ -284,6 +285,10 @@ def exit_job(error: BaseException | None = None) -> None:
     _running_job.set(None)
     if error is not None:
         span = trace.get_current_span()
-        span.record_exception(error)
+        # Keelstone: the type and the frames of the error, never its message, which may name a
+        # file or carry content (app/core/log_privacy.py).
+        span.record_exception(
+            error, attributes={"exception.message": "", "exception.stacktrace": error_trace(error)}
+        )
         span.set_status(Status(StatusCode.ERROR, type(error).__name__))
     stack.close()

@@ -58,6 +58,12 @@ applies this principle; a feature that would cross it is refused, not billed to 
 - A turn already started when a member is removed from its organization, or a conversation share
   is revoked, finishes: the checks run when a turn starts, not during it. The exposure is bounded
   to that one turn, and its usage is counted for the organization it started in.
+- Sentry, when a deployment enables it, receives the message of every error it captures: the
+  local variables of stack frames are off (`include_local_variables=False`), but an error message
+  may name a file; there is no `before_send` filter yet.
+- With Taskiq and ARQ the local sync still passes its directory as a task argument, which ARQ
+  logs; Celery logs it masked, on the first message and on retries. Reading it from the sync log
+  needs a migration, planned in #69 after #88.
 - A platform administrator can still disable controls by changing the deployment; this is
   outside the application's trust boundary and is covered by the deployment's own access
   control.

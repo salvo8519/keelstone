@@ -239,6 +239,19 @@ Usage is written by the platform only and read by the owners and admins of its o
 When a user, an API key or a conversation is deleted, its usage stays without that identifier;
 when an organization is deleted, its usage goes with it.
 
+Owners and admins read the usage of the active organization on the Usage screen and at
+`GET /api/v1/usage/summary`, `/usage/days`, `/usage/users` and `/usage/conversations`: the totals
+of a period of days (UTC, both included; the last 30 days by default, a year at most, ending no
+later than tomorrow and starting no earlier than the oldest day the retention keeps) and, one
+page of at most 50 rows at a time, their breakdown per day and model, per person or API key and
+per conversation, the largest first. Every row shows apart the calls whose tokens were estimated
+(`estimated_calls`). A person is named, with their e-mail address, only while a member of the
+organization: a former member is shown by identifier. A conversation is named only when the
+reader may open it; otherwise its usage is shown without its title (the platform administration
+sees every title). Members, viewers, suspended
+members, other organizations and API keys read nothing. The platform administration reads any
+organization at `/api/v1/admin/usage/{organization_id}/...`.
+
 The session registry keeps an ended session (signed out, revoked, expired or idle past its
 lifetime) for `SESSION_RETENTION_DAYS` after its end, then the task deletes it.
 

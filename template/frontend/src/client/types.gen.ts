@@ -3065,6 +3065,214 @@ export type UpdatePassword = {
 };
 
 /**
+ * UsageConversationList
+ */
+export type UsageConversationList = {
+    /**
+     * Items
+     */
+    items: Array<UsageConversationRead>;
+    /**
+     * Total
+     */
+    total: number;
+};
+
+/**
+ * UsageConversationRead
+ *
+ * The usage of a conversation. ``title`` is given only when the reader may open the
+ * conversation (the platform administration, which reads outside row level security, sees
+ * every title); ``conversation_id`` is empty for usage of deleted conversations.
+ */
+export type UsageConversationRead = {
+    /**
+     * Calls
+     */
+    calls: number;
+    /**
+     * Input Tokens
+     */
+    input_tokens: number;
+    /**
+     * Output Tokens
+     */
+    output_tokens: number;
+    /**
+     * Cached Tokens
+     */
+    cached_tokens: number;
+    /**
+     * Estimated Calls
+     */
+    estimated_calls: number;
+    /**
+     * Conversation Id
+     */
+    conversation_id?: string | null;
+    /**
+     * Title
+     */
+    title?: string | null;
+};
+
+/**
+ * UsageDayList
+ */
+export type UsageDayList = {
+    /**
+     * Items
+     */
+    items: Array<UsageDayRead>;
+    /**
+     * Total
+     */
+    total: number;
+};
+
+/**
+ * UsageDayRead
+ */
+export type UsageDayRead = {
+    /**
+     * Calls
+     */
+    calls: number;
+    /**
+     * Input Tokens
+     */
+    input_tokens: number;
+    /**
+     * Output Tokens
+     */
+    output_tokens: number;
+    /**
+     * Cached Tokens
+     */
+    cached_tokens: number;
+    /**
+     * Estimated Calls
+     */
+    estimated_calls: number;
+    /**
+     * Day
+     */
+    day: string;
+    /**
+     * Provider
+     */
+    provider: string;
+    /**
+     * Model
+     */
+    model: string;
+};
+
+/**
+ * UsageSummary
+ *
+ * The totals of the organization over the period (``start`` and ``end`` included, UTC).
+ */
+export type UsageSummary = {
+    /**
+     * Calls
+     */
+    calls: number;
+    /**
+     * Input Tokens
+     */
+    input_tokens: number;
+    /**
+     * Output Tokens
+     */
+    output_tokens: number;
+    /**
+     * Cached Tokens
+     */
+    cached_tokens: number;
+    /**
+     * Estimated Calls
+     */
+    estimated_calls: number;
+    /**
+     * Organization Id
+     */
+    organization_id: string;
+    /**
+     * Start
+     */
+    start: string;
+    /**
+     * End
+     */
+    end: string;
+};
+
+/**
+ * UsageUserList
+ */
+export type UsageUserList = {
+    /**
+     * Items
+     */
+    items: Array<UsageUserRead>;
+    /**
+     * Total
+     */
+    total: number;
+};
+
+/**
+ * UsageUserRead
+ *
+ * The usage of a person or of an API key. ``full_name`` and ``email`` are given for members
+ * of the organization only: a person who has left it is shown by ``user_id``. Both ids are
+ * empty for usage whose author was deleted.
+ */
+export type UsageUserRead = {
+    /**
+     * Calls
+     */
+    calls: number;
+    /**
+     * Input Tokens
+     */
+    input_tokens: number;
+    /**
+     * Output Tokens
+     */
+    output_tokens: number;
+    /**
+     * Cached Tokens
+     */
+    cached_tokens: number;
+    /**
+     * Estimated Calls
+     */
+    estimated_calls: number;
+    /**
+     * User Id
+     */
+    user_id?: string | null;
+    /**
+     * Full Name
+     */
+    full_name?: string | null;
+    /**
+     * Email
+     */
+    email?: string | null;
+    /**
+     * Api Key Id
+     */
+    api_key_id?: string | null;
+    /**
+     * Api Key Name
+     */
+    api_key_name?: string | null;
+};
+
+/**
  * UserCreate
  *
  * Schema for creating a user (administrators).
@@ -7222,6 +7430,426 @@ export type authExchangeWorkloadTokenResponses = {
 };
 
 export type authExchangeWorkloadTokenResponse = authExchangeWorkloadTokenResponses[keyof authExchangeWorkloadTokenResponses];
+
+export type usageReadUsageSummaryData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
+    path?: never;
+    query?: {
+        /**
+         * Start
+         *
+         * First day (UTC); by default 30 days before the end
+         */
+        start?: string | null;
+        /**
+         * End
+         *
+         * Last day (UTC), included; by default today
+         */
+        end?: string | null;
+    };
+    url: '/api/v1/usage/summary';
+};
+
+export type usageReadUsageSummaryErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type usageReadUsageSummaryError = usageReadUsageSummaryErrors[keyof usageReadUsageSummaryErrors];
+
+export type usageReadUsageSummaryResponses = {
+    /**
+     * Successful Response
+     */
+    200: UsageSummary;
+};
+
+export type usageReadUsageSummaryResponse = usageReadUsageSummaryResponses[keyof usageReadUsageSummaryResponses];
+
+export type usageListUsageByDayData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
+    path?: never;
+    query?: {
+        /**
+         * Skip
+         *
+         * Items to skip
+         */
+        skip?: number;
+        /**
+         * Limit
+         *
+         * Max items to return
+         */
+        limit?: number;
+        /**
+         * Start
+         *
+         * First day (UTC); by default 30 days before the end
+         */
+        start?: string | null;
+        /**
+         * End
+         *
+         * Last day (UTC), included; by default today
+         */
+        end?: string | null;
+    };
+    url: '/api/v1/usage/days';
+};
+
+export type usageListUsageByDayErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type usageListUsageByDayError = usageListUsageByDayErrors[keyof usageListUsageByDayErrors];
+
+export type usageListUsageByDayResponses = {
+    /**
+     * Successful Response
+     */
+    200: UsageDayList;
+};
+
+export type usageListUsageByDayResponse = usageListUsageByDayResponses[keyof usageListUsageByDayResponses];
+
+export type usageListUsageByUserData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
+    path?: never;
+    query?: {
+        /**
+         * Skip
+         *
+         * Items to skip
+         */
+        skip?: number;
+        /**
+         * Limit
+         *
+         * Max items to return
+         */
+        limit?: number;
+        /**
+         * Start
+         *
+         * First day (UTC); by default 30 days before the end
+         */
+        start?: string | null;
+        /**
+         * End
+         *
+         * Last day (UTC), included; by default today
+         */
+        end?: string | null;
+    };
+    url: '/api/v1/usage/users';
+};
+
+export type usageListUsageByUserErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type usageListUsageByUserError = usageListUsageByUserErrors[keyof usageListUsageByUserErrors];
+
+export type usageListUsageByUserResponses = {
+    /**
+     * Successful Response
+     */
+    200: UsageUserList;
+};
+
+export type usageListUsageByUserResponse = usageListUsageByUserResponses[keyof usageListUsageByUserResponses];
+
+export type usageListUsageByConversationData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
+    path?: never;
+    query?: {
+        /**
+         * Skip
+         *
+         * Items to skip
+         */
+        skip?: number;
+        /**
+         * Limit
+         *
+         * Max items to return
+         */
+        limit?: number;
+        /**
+         * Start
+         *
+         * First day (UTC); by default 30 days before the end
+         */
+        start?: string | null;
+        /**
+         * End
+         *
+         * Last day (UTC), included; by default today
+         */
+        end?: string | null;
+    };
+    url: '/api/v1/usage/conversations';
+};
+
+export type usageListUsageByConversationErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type usageListUsageByConversationError = usageListUsageByConversationErrors[keyof usageListUsageByConversationErrors];
+
+export type usageListUsageByConversationResponses = {
+    /**
+     * Successful Response
+     */
+    200: UsageConversationList;
+};
+
+export type usageListUsageByConversationResponse = usageListUsageByConversationResponses[keyof usageListUsageByConversationResponses];
+
+export type adminUsageReadUsageSummaryData = {
+    body?: never;
+    path: {
+        /**
+         * Organization Id
+         */
+        organization_id: string;
+    };
+    query?: {
+        /**
+         * Start
+         *
+         * First day (UTC); by default 30 days before the end
+         */
+        start?: string | null;
+        /**
+         * End
+         *
+         * Last day (UTC), included; by default today
+         */
+        end?: string | null;
+    };
+    url: '/api/v1/admin/usage/{organization_id}/summary';
+};
+
+export type adminUsageReadUsageSummaryErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type adminUsageReadUsageSummaryError = adminUsageReadUsageSummaryErrors[keyof adminUsageReadUsageSummaryErrors];
+
+export type adminUsageReadUsageSummaryResponses = {
+    /**
+     * Successful Response
+     */
+    200: UsageSummary;
+};
+
+export type adminUsageReadUsageSummaryResponse = adminUsageReadUsageSummaryResponses[keyof adminUsageReadUsageSummaryResponses];
+
+export type adminUsageListUsageByDayData = {
+    body?: never;
+    path: {
+        /**
+         * Organization Id
+         */
+        organization_id: string;
+    };
+    query?: {
+        /**
+         * Skip
+         *
+         * Items to skip
+         */
+        skip?: number;
+        /**
+         * Limit
+         *
+         * Max items to return
+         */
+        limit?: number;
+        /**
+         * Start
+         *
+         * First day (UTC); by default 30 days before the end
+         */
+        start?: string | null;
+        /**
+         * End
+         *
+         * Last day (UTC), included; by default today
+         */
+        end?: string | null;
+    };
+    url: '/api/v1/admin/usage/{organization_id}/days';
+};
+
+export type adminUsageListUsageByDayErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type adminUsageListUsageByDayError = adminUsageListUsageByDayErrors[keyof adminUsageListUsageByDayErrors];
+
+export type adminUsageListUsageByDayResponses = {
+    /**
+     * Successful Response
+     */
+    200: UsageDayList;
+};
+
+export type adminUsageListUsageByDayResponse = adminUsageListUsageByDayResponses[keyof adminUsageListUsageByDayResponses];
+
+export type adminUsageListUsageByUserData = {
+    body?: never;
+    path: {
+        /**
+         * Organization Id
+         */
+        organization_id: string;
+    };
+    query?: {
+        /**
+         * Skip
+         *
+         * Items to skip
+         */
+        skip?: number;
+        /**
+         * Limit
+         *
+         * Max items to return
+         */
+        limit?: number;
+        /**
+         * Start
+         *
+         * First day (UTC); by default 30 days before the end
+         */
+        start?: string | null;
+        /**
+         * End
+         *
+         * Last day (UTC), included; by default today
+         */
+        end?: string | null;
+    };
+    url: '/api/v1/admin/usage/{organization_id}/users';
+};
+
+export type adminUsageListUsageByUserErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type adminUsageListUsageByUserError = adminUsageListUsageByUserErrors[keyof adminUsageListUsageByUserErrors];
+
+export type adminUsageListUsageByUserResponses = {
+    /**
+     * Successful Response
+     */
+    200: UsageUserList;
+};
+
+export type adminUsageListUsageByUserResponse = adminUsageListUsageByUserResponses[keyof adminUsageListUsageByUserResponses];
+
+export type adminUsageListUsageByConversationData = {
+    body?: never;
+    path: {
+        /**
+         * Organization Id
+         */
+        organization_id: string;
+    };
+    query?: {
+        /**
+         * Skip
+         *
+         * Items to skip
+         */
+        skip?: number;
+        /**
+         * Limit
+         *
+         * Max items to return
+         */
+        limit?: number;
+        /**
+         * Start
+         *
+         * First day (UTC); by default 30 days before the end
+         */
+        start?: string | null;
+        /**
+         * End
+         *
+         * Last day (UTC), included; by default today
+         */
+        end?: string | null;
+    };
+    url: '/api/v1/admin/usage/{organization_id}/conversations';
+};
+
+export type adminUsageListUsageByConversationErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type adminUsageListUsageByConversationError = adminUsageListUsageByConversationErrors[keyof adminUsageListUsageByConversationErrors];
+
+export type adminUsageListUsageByConversationResponses = {
+    /**
+     * Successful Response
+     */
+    200: UsageConversationList;
+};
+
+export type adminUsageListUsageByConversationResponse = adminUsageListUsageByConversationResponses[keyof adminUsageListUsageByConversationResponses];
 
 export type knowledgeBasesListKnowledgeBasesData = {
     body?: never;

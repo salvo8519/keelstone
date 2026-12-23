@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 
 import {
+  administersOrganization,
   managesMember,
   organizationName,
   resolveActiveOrganization,
@@ -54,6 +55,17 @@ describe("the organization the screens show", () => {
     assert.equal(shouldAdopt(null, true, null), false, "nothing to store")
     assert.equal(shouldAdopt("t", false, null), false, "signed out meanwhile")
     assert.equal(shouldAdopt("t", true, "chosen"), false, "a choice stands")
+  })
+})
+
+describe("administersOrganization", () => {
+  test("holds for owners and administrators only", () => {
+    assert.deepEqual(
+      ["owner", "admin", "member", "viewer", undefined].map(
+        administersOrganization,
+      ),
+      [true, true, false, false, false],
+    )
   })
 })
 

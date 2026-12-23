@@ -1,0 +1,49 @@
+{%- if enable_rag %}
+"""File names stay out of the logs of ingestion and sync (Keelstone, block B).
+
+A file name is personal data more often than not (a CV, a medical report, a contract named after
+its party), and logs are kept longer and read more widely than the documents. The lines of
+ingestion and sync name a file by reference instead: the id of its document where it has one,
+otherwise ``file_ref`` of its path or URI, a keyed hash (``app/core/log_privacy.py``). Failures go
+through ``log_file_error``, which writes the type and the frames of the exception without its
+message, since parsers and clients put the path in their errors. Output of the command line to
+the terminal keeps the names: it is read by the operator who typed them.
+"""
+
+import logging
+import os
+import sys
+
+from app.core.log_privacy import error_trace, keyed_ref
+
+
+def file_ref(source: str | os.PathLike[str]) -> str:
+    """A stable reference to a file that does not show its name: the same path or URI always
+    gives the same reference (while ``SECRET_KEY`` stays the same), so the lines of one file can
+    be followed across runs."""
+    return f"file-{keyed_ref(os.fspath(source))}"
+
+
+class FileTaskError(Exception):
+    """Raised by a task of ingestion or sync in place of the error that ended it, which was
+    logged without its message (``log_file_error``): the task backend logs and records the
+    exception a task raises, its message included."""
+
+    def __init__(self, what: str, ident: str) -> None:
+        # The arguments as given, so that the error pickles (result backends, worker processes).
+        super().__init__(what, ident)
+        self.what = what
+        self.ident = ident
+
+    def __str__(self) -> str:
+        return f"{self.what} {self.ident} failed"
+
+
+def log_file_error(log: logging.Logger, message: str, *args: object, level: int = logging.ERROR) -> None:
+    """Log ``message % args`` and the exception being handled, if any, as its type and frames."""
+    error = sys.exception()
+    if error is None:
+        log.log(level, message, *args)
+        return
+    log.log(level, f"{message}\n%s", *args, error_trace(error), extra={"error_type": type(error).__name__})
+{%- endif %}

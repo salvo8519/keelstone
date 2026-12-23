@@ -484,6 +484,14 @@ def create_app() -> FastAPI:
             "description": "Slash commands of the current user",
         },
         {
+            "name": "usage",
+            "description": "Token usage of the active organization, for its owners and admins",
+        },
+        {
+            "name": "admin:usage",
+            "description": "Platform administration: token usage of any organization",
+        },
+        {
             "name": "admin:users",
             "description": "Platform administration: users",
         },
@@ -604,7 +612,9 @@ which does not change with the language.
 
     if settings.SENTRY_DSN:
         import sentry_sdk
-        sentry_sdk.init(dsn=settings.SENTRY_DSN, enable_tracing=True)
+        # Keelstone: no local variables in the stack traces sent: they hold file names, prompts
+        # and documents (docs/en/guides/configuration.md, Sentry).
+        sentry_sdk.init(dsn=settings.SENTRY_DSN, enable_tracing=True, include_local_variables=False)
 {%- endif %}
 
 {%- if enable_prometheus %}

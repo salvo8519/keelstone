@@ -1,0 +1,414 @@
+{%- if enable_rag %}
+"""File names stay out of the logs of ingestion and sync (Keelstone, block B).
+
+A file name is personal data more often than not ("Jane Doe CV.pdf"). Ingestion and sync name a
+file by the id of its document, or by a reference to its path, in every log line, the text and
+traceback of the errors of parsers and stores included.
+"""
+
+import hashlib
+import logging
+import pickle
+import traceback
+import uuid
+from pathlib import Path
+from urllib.parse import quote
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from app.services.rag.config import RAGSettings
+from app.services.rag.documents import DocumentProcessor
+from app.core.config import settings
+from app.core.logging import JsonFormatter
+from app.services.rag.file_logs import FileTaskError, file_ref, log_file_error
+from app.services.rag.ingestion import IngestionService
+
+pytestmark = pytest.mark.anyio
+
+PERSON = "Jane Doe"
+OTHER_PERSON = "Mario Rossi"
+
+
+def _logged(caplog: pytest.LogCaptureFixture) -> str:
+    """Everything the captured records would write: message, exception and extra fields."""
+    formatter = logging.Formatter()
+    return "\n".join(f"{formatter.format(record)} {vars(record)}" for record in caplog.records)
+
+
+def _service(store: MagicMock) -> IngestionService:
+    return IngestionService(processor=DocumentProcessor(settings=RAGSettings()), vector_store=store)
+
+
+def _store(**overrides: object) -> MagicMock:
+    store = MagicMock(insert_document=AsyncMock(), delete_document=AsyncMock(), get_documents=AsyncMock(return_value=[]))
+    for name, value in overrides.items():
+        setattr(store, name, value)
+    return store
+
+
+def test_a_file_reference_is_a_stable_keyed_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = f"/data/{PERSON} CV.pdf"
+    ref = file_ref(path)
+    assert ref == file_ref(Path(path)), "stable"
+    assert ref.startswith("file-") and len(ref) == len("file-") + 16 and "Jane" not in ref
+    # Keyed: hashing a guessed path does not confirm it.
+    assert ref.removeprefix("file-") != hashlib.sha256(path.encode()).hexdigest()[:16]
+    assert file_ref("s3://bucket/a.pdf") != file_ref("s3://bucket/b.pdf")
+    monkeypatch.setattr(settings, "SECRET_KEY", settings.SECRET_KEY + "-rotated")
+    assert file_ref(path) != ref, "another SECRET_KEY, another reference"
+
+
+@pytest.mark.parametrize(
+    "named",
+    [f"/srv/sync/{PERSON} CV.pdf", quote(f"{PERSON} CV.pdf"), f"{PERSON} CV", f"{PERSON} CV.pdf".upper(), "jane_doe_cv"],
+)
+def test_an_error_is_logged_with_its_frames_and_without_its_message(
+    caplog: pytest.LogCaptureFixture, named: str
+) -> None:
+    logger = logging.getLogger("tests.file_logs")
+    with caplog.at_level(logging.ERROR, logger="tests.file_logs"):
+        try:
+            raise ValueError(f"cannot open {named}")
+        except ValueError:
+            log_file_error(logger, "Ingestion of %s failed", "doc-1")
+    logged = _logged(caplog)
+    assert named not in logged
+    assert "ValueError" in logged and "doc-1" in logged and "Traceback" in logged
+
+
+def test_a_task_ends_with_an_error_naming_only_its_document() -> None:
+    error = FileTaskError("ingestion of document", "doc-1")
+    assert str(error) == "ingestion of document doc-1 failed"
+    # Result backends and worker processes pickle it.
+    again = pickle.loads(pickle.dumps(error))
+    assert (type(again), str(again)) == (FileTaskError, str(error))
+
+
+async def test_lookups_and_removals_of_the_vector_store_are_logged_without_their_message(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    text = tmp_path / "notes.txt"
+    text.write_text("Invoices are paid in 30 days.", encoding="utf-8")
+    refused = ValueError(f"1 validation error for Document: source_path '{PERSON} CV.pdf' is not valid")
+    store = _store(get_documents=AsyncMock(side_effect=refused), delete_document=AsyncMock(side_effect=refused))
+    service = _service(store)
+    with caplog.at_level(logging.DEBUG):
+        await service.ingest_file(text, "kb", tenant="app", source_path=f"/srv/{PERSON} CV.pdf")
+        await service.get_existing_hash("kb", f"/srv/{PERSON} CV.pdf")
+        assert not await service.remove_document("kb", "vectors-1")
+    logged = _logged(caplog)
+    assert "Could not check for existing document" in logged and "Failed to delete document" in logged
+    assert PERSON not in logged
+{%- if enable_google_drive_ingestion or enable_s3_ingestion %}
+
+async def test_a_command_line_source_names_a_file_by_one_reference(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from app.services.rag.sources.base import BaseDocumentSource, SourceFile
+
+    seen: list[str] = []
+
+    class Source(BaseDocumentSource):
+        async def list_files(self, path: str = "", extensions: list[str] | None = None) -> list[SourceFile]:
+            return [SourceFile(id="id-1", name=f"{PERSON} CV.pdf", path=f"folder/{PERSON} CV.pdf")]
+
+        async def download_file(self, file_id: str, dest_dir: Path, *, ref: str) -> Path:
+            seen.append(ref)
+            raise ConnectionError(f"download of {PERSON} CV.pdf refused")
+
+    with caplog.at_level(logging.DEBUG):
+        result = await Source().sync("kb", _service(_store()), tenant="app")
+    assert result.failed == 1
+    assert seen == [file_ref(f"folder/{PERSON} CV.pdf")], "the download and the sync share one reference"
+    assert PERSON not in _logged(caplog) and seen[0] in _logged(caplog)
+
+{%- endif %}
+
+def test_a_failed_job_span_records_the_type_and_not_the_message() -> None:
+    import asyncio
+
+    from app.core import telemetry_context
+    from tests.tracing import global_spans
+
+    spans = global_spans()
+
+    async def job() -> None:
+        telemetry_context.enter_job("ingest", None)
+        try:
+            raise ValueError(f"cannot open {PERSON} CV.pdf")
+        except ValueError as error:
+            telemetry_context.exit_job(error)
+
+    asyncio.run(job())
+    (span,) = [span for span in spans.get_finished_spans() if span.name.endswith("ingest")]
+    (event,) = span.events
+    assert event.attributes["exception.type"] == "ValueError"
+    assert PERSON not in str(dict(event.attributes))
+
+
+async def test_a_damaged_file_is_logged_by_its_reference(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    damaged = tmp_path / f"{PERSON} CV.pdf"
+    damaged.write_bytes(b"%PDF-1.7 this is not a PDF body")
+    with caplog.at_level(logging.DEBUG):
+        await _service(_store()).ingest_file(damaged, "kb", tenant="app", source_path=str(damaged))
+    assert caplog.records, "the failure is logged"
+    assert PERSON not in _logged(caplog)
+    assert file_ref(str(damaged)) in _logged(caplog)
+
+
+async def test_a_store_error_naming_the_path_is_logged_without_it(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    text = tmp_path / f"{PERSON} notes.txt"
+    text.write_text("Invoices are paid in 30 days.", encoding="utf-8")
+    store = _store(insert_document=AsyncMock(side_effect=ConnectionError(f"upload of {text} refused")))
+    with caplog.at_level(logging.DEBUG):
+        await _service(store).ingest_file(text, "kb", tenant="app", source_path=text.name, ref="doc-42")
+    logged = _logged(caplog)
+    assert PERSON not in logged
+    assert "doc-42" in logged and "ConnectionError" in logged
+{%- if enable_teams and use_postgresql and (use_celery or use_taskiq or use_arq) %}
+
+
+@pytest.fixture
+async def worker(monkeypatch: pytest.MonkeyPatch):
+    """The ingestion tasks of the worker on a throwaway database, with a fake vector store."""
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.db.session import _managed_session
+    from app.worker.tasks import rag_tasks
+    from tests.postgres import require_postgres, segregated_database
+
+    await require_postgres("ingestion logs")
+    async with segregated_database() as db:
+
+        @asynccontextmanager
+        async def worker_session() -> AsyncIterator[AsyncSession]:
+            async with _managed_session(db.system) as session:
+                yield session
+
+        monkeypatch.setattr(rag_tasks, "get_worker_db_context", worker_session)
+        monkeypatch.setattr(rag_tasks, "collection_tenant", AsyncMock(return_value="app"))
+        monkeypatch.setattr(rag_tasks, "_notify_ws", AsyncMock())
+        yield db, rag_tasks
+
+
+async def test_an_upload_is_logged_by_its_document_id(
+    worker: tuple, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from app.db.models.rag_document import RAGDocument
+    from app.services.stored_object import StoredObjectService
+
+    db, rag_tasks = worker
+    async with db.system() as session:
+        document = RAGDocument(collection_name="kb", filename=f"{PERSON} CV.pdf", filesize=1, filetype="pdf")
+        session.add(document)
+        await session.commit()
+
+    async def copy_damaged(self: object, object_id: object, path: Path) -> None:
+        path.write_bytes(b"%PDF-1.7 damaged")
+
+    monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: _service(_store()))
+    monkeypatch.setattr(StoredObjectService, "copy_to_file", copy_damaged)
+    with caplog.at_level(logging.DEBUG):
+        result = await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), False)
+
+    assert result["status"] == "error"
+    assert PERSON not in str(result), "the task's result is logged by the task backend"
+    logged = _logged(caplog)
+    assert PERSON not in logged
+    assert str(document.id) in logged
+
+
+async def test_a_local_sync_is_logged_by_file_references(
+    worker: tuple, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    from app.db.models.sync_log import SyncLog
+    from app.services import rag_sync
+
+    db, rag_tasks = worker
+    damaged = tmp_path / f"{PERSON} CV.pdf"
+    damaged.write_bytes(b"%PDF-1.7 damaged")
+    notes = tmp_path / f"{OTHER_PERSON} notes.txt"
+    notes.write_text("Invoices are paid in 30 days.", encoding="utf-8")
+    async with db.system() as session:
+        log = SyncLog(source="local", collection_name="kb", mode="full")
+        session.add(log)
+        await session.commit()
+    store = _store(insert_document=AsyncMock(side_effect=ConnectionError(f"upload of {notes} refused")))
+    monkeypatch.setattr(rag_sync, "local_sync_files", lambda path: [damaged, notes])
+
+    with caplog.at_level(logging.DEBUG):
+        result = await rag_tasks._sync(_service(store), str(log.id), "local", "kb", "full", str(tmp_path))
+
+    assert result["failed"] == 2
+    logged = _logged(caplog)
+    assert PERSON not in logged and OTHER_PERSON not in logged
+    assert file_ref(str(damaged.resolve())) in logged and file_ref(str(notes.resolve())) in logged
+
+
+async def test_an_ingestion_error_is_left_to_the_task(
+    worker: tuple, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The worker marks the document and logs the error only when no retry is left (the task's
+    rule); the ingestion itself only raises."""
+    from app.db.models.rag_document import RAGDocument
+    from app.services.stored_object import StoredObjectService
+
+    db, rag_tasks = worker
+    async with db.system() as session:
+        document = RAGDocument(collection_name="kb", filename=f"{PERSON} CV.pdf", filesize=1, filetype="pdf")
+        session.add(document)
+        await session.commit()
+    monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: _service(_store()))
+    monkeypatch.setattr(StoredObjectService, "copy_to_file", AsyncMock(side_effect=OSError("storage unreachable")))
+    monkeypatch.setattr(rag_tasks, "_update_status", AsyncMock())
+    with caplog.at_level(logging.ERROR), pytest.raises(OSError):
+        await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), False)
+    rag_tasks._update_status.assert_not_awaited()
+    assert not [record for record in caplog.records if record.name == rag_tasks.logger.name]
+{%- endif %}
+{%- if use_taskiq or use_arq %}
+
+
+async def test_a_failed_ingestion_task_raises_an_error_naming_only_its_document(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.worker.tasks import rag_tasks
+
+    async def failing(*_: object) -> None:
+        raise ValueError(f"cannot open {PERSON} CV.pdf")
+
+    monkeypatch.setattr(rag_tasks, "_run_ingestion", failing)
+    monkeypatch.setattr(rag_tasks, "_update_status", AsyncMock())
+    task = getattr(rag_tasks.ingest_document_task, "original_func", rag_tasks.ingest_document_task)
+    with pytest.raises(FileTaskError) as raised:
+        await task({% if use_arq %}{}, {% endif %}"doc-1", "kb", "obj-1", False)
+    # The worker logs and records this exception: the original one is neither its message nor
+    # shown as its context.
+    assert PERSON not in str(raised.value) and raised.value.__suppress_context__
+{%- endif %}
+{%- if use_celery %}
+
+
+async def test_a_failed_celery_ingestion_logs_no_file_name(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """Celery logs a failed task with the representation of its arguments (``extra.data``),
+    which the JSON formatter writes."""
+    from billiard.einfo import ExceptionInfo
+    from celery import states
+    from celery.app.task import Context
+    from celery.app.trace import TraceInfo
+
+    from app.services.rag_document import RAGDocumentService
+    from app.worker.tasks import rag_tasks
+
+    sent: dict[str, object] = {}
+    monkeypatch.setattr(rag_tasks.ingest_document_task, "delay", lambda **kwargs: sent.update(kwargs))
+    await RAGDocumentService(MagicMock())._enqueue_ingestion(
+        doc_id="doc-1", collection_name="kb", stored_object_id="obj-1", filename=f"{PERSON} CV.pdf", replace=False
+    )
+    try:
+        raise FileTaskError("ingestion of document", "doc-1")
+    except FileTaskError as error:
+        failure = TraceInfo(states.FAILURE, error)
+        einfo = ExceptionInfo()
+    request = Context(id="t-1", args=(), kwargs=sent, hostname="worker")
+    with caplog.at_level(logging.DEBUG, logger="celery.app.trace"):
+        failure._log_error(rag_tasks.ingest_document_task, request, einfo)
+    (record,) = [record for record in caplog.records if record.name == "celery.app.trace"]
+    line = JsonFormatter().format(record)
+    assert "doc-1" in line
+    assert PERSON not in line
+
+
+def _celery_runs() -> list[tuple[str, str, tuple[object, ...]]]:
+    """Each Celery task of ingestion and sync, the function its body runs, and its arguments."""
+    return [
+        ("ingest_document_task", "_run_ingestion", ("doc-1", "kb", "obj-1", False)),
+        ("sync_collection_task", "_run_sync", ("log-1", "local", "kb", "full", "/srv/sync")),
+        ("sync_single_source_task", "_run_source_sync", ("source-1",)),
+    ]
+
+
+@pytest.mark.parametrize(("name", "body", "args"), _celery_runs())
+def test_no_attempt_of_a_celery_task_carries_the_original_error(
+    monkeypatch: pytest.MonkeyPatch, name: str, body: str, args: tuple[object, ...]
+) -> None:
+    """Celery logs, stores and traces the exception of every attempt with its chain: neither a
+    retry nor the last failure may carry the original error, whose message names the file."""
+    from app.worker.tasks import rag_tasks
+
+    async def failing(*_: object, **__: object) -> None:
+        raise PermissionError(13, "Permission denied", f"/data/{PERSON} CV.pdf")
+
+    monkeypatch.setattr(rag_tasks, body, failing)
+    monkeypatch.setattr(rag_tasks, "_update_status", AsyncMock())
+    monkeypatch.setattr(rag_tasks, "_update_sync_log", AsyncMock())
+    task = getattr(rag_tasks, name)
+    # A retry publishes the task again: nothing to publish to here.
+    monkeypatch.setattr(task, "signature_from_request", lambda *_, **__: MagicMock())
+    for retries in range(task.max_retries + 1):
+        task.push_request(retries=retries, called_directly=False, is_eager=False)
+        try:
+            with pytest.raises(Exception) as raised:
+                task.run(*args)
+        finally:
+            task.pop_request()
+        chain = "".join(traceback.format_exception(raised.value))
+        assert PERSON not in chain, (retries, chain)
+        assert "PermissionError" not in chain, retries
+
+
+def test_a_retried_celery_sync_keeps_its_directory_masked_and_fails_its_log_only_at_the_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retry is a new message, whose arguments Celery logs on receipt and on failure."""
+    from celery.exceptions import Retry
+
+    from app.worker.tasks import rag_tasks
+
+    async def failing(*_: object) -> None:
+        raise OSError("disk unavailable")
+
+    task = rag_tasks.sync_collection_task
+    republished: list[dict[str, object]] = []
+    monkeypatch.setattr(rag_tasks, "_run_sync", failing)
+    monkeypatch.setattr(rag_tasks, "_update_sync_log", AsyncMock())
+    monkeypatch.setattr(task, "apply_async", lambda *args, **options: republished.append(options))
+    arguments = {"sync_log_id": "log-1", "source": "local", "collection_name": "kb", "mode": "full",
+                 "path": f"/srv/{PERSON}"}
+    for retries in range(task.max_retries + 1):
+        task.push_request(retries=retries, called_directly=False, is_eager=False, args=(), kwargs=arguments)
+        try:
+            with pytest.raises((Retry, FileTaskError)):
+                task.run(**arguments)
+        finally:
+            task.pop_request()
+        last = retries == task.max_retries
+        assert rag_tasks._update_sync_log.await_count == (1 if last else 0), retries
+    (retry,) = republished
+    assert PERSON not in str(retry["kwargsrepr"]) and "log-1" in str(retry["kwargsrepr"])
+
+
+async def test_a_local_sync_on_celery_does_not_log_its_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services import rag_sync
+
+    sent: dict[str, object] = {}
+    monkeypatch.setattr(rag_sync, "resolve_local_sync_path", lambda path: Path(f"/srv/{PERSON}"))
+{%- if enable_teams and use_jwt %}
+    from app.db.models.knowledge_base import KBScope
+
+    monkeypatch.setattr(
+        rag_sync.knowledge_base_repo,
+        "get_by_collection_name",
+        AsyncMock(return_value=MagicMock(scope=KBScope.APP.value)),
+    )
+{%- endif %}
+    monkeypatch.setattr(rag_sync.sync_collection_task, "apply_async", lambda **options: sent.update(options))
+    service = rag_sync.RAGSyncService(MagicMock())
+    monkeypatch.setattr(service, "create_sync_log", AsyncMock(return_value=MagicMock(id="log-1")))
+    await service.start_local_sync(collection_name="kb", mode="full", path=PERSON)
+    assert sent["kwargs"]["path"] == f"/srv/{PERSON}", "the worker still gets the directory"
+    assert PERSON not in sent["kwargsrepr"] and "log-1" in sent["kwargsrepr"]
+{%- endif %}
+{%- endif %}
