@@ -1,4 +1,4 @@
-import { Building2, Home, KeyRound, Users } from "lucide-react"
+import { BarChart3, Building2, Home, KeyRound, Users } from "lucide-react"
 
 import { SidebarAppearance } from "@/components/Common/Appearance"
 import { LanguageSwitcher } from "@/components/Common/LanguageSwitcher"
@@ -11,7 +11,9 @@ import {
   SidebarHeader,
 } from "@/components/ui/sidebar"
 import useAuth from "@/hooks/useAuth"
+import useOrganizations from "@/hooks/useOrganizations"
 import { t } from "@/i18n"
+import { administersOrganization } from "@/lib/organizations"
 import { isAdmin } from "@/lib/session"
 import { type Item, Main } from "./Main"
 import { User } from "./User"
@@ -22,12 +24,20 @@ const baseItems: Item[] = [
   { icon: KeyRound, title: t("API keys"), path: "/api-keys" },
 ]
 
+// Keelstone (block B): the usage of the active organization, for its owners and administrators.
+const usageItem: Item = { icon: BarChart3, title: t("Usage"), path: "/usage" }
+
 export function AppSidebar() {
   const { user: currentUser } = useAuth()
+  const { active } = useOrganizations()
 
-  const items = isAdmin(currentUser)
-    ? [...baseItems, { icon: Users, title: t("Admin"), path: "/admin" }]
-    : baseItems
+  const items = [
+    ...baseItems,
+    ...(administersOrganization(active?.role) ? [usageItem] : []),
+    ...(isAdmin(currentUser)
+      ? [{ icon: Users, title: t("Admin"), path: "/admin" }]
+      : []),
+  ]
 
   return (
     <Sidebar collapsible="icon">

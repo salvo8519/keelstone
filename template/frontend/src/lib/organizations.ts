@@ -51,6 +51,14 @@ export const shouldAdopt = (
 ): adopt is string => adopt !== null && signedIn && storedId === null
 
 /**
+ * Whether a member of role `role` administers the organization: its owners and administrators,
+ * who manage its members, keys and links and read its usage (the API decides; this only hides
+ * what it would refuse).
+ */
+export const administersOrganization = (role: string | undefined): boolean =>
+  role === "owner" || role === "admin"
+
+/**
  * Whether a member of role `actor` may suspend, resume or remove a member of role `target`: an
  * owner any member, an administrator members and viewers (MemberService in the backend, which
  * decides; this only hides what it would refuse).

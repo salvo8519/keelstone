@@ -18,7 +18,7 @@ import { Button } from "@/components/ui/button"
 import useAuth from "@/hooks/useAuth"
 import useOrganizations from "@/hooks/useOrganizations"
 import { t } from "@/i18n"
-import { managesMember } from "@/lib/organizations"
+import { administersOrganization } from "@/lib/organizations"
 import { firstPage, offsetQuery } from "@/lib/pagination"
 import { roleLabel } from "@/lib/roles"
 import { tenantQueryOptions } from "@/lib/session"
@@ -42,8 +42,7 @@ function Members({
   const [pagination, setPagination] = useState(firstPage)
   // Keelstone (block B): owners and administrators see the API keys each member created, to
   // revoke those of a member whose access they suspend (the keys stay active otherwise).
-  const managesKeys =
-    viewer.role !== undefined && managesMember(viewer.role, "member")
+  const managesKeys = administersOrganization(viewer.role)
   const keysQuery = tenantQueryOptions(
     apiKeysQueryKey,
     organizationId,
@@ -136,7 +135,7 @@ function Organizations() {
         </section>
       )}
       {/* Keelstone (block B): owners and administrators manage the organization's public links. */}
-      {active && managesMember(active.role, "member") && (
+      {active && administersOrganization(active.role) && (
         <section className="flex flex-col gap-2">
           <h2 className="text-lg font-semibold">
             {t("Public links of {{name}}", { name: active.name })}

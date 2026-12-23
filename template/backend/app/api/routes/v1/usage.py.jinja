@@ -1,0 +1,78 @@
+{%- if enable_teams and use_postgresql and use_jwt %}
+"""Token usage of an organization (Keelstone, block B).
+
+``/usage``: the active organization (``X-Organization-Id``), for its owners and admins, under row
+level security. ``/admin/usage/{organization_id}``: any organization, for the platform
+administration. Both serve the same reads: the totals of a period, and one page at a time of its
+breakdown per day and model, per person or API key, and per conversation.
+"""
+
+from collections.abc import Callable
+from datetime import date
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Query
+
+from app.api.deps import get_any_usage_report, get_usage_report
+from app.schemas.usage import (
+    USAGE_MAX_SKIP,
+    USAGE_PAGE,
+    UsageConversationList,
+    UsageDayList,
+    UsageSummary,
+    UsageUserList,
+)
+from app.services.usage_report import UsagePeriod, UsageReport
+
+
+def usage_period(
+    start: date | None = Query(None, description="First day (UTC); by default 30 days before the end"),
+    end: date | None = Query(None, description="Last day (UTC), included; by default today"),
+) -> UsagePeriod:
+    return UsagePeriod.of(start, end)
+
+
+Period = Annotated[UsagePeriod, Depends(usage_period)]
+Skip = Annotated[int, Query(ge=0, le=USAGE_MAX_SKIP, description="Items to skip")]
+Limit = Annotated[int, Query(ge=1, le=USAGE_PAGE, description="Max items to return")]
+
+
+def _usage_router(report: Callable[..., Any]) -> APIRouter:
+    """The reads of usage over the organization ``report`` resolves."""
+    router = APIRouter()
+    Report = Annotated[UsageReport, Depends(report)]  # noqa: N806 - a dependency alias
+
+    @router.get("/summary", response_model=UsageSummary)
+    async def read_usage_summary(service: Report, period: Period) -> Any:
+        """The totals of the period; ``estimated_calls`` of them had their tokens estimated."""
+        return await service.summary(period)
+
+    @router.get("/days", response_model=UsageDayList)
+    async def list_usage_by_day(service: Report, period: Period, skip: Skip = 0, limit: Limit = USAGE_PAGE) -> Any:
+        """The totals per day and model, the latest day first."""
+        return await service.by_day(period, skip=skip, limit=limit)
+
+    @router.get("/users", response_model=UsageUserList)
+    async def list_usage_by_user(service: Report, period: Period, skip: Skip = 0, limit: Limit = USAGE_PAGE) -> Any:
+        """The totals per person or API key, the largest first. Names and e-mail addresses are
+        those of members of the organization; a former member is shown by identifier only."""
+        return await service.by_user(period, skip=skip, limit=limit)
+
+    @router.get("/conversations", response_model=UsageConversationList)
+    async def list_usage_by_conversation(
+        service: Report, period: Period, skip: Skip = 0, limit: Limit = USAGE_PAGE
+    ) -> Any:
+        """The totals per conversation, the largest first; the title only of a conversation the
+        reader may open (the platform administration sees every title)."""
+        return await service.by_conversation(period, skip=skip, limit=limit)
+
+    return router
+
+
+router = _usage_router(get_usage_report)
+# The system session of the platform administration is opened only after the admin check
+# (AdminDBSession), so the organization is looked up for administrators only.
+admin_router = _usage_router(get_any_usage_report)
+{%- else %}
+"""Usage routes - not configured."""
+{%- endif %}
