@@ -737,3 +737,41 @@ class TestMigrations:
             self._sql("DELETE FROM organizations WHERE id = :o", o=org)
             self._sql("DELETE FROM users WHERE id IN (:a, :b)", a=user, b=member)
         assert state() == (2, True, True)
+
+    def test_key_policy_migration_and_its_downgrade(self):
+        """Keelstone (block C, #70, k0025): the maximum key age is writable by the application
+        login on a migrated database (the column grants are applied again), the threshold a key's
+        managers were reminded of is not; the update rule of organizations binds the row to the
+        active organization, and only an owner loosens the maximum. The downgrade writes the
+        rule of k0024 back and drops the columns, the trigger and its function."""
+        from app.db import tenancy
+        from app.db.tenancy import TENANT_ROLE
+
+        def state() -> tuple:
+            grants = self._sql(
+                "SELECT has_column_privilege(:r, 'organizations', 'name', 'UPDATE'),"
+                " (SELECT count(*) FROM information_schema.columns WHERE table_name = 'organizations'"
+                "  AND column_name = 'api_key_max_age_days'),"
+                " (SELECT count(*) FROM information_schema.columns WHERE table_name = 'api_keys'"
+                "  AND column_name = 'expiry_reminder_days')",
+                r=TENANT_ROLE,
+            )[0]
+            (rule,) = self._sql("SELECT qual FROM pg_policies WHERE tablename = 'organizations' AND cmd = 'UPDATE'")[0]
+            triggers = self._sql("SELECT count(*) FROM pg_trigger WHERE tgname = :t", t=tenancy.KEY_MAX_AGE_TRIGGER)[0][0]
+            return (*grants, "current_organization_id" in rule, triggers)
+
+        self._alembic("upgrade", "head")
+        assert state() == (True, 1, 1, True, 1)
+        writable = self._sql(
+            "SELECT has_column_privilege(:r, 'organizations', 'api_key_max_age_days', 'UPDATE'),"
+            " has_column_privilege(:r, 'api_keys', 'expiry_reminder_days', 'UPDATE')",
+            r=TENANT_ROLE,
+        )
+        assert writable == [(True, False)]
+        try:
+            self._alembic("downgrade", "k0024_api_key_scopes")
+            assert state() == (True, 0, 0, False, 0)
+            assert self._sql("SELECT count(*) FROM pg_proc WHERE proname = 'key_max_age_loosened_by_owner'") == [(0,)]
+        finally:
+            self._alembic("upgrade", "head")
+        assert state() == (True, 1, 1, True, 1)

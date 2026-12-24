@@ -39,9 +39,11 @@ MAX_ROTATION_GRACE = max(ROTATION_GRACE_CHOICES)
 # (``organizations.api_key_max_age_days``; none means no maximum). A key created or rotated under
 # a maximum expires no later than its creation plus the maximum.
 MAX_AGE_CHOICES_DAYS: tuple[int, ...] = (90, 180, 365)
-# Days before its expiry when the managers of an organization are reminded of a key, one e-mail
-# per key, recipient and threshold (the daily retention task, ``api_key_repo.queue_expiry_reminders``).
-# The largest is also when the interface labels a key as expiring soon.
+# Days before its expiry when the managers of an organization are reminded of a key, once per key
+# and threshold (``api_keys.expiry_reminder_days`` records the last), in one e-mail a day per
+# recipient listing every key that reached one (the daily retention task,
+# ``api_key_repo.queue_expiry_reminders``). The largest is also when the interface labels a key as
+# expiring soon.
 EXPIRY_REMINDER_DAYS: tuple[int, ...] = (7, 1)
 # The outbox kind of a reminder (sent by app/services/account_emails.py).
 EXPIRY_REMINDER_KIND = "api_key.expiry_reminder"
@@ -66,6 +68,14 @@ def replacement_expiry(
     without expiry), within the organization's maximum age."""
     renewed = None if expires_at is None else now + (expires_at - created_at)
     return capped_expiry(renewed, now, max_age_days)
+
+
+def loosens(current_days: int | None, new_days: int | None) -> bool:
+    """Keelstone (block C, #70): whether setting the maximum age ``new_days`` over ``current_days``
+    loosens it (raises or removes a maximum), which only an owner may do; an administrator may
+    set one where there is none or lower it. The database applies the same rule
+    (``KEY_MAX_AGE_TRIGGER`` in app/db/tenancy.py)."""
+    return current_days is not None and (new_days is None or new_days > current_days)
 
 
 def capped_expiry(expires_at: datetime | None, now: datetime, max_age_days: int | None) -> datetime | None:

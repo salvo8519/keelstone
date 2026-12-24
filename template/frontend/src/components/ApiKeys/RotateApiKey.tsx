@@ -1,10 +1,13 @@
 // Keelstone: rotate an API key, choosing how long the old key keeps working (the overlap the
-// systems that use it need to switch over; none for a key that leaked).
+// systems that use it need to switch over; none for a key that leaked). The dialog states the
+// expiry the replacement gets (renewed_expires_at, computed by the API) and that no overlap stops
+// the systems that use the key at once.
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { useState } from "react"
 
 import { ApiKeysService } from "@/client"
 import OptionSelect from "@/components/Common/OptionSelect"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -20,7 +23,7 @@ import { Label } from "@/components/ui/label"
 import { LoadingButton } from "@/components/ui/loading-button"
 import useCustomToast from "@/hooks/useCustomToast"
 import { t } from "@/i18n"
-import { formatDuration } from "@/lib/dates"
+import { formatDateTime, formatDuration } from "@/lib/dates"
 import { onOrganization } from "@/lib/session"
 import { handleError } from "@/utils"
 import { apiKeysQueryKey } from "./CreateApiKey"
@@ -30,6 +33,8 @@ interface RotateApiKeyProps {
   organizationId: string | null
   keyId: string
   keyName: string
+  /** When the replacement would expire (the list of keys); null when it would not expire. */
+  renewedExpiresAt?: string | null
   onRotated: (token: string) => void
 }
 
@@ -40,6 +45,7 @@ const RotateApiKey = ({
   organizationId,
   keyId,
   keyName,
+  renewedExpiresAt,
   onRotated,
 }: RotateApiKeyProps) => {
   const [isOpen, setIsOpen] = useState(false)
@@ -92,6 +98,22 @@ const RotateApiKey = ({
             onChange={(value) => setChosen(Number(value))}
             disabled={!policy}
           />
+          <p className="text-sm text-muted-foreground">
+            {renewedExpiresAt
+              ? t("The new key expires on {{date}}.", {
+                  date: formatDateTime(renewedExpiresAt),
+                })
+              : t("The new key does not expire.")}
+          </p>
+          {grace === 0 && (
+            <Alert variant="destructive">
+              <AlertDescription>
+                {t(
+                  "Without an overlap the old key stops at once: the systems that use it fail until they switch to the new key.",
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
         </div>
         <DialogFooter>
           <DialogClose asChild>

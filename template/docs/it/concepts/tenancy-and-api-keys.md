@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 5befa38a824b -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 61444f4acf5e -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -270,7 +270,7 @@ nella pagina API keys o su `/api/v1/api-keys`.
 | Scadenza | Data facoltativa dopo la quale la chiave smette di funzionare |
 | Durata massima | Facoltativa, per organizzazione (90, 180 o 365 giorni); limita la scadenza delle chiavi create e ruotate da quel momento |
 | Rotazione | Una chiave sostitutiva con gli stessi scope e la stessa discendenza; la vecchia funziona per la sovrapposizione scelta (nessuna, 1 ora, 24 ore o 7 giorni) |
-| Promemoria | Con l'e-mail, owner e amministratori sono avvisati 7 giorni e 1 giorno prima che una chiave scada |
+| Promemoria | Con l'e-mail, owner e amministratori sono avvisati 7 giorni e 1 giorno prima che una chiave scada, con un'e-mail al giorno che elenca le chiavi |
 | Revoca | Immediata |
 | Limiti | Le richieste sono limitate per chiave e per organizzazione |
 | Audit | Creazione, rotazione e revoca sono registrate con il membro che ha agito; un uso rifiutato con la chiave come autore |
@@ -320,11 +320,19 @@ chiave senza scadenza resta senza), così un'integrazione che ruota in tempo non
 vecchia chiave continua a funzionare per la sovrapposizione che l'owner o l'amministratore
 sceglie, tra le scelte di `ROTATION_GRACE_CHOICES` in `app/core/api_keys.py`: nessuna per una
 chiave compromessa, altrimenti quanto basta ai sistemi che la usano per passare alla nuova. La
-route di rotazione rifiuta ogni altro valore (`422`).
+route di rotazione rifiuta ogni altro valore (`422`). La finestra di rotazione indica la scadenza
+che avrà la sostitutiva (`renewed_expires_at` nell'elenco delle chiavi) e avverte che senza
+sovrapposizione i sistemi che usano la chiave si fermano subito. La voce di audit
+`api_key.rotated` registra la scadenza della sostitutiva (`expires_at`) e quella della chiave che
+sostituisce (`previous_expires_at`).
 
 Un owner o un amministratore può fissare una durata massima per le chiavi dell'organizzazione
-(`PUT /api/v1/api-keys/policy`, registrato nell'audit come `api_key.policy_changed`; la regola di
-aggiornamento di `organizations` ammette solo owner e amministratori). Una chiave creata o
+(`PUT /api/v1/api-keys/policy`, registrato nell'audit come `api_key.policy_changed`, confermato
+nell'interfaccia prima del salvataggio). Come per la gestione dei membri, un amministratore può
+solo restringerla (fissarne una dove non c'è, o abbassarla); solo un owner la alza o la toglie, e
+altrimenti un amministratore riceve `403`. Il database applica la stessa regola
+(`KEY_MAX_AGE_TRIGGER` in `app/db/tenancy.py`), e la regola di aggiornamento di `organizations`
+ammette solo owner e amministratori che agiscono in quella organizzazione. Una chiave creata o
 ruotata da quel momento scade non oltre la sua creazione più la durata massima: una chiave
 chiesta senza scadenza, o con una scadenza successiva, riceve la durata massima. Una chiave
 emessa prima mantiene la sua scadenza, quindi fissare una durata massima non ferma mai
@@ -334,12 +342,18 @@ predefinita ed `expiry_warning_days`: l'interfaccia legge lì le sue scelte ed e
 che scadono entro quel numero di giorni.
 
 Con l'e-mail, il task giornaliero di retention (`retention_task`, alle 04:15 sullo scheduler del
-backend dei task) scrive nell'outbox transazionale un promemoria per chiave, destinatario e
-soglia di `EXPIRY_REMINDER_DAYS` (7 giorni e 1 giorno), per gli owner e gli amministratori attivi
-con membership in vigore. Una chiave che rientra in entrambe le soglie riceve solo la più vicina.
-Una chiave revocata o ruotata non ne riceve, e un promemoria viene scartato al momento dell'invio
-se nel frattempo la chiave è stata revocata, ruotata o è scaduta, o se il destinatario non
-gestisce più l'organizzazione. L'elenco delle chiavi mostra l'età di ogni chiave e quando scade.
+backend dei task) scrive nell'outbox transazionale i promemoria delle chiavi che raggiungono una
+soglia di `EXPIRY_REMINDER_DAYS` (7 giorni e 1 giorno): un'e-mail per ogni owner o amministratore
+attivo con membership in vigore, che elenca le chiavi di tutte le organizzazioni che gestisce, con
+l'organizzazione e la scadenza di ciascuna. Una chiave riceve un promemoria per soglia: la chiave
+registra l'ultima soglia di cui sono stati avvisati i suoi gestori
+(`api_keys.expiry_reminder_days`), quindi i promemoria non dipendono da quanto a lungo l'outbox
+conserva i suoi eventi (`OUTBOX_RETENTION_DAYS`). Una chiave che rientra in entrambe le soglie
+riceve solo la più vicina. Una chiave revocata o ruotata non ne riceve, e nemmeno una chiave il cui
+creatore ha la cancellazione dell'account programmata, perché non autentica. Al momento dell'invio
+una chiave viene esclusa se nel frattempo è stata revocata, ruotata o è scaduta, se è stata
+programmata la cancellazione del suo creatore o se il destinatario non gestisce più la sua
+organizzazione; un'e-mail senza più chiavi viene scartata. L'elenco delle chiavi mostra l'età di ogni chiave e quando scade.
 
 ### Scope
 

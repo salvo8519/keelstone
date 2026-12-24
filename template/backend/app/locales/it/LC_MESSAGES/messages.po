@@ -297,6 +297,9 @@ msgstr "Solo un Owner o un Admin può modificare l'organizzazione"
 msgid "Only Owner or Admin can view invitations"
 msgstr "Solo un Owner o un Admin può vedere gli inviti"
 
+msgid "Only an Owner can raise or remove the maximum key age"
+msgstr "Solo un Owner può aumentare o togliere la durata massima delle chiavi"
+
 msgid "Only an Owner can remove another Owner"
 msgstr "Solo un Owner può rimuovere un altro Owner"
 

@@ -1,6 +1,6 @@
 // Keelstone: dates and times shown in the language of the interface, one rule for every screen.
 import { currentLanguage, N_, t } from "@/i18n"
-import { type DurationUnit, durationParts } from "@/lib/durations"
+import { type DurationUnit, durationParts, MINUTES } from "@/lib/durations"
 
 export const formatDateTime = (value?: string | null): string =>
   value ? new Date(value).toLocaleString(currentLanguage()) : "-"
@@ -22,4 +22,4 @@ export const formatDuration = (minutes: number): string => {
 
 /** An age in whole days as words. */
 export const formatDays = (days: number): string =>
-  days < 1 ? t("Less than a day") : formatDuration(days * 1440)
+  days < 1 ? t("Less than a day") : formatDuration(days * MINUTES.day)

@@ -244,5 +244,11 @@
   "New and rotated keys expire within this age. Existing keys keep their expiry until their next rotation.": "Le chiavi nuove e ruotate scadono entro questa durata. Le chiavi esistenti mantengono la loro scadenza fino alla prossima rotazione.",
   "Age": "Età",
   "Expires soon": "In scadenza",
-  "Rotate it before it expires.": "Ruotala prima che scada."
+  "Rotate it before it expires.": "Ruotala prima che scada.",
+  "Change the maximum key age": "Modifica la durata massima delle chiavi",
+  "Keys created or rotated from now on expire within {{age}}. Existing keys keep their expiry until their next rotation.": "Le chiavi create o ruotate da ora in poi scadono entro {{age}}. Le chiavi esistenti mantengono la loro scadenza fino alla prossima rotazione.",
+  "Keys created or rotated from now on have no maximum age. Existing keys keep their expiry.": "Le chiavi create o ruotate da ora in poi non hanno una durata massima. Le chiavi esistenti mantengono la loro scadenza.",
+  "The new key expires on {{date}}.": "La nuova chiave scade il {{date}}.",
+  "The new key does not expire.": "La nuova chiave non scade.",
+  "Without an overlap the old key stops at once: the systems that use it fail until they switch to the new key.": "Senza sovrapposizione la vecchia chiave smette subito di funzionare: i sistemi che la usano falliscono finché non passano alla nuova chiave."
 }

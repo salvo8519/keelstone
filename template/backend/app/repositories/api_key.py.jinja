@@ -5,8 +5,9 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import case, delete, func, literal_column, select, text
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import ColumnElement, case, delete, exists, func, literal_column, or_, select, text
+from sqlalchemy import update as update_statement
+from sqlalchemy.dialects.postgresql import aggregate_order_by, insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.core.api_keys import EXPIRY_REMINDER_DAYS, EXPIRY_REMINDER_KIND
@@ -34,7 +35,8 @@ async def get_by_prefix(db: AsyncSession, prefix: str) -> ApiKey | None:
 
 
 async def creator_deletion_scheduled(db: AsyncSession, key: ApiKey) -> bool:
-    """Keelstone: the account that created ``key`` is scheduled for deletion."""
+    """Keelstone: the account that created ``key`` is scheduled for deletion (its keys do not
+    authenticate until a cancellation)."""
     if key.created_by_user_id is None:
         return False
     result = await db.execute(
@@ -99,14 +101,24 @@ async def delete_conversations_unheld_since(db: AsyncSession | AsyncConnection, 
     return affected_rows(result)
 
 
+def _creator_deletion_scheduled() -> ColumnElement[bool]:
+    """Keelstone: the account that created the key is scheduled for deletion (the key does not
+    authenticate: ``creator_deletion_scheduled``), as a condition of a query of keys."""
+    return exists().where(User.id == ApiKey.created_by_user_id, User.deletion_requested_at.is_not(None))
+
+
 async def queue_expiry_reminders(db: AsyncSession | AsyncConnection, *, now: datetime) -> int:
-    """Keelstone (block C, #70): write the reminders of the keys that expire within the largest of
-    ``EXPIRY_REMINDER_DAYS``, one outbox event per key, active owner or administrator in force and
-    threshold (the smallest the key has reached: a key found a day before its expiry gets that
-    reminder only); the number written. A key revoked or rotated (``revoked_at`` set) gets none.
-    Idempotent: the key of an event names the key, the threshold and the recipient. Run by the
-    daily retention task in a system transaction; the e-mail checks the key and the recipient
-    again when it is sent (app/services/account_emails.py)."""
+    """Keelstone (block C, #70): the reminders of the keys that expire within the largest of
+    ``EXPIRY_REMINDER_DAYS``; the number of e-mails queued. A key is due when it reaches a threshold
+    smaller than the one its managers were last reminded of (``expiry_reminder_days``, the smallest
+    reached: a key found a day before its expiry gets that reminder only), and is marked with it in
+    the same statement, so it is reminded once per threshold whatever the outbox keeps. Not a key
+    revoked or rotated (``revoked_at`` set), nor one whose creator's account deletion is scheduled.
+    Each active owner or administrator in force gets one e-mail listing the due keys of all the
+    organizations they manage; its idempotency key names the recipient and those keys. A key that
+    no manager can be told of is marked all the same. Run by the daily retention task in a system
+    transaction; the e-mail checks every key and the recipient again when it is sent
+    (app/services/account_emails.py)."""
     # Constants as SQL literals: PostgreSQL infers no type for a parameter of these functions.
     threshold = case(
         *(
@@ -114,35 +126,54 @@ async def queue_expiry_reminders(db: AsyncSession | AsyncConnection, *, now: dat
             for days in sorted(EXPIRY_REMINDER_DAYS)
         ),
     )
-    kind = literal_column(f"'{EXPIRY_REMINDER_KIND}'")
     due = (
-        select(
-            func.gen_random_uuid(),
-            kind,
-            func.jsonb_build_object(
-                literal_column("'user_id'"), OrganizationMember.user_id,
-                literal_column("'organization_id'"), ApiKey.organization_id,
-                literal_column("'key_id'"), ApiKey.id,
-                literal_column("'days'"), threshold,
-            ),
-            func.concat_ws(literal_column("':'"), kind, ApiKey.id, threshold, OrganizationMember.user_id),
-        )
-        .select_from(ApiKey)
-        .join(OrganizationMember, OrganizationMember.organization_id == ApiKey.organization_id)
-        .join(User, User.id == OrganizationMember.user_id)
+        update_statement(ApiKey)
         .where(
             ApiKey.revoked_at.is_(None),
             ApiKey.expires_at > now,
             ApiKey.expires_at <= now + timedelta(days=max(EXPIRY_REMINDER_DAYS)),
-            OrganizationMember.role.in_(ORG_MANAGER_ROLES),
-            in_force(),
-            User.is_active,
+            or_(ApiKey.expiry_reminder_days.is_(None), ApiKey.expiry_reminder_days > threshold),
+            ~_creator_deletion_scheduled(),
         )
+        .values(expiry_reminder_days=threshold)
+        .returning(ApiKey.id, ApiKey.organization_id, ApiKey.expiry_reminder_days)
+        .cte("due")
+    )
+    kind = literal_column(f"'{EXPIRY_REMINDER_KIND}'")
+    keys = func.jsonb_agg(
+        aggregate_order_by(
+            func.jsonb_build_object(
+                literal_column("'key_id'"), due.c.id,
+                literal_column("'organization_id'"), due.c.organization_id,
+                literal_column("'days'"), due.c.expiry_reminder_days,
+            ),
+            due.c.id,
+        )
+    )
+    listed = func.md5(
+        func.string_agg(
+            func.concat_ws(literal_column("':'"), due.c.id, due.c.expiry_reminder_days),
+            aggregate_order_by(literal_column("','"), due.c.id),
+        )
+    )
+    reminders = (
+        select(
+            func.gen_random_uuid(),
+            kind,
+            func.jsonb_build_object(literal_column("'user_id'"), OrganizationMember.user_id, literal_column("'keys'"), keys),
+            func.concat_ws(literal_column("':'"), kind, OrganizationMember.user_id, listed),
+        )
+        .select_from(due)
+        .join(OrganizationMember, OrganizationMember.organization_id == due.c.organization_id)
+        .join(User, User.id == OrganizationMember.user_id)
+        .where(OrganizationMember.role.in_(ORG_MANAGER_ROLES), in_force(), User.is_active)
+        .group_by(OrganizationMember.user_id)
     )
     result = await db.execute(
         insert(OutboxEvent)
-        .from_select(["id", "kind", "payload", "idempotency_key"], due)
+        .from_select(["id", "kind", "payload", "idempotency_key"], reminders, include_defaults=False)
         .on_conflict_do_nothing(index_elements=[OutboxEvent.idempotency_key])
+        .add_cte(due)
     )
     return affected_rows(result)
 

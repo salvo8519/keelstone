@@ -1,6 +1,7 @@
 // Keelstone: the state of an API key, one rule for every screen that lists keys. It follows
 // ApiKey.usable_at in the backend: a key authenticates until it is revoked or expires; a rotated
 // key keeps authenticating until the end of its grace period (revoked_at in the future).
+import { DAY_MS } from "@/lib/durations"
 
 export type ApiKeyState = "active" | "rotating" | "expired" | "revoked"
 
@@ -42,11 +43,9 @@ export const usableKeysCreatedBy = <K extends KeyLifetime>(
       key.created_by_user_id === userId && authenticates(apiKeyState(key, now)),
   )
 
-const DAY = 24 * 60 * 60 * 1000
-
 /** Whole days since `createdAt` at `now` (milliseconds). */
 export const ageInDays = (createdAt: string, now = Date.now()): number =>
-  Math.max(0, Math.floor((now - new Date(createdAt).getTime()) / DAY))
+  Math.max(0, Math.floor((now - new Date(createdAt).getTime()) / DAY_MS))
 
 /**
  * Whether a key that still authenticates expires within `warningDays` (the policy's
@@ -59,4 +58,4 @@ export const expiresSoon = (
 ): boolean =>
   !!key.expires_at &&
   authenticates(apiKeyState(key, now)) &&
-  new Date(key.expires_at).getTime() - now <= warningDays * DAY
+  new Date(key.expires_at).getTime() - now <= warningDays * DAY_MS

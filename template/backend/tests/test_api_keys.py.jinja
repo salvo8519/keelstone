@@ -211,6 +211,16 @@ def test_the_maximum_age_caps_a_new_key_and_a_rotation_renews_the_lifetime_withi
     assert api_keys.replacement_expiry(created, created + timedelta(days=365), now, 90) == now + timedelta(days=90)
 
 
+def test_a_maximum_age_is_loosened_when_raised_or_removed() -> None:
+    """Keelstone (block C, #70): what only an owner may do; an administrator may tighten."""
+    assert not api_keys.loosens(None, None)
+    assert not api_keys.loosens(None, 365)
+    assert not api_keys.loosens(365, 90)
+    assert not api_keys.loosens(90, 90)
+    assert api_keys.loosens(90, 180)
+    assert api_keys.loosens(90, None)
+
+
 @pytest.mark.anyio
 async def test_the_policy_states_its_choices_and_validates_the_maximum_age(admin_client) -> None:
     client, service, org, user = admin_client

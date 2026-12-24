@@ -18,13 +18,25 @@ from app.core.audit import record_audit, record_refusal
 from app.services.rate_limit.service import first_in_window
 {%- endif %}
 from app.core.config import settings
-from app.core.exceptions import AuthenticationError, BadRequestError, ConflictError, NotFoundError
+from app.core.exceptions import (
+    AuthenticationError,
+    AuthorizationError,
+    BadRequestError,
+    ConflictError,
+    NotFoundError,
+)
 from app.db.models.api_key import ApiKey
 from app.db.models.audit_log import ACTOR_KEY_DETAIL
+from app.db.models.organization import OrgRole
 from app.repositories import api_key_repo, member_repo, organization_repo
 from app.schemas.api_key import ApiKeyCreate, ApiKeyPolicy, ApiKeyRead
 
 logger = logging.getLogger(__name__)
+
+
+def _iso(moment: datetime | None) -> str | None:
+    """A moment as the audit records it (ISO 8601), or None."""
+    return moment.isoformat() if moment is not None else None
 
 AUDIT_TARGET = "api_key"
 # Refusals of one key are audited at most once in this many seconds.
@@ -120,11 +132,20 @@ class ApiKeyService:
     async def set_max_age(self, *, organization_id: UUID, user_id: UUID, max_age_days: int | None) -> ApiKeyPolicy:
         """Keelstone (block C, #70): set the maximum age of the organization's keys (audited). It
         applies to the keys created and rotated from now on; the others keep their expiry. The
-        update rule of organizations admits its owners and administrators only."""
+        rule of member management: an administrator may set a maximum where there is none or lower
+        it, only an owner raises or removes it (``api_keys.loosens``; the database applies it too,
+        KEY_MAX_AGE_TRIGGER). The update rule of organizations admits owners and administrators."""
         organization = await organization_repo.get_by_id(self.db, organization_id)
         if organization is None:
             raise NotFoundError(message="Organization not found")
         previous = organization.api_key_max_age_days
+        if api_keys.loosens(previous, max_age_days):
+            requester = await member_repo.get(self.db, organization_id=organization_id, user_id=user_id)
+            if requester is None or requester.role != OrgRole.OWNER.value:
+                raise AuthorizationError(
+                    message="Only an Owner can raise or remove the maximum key age",
+                    details={"max_age_days": max_age_days, "current": previous},
+                )
         if previous != max_age_days:
             organization.api_key_max_age_days = max_age_days
             await self.db.flush()
@@ -159,8 +180,14 @@ class ApiKeyService:
         """The keys of the organization, each saying whether its creator is still a member in force."""
         keys = await api_key_repo.list_for_org(self.db, organization_id)
         members = await member_repo.in_force_user_ids(self.db, organization_id)
+        now, max_age_days = _now(), await self._max_age_days(organization_id)
         return [
-            ApiKeyRead.model_validate(key).model_copy(update={"creator_in_force": key.created_by_user_id in members})
+            ApiKeyRead.model_validate(key).model_copy(
+                update={
+                    "creator_in_force": key.created_by_user_id in members,
+                    "renewed_expires_at": api_keys.replacement_expiry(key.created_at, key.expires_at, now, max_age_days),
+                }
+            )
             for key in keys
         ]
 
@@ -217,7 +244,15 @@ class ApiKeyService:
         )
         await api_key_repo.continue_lineage(self.db, None)
         await api_key_repo.update(self.db, old, revoked_at=now + grace, replaced_by_id=new.id)
-        await self._audit(new, "rotated", user_id, previous=old.prefix, grace_seconds=int(grace.total_seconds()))
+        await self._audit(
+            new,
+            "rotated",
+            user_id,
+            previous=old.prefix,
+            grace_seconds=int(grace.total_seconds()),
+            expires_at=_iso(new.expires_at),
+            previous_expires_at=_iso(old.expires_at),
+        )
         return new, token
 
     async def authenticate(self, token: str) -> ApiKey:

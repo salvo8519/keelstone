@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from app.api.deps import get_redis
 from app.core import api_keys, workload_identity
@@ -494,6 +495,88 @@ async def test_the_maximum_key_age_caps_new_and_rotated_keys_and_only_managers_s
     assert _close(listed[str(old_id)]["revoked_at"], now + timedelta(hours=24)), "the chosen overlap"
 
 
+async def test_an_administrator_tightens_the_maximum_key_age_and_only_an_owner_loosens_it(
+    client: AsyncClient, database: SegregatedDatabase, company: Company
+) -> None:
+    """Keelstone (block C, #70): the rule of member management. An administrator reads the policy
+    and sets a maximum where there is none or lowers it; only an owner raises or removes it (403),
+    at the route and in the database."""
+    owner = {**await _signed_in(database, company.owner), "X-Organization-Id": str(company.id)}
+    admin = {**await _signed_in(database, company.admin), "X-Organization-Id": str(company.id)}
+    url = f"{API}/api-keys/policy"
+    assert (await client.get(url, headers=admin)).status_code == 200
+    for tightened in (365, 90, 90):
+        changed = await client.put(url, json={"max_age_days": tightened}, headers=admin)
+        assert changed.status_code == 200, changed.text
+    for loosened in (180, None):
+        refused = await client.put(url, json={"max_age_days": loosened}, headers=admin)
+        assert refused.status_code == 403, refused.text
+    with acting_as(Principal(user_id=company.admin, organization_id=company.id)):
+        async with database.app() as db:
+            with pytest.raises(DBAPIError, match="only an owner"):
+                await db.execute(text("UPDATE organizations SET api_key_max_age_days = NULL WHERE id = :o"), {"o": company.id})
+        async with database.app() as db:
+            lowered = await db.execute(text("UPDATE organizations SET api_key_max_age_days = 90 WHERE id = :o"), {"o": company.id})
+            assert lowered.rowcount == 1
+            await db.rollback()
+    removed = await client.put(url, json={"max_age_days": None}, headers=owner)
+    assert removed.status_code == 200 and removed.json()["max_age_days"] is None, removed.text
+    async with database.system() as db:
+        changes = (await db.execute(text(
+            "SELECT details FROM app_admin_audit_logs WHERE action = 'api_key.policy_changed' ORDER BY created_at"
+        ))).scalars().all()
+    assert [(c["previous"], c["max_age_days"]) for c in changes] == [(None, 365), (365, 90), (90, None)]
+
+
+async def test_an_organization_is_updated_only_in_the_organization_the_request_acts_in(
+    client: AsyncClient, database: SegregatedDatabase, company: Company
+) -> None:
+    """Keelstone (block C, #70): the update rule of organizations binds the row to the active
+    organization, like every other organization's data. An administrator acting in another
+    organization updates none of the rows of their own; the settings route acts in the
+    organization it names."""
+    async with database.system() as db:
+        db.add(OrganizationMember(organization_id=company.other, user_id=company.admin, role=OrgRole.MEMBER.value))
+        await db.commit()
+    with acting_as(Principal(user_id=company.admin, organization_id=company.other)):
+        async with database.app() as db:
+            changed = await db.execute(text("UPDATE organizations SET name = 'Renamed' WHERE id = :o"), {"o": company.id})
+            assert changed.rowcount == 0
+    admin = await _signed_in(database, company.admin)
+    renamed = await client.patch(f"{API}/orgs/{company.id}", json={"name": "Renamed"}, headers=admin)
+    assert renamed.status_code == 200, renamed.text
+    async with database.system() as db:
+        name = (await db.execute(text("SELECT name FROM organizations WHERE id = :o"), {"o": company.id})).scalar_one()
+    assert name == "Renamed"
+
+
+async def test_a_rotation_audits_both_expiries_and_the_list_states_the_expiry_of_a_replacement(
+    client: AsyncClient, database: SegregatedDatabase, company: Company
+) -> None:
+    """Keelstone (block C, #70): the audit of a rotation records when the replacement expires and
+    when the key it replaces would have; the list of keys states the expiry a rotation issued now
+    would give (the interface shows it before the rotation)."""
+    owner = {**await _signed_in(database, company.owner), "X-Organization-Id": str(company.id)}
+    now = datetime.now(UTC)
+    created = await client.post(
+        f"{API}/api-keys",
+        json={"name": "erp", "scopes": ["conversations:read"], "expires_at": (now + timedelta(days=30)).isoformat()},
+        headers=owner,
+    )
+    key_id = created.json()["id"]
+    assert (await client.put(f"{API}/api-keys/policy", json={"max_age_days": 90}, headers=owner)).status_code == 200
+    listed = {key["id"]: key for key in (await client.get(f"{API}/api-keys", headers=owner)).json()}
+    assert _close(listed[key_id]["renewed_expires_at"], now + timedelta(days=30)), listed[key_id]
+    rotated = await client.post(f"{API}/api-keys/{key_id}/rotate", json={"grace_minutes": 0}, headers=owner)
+    assert rotated.status_code == 201, rotated.text
+    async with database.system() as db:
+        details = (await db.execute(
+            text("SELECT details FROM app_admin_audit_logs WHERE action = 'api_key.rotated'")
+        )).scalar_one()
+    assert details["expires_at"] == rotated.json()["expires_at"].replace("Z", "+00:00")
+    assert details["previous_expires_at"] == created.json()["expires_at"].replace("Z", "+00:00")
+
+
 {%- if enable_email %}
 
 
@@ -620,10 +703,10 @@ async def test_no_notice_without_keys_in_force_to_a_suspended_manager_or_when_an
 
 async def _expiring(database: SegregatedDatabase, company: Company, name: str, within: timedelta, **values: object) -> uuid.UUID:
     """A key of the company that expires ``within`` from now (``values``: other columns)."""
+    values.setdefault("created_by_user_id", company.admin)
     async with database.system() as db:
         key = await insert_row(db, "api_keys", organization_id=company.id, name=name, prefix=f"key_{uuid.uuid4().hex[:12]}",
-                               secret_hash="0" * 64, scopes=[], created_by_user_id=company.admin,
-                               expires_at=datetime.now(UTC) + within, **values)
+                               secret_hash="0" * 64, scopes=[], expires_at=datetime.now(UTC) + within, **values)
         await db.commit()
     return key
 
@@ -640,37 +723,42 @@ async def _retention(database: SegregatedDatabase) -> dict:
     return await usage_metering.maintain(database.system.kw["bind"])
 
 
-async def _reminders(database: SegregatedDatabase) -> list[tuple[str, str, int]]:
+async def _reminders(database: SegregatedDatabase) -> list[tuple[str, list[tuple[str, int]]]]:
+    """The reminders queued: each recipient with the keys and thresholds it lists."""
     async with database.system() as db:
         rows = await db.execute(
             text("SELECT payload FROM outbox_events WHERE kind = :k"), {"k": api_keys.EXPIRY_REMINDER_KIND}
         )
-        return sorted((p["key_id"], p["user_id"], p["days"]) for p in rows.scalars())
+        return sorted(
+            (p["user_id"], sorted((key["key_id"], key["days"]) for key in p["keys"])) for p in rows.scalars()
+        )
 
 
-async def test_the_managers_are_reminded_once_per_key_and_threshold_before_a_key_expires(
+async def test_the_managers_are_reminded_once_per_key_and_threshold_in_one_email_a_day(
     database: SegregatedDatabase, company: Company
 ) -> None:
-    """Keelstone (block C, #70): the daily retention task queues one reminder per key, active owner
-    or administrator in force and threshold; not for a key revoked or being rotated, not to a
-    suspended manager, a member or an inactive account; a second run queues nothing new."""
+    """Keelstone (block C, #70): the daily retention task queues one e-mail per active owner or
+    administrator in force, listing the keys that reached a threshold; not a key revoked or being
+    rotated, nor one whose creator's account deletion is scheduled; not to a suspended manager, a
+    member or an inactive account. A second run queues nothing new."""
     suspended = await _member(database, company, OrgRole.ADMIN)
     inactive = await _member(database, company, OrgRole.OWNER)
-    await _member(database, company, OrgRole.MEMBER)
+    leaving = await _member(database, company, OrgRole.MEMBER)
     async with database.system() as db:
         await db.execute(text("UPDATE organization_members SET suspended_at = now() WHERE user_id = :u"), {"u": suspended})
         await db.execute(text("UPDATE users SET is_active = false WHERE id = :u"), {"u": inactive})
+        await db.execute(text("UPDATE users SET deletion_requested_at = now() WHERE id = :u"), {"u": leaving})
         await db.commit()
     week = await _expiring(database, company, "week", timedelta(days=3))
     day = await _expiring(database, company, "day", timedelta(hours=12))
     await _expiring(database, company, "far", timedelta(days=30))
     await _expiring(database, company, "revoked", timedelta(days=3), revoked_at=datetime.now(UTC) - timedelta(hours=1))
     await _expiring(database, company, "rotating", timedelta(days=3), revoked_at=datetime.now(UTC) + timedelta(hours=1))
+    await _expiring(database, company, "suspended", timedelta(days=3), created_by_user_id=leaving)
 
-    assert (await _retention(database))["key_expiry_reminders"] == 4
-    managers = sorted([str(company.owner), str(company.admin)])
-    expected = sorted([(str(week), m, 7) for m in managers] + [(str(day), m, 1) for m in managers])
-    assert await _reminders(database) == expected
+    assert (await _retention(database))["key_expiry_reminders"] == 2
+    keys = sorted([(str(week), 7), (str(day), 1)])
+    assert await _reminders(database) == sorted([(str(company.owner), keys), (str(company.admin), keys)])
     assert (await _retention(database))["key_expiry_reminders"] == 0, "idempotent"
 
     # The next threshold is a reminder of its own, once.
@@ -681,27 +769,59 @@ async def test_the_managers_are_reminded_once_per_key_and_threshold_before_a_key
     assert (await _retention(database))["key_expiry_reminders"] == 0
 
 
-async def test_a_reminder_names_the_key_and_is_not_sent_once_the_key_is_rotated(
+async def test_a_reminder_is_not_sent_again_once_the_outbox_has_pruned_it(
+    database: SegregatedDatabase, company: Company
+) -> None:
+    """Keelstone (block C, #70): the key records the threshold its managers were told of, so a
+    reminder is not queued again when the outbox keeps its events for less time than the largest
+    threshold (``OUTBOX_RETENTION_DAYS`` below 7)."""
+    await _expiring(database, company, "invoices", timedelta(days=6))
+    email = MagicMock()
+    email.send_api_key_expiring = AsyncMock()
+    assert (await _retention(database))["key_expiry_reminders"] == 2
+    with patch("app.services.account_emails.get_email_service", return_value=email):
+        assert (await outbox.drain(database.system)).delivered == 2
+    async with database.system() as db:
+        await db.execute(text("UPDATE outbox_events SET finished_at = now() - interval '2 days'"))
+        await db.commit()
+    with patch.object(settings, "OUTBOX_RETENTION_DAYS", 1):
+        assert await outbox.prune(database.system) == 2
+    assert (await _retention(database))["key_expiry_reminders"] == 0, "the next day: no second reminder"
+
+
+async def test_a_reminder_lists_the_keys_and_leaves_out_those_rotated_or_suspended_since(
     database: SegregatedDatabase, company: Company
 ) -> None:
     email = MagicMock()
     email.send_api_key_expiring = AsyncMock()
     key = await _expiring(database, company, "invoices", timedelta(days=2))
     rotated = await _expiring(database, company, "orders", timedelta(days=2))
-    assert (await _retention(database))["key_expiry_reminders"] == 4
+    leaving = await _member(database, company, OrgRole.MEMBER)
+    await _expiring(database, company, "payroll", timedelta(days=2), created_by_user_id=leaving)
+    assert (await _retention(database))["key_expiry_reminders"] == 2
     async with database.system() as db:
         await ApiKeyService(db).rotate(organization_id=company.id, key_id=rotated, user_id=company.owner,
                                        grace=api_keys.DEFAULT_ROTATION_GRACE)
+        await db.execute(text("UPDATE users SET deletion_requested_at = now() WHERE id = :u"), {"u": leaving})
         await db.commit()
     with patch("app.services.account_emails.get_email_service", return_value=email):
         report = await outbox.drain(database.system)
-    assert (report.delivered, report.discarded) == (2, 2), "the rotated key's reminders are discarded"
+    assert (report.delivered, report.discarded) == (2, 0)
     sent = [call.kwargs for call in email.send_api_key_expiring.await_args_list]
-    assert {call["key_name"] for call in sent} == {"invoices"}
-    assert sent[0]["org_name"] == "Erp" and sent[0]["keys_url"].endswith("/api-keys")
-    assert settings.TIMEZONE in sent[0]["expires_at"]
     async with database.system() as db:
         prefix = (await db.execute(text("SELECT prefix FROM api_keys WHERE id = :k"), {"k": key})).scalar_one()
-    assert sent[0]["key_prefix"] == prefix
+    for call in sent:
+        assert "invoices" in call["keys"] and prefix in call["keys"] and "Erp" in call["keys"]
+        assert "orders" not in call["keys"] and "payroll" not in call["keys"]
+        assert settings.TIMEZONE in call["keys"] and call["keys_url"].endswith("/api-keys")
+    # A reminder whose keys were all rotated since is discarded.
+    async with database.system() as db:
+        await ApiKeyService(db).rotate(organization_id=company.id, key_id=key, user_id=company.owner,
+                                       grace=api_keys.DEFAULT_ROTATION_GRACE)
+        await db.execute(text("UPDATE outbox_events SET finished_at = NULL, sent_at = NULL, attempts = 0,"
+                              " next_attempt_at = now() WHERE kind = :k"), {"k": api_keys.EXPIRY_REMINDER_KIND})
+        await db.commit()
+    with patch("app.services.account_emails.get_email_service", return_value=email):
+        assert (await outbox.drain(database.system)).discarded == 2
 {%- endif %}
 {%- endif %}

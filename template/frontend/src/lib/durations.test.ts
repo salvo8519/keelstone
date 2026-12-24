@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 
-import { durationParts } from "./durations.ts"
+import { DAY_MS, durationParts, MINUTES } from "./durations.ts"
 
 describe("a duration in minutes", () => {
   test("is stated in the largest unit that divides it", () => {
@@ -12,4 +12,9 @@ describe("a duration in minutes", () => {
     assert.deepEqual(durationParts(90), { count: 90, unit: "minute" })
     assert.deepEqual(durationParts(0), { count: 0, unit: "minute" })
   })
+})
+
+test("one day in milliseconds is the day of the duration units", () => {
+  assert.equal(DAY_MS, MINUTES.day * 60_000)
+  assert.equal(DAY_MS, 86_400_000)
 })

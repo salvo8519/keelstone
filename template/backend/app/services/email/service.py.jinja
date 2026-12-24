@@ -292,18 +292,16 @@ class EmailService:
         )
 
     async def send_api_key_expiring(
-        self, *, to: str, name: str, key_name: str, key_prefix: str, org_name: str, expires_at: str, keys_url: str,
-        language: str | None = None, delivery_id: str | None = None,
+        self, *, to: str, name: str, keys: str, keys_url: str, language: str | None = None,
+        delivery_id: str | None = None,
     ) -> SendResult:
-        """Keelstone (block C, #70): reminder to an owner or administrator that the API key
-        ``key_name`` of ``org_name`` stops working at ``expires_at``, unless it is rotated."""
+        """Keelstone (block C, #70): the daily reminder to an owner or administrator of the API
+        keys that stop working soon unless they are rotated, one per line in ``keys`` (name,
+        prefix, organization and expiry)."""
         return await self.send(
             key=EmailKey.API_KEY_EXPIRING,
             to=to,
-            context={
-                "name": name, "key_name": key_name, "key_prefix": key_prefix, "org_name": org_name,
-                "expires_at": expires_at, "keys_url": keys_url, "app_name": "{{ project_name }}",
-            },
+            context={"name": name, "keys": keys, "keys_url": keys_url, "app_name": "{{ project_name }}"},
             language=language,
             delivery_id=delivery_id,
         )

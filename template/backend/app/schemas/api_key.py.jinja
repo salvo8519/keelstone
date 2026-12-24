@@ -102,6 +102,10 @@ class ApiKeyRead(BaseSchema):
     # A key outlives its creator's suspension, removal or departure: owners and admins see it here
     # and decide on it.
     creator_in_force: bool | None = None
+    # Keelstone (block C, #70): when a replacement issued by a rotation now would expire (the list
+    # of keys only; None: it would not expire, or outside the list). The one rule is
+    # ``api_keys.replacement_expiry``; the interface shows it before a rotation.
+    renewed_expires_at: datetime | None = None
 
 
 class ApiKeyCreated(ApiKeyRead):

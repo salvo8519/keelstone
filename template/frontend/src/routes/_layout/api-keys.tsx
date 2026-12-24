@@ -173,6 +173,7 @@ function OrganizationApiKeys({
                             organizationId={organizationId}
                             keyId={key.id}
                             keyName={key.name}
+                            renewedExpiresAt={key.renewed_expires_at}
                             onRotated={onToken}
                           />
                           <RevokeApiKey

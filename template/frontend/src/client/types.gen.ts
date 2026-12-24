@@ -286,6 +286,10 @@ export type ApiKeyCreated = {
      */
     creator_in_force?: boolean | null;
     /**
+     * Renewed Expires At
+     */
+    renewed_expires_at?: string | null;
+    /**
      * Token
      */
     token: string;
@@ -416,6 +420,10 @@ export type ApiKeyRead = {
      * Creator In Force
      */
     creator_in_force?: boolean | null;
+    /**
+     * Renewed Expires At
+     */
+    renewed_expires_at?: string | null;
 };
 
 /**

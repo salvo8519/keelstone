@@ -8,7 +8,14 @@ export interface DurationParts {
   unit: DurationUnit
 }
 
-const MINUTES: Record<DurationUnit, number> = { minute: 1, hour: 60, day: 1440 }
+export const MINUTES: Record<DurationUnit, number> = {
+  minute: 1,
+  hour: 60,
+  day: 1440,
+}
+
+/** One day in milliseconds, for arithmetic on timestamps. */
+export const DAY_MS = MINUTES.day * 60 * 1000
 
 export const durationParts = (minutes: number): DurationParts => {
   for (const unit of ["day", "hour"] as const) {

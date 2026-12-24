@@ -363,20 +363,43 @@ async def _prepare_key_creator_changed(db: AsyncSession, delivery: Delivery) -> 
 
 
 async def _prepare_api_key_expiring(db: AsyncSession, delivery: Delivery) -> Send:
-    """Keelstone (block C, #70): the reminder that a key expires soon, queued by the daily
-    retention task (``api_key_repo.queue_expiry_reminders``). Sent only to an owner or
-    administrator in force, and only while the key still authenticates and was neither revoked nor
-    rotated; the time is stated in the configured time zone (``TIMEZONE``)."""
+    """Keelstone (block C, #70): the daily reminder of the keys that expire soon, one e-mail per
+    recipient listing them (``api_key_repo.queue_expiry_reminders``). A key is listed only while
+    its recipient is an owner or administrator in force of its organization, and only while it
+    still authenticates: neither revoked nor rotated, not expired, its creator's account deletion
+    not scheduled. With none left, the e-mail is discarded. Times are stated in the configured
+    time zone (``TIMEZONE``)."""
     event = delivery.payload
-    organization_id = UUID(event["organization_id"])
-    manager = await _manager_in_force(db, organization_id, UUID(event["user_id"]))
-    key = await api_key_repo.get_for_org(db, organization_id=organization_id, key_id=UUID(event["key_id"]))
-    if key is None or key.expires_at is None or key.revoked_at is not None or not key.usable_at(datetime.now(UTC)):
-        raise Discard("the key was revoked, rotated or has expired")
-    organization = await organization_repo.get_by_id(db, organization_id)
-    if organization is None:
-        raise Discard("the organization was deleted")
-    expires_at = f"{key.expires_at.astimezone(ZoneInfo(settings.TIMEZONE)):%Y-%m-%d %H:%M} ({settings.TIMEZONE})"
+    recipient_id = UUID(event["user_id"])
+    manager = await user_repo.get_by_id(db, recipient_id)
+    if manager is None or not manager.is_active:
+        raise Discard("the recipient no longer manages the organization in force")
+    now, zone = datetime.now(UTC), ZoneInfo(settings.TIMEZONE)
+    managed: dict[UUID, str | None] = {}
+    lines = []
+    for item in event["keys"]:
+        organization_id = UUID(item["organization_id"])
+        if organization_id not in managed:
+            membership = await member_repo.get(db, organization_id=organization_id, user_id=recipient_id)
+            organization = await organization_repo.get_by_id(db, organization_id)
+            in_charge = membership is not None and membership.role in ORG_MANAGER_ROLES and organization is not None
+            managed[organization_id] = organization.name if in_charge and organization is not None else None
+        org_name = managed[organization_id]
+        key = await api_key_repo.get_for_org(db, organization_id=organization_id, key_id=UUID(item["key_id"]))
+        if (
+            org_name is None
+            or key is None
+            or key.expires_at is None
+            or key.revoked_at is not None
+            or not key.usable_at(now)
+            or await api_key_repo.creator_deletion_scheduled(db, key)
+        ):
+            continue
+        expires_at = f"{key.expires_at.astimezone(zone):%Y-%m-%d %H:%M} ({settings.TIMEZONE})"
+        lines.append((org_name, key.name, f"{key.name} ({key.prefix}), {org_name}: {expires_at}"))
+    if not lines:
+        raise Discard("no key of the reminder still authenticates")
+    keys = "\n".join(line for *_, line in sorted(lines))
     recipient = _recipient(manager)
 
     async def send() -> None:
@@ -386,10 +409,7 @@ async def _prepare_api_key_expiring(db: AsyncSession, delivery: Delivery) -> Sen
                 name=recipient["name"],
                 language=recipient["language"],
                 delivery_id=str(delivery.id),
-                key_name=key.name,
-                key_prefix=key.prefix,
-                org_name=organization.name,
-                expires_at=expires_at,
+                keys=keys,
                 keys_url=frontend_page("/api-keys"),
             )
         )

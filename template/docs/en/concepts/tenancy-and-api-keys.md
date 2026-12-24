@@ -259,7 +259,7 @@ the API keys page or at `/api/v1/api-keys`.
 | Expiry | Optional date after which the key stops working |
 | Maximum age | Optional, per organization (90, 180 or 365 days); caps the expiry of the keys created and rotated from then on |
 | Rotation | A replacement key with the same scopes and lineage; the old one works for the overlap chosen (none, 1 hour, 24 hours or 7 days) |
-| Reminders | With e-mail, the owners and administrators are told 7 days and 1 day before a key expires |
+| Reminders | With e-mail, the owners and administrators are told 7 days and 1 day before a key expires, in one e-mail a day listing the keys |
 | Revocation | Immediate |
 | Limits | Requests are limited per key and per organization |
 | Audit | Creation, rotation and revocation are recorded with the member who acted; a refused use with the key as its actor |
@@ -304,11 +304,19 @@ the rotation (a 90-day key rotated is a new 90-day key; a key without expiry sta
 an integration that rotates in time never stops. The old key keeps working for the overlap the
 owner or administrator chooses, from the choices of `ROTATION_GRACE_CHOICES` in
 `app/core/api_keys.py`: none for a key that leaked, otherwise long enough for the systems that
-use it to switch. The rotation route refuses any other value (`422`).
+use it to switch. The rotation route refuses any other value (`422`). The rotation dialog states
+the expiry the replacement will get (`renewed_expires_at` in the list of keys) and warns that
+without an overlap the systems that use the key stop at once. The audit entry `api_key.rotated`
+records the expiry of the replacement (`expires_at`) and of the key it replaces
+(`previous_expires_at`).
 
 An owner or administrator can set a maximum age for the organization's keys
-(`PUT /api/v1/api-keys/policy`, audited as `api_key.policy_changed`; the update rule of
-`organizations` admits the owners and administrators only). A key created or rotated from then
+(`PUT /api/v1/api-keys/policy`, audited as `api_key.policy_changed`, confirmed in the interface
+before it is saved). As for member management, an administrator may only tighten it (set one
+where there is none, or lower it); only an owner raises or removes it, and an administrator gets
+`403` otherwise. The database applies the same rule (`KEY_MAX_AGE_TRIGGER` in
+`app/db/tenancy.py`), and the update rule of `organizations` admits owners and administrators
+acting in that organization only. A key created or rotated from then
 on expires no later than its creation plus the maximum: a key asked without expiry, or with a
 later one, gets the maximum. A key issued before keeps its expiry, so setting a maximum never
 stops a working integration; it is capped at its next rotation. `GET /api/v1/api-keys/policy`
@@ -316,12 +324,17 @@ returns the maximum, the overlaps and their default, and `expiry_warning_days`: 
 reads its choices there and labels the keys that expire within it.
 
 With e-mail, the daily retention task (`retention_task`, 04:15 on the scheduler of the task
-backend) writes one
-reminder per key, recipient and threshold of `EXPIRY_REMINDER_DAYS` (7 and 1 day) to the
-transactional outbox, for the active owners and administrators in force. A key found within
-both thresholds gets the nearer one only. A revoked or rotated key gets none, and a reminder is
-discarded when it is sent if the key was revoked, rotated or has expired meanwhile, or if the
-recipient no longer manages the organization. The list of keys shows the age of each key and
+backend) writes the reminders of the keys that reach a threshold of `EXPIRY_REMINDER_DAYS` (7
+and 1 day) to the transactional outbox: one e-mail per active owner or administrator in force,
+listing the keys of every organization they manage, with the organization and the expiry of
+each. A key is reminded once per threshold: the key records the last threshold its managers were
+told of (`api_keys.expiry_reminder_days`), so the reminders do not depend on how long the outbox
+keeps its events (`OUTBOX_RETENTION_DAYS`). A key found within both thresholds gets the nearer
+one only. A revoked or rotated key gets none, and neither does a key whose creator's account
+deletion is scheduled, since it does not authenticate. When the e-mail is sent, a key is left
+out if it was revoked, rotated or has expired meanwhile, if its creator's deletion was
+scheduled, or if the recipient no longer manages its organization; an e-mail with no key left
+is discarded. The list of keys shows the age of each key and
 when it expires.
 
 ### Scopes
