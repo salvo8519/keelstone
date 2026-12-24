@@ -17,6 +17,7 @@ required:
   - concepts/*.md
   - reference/*.md
   - project/roadmap.md
+  - project/architecture.md
 # Pages kept in English only: the Italian site links to the English version
 english_only:
   - project/provenance.md

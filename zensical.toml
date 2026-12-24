@@ -35,6 +35,7 @@ nav = [
   ] },
   { "Project" = [
     "project/roadmap.md",
+    "project/architecture.md",
     { "Design decisions" = [
       "project/decisions/index.md",
       "project/decisions/0001-data-model-0-2-0.md",
