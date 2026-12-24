@@ -1,0 +1,37 @@
+"""Every agent factory says who its turns run for (Keelstone, block C, decision record 0003).
+
+The principal is a required parameter with no default, so a turn of an API key that forgets it
+fails the type check instead of getting every tool. Pydantic AI and Pydantic Deep filter the
+tools of a key's turn by its scopes; the other frameworks refuse a key's turn (403) until they
+do. The render matrix runs this file with every agent framework (tests/test_generated.py).
+"""
+
+import inspect
+
+import pytest
+
+{%- set module = {"pydantic_ai": "assistant", "pydantic_deep": "pydantic_deep_assistant", "langchain": "langchain_assistant", "langgraph": "langgraph_assistant", "deepagents": "deepagents_assistant"}[ai_framework] %}
+from app.agents.{{ module }} import get_agent
+from app.core.api_keys import PERSON, TOOL_FILTERED_FRAMEWORKS, KeyScopes, Scope, effective_scopes, refuse_key_turn
+from app.core.exceptions import AuthorizationError
+
+FRAMEWORK = "{{ ai_framework }}"
+KEY = KeyScopes(effective_scopes([Scope.AGENT_RUN, Scope.KNOWLEDGE_READ]))
+
+
+def test_the_factory_requires_its_principal() -> None:
+    principal = inspect.signature(get_agent).parameters["principal"]
+    assert principal.default is inspect.Parameter.empty
+
+
+def test_a_person_is_never_refused() -> None:
+    refuse_key_turn(PERSON, FRAMEWORK)
+
+
+def test_a_key_gets_a_filtered_agent_or_a_refusal() -> None:
+    if FRAMEWORK in TOOL_FILTERED_FRAMEWORKS:
+        assert get_agent(principal=KEY).principal == KEY
+        return
+    with pytest.raises(AuthorizationError) as refused:
+        get_agent(principal=KEY)
+    assert refused.value.details == {"framework": FRAMEWORK}

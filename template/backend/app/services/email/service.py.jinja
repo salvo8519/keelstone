@@ -29,6 +29,10 @@ class EmailKey(enum.StrEnum):
     PASSWORD_RESET = "password_reset"  # noqa: S105 - a template key
     ACCOUNT_EXISTS = "account_exists"
     INVITATION = "invitation"
+{%- if enable_teams and use_postgresql %}
+    KEY_CREATOR_LEFT = "key_creator_left"
+    KEY_CREATOR_DEMOTED = "key_creator_demoted"
+{%- endif %}
 {%- if enable_billing %}
     PAYMENT_SUCCEEDED = "payment_succeeded"
     PAYMENT_FAILED = "payment_failed"
@@ -60,6 +64,10 @@ _CATEGORIES: dict[EmailKey, EmailCategory] = {
     EmailKey.PASSWORD_RESET: EmailCategory.TRANSACTIONAL,
     EmailKey.ACCOUNT_EXISTS: EmailCategory.TRANSACTIONAL,
     EmailKey.INVITATION: EmailCategory.TRANSACTIONAL,
+{%- if enable_teams and use_postgresql %}
+    EmailKey.KEY_CREATOR_LEFT: EmailCategory.TRANSACTIONAL,
+    EmailKey.KEY_CREATOR_DEMOTED: EmailCategory.TRANSACTIONAL,
+{%- endif %}
 {%- if enable_billing %}
     EmailKey.PAYMENT_SUCCEEDED: EmailCategory.TRANSACTIONAL,
     EmailKey.PAYMENT_FAILED: EmailCategory.TRANSACTIONAL,
@@ -260,6 +268,27 @@ class EmailService:
             language=language,
             delivery_id=delivery_id,
         )
+
+{%- if enable_teams and use_postgresql %}
+
+    async def send_key_creator_changed(
+        self, *, to: str, name: str, member: bool, member_name: str, org_name: str, keys: str, keys_url: str,
+        language: str | None = None, delivery_id: str | None = None,
+    ) -> SendResult:
+        """Keelstone (block C): notice to an owner that ``member_name`` is no longer a member of
+        ``org_name`` (``member`` False) or no longer manages it, while the API keys ``keys`` they
+        created still work."""
+        return await self.send(
+            key=EmailKey.KEY_CREATOR_DEMOTED if member else EmailKey.KEY_CREATOR_LEFT,
+            to=to,
+            context={
+                "name": name, "member_name": member_name, "org_name": org_name, "keys": keys,
+                "keys_url": keys_url, "app_name": "{{ project_name }}",
+            },
+            language=language,
+            delivery_id=delivery_id,
+        )
+{%- endif %}
 
     async def send_invitation(
         self,

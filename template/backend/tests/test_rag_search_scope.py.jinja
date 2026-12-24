@@ -16,6 +16,7 @@ from app.api import deps
 from app.core.config import settings
 from app.main import app
 from app.services.knowledge_base import KnowledgeBaseService
+from tests.overrides import override_person
 
 SEARCH = f"{settings.API_V1_STR}/rag/search"
 
@@ -28,8 +29,7 @@ async def search_client() -> AsyncGenerator[tuple[AsyncClient, MagicMock], None]
     retrieval = MagicMock()
     retrieval.retrieve = AsyncMock(return_value=[])
     retrieval.retrieve_multi = AsyncMock(return_value=[])
-    app.dependency_overrides[deps.get_current_user] = lambda: MagicMock(id=uuid4())
-    app.dependency_overrides[deps.get_active_organization] = lambda: MagicMock(id=uuid4())
+    override_person(app, MagicMock(id=uuid4()), MagicMock(id=uuid4()))
     app.dependency_overrides[deps.get_knowledge_base_service] = lambda: kb_service
     app.dependency_overrides[deps.get_retrieval_service] = lambda: retrieval
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

@@ -17,6 +17,7 @@ from app.db.models.project import PROJECT_WRITER, PROJECT_WRITER_ROLES
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
 from app.db.session import REQUEST_SESSION
+from app.db.tenancy import acting_as_service
 {%- endif %}
 {%- endif %}
 from app.repositories import conversation_repo
@@ -215,6 +216,12 @@ class ConversationService:
         the request's active organization) is the database's: a conversation outside it is not
         read at all.
         """
+{%- if enable_teams and use_postgresql %}
+        # Keelstone (block C): an API key (no user) reads it from the database too, which limits it
+        # to its scopes and to the conversations of its own key.
+        if user_id is None and acting_as_service() and self.db.info.get(REQUEST_SESSION) is True:
+            return await conversation_repo.access(self.db, conversation.id)
+{%- endif %}
         if user_id is None:
             return "owner"
 {%- if enable_teams and use_postgresql %}
@@ -268,11 +275,16 @@ class ConversationService:
 {%- if enable_teams and use_jwt %}
         organization_id: UUID | None = None,
 {%- endif %}
+{%- if enable_teams and use_jwt and use_postgresql %}
+        api_key_lineage: UUID | None = None,
+{%- endif %}
         *,
         skip: int = 0,
         limit: int = 50,
         include_archived: bool = False,
     ) -> tuple[list[Conversation], int]:
+        """The caller's conversations; ``api_key_lineage`` for an API key (Keelstone, block C): those
+        of its lineage, never those of the organization's other keys."""
         items = await conversation_repo.get_conversations_by_user(
             self.db,
 {%- if use_jwt %}
@@ -280,6 +292,9 @@ class ConversationService:
 {%- endif %}
 {%- if enable_teams and use_jwt %}
             organization_id=organization_id,
+{%- endif %}
+{%- if enable_teams and use_jwt and use_postgresql %}
+            api_key_lineage=api_key_lineage,
 {%- endif %}
             skip=skip,
             limit=limit,
@@ -292,6 +307,9 @@ class ConversationService:
 {%- endif %}
 {%- if enable_teams and use_jwt %}
             organization_id=organization_id,
+{%- endif %}
+{%- if enable_teams and use_jwt and use_postgresql %}
+            api_key_lineage=api_key_lineage,
 {%- endif %}
             include_archived=include_archived,
         )
@@ -382,6 +400,11 @@ class ConversationService:
     async def create_conversation(
         self,
         data: ConversationCreate,
+{%- if enable_teams and use_jwt and use_postgresql %}
+        *,
+        api_key_id: UUID | None = None,
+        api_key_lineage: UUID | None = None,
+{%- endif %}
     ) -> Conversation:
         """Create a new conversation.
 
@@ -426,6 +449,10 @@ class ConversationService:
 {%- endif %}
 {%- if enable_teams and use_jwt %}
             organization_id=getattr(data, "organization_id", None),
+{%- endif %}
+{%- if enable_teams and use_jwt and use_postgresql %}
+            api_key_id=api_key_id,
+            api_key_lineage_id=api_key_lineage,
 {%- endif %}
             title=data.title,
         )

@@ -12,6 +12,7 @@ from app.agents.prompts import DEFAULT_SYSTEM_PROMPT
 from app.agents.prompts import get_system_prompt_with_rag
 {%- endif %}
 from app.agents.utils import get_current_datetime
+from app.core.api_keys import PERSON
 
 
 class TestDeps:
@@ -49,7 +50,7 @@ class TestAssistantAgent:
 
     def test_init_with_defaults(self):
         """Test AssistantAgent initializes with defaults."""
-        agent = AssistantAgent()
+        agent = AssistantAgent(principal=PERSON)
 {%- if enable_rag %}
         assert agent.system_prompt == get_system_prompt_with_rag()
 {%- else %}
@@ -60,6 +61,7 @@ class TestAssistantAgent:
     def test_init_with_custom_values(self):
         """Test AssistantAgent with custom configuration."""
         agent = AssistantAgent(
+            principal=PERSON,
             model_name="gpt-4",
             temperature=0.5,
             system_prompt="Custom prompt",
@@ -75,7 +77,7 @@ class TestAssistantAgent:
     def test_agent_property_creates_agent(self, mock_build_model):
         """Test agent property creates agent on first access."""
         mock_build_model.return_value = TestModel()
-        agent = AssistantAgent()
+        agent = AssistantAgent(principal=PERSON)
         _ = agent.agent
         assert agent._agent is not None
         mock_build_model.assert_called_once()
@@ -84,11 +86,39 @@ class TestAssistantAgent:
     def test_agent_property_caches_agent(self, mock_build_model):
         """Test agent property caches the agent instance."""
         mock_build_model.return_value = TestModel()
-        agent = AssistantAgent()
+        agent = AssistantAgent(principal=PERSON)
         agent1 = agent.agent
         agent2 = agent.agent
         assert agent1 is agent2
         mock_build_model.assert_called_once()
+
+
+class TestToolsOfAnApiKey:
+    """Keelstone (block C, decision record 0003): tools filtered by the scopes of the calling key."""
+
+    @staticmethod
+    def _offered(principal) -> set[str]:
+        model = TestModel(call_tools=[])
+        with patch("app.agents.assistant._build_model", return_value=TestModel()):
+            AssistantAgent(principal=principal).agent.run_sync("hi", model=model, deps=Deps())
+        return {tool.name for tool in model.last_model_request_parameters.function_tools}
+
+    def test_a_person_is_offered_every_tool(self):
+        offered = self._offered(PERSON)
+        assert "current_datetime" in offered
+{%- if enable_rag %}
+        assert "search_documents" in offered
+{%- endif %}
+
+    def test_a_key_is_offered_only_the_tools_its_scopes_allow(self):
+        from app.core.api_keys import TOOL_SCOPES, KeyScopes, Scope, effective_scopes
+
+        without_knowledge = self._offered(KeyScopes(effective_scopes([Scope.AGENT_RUN])))
+        assert "search_documents" not in without_knowledge
+        assert without_knowledge <= set(TOOL_SCOPES), "a tool no scope names is not offered to a key"
+{%- if enable_rag %}
+        assert "search_documents" in self._offered(KeyScopes(effective_scopes([Scope.AGENT_RUN, Scope.KNOWLEDGE_READ])))
+{%- endif %}
 
 
 class TestGetAgent:
@@ -96,12 +126,12 @@ class TestGetAgent:
 
     def test_returns_assistant_agent(self):
         """Test get_agent returns AssistantAgent."""
-        agent = get_agent()
+        agent = get_agent(principal=PERSON)
         assert isinstance(agent, AssistantAgent)
 {%- if enable_memory %}
 
     def test_memory_capability_defaults_to_none(self):
-        agent = get_agent()
+        agent = get_agent(principal=PERSON)
         assert agent.memory_capability is None
 
     @patch("app.agents.assistant._build_model")
@@ -111,7 +141,7 @@ class TestGetAgent:
 
         mock_build_model.return_value = TestModel()
         capability = Memory(store=InMemoryStore(), namespace="user-test")
-        agent = get_agent(memory_capability=capability)
+        agent = get_agent(principal=PERSON, memory_capability=capability)
         assert agent.memory_capability is capability
 
         model = TestModel(call_tools=[])
@@ -126,7 +156,7 @@ class TestHistoryConversion:
 
     def test_empty_history(self):
         """Test with empty history."""
-        _agent = AssistantAgent()  # noqa: F841
+        _agent = AssistantAgent(principal=PERSON)  # noqa: F841
         # History conversion happens inside run/iter methods
         # We test the structure here
         history = []
@@ -154,6 +184,7 @@ from app.agents.prompts import DEFAULT_SYSTEM_PROMPT
 from app.agents.prompts import get_system_prompt_with_rag
 {%- endif %}
 from app.agents.utils import get_current_datetime
+from app.core.api_keys import PERSON
 
 
 class TestAgentContext:
@@ -241,7 +272,7 @@ class TestGetAgent:
 
     def test_returns_langchain_assistant(self):
         """Test get_agent returns LangChainAssistant."""
-        agent = get_agent()
+        agent = get_agent(principal=PERSON)
         assert isinstance(agent, LangChainAssistant)
 
 

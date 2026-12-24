@@ -24,6 +24,9 @@ class OrgRole(enum.StrEnum):
 # Keelstone: the roles that change an organization's content (knowledge bases, their documents
 # and sync sources). Viewers read it. Checked by the services and by row level security.
 ORG_WRITER_ROLES: tuple[str, ...] = (OrgRole.OWNER.value, OrgRole.ADMIN.value, OrgRole.MEMBER.value)
+# Keelstone (block C): the roles that manage members and API keys. The owners are told when the
+# creator of keys in force leaves or falls below these roles (app/db/tenancy.py).
+ORG_MANAGER_ROLES: tuple[str, ...] = (OrgRole.OWNER.value, OrgRole.ADMIN.value)
 
 
 class InvitationStatus(enum.StrEnum):
@@ -230,6 +233,9 @@ class OrgRole(enum.StrEnum):
 # Keelstone: the roles that change an organization's content (knowledge bases, their documents
 # and sync sources). Viewers read it. Checked by the services and by row level security.
 ORG_WRITER_ROLES: tuple[str, ...] = (OrgRole.OWNER.value, OrgRole.ADMIN.value, OrgRole.MEMBER.value)
+# Keelstone (block C): the roles that manage members and API keys. The owners are told when the
+# creator of keys in force leaves or falls below these roles (app/db/tenancy.py).
+ORG_MANAGER_ROLES: tuple[str, ...] = (OrgRole.OWNER.value, OrgRole.ADMIN.value)
 
 
 class InvitationStatus(enum.StrEnum):

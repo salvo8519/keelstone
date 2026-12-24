@@ -1,0 +1,59 @@
+{%- if use_pydantic_deep %}
+"""The tools of a Pydantic Deep turn follow the scopes of its API key (Keelstone, block C).
+
+A person's turn is offered every tool; a turn run with an API key only those its scopes allow
+(``TOOL_SCOPES``), so a key without knowledge:read gets no retrieval tool and no built-in tool
+with side effects (files, execution, web).
+"""
+
+from typing import Any
+
+import pytest
+from pydantic_ai.capabilities import PrepareTools
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
+
+from app.agents import pydantic_deep_assistant
+from app.agents.pydantic_deep_assistant import PydanticDeepAssistant
+from app.core.api_keys import PERSON, KeyScopes, Scope, ToolPrincipal, effective_scopes
+
+pytestmark = pytest.mark.anyio
+
+TOOLS = ["search_documents", "current_datetime", "execute", "write_file", "web_search"]
+
+
+def _arguments(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    seen: dict[str, Any] = {}
+
+    def create_deep_agent(**arguments: Any) -> object:
+        seen.update(arguments)
+        return object()
+
+    monkeypatch.setattr(pydantic_deep_assistant, "create_deep_agent", create_deep_agent)
+    monkeypatch.setattr(PydanticDeepAssistant, "_build_model", lambda self: TestModel())
+    PydanticDeepAssistant(principal=PERSON)._build_agent_and_deps()
+    return seen
+
+
+async def _offered(principal: ToolPrincipal) -> set[str]:
+    definitions = [ToolDefinition(name=name) for name in TOOLS]
+    assistant = PydanticDeepAssistant(principal=principal)
+    return {tool.name for tool in await assistant._authorized_tools(None, definitions)}  # ty: ignore[invalid-argument-type]
+
+
+def test_the_agent_filters_its_tools_and_names_retrieval_as_its_prompt_does(monkeypatch: pytest.MonkeyPatch) -> None:
+    arguments = _arguments(monkeypatch)
+    assert any(isinstance(capability, PrepareTools) for capability in arguments["capabilities"])
+{%- if enable_rag %}
+    assert "search_documents" in {tool.name for tool in arguments["tools"]}
+{%- endif %}
+
+
+async def test_a_key_is_offered_only_the_tools_its_scopes_allow() -> None:
+    assert await _offered(PERSON) == set(TOOLS)
+    assert await _offered(KeyScopes(effective_scopes([Scope.AGENT_RUN]))) == {"current_datetime"}
+    assert await _offered(KeyScopes(effective_scopes([Scope.AGENT_RUN, Scope.KNOWLEDGE_READ]))) == {
+        "current_datetime",
+        "search_documents",
+    }
+{%- endif %}

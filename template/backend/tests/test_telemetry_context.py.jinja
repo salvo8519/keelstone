@@ -695,7 +695,9 @@ async def test_the_log_lines_of_a_turn_hold_no_prompt_or_answer_text(
     from app.agents import assistant as module
 
     monkeypatch.setattr(module, "_build_model", lambda *_: TestModel(custom_output_text=ANSWER))
-    agent = module.AssistantAgent()
+    from app.core.api_keys import PERSON
+
+    agent = module.AssistantAgent(principal=PERSON)
     await agent.run(PROMPT)
     async for _ in agent.iter(PROMPT):
         pass

@@ -163,6 +163,7 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 {%- if enable_session_management and use_jwt %}
 | `SESSION_RETENTION_DAYS` | optional | `30` | Days an ended or expired sign-in session stays in the session registry, counted from its end (1 to 3650) |
 {%- endif %}
+| `INTEGRATION_CONVERSATION_RETENTION_DAYS` | optional | `30` | Days the conversations of an API key's lineage are kept once no key of it can be used (all revoked or expired), before the daily task deletes them (1 to 3650) |
 {%- endif %}
 {%- endif %}
 

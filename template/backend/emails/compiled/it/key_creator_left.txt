@@ -1,0 +1,12 @@
+Subject: Chiavi API di [[org_name]] da verificare su [[app_name]]
+
+Ciao [[name]],
+
+[[member_name]] non è più membro di [[org_name]]. Le chiavi API che ha creato funzionano ancora, con i permessi che sono stati loro concessi:
+
+[[keys]]
+
+Verificale e revoca quelle che non servono più all'organizzazione:
+[[keys_url]]
+
+Il team di [[app_name]]

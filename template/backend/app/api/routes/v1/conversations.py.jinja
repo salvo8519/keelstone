@@ -19,11 +19,12 @@ from app.api.deps import MessageRatingSvc
 {%- endif %}
 {%- endif %}
 {%- if enable_teams and use_jwt %}
-from app.api.deps import ActiveOrg, get_active_organization
+from app.api.deps import ActiveOrg, ReadsConversations, WritesConversations, get_active_organization
 {%- endif %}
 from app.core.user_content import content_disposition
 from app.db.models.user import UserRole
 from app.schemas.conversation import (
+    ClientMessageCreate,
     ConversationCreate,
     ConversationExport,
     ConversationList,
@@ -140,23 +141,26 @@ async def get_shared_conversation(
 @router.get("", response_model=ConversationList)
 async def list_conversations(
     conversation_service: ConversationSvc,
-{%- if use_jwt %}
-    current_user: CurrentUser,
-{%- endif %}
 {%- if enable_teams and use_jwt %}
-    active_org: ActiveOrg,
+    caller: ReadsConversations,
+{%- elif use_jwt %}
+    current_user: CurrentUser,
 {%- endif %}
     skip: int = Query(0, ge=0, description="Number of conversations to skip"),
     limit: int = Query(50, ge=1, le=100, description="Maximum conversations to return"),
     include_archived: bool = Query(False, description="Include archived conversations"),
 ) -> Any:
-    """List conversations for the current user."""
+    """List the conversations of the caller in the active organization (an API key: those it
+    created)."""
     items, total = await conversation_service.list_conversations(
-{%- if use_jwt %}
-        user_id=current_user.id,
-{%- endif %}
 {%- if enable_teams and use_jwt %}
-        organization_id=active_org.id,
+        user_id=caller.user_id,
+        organization_id=caller.organization_id,
+{%- if use_postgresql %}
+        api_key_lineage=caller.api_key_lineage,
+{%- endif %}
+{%- elif use_jwt %}
+        user_id=current_user.id,
 {%- endif %}
         skip=skip,
         limit=limit,
@@ -168,24 +172,29 @@ async def list_conversations(
 @router.post("", response_model=ConversationRead, status_code=status.HTTP_201_CREATED)
 async def create_conversation(
     conversation_service: ConversationSvc,
-{%- if use_jwt %}
-    current_user: CurrentUser,
-{%- endif %}
 {%- if enable_teams and use_jwt %}
-    active_org: ActiveOrg,
+    caller: WritesConversations,
+{%- elif use_jwt %}
+    current_user: CurrentUser,
 {%- endif %}
     data: ConversationCreate | None = None,
 ) -> Any:
-    """Create a new conversation."""
+    """Create a new conversation in the active organization (an API key: in its own, in its own
+    name, without an author)."""
     if data is None:
         data = ConversationCreate()
-{%- if use_jwt %}
+{%- if enable_teams and use_jwt %}
+    data = data.model_copy(update={"user_id": caller.user_id, "organization_id": caller.organization_id})
+{%- elif use_jwt %}
     data = data.model_copy(update={"user_id": current_user.id})
 {%- endif %}
-{%- if enable_teams and use_jwt %}
-    data = data.model_copy(update={"organization_id": active_org.id})
-{%- endif %}
+{%- if enable_teams and use_jwt and use_postgresql %}
+    return await conversation_service.create_conversation(
+        data, api_key_id=caller.api_key_id, api_key_lineage=caller.api_key_lineage
+    )
+{%- else %}
     return await conversation_service.create_conversation(data)
+{%- endif %}
 
 {%- if enable_teams and use_jwt %}
 
@@ -210,20 +219,20 @@ async def get_tool_stats(
 {%- endif %}
 
 
-@router.get(
-    "/{conversation_id}",
-    response_model=ConversationReadWithMessages,
-    dependencies=IN_ACTIVE_ORGANIZATION,
-)
+@router.get("/{conversation_id}", response_model=ConversationReadWithMessages)
 async def get_conversation(
     conversation_id: UUID,
     conversation_service: ConversationSvc,
-{%- if use_jwt %}
+{%- if enable_teams and use_jwt %}
+    caller: ReadsConversations,
+{%- elif use_jwt %}
     current_user: CurrentUser,
 {%- endif %}
 ) -> Any:
     """Get a conversation with all its messages."""
-{%- if use_jwt %}
+{%- if enable_teams and use_jwt %}
+    uid = None if caller.user is None or caller.user.has_role(UserRole.ADMIN) else caller.user.id
+{%- elif use_jwt %}
     uid = None if current_user.has_role(UserRole.ADMIN) else current_user.id
 {%- endif %}
     return await conversation_service.get_conversation(
@@ -324,18 +333,22 @@ async def archive_conversation(
     )
 
 
-@router.get("/{conversation_id}/messages", response_model=MessageList, dependencies=IN_ACTIVE_ORGANIZATION)
+@router.get("/{conversation_id}/messages", response_model=MessageList)
 async def list_messages(
     conversation_id: UUID,
     conversation_service: ConversationSvc,
-{%- if use_jwt %}
+{%- if enable_teams and use_jwt %}
+    caller: ReadsConversations,
+{%- elif use_jwt %}
     current_user: CurrentUser,
 {%- endif %}
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
 ) -> Any:
     """List messages in a conversation."""
-{%- if use_jwt %}
+{%- if enable_teams and use_jwt %}
+    uid = None if caller.user is None or caller.user.has_role(UserRole.ADMIN) else caller.user.id
+{%- elif use_jwt %}
     uid = None if current_user.has_role(UserRole.ADMIN) else current_user.id
 {%- endif %}
     items, total = await conversation_service.list_messages(
@@ -354,21 +367,25 @@ async def list_messages(
     "/{conversation_id}/messages",
     response_model=MessageRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=IN_ACTIVE_ORGANIZATION,
 )
 async def add_message(
     conversation_id: UUID,
-    data: MessageCreate,
+    data: ClientMessageCreate,
     conversation_service: ConversationSvc,
-{%- if use_jwt %}
+{%- if enable_teams and use_jwt %}
+    caller: WritesConversations,
+{%- elif use_jwt %}
     current_user: CurrentUser,
 {%- endif %}
 ) -> Any:
-    """Add a message to a conversation."""
+    """Add a user message to a conversation. Assistant and system messages are written by the
+    server, with their model and token count."""
     return await conversation_service.add_message(
         conversation_id,
-        data,
-{%- if use_jwt %}
+        MessageCreate(role="user", content=data.content),
+{%- if enable_teams and use_jwt %}
+        user_id=caller.user_id,
+{%- elif use_jwt %}
         user_id=current_user.id,
 {%- endif %}
     )

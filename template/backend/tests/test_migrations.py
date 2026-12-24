@@ -719,9 +719,16 @@ class TestMigrations:
             assert kept == {shares["member"], shares["member_link"]}
             # Organizations that existed are populated; the triggers of memberships are back.
             assert self._sql("SELECT populated FROM organizations WHERE id = :o", o=org) == [(True,)]
-            assert self._sql(
-                "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'organization_members'::regclass AND NOT tgisinternal"
-            ) == [(2,)]
+            from app.db import tenancy
+
+            triggers = {
+                row[0]
+                for row in self._sql(
+                    "SELECT tgname FROM pg_trigger WHERE tgrelid = 'organization_members'::regclass AND NOT tgisinternal"
+                )
+            }
+            # Keelstone (block C): with e-mail, the trigger of a demotion (k0024) too.
+            assert triggers - {tenancy.DEMOTION_TRIGGER} == {tenancy.MEMBERSHIP_END_TRIGGER, tenancy.POPULATED_TRIGGER}
             (chat_files,) = self._sql("SELECT qual FROM pg_policies WHERE tablename = 'chat_files' AND cmd = 'SELECT'")
             assert "CASE" in chat_files[0]
         finally:

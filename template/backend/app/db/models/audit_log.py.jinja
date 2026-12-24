@@ -76,8 +76,13 @@ DETAIL_STRINGS_DDL = (
 DETAIL_STRINGS_INDEX = "app_admin_audit_logs_detail_strings_idx"
 # The detail that names the user of an entry without an actor, and the check that requires it.
 SUBJECT_DETAIL = "user_id"
+# Keelstone (block C): the detail that names the API key acting in an entry without a person
+# (a refused use of the key, k0024).
+ACTOR_KEY_DETAIL = "actor_api_key_id"
 SYSTEM_ENTRY_CONSTRAINT = "actor_or_subject"
-SYSTEM_ENTRY_CHECK = f"actor_user_id IS NOT NULL OR details ? '{SUBJECT_DETAIL}'"
+SYSTEM_ENTRY_CHECK = (
+    f"actor_user_id IS NOT NULL OR details ? '{SUBJECT_DETAIL}' OR details ? '{ACTOR_KEY_DETAIL}'"
+)
 TARGET_INDEX = "app_admin_audit_logs_target_id_idx"
 
 

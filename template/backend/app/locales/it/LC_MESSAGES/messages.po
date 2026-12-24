@@ -29,6 +29,15 @@ msgstr "Header della API key mancante"
 msgid "API key lacks the required scopes"
 msgstr "La API key non ha gli scope richiesti"
 
+msgid "Send an API key or a session, not both"
+msgstr "Invia una API key o una sessione, non entrambe"
+
+msgid "This agent does not run turns of API keys"
+msgstr "Questo agente non esegue turni delle API key"
+
+msgid "A workload credential has no conversations"
+msgstr "Una credenziale di workload non ha conversazioni"
+
 msgid "API key not found"
 msgstr "API key non trovata"
 

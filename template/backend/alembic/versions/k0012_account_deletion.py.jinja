@@ -43,6 +43,7 @@ from app.db.tenancy import (
     security_schema,
     segregation_statements,
     table_statements,
+    without_key_owners,
     without_projects,
 )
 
@@ -147,11 +148,13 @@ def downgrade() -> None:
     # applied before the column goes (a policy that reads a column keeps it from being dropped).
     previous = []
     for policy in POLICIES["conversations"]:
-        # Keelstone (#88): nor the projects, which come later (k0023).
-        policy = without_projects(policy)
+        # Keelstone (#88): nor the projects, which come later (k0023), nor the keys (k0024).
+        policy = without_key_owners(without_projects(policy))
         if "author_deleted" in policy.requires:
             policy = replace(
                 policy,
+                # Keelstone (block C): the read rule of API keys reads the column too (k0024).
+                using=policy.using.replace("NOT author_deleted AND ", "") if policy.using else None,
                 check=policy.check.replace("NOT author_deleted AND ", "") if policy.check else None,
                 requires=tuple(column for column in policy.requires if column != "author_deleted"),
             )

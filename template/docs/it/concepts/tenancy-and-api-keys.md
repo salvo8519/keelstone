@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: d2a2f1ac91b7 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 7d51876226e2 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -266,26 +266,94 @@ nella pagina API keys o su `/api/v1/api-keys`.
 | --- | --- |
 | Formato | `key_` e 12 caratteri (il prefisso, mostrato nell'interfaccia) seguiti da un segreto |
 | Conservazione | Solo un HMAC del segreto con la `SECRET_KEY` del server; il token è mostrato una volta |
-| Scope | Ogni chiave ha un insieme di scope; le route li richiedono con `require_api_scopes` |
+| Scope | Ogni chiave ha un insieme di scope (sotto); una route aperta alle chiavi ne richiede uno, anche nel database |
 | Scadenza | Data facoltativa dopo la quale la chiave smette di funzionare |
 | Rotazione | Una chiave sostitutiva con gli stessi scope; la vecchia funziona per un periodo di grazia |
 | Revoca | Immediata |
 | Limiti | Le richieste sono limitate per chiave e per organizzazione |
-| Audit | Creazione, rotazione, revoca e usi rifiutati sono registrati nell'audit log |
+| Audit | Creazione, rotazione e revoca sono registrate con il membro che ha agito; un uso rifiutato con la chiave come autore |
+| Consumi | Le chiamate al modello di una chiave sono contate per la sua organizzazione, con la chiave su ogni riga |
 
 Una richiesta autenticata da una chiave agisce come principal di servizio dell'organizzazione
-della chiave (vedi la tabella sopra), sotto row level security come una richiesta di un utente. Per proteggere una route con una chiave:
+della chiave, sotto row level security come una richiesta di un utente, con gli scope della
+chiave nella transazione. Una chiave appartiene alla sua organizzazione, non al membro che l'ha
+creata: continua a funzionare quando quel membro è sospeso, rimosso, diventa viewer o lascia
+l'organizzazione. Sospensione, rimozione e cambio di ruolo elencano le chiavi create dal membro, e
+l'elenco delle chiavi dice per ciascuna se il creatore è ancora un membro attivo
+(`creator_in_force`), perché un owner o un amministratore decida. Quando chi ha creato chiavi
+ancora valide lascia l'organizzazione di sua iniziativa, o viene declassato sotto il ruolo di
+amministratore, gli owner e gli amministratori attivi, tranne il membro che ha fatto la modifica,
+ricevono un'email con l'elenco delle chiavi (con l'email abilitata, attraverso la outbox
+transazionale, entro un minuto), al massimo una al giorno per creatore e tipo di modifica; l'email
+dice se al momento dell'invio il creatore è ancora membro, e non parte se nel frattempo le chiavi
+sono state revocate o sono scadute, se il creatore gestisce di nuovo l'organizzazione o se il
+destinatario non la gestisce più. Un avviso non inviato per uno di questi motivi torna dovuto se
+la stessa modifica si ripete nello stesso giorno. I suoi diritti sono i suoi scope, mai di più. Un'eccezione: finché la
+cancellazione dell'account del creatore è programmata, la chiave è sospesa; un annullamento la
+riattiva, la cancellazione definitiva la elimina.
+
+Le chiavi di una stessa organizzazione sono isolate tra loro: una chiave legge, elenca e scrive
+solo le conversazioni della sua integrazione, quindi la chiave dell'integrazione HR non vede
+quelle della contabilità. L'integrazione è la discendenza della chiave (`api_keys.lineage_id`):
+una nuova chiave ne inizia una propria, e una rotazione la passa alla sostituta, così ogni chiave
+della discendenza, prima e dopo una rotazione e chiunque l'abbia fatta, condivide le stesse
+conversazioni (`conversations.api_key_lineage_id`; `conversations.api_key_id` conserva la chiave
+che ha creato ciascuna). Una chiave continua solo una discendenza della propria organizzazione. Le
+persone dell'organizzazione, owner e amministratori compresi, non leggono alcuna conversazione di
+una chiave, così come i membri non leggono le conversazioni private degli altri. Ruotare una
+chiave dà al nuovo segreto l'intera storia di quell'integrazione: la rotazione, registrata
+nell'audit come `rotated` con il membro che l'ha fatta, è il modo in cui un owner o un
+amministratore raggiunge le conversazioni di una chiave. Quando viene eliminata l'ultima chiave
+di una discendenza (la cancellazione definitiva del suo creatore), le sue conversazioni vengono
+eliminate con essa ([ciclo di vita dei dati](data-lifecycle.md)). Una credenziale di workload non
+è una chiave e le rotte delle conversazioni la rifiutano (403).
+`GET /api/v1/api-keys/introspect` restituisce gli scope concessi alla chiave (`granted_scopes`) e
+quelli con cui agisce (`scopes`, con quelli che implicano).
+
+### Scope
+
+`Scope` in `app/core/api_keys.py` è l'unico elenco. Lo leggono le route, la row level security,
+gli strumenti dell'agente, l'API di creazione delle chiavi (`GET /api/v1/api-keys/scopes`) e i
+test.
+
+| Scope | Route | Database |
+| --- | --- | --- |
+| `conversations:read` | `GET /conversations`, `GET /conversations/{id}`, `GET /conversations/{id}/messages` | Legge le conversazioni della discendenza della chiave: quelle che ha creato e quelle delle chiavi che ha sostituito o che l'hanno sostituita |
+| `conversations:write` | `POST /conversations`, `POST /conversations/{id}/messages`; implica `conversations:read` | Le crea e le scrive |
+| `knowledge:read` | `GET /kb`, `GET /kb/{id}`, `GET /kb/{id}/documents`, `POST /rag/search` | Legge le knowledge base dell'organizzazione e dell'applicazione, i loro documenti e gli oggetti archiviati dei documenti dell'organizzazione |
+| `knowledge:write` | `POST /kb/{id}/documents`; implica `knowledge:read` | Carica documenti nelle knowledge base dell'organizzazione e ne scrive gli oggetti archiviati; non modifica né elimina mai un documento caricato, non ne sostituisce mai uno (`replace` è ignorato per una chiave), non modifica mai una knowledge base, non raggiunge mai un allegato di chat |
+| `agent:run` | Riservato all'endpoint dell'agente per le API key | Nessuno |
+
+Negato per impostazione predefinita: una route senza dipendenza di scope rifiuta ogni chiave
+(401), una chiave senza lo scope riceve 403 con gli scope mancanti in `details`, e una chiave che
+indica un'altra organizzazione in `X-Organization-Id` riceve 404. Una richiesta invia una chiave
+o una sessione, non entrambe. Nessuna chiave legge le sorgenti di sincronizzazione della sua
+organizzazione, che contengono le credenziali delle integrazioni, né la riga della sua
+organizzazione o i suoi membri. Un client, persona o chiave, aggiunge solo messaggi utente: i
+messaggi dell'assistente e di sistema, il modello, il conteggio dei token e il ragionamento li
+scrive il server.
+
+Un turno dell'agente eseguito con una chiave riceve solo gli strumenti che i suoi scope
+consentono (`TOOL_SCOPES`): `search_documents` richiede `knowledge:read`, e uno strumento che
+nessuno scope nomina (ricerca web, lettura di pagine, esecuzione di codice, i file di Pydantic
+Deep) non è offerto. Il turno di una persona non è filtrato. Ogni factory dell'agente riceve il
+principal dei suoi turni (`PERSON` o `KeyScopes`) come argomento obbligatorio; LangChain,
+LangGraph e Deep Agents rifiutano il turno di una chiave (403) finché non filtrano i loro
+strumenti.
+
+Per aprire una route alle chiavi se ne dichiara lo scope una volta, con una delle dipendenze del
+chiamante; la route serve allora persone e chiavi allo stesso modo, e legge l'organizzazione dal
+chiamante:
 
 ```python
-from fastapi import Depends
-
-from app.api.deps import CurrentApiKey, require_api_scopes
+from app.api.deps import ReadsKnowledge
 
 
-@router.post("/agent/run", dependencies=[Depends(require_api_scopes("agent:run"))])
-async def run(principal: CurrentApiKey) -> ...:
-    ...
+@router.get("/things")
+async def list_things(caller: ReadsKnowledge) -> Any:
+    return await service.list(user_id=caller.user_id, organization_id=caller.organization_id)
 ```
 
-I nuovi scope si aggiungono a `SCOPES` in `app/core/api_keys.py`, con una descrizione mostrata
-nell'interfaccia.
+Una route solo per chiavi usa `require_api_scopes`. Un nuovo scope si aggiunge a `Scope` e a
+`SCOPES` insieme, con una descrizione mostrata nell'interfaccia, e alle regole di
+`app/db/tenancy.py` che apre (`key_holds`), in una migrazione.

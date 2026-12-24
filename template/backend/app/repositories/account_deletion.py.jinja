@@ -310,6 +310,9 @@ async def delete_organizations(db: AsyncSession, organization_ids: Sequence[UUID
 
 
 async def delete_api_keys_created_by(db: AsyncSession, user_id: UUID) -> None:
+    """Delete the keys the user created. Keelstone (block C): a lineage with another key keeps its
+    conversations; those of a lineage left with no key are deleted with its last one
+    (KEY_LINEAGE_END_TRIGGER in app/db/tenancy.py)."""
     await db.execute(delete(ApiKey).where(ApiKey.created_by_user_id == user_id))
 
 

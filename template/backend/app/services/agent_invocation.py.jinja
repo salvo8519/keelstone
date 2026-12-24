@@ -9,6 +9,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.api_keys import PERSON
 from app.core.config import settings
 from app.repositories import conversation_repo
 {%- if enable_teams and enable_rag %}
@@ -191,6 +192,7 @@ class AgentInvocationService:
         # account still gets the deployment-managed MCP_SERVERS.
         mcp_toolsets = await build_toolsets_for_user(kwargs.get("user_id"))
         assistant = get_agent(
+            principal=PERSON,
             model_name=model_name,
             extra_toolsets=mcp_toolsets,
 {%- if enable_memory %}
@@ -198,9 +200,9 @@ class AgentInvocationService:
 {%- endif %}
         )
 {%- elif enable_memory %}
-        assistant = get_agent(model_name=model_name, memory_capability=memory_capability)
+        assistant = get_agent(principal=PERSON, model_name=model_name, memory_capability=memory_capability)
 {%- else %}
-        assistant = get_agent(model_name=model_name)
+        assistant = get_agent(principal=PERSON, model_name=model_name)
 {%- endif %}
 
         model_history = build_message_history(history)
@@ -290,6 +292,7 @@ class AgentInvocationService:
         model_name: str | None = kwargs.get("model_override")
 
         assistant = PydanticDeepAssistant(
+            principal=PERSON,
             model_name=model_name,
             conversation_id=conversation_id,
             user_id=user_id,
@@ -315,7 +318,7 @@ class AgentInvocationService:
         _active_kb_collections.set(kwargs.get("kb_collection_names") or [])
 {%- endif %}
 
-        assistant = get_agent()
+        assistant = get_agent(principal=PERSON)
         lc_history = self._build_langchain_history(history)
         lc_history.append(HumanMessage(content=user_message))
 
@@ -344,7 +347,7 @@ class AgentInvocationService:
         _active_kb_collections.set(kwargs.get("kb_collection_names") or [])
 {%- endif %}
 
-        assistant = get_agent()
+        assistant = get_agent(principal=PERSON)
         lc_history = self._build_langchain_history(history)
         lc_history.append(HumanMessage(content=user_message))
 
@@ -373,7 +376,7 @@ class AgentInvocationService:
         _active_kb_collections.set(kwargs.get("kb_collection_names") or [])
 {%- endif %}
 
-        assistant = get_agent()
+        assistant = get_agent(principal=PERSON)
         lc_history = self._build_langchain_history(history)
         lc_history.append(HumanMessage(content=user_message))
 

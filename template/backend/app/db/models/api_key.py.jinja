@@ -36,6 +36,11 @@ class ApiKey(Base, TimestampMixin):
     replaced_by_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("api_keys.id", ondelete="SET NULL"), nullable=True
     )
+    # Keelstone (block C, maintainer decision): the integration a key stands for. A new key begins
+    # its own (its id, set by the database when none is given: KEY_LINEAGE_TRIGGER in
+    # app/db/tenancy.py); a rotation copies it to the replacement. Frozen. A key reaches the
+    # conversations of its lineage, whichever key of it created them and whichever was deleted.
+    lineage_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
 
     def usable_at(self, moment: datetime) -> bool:
         """Whether the key authenticates at ``moment``: not revoked, not expired."""

@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 9b9fc215b3e1
+source_hash: 37804ca2a1f7
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -114,7 +114,7 @@ elimina mai da sola un progetto (`projects.owner_id` è `RESTRICT`).
 | File allegati nella chat | Eliminati; i messaggi restano senza l'allegato |
 | Basi di conoscenza personali | Eliminate con documenti e vettori |
 | Basi di conoscenza e documenti delle organizzazioni che restano | Mantenuti |
-| Chiavi API create dall'utente | Eliminate |
+| Chiavi API create dall'utente | Eliminate; le conversazioni dell'integrazione di una chiave (la sua discendenza) restano alle chiavi di quella discendenza che rimangono, e vengono eliminate con l'ultima |
 | Inviti inviati dall'utente | Quelli in attesa eliminati (alla richiesta); gli altri mantenuti senza chi ha invitato |
 | Inviti ricevuti dall'utente | Quelli in attesa eliminati; gli altri mantenuti, con l'indirizzo sostituito dallo pseudonimo dell'utente (anche quelli accettati con un indirizzo precedente) |
 | Organizzazioni create dall'utente che restano | Mantenute senza chi le ha create |
@@ -126,12 +126,22 @@ elimina mai da sola un progetto (`projects.owner_id` è `RESTRICT`).
 | Token di rinnovo e contatori in Redis | Scadono da soli; la versione di sessione aumentata li rifiuta già |
 
 Una conversazione mantenuta senza autore non ha utente, come una conversazione di una chiave
-API. Non lo diventa mai: la regola del database che dà alle chiavi API di un'organizzazione le
-sue conversazioni senza autore (`conversation_access` in `app/db/tenancy.py`) esclude quelle il
-cui autore è stato eliminato, e nessuna chiave API può crearne una. Solo i membri con cui era
+API. Non lo diventa mai: la regola del database che dà a una chiave API le conversazioni della
+sua discendenza (`conversation_access` in `app/db/tenancy.py`) esclude quelle il cui autore è
+stato eliminato, e nessuna chiave API può crearne una. Solo i membri con cui era
 condivisa continuano a leggerla. Quando l'ultimo di loro non c'è più (cancellato a sua volta,
 uscito dall'organizzazione, rimosso, o ha rinunciato alla condivisione), la conversazione viene
 eliminata nella stessa transazione.
+
+Le conversazioni di una chiave API appartengono alla sua discendenza: la chiave che le ha create e
+ogni chiave che l'ha sostituita con una rotazione. Quando viene eliminata l'ultima chiave di una
+discendenza, con la cancellazione definitiva del suo creatore o con la sua organizzazione, nessuno
+potrebbe più raggiungere le sue conversazioni: vengono eliminate nella stessa transazione, con i
+loro messaggi (`KEY_LINEAGE_END_TRIGGER`). Conservare dati che nessuno può leggere ne
+allungherebbe solo la conservazione. Una chiave revocata o scaduta non viene eliminata: quando
+nessuna chiave di una discendenza è più utilizzabile (tutte revocate o scadute), le sue
+conversazioni vengono conservate per `INTEGRATION_CONVERSATION_RETENTION_DAYS` dalla fine della sua ultima
+chiave, poi il task giornaliero di conservazione le elimina ([sotto](#conservazione)).
 
 ## Eliminare un'organizzazione {#eliminare-unorganizzazione}
 
@@ -291,9 +301,12 @@ non leggono nulla. L'amministrazione della piattaforma legge qualsiasi organizza
 `/api/v1/admin/usage/{organization_id}/...`.
 
 Il registro delle sessioni conserva una sessione terminata (uscita, revocata, scaduta o inattiva
-oltre la sua durata) per `SESSION_RETENTION_DAYS` dalla fine, poi il task la elimina.
+oltre la sua durata) per `SESSION_RETENTION_DAYS` dalla fine, poi il task la elimina. Lo stesso
+task elimina le conversazioni di una discendenza di chiavi API nessuna delle cui chiavi è stata
+utilizzabile per `INTEGRATION_CONVERSATION_RETENTION_DAYS`.
 
 | Impostazione | Predefinito | Significato |
 | --- | --- | --- |
 | `USAGE_RETENTION_MONTHS` | `13` | Mesi di conservazione dell'uso dei token (da 1 a 120) |
 | `SESSION_RETENTION_DAYS` | `30` | Giorni di conservazione di una sessione terminata (da 1 a 3650) |
+| `INTEGRATION_CONVERSATION_RETENTION_DAYS` | `30` | Giorni di conservazione delle conversazioni di una discendenza di chiavi API quando nessuna sua chiave è più utilizzabile (da 1 a 3650) |

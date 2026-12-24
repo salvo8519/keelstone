@@ -40,6 +40,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 {%- endif %}
 {%- endif %}
 
+from app.core.api_keys import PERSON
 from app.core.config import settings
 
 # The setting that holds the key of each provider, and a distinct test value for it.
@@ -76,7 +77,7 @@ def built(name: str) -> Any:
     """The model the Pydantic Deep assistant hands to pydantic-deep for ``name``."""
     from app.agents.pydantic_deep_assistant import PydanticDeepAssistant
 
-    return PydanticDeepAssistant(model_name=name)._build_model()
+    return PydanticDeepAssistant(model_name=name, principal=PERSON)._build_model()
 {%- elif use_langgraph %}
 
 
@@ -296,7 +297,7 @@ def test_history_is_summarised_with_the_model_of_the_run(monkeypatch: pytest.Mon
 
     create = MagicMock()
     monkeypatch.setattr(module, "create_deep_agent", create)
-    module.PydanticDeepAssistant(model_name="")._build_agent_and_deps()
+    module.PydanticDeepAssistant(model_name="", principal=PERSON)._build_agent_and_deps()
 
     options = create.call_args.kwargs
     assert isinstance(options["model"], Model)

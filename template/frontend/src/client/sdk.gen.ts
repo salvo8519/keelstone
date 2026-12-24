@@ -759,12 +759,13 @@ export class ConversationsService {
     /**
      * List Conversations
      *
-     * List conversations for the current user.
+     * List the conversations of the caller in the active organization (an API key: those it
+     * created).
      */
     public static listConversations<ThrowOnError extends boolean = true>(options?: Options<conversationsListConversationsData, ThrowOnError>): RequestResult<conversationsListConversationsResponses, conversationsListConversationsErrors, ThrowOnError> {
         return (options?.client ?? client).get<conversationsListConversationsResponses, conversationsListConversationsErrors, ThrowOnError>({
             responseType: 'json',
-            security: [{ scheme: 'bearer', type: 'http' }],
+            security: [{ scheme: 'bearer', type: 'http' }, { name: 'X-API-Key', type: 'apiKey' }],
             url: '/api/v1/conversations',
             ...options
         });
@@ -773,12 +774,13 @@ export class ConversationsService {
     /**
      * Create Conversation
      *
-     * Create a new conversation.
+     * Create a new conversation in the active organization (an API key: in its own, in its own
+     * name, without an author).
      */
     public static createConversation<ThrowOnError extends boolean = true>(options?: Options<conversationsCreateConversationData, ThrowOnError>): RequestResult<conversationsCreateConversationResponses, conversationsCreateConversationErrors, ThrowOnError> {
         return (options?.client ?? client).post<conversationsCreateConversationResponses, conversationsCreateConversationErrors, ThrowOnError>({
             responseType: 'json',
-            security: [{ scheme: 'bearer', type: 'http' }],
+            security: [{ scheme: 'bearer', type: 'http' }, { name: 'X-API-Key', type: 'apiKey' }],
             url: '/api/v1/conversations',
             ...options,
             headers: {
@@ -823,7 +825,7 @@ export class ConversationsService {
     public static getConversation<ThrowOnError extends boolean = true>(options: Options<conversationsGetConversationData, ThrowOnError>): RequestResult<conversationsGetConversationResponses, conversationsGetConversationErrors, ThrowOnError> {
         return (options.client ?? client).get<conversationsGetConversationResponses, conversationsGetConversationErrors, ThrowOnError>({
             responseType: 'json',
-            security: [{ scheme: 'bearer', type: 'http' }],
+            security: [{ scheme: 'bearer', type: 'http' }, { name: 'X-API-Key', type: 'apiKey' }],
             url: '/api/v1/conversations/{conversation_id}',
             ...options
         });
@@ -891,7 +893,7 @@ export class ConversationsService {
     public static listMessages<ThrowOnError extends boolean = true>(options: Options<conversationsListMessagesData, ThrowOnError>): RequestResult<conversationsListMessagesResponses, conversationsListMessagesErrors, ThrowOnError> {
         return (options.client ?? client).get<conversationsListMessagesResponses, conversationsListMessagesErrors, ThrowOnError>({
             responseType: 'json',
-            security: [{ scheme: 'bearer', type: 'http' }],
+            security: [{ scheme: 'bearer', type: 'http' }, { name: 'X-API-Key', type: 'apiKey' }],
             url: '/api/v1/conversations/{conversation_id}/messages',
             ...options
         });
@@ -900,12 +902,13 @@ export class ConversationsService {
     /**
      * Add Message
      *
-     * Add a message to a conversation.
+     * Add a user message to a conversation. Assistant and system messages are written by the
+     * server, with their model and token count.
      */
     public static addMessage<ThrowOnError extends boolean = true>(options: Options<conversationsAddMessageData, ThrowOnError>): RequestResult<conversationsAddMessageResponses, conversationsAddMessageErrors, ThrowOnError> {
         return (options.client ?? client).post<conversationsAddMessageResponses, conversationsAddMessageErrors, ThrowOnError>({
             responseType: 'json',
-            security: [{ scheme: 'bearer', type: 'http' }],
+            security: [{ scheme: 'bearer', type: 'http' }, { name: 'X-API-Key', type: 'apiKey' }],
             url: '/api/v1/conversations/{conversation_id}/messages',
             ...options,
             headers: {
@@ -1137,7 +1140,7 @@ export class RagService {
     public static searchDocuments<ThrowOnError extends boolean = true>(options: Options<ragSearchDocumentsData, ThrowOnError>): RequestResult<ragSearchDocumentsResponses, ragSearchDocumentsErrors, ThrowOnError> {
         return (options.client ?? client).post<ragSearchDocumentsResponses, ragSearchDocumentsErrors, ThrowOnError>({
             responseType: 'json',
-            security: [{ scheme: 'bearer', type: 'http' }],
+            security: [{ scheme: 'bearer', type: 'http' }, { name: 'X-API-Key', type: 'apiKey' }],
             url: '/api/v1/rag/search',
             ...options,
             headers: {
@@ -1831,7 +1834,8 @@ export class MembersService {
     /**
      * Update Member Role
      *
-     * Change a member's role. Requires Owner or Admin.
+     * Change a member's role. Requires Owner or Admin. The answer lists the organization's API
+     * keys the member created that still authenticate: their scopes do not follow the new role.
      */
     public static updateMemberRole<ThrowOnError extends boolean = true>(options: Options<membersUpdateMemberRoleData, ThrowOnError>): RequestResult<membersUpdateMemberRoleResponses, membersUpdateMemberRoleErrors, ThrowOnError> {
         return (options.client ?? client).patch<membersUpdateMemberRoleResponses, membersUpdateMemberRoleErrors, ThrowOnError>({
@@ -2233,12 +2237,12 @@ export class KnowledgeBasesService {
     /**
      * List Knowledge Bases
      *
-     * List all Knowledge Bases accessible to the current user in this org context.
+     * List all Knowledge Bases accessible to the caller in this org context.
      */
     public static listKnowledgeBases<ThrowOnError extends boolean = true>(options?: Options<knowledgeBasesListKnowledgeBasesData, ThrowOnError>): RequestResult<knowledgeBasesListKnowledgeBasesResponses, knowledgeBasesListKnowledgeBasesErrors, ThrowOnError> {
         return (options?.client ?? client).get<knowledgeBasesListKnowledgeBasesResponses, knowledgeBasesListKnowledgeBasesErrors, ThrowOnError>({
             responseType: 'json',
-            security: [{ scheme: 'bearer', type: 'http' }],
+            security: [{ scheme: 'bearer', type: 'http' }, { name: 'X-API-Key', type: 'apiKey' }],
             url: '/api/v1/kb',
             ...options
         });
@@ -2287,7 +2291,7 @@ export class KnowledgeBasesService {
     public static getKnowledgeBase<ThrowOnError extends boolean = true>(options: Options<knowledgeBasesGetKnowledgeBaseData, ThrowOnError>): RequestResult<knowledgeBasesGetKnowledgeBaseResponses, knowledgeBasesGetKnowledgeBaseErrors, ThrowOnError> {
         return (options.client ?? client).get<knowledgeBasesGetKnowledgeBaseResponses, knowledgeBasesGetKnowledgeBaseErrors, ThrowOnError>({
             responseType: 'json',
-            security: [{ scheme: 'bearer', type: 'http' }],
+            security: [{ scheme: 'bearer', type: 'http' }, { name: 'X-API-Key', type: 'apiKey' }],
             url: '/api/v1/kb/{kb_id}',
             ...options
         });
@@ -2319,7 +2323,7 @@ export class KnowledgeBasesService {
     public static listKbDocuments<ThrowOnError extends boolean = true>(options: Options<knowledgeBasesListKbDocumentsData, ThrowOnError>): RequestResult<knowledgeBasesListKbDocumentsResponses, knowledgeBasesListKbDocumentsErrors, ThrowOnError> {
         return (options.client ?? client).get<knowledgeBasesListKbDocumentsResponses, knowledgeBasesListKbDocumentsErrors, ThrowOnError>({
             responseType: 'json',
-            security: [{ scheme: 'bearer', type: 'http' }],
+            security: [{ scheme: 'bearer', type: 'http' }, { name: 'X-API-Key', type: 'apiKey' }],
             url: '/api/v1/kb/{kb_id}/documents',
             ...options
         });
@@ -2332,13 +2336,16 @@ export class KnowledgeBasesService {
      *
      * Needs write access to the KB, not only read access: the owner of a personal KB, an owner,
      * admin or member of the KB's organization, a platform administrator for the application's
-     * KBs.
+     * KBs, an API key with ``knowledge:write`` for its organization's KBs.
+     *
+     * ``replace`` replaces the previous version of the file, found by name or content in the
+     * knowledge base. An API key's upload never replaces a document: it adds one.
      */
     public static uploadKbDocument<ThrowOnError extends boolean = true>(options: Options<knowledgeBasesUploadKbDocumentData, ThrowOnError>): RequestResult<knowledgeBasesUploadKbDocumentResponses, knowledgeBasesUploadKbDocumentErrors, ThrowOnError> {
         return (options.client ?? client).post<knowledgeBasesUploadKbDocumentResponses, knowledgeBasesUploadKbDocumentErrors, ThrowOnError>({
             ...formDataBodySerializer,
             responseType: 'json',
-            security: [{ scheme: 'bearer', type: 'http' }],
+            security: [{ scheme: 'bearer', type: 'http' }, { name: 'X-API-Key', type: 'apiKey' }],
             url: '/api/v1/kb/{kb_id}/documents',
             ...options,
             headers: {

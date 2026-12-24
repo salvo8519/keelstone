@@ -1,0 +1,166 @@
+{%- if enable_teams and use_postgresql %}
+"""API keys reach no more than their scopes (Keelstone, block C)
+
+Revision ID: k0024_api_key_scopes
+Revises: k0023_personal_resources
+Create Date: 2026-12-23T00:00:00+00:00
+
+Row level security reads the effective scopes of the acting API key (app.current_scopes,
+key_holds in app/db/tenancy.py): conversations and their messages with conversations:read
+(view) or conversations:write (owner, and the creation of one); knowledge bases and their
+documents with knowledge:read; documents written with knowledge:write into the organization's
+knowledge bases, never the knowledge bases themselves. An API key reads no sync source, no
+organization row and no membership. People keep their rules.
+
+Adds stored_objects.purpose ('document' or 'file', frozen): an API key reaches the objects of its
+organization's documents only, never a chat attachment. Existing objects referenced by a document
+become documents; every other object is a file.
+
+A refused use of an API key is audited with the key as its actor (actor_or_subject accepts an
+entry that names the key, ACTOR_KEY_DETAIL in app/db/models/audit_log.py).
+
+Adds the lineage of API keys (maintainer decision: the API keys of one organization are isolated
+from each other). api_keys.lineage_id names the integration a key stands for: its own id for a new
+key (KEY_LINEAGE_TRIGGER), copied by every rotation, frozen; existing keys begin their own. A
+conversation keeps the key that created it (conversations.api_key_id, ON DELETE SET NULL, for the
+audit) and its lineage (conversations.api_key_lineage_id), whose keys alone reach it
+(KEY_REACHES): a rotation keeps the history whichever key of the lineage is deleted. When the last
+key of a lineage is deleted, its conversations, reached by nobody, are deleted in the same
+transaction (KEY_LINEAGE_END_TRIGGER). A conversation has an author or a key, not both
+(ONE_PRINCIPAL). No existing conversation is assigned: before this revision no route let a key
+create one, so the author-less ones are those of the channels and of the system, which no key
+reaches from now on.
+
+With e-mail, the owners in force are told when the creator of keys leaves the organization by
+themselves or is demoted below the manager roles (queue_key_creator_notices, DEMOTION_TRIGGER).
+
+The downgrade drops the column with the policies of API keys on stored objects, deletes the audit
+entries of keys that the earlier check refuses, restores that check and makes key_holds false:
+an API key then reaches nothing that needs a scope, which is all the code of k0023 used. It
+writes the rules of conversations without their key (``without_key_owners``), drops the triggers of
+the lineage and of a demotion, then the columns; the notices are queued only while the columns exist.
+"""
+
+from unittest.mock import patch
+
+
+import sqlalchemy as sa
+from alembic import op
+
+from app.db import tenancy
+from app.db.models.audit_log import ACTOR_KEY_DETAIL, SUBJECT_DETAIL, SYSTEM_ENTRY_CHECK, SYSTEM_ENTRY_CONSTRAINT
+from app.db.models.conversation import ONE_PRINCIPAL, ONE_PRINCIPAL_CHECK
+from app.db.models.stored_object import PURPOSE_CHECK, StoredObjectPurpose
+from app.db.tenancy import security_schema, segregation_statements
+
+revision = "k0024_api_key_scopes"
+down_revision = "k0023_personal_resources"
+branch_labels = None
+depends_on = None
+
+OBJECTS = "stored_objects"
+CONVERSATIONS = "conversations"
+KEY_COLUMN = "api_key_id"
+LINEAGE_COLUMN = tenancy.KEY_LINEAGE_COLUMN
+# The functions this revision adds that only its rules and triggers call.
+ADDED_FUNCTIONS = (
+    *tenancy.KEY_LINEAGE_FUNCTIONS, "current_api_key_id()", "key_reaches(uuid)", "demotion_notifies_owners()"
+)
+API_KEYS = "api_keys"
+AUDIT = "app_admin_audit_logs"
+AUDIT_CHECK = f"{AUDIT}_{SYSTEM_ENTRY_CONSTRAINT}_check"
+PURPOSE_CONSTRAINT = f"{OBJECTS}_purpose_check"
+# The check of k0020 to k0023.
+PREVIOUS_ENTRY_CHECK = f"actor_user_id IS NOT NULL OR details ? '{SUBJECT_DETAIL}'"
+# Tables whose policies read key_holds; conversation_access is written with the functions.
+SEGREGATED = {
+    "conversations",
+    API_KEYS,
+    "organizations",
+    "organization_members",
+    OBJECTS,
+{%- if enable_rag %}
+    "knowledge_bases",
+    "rag_documents",
+    "sync_sources",
+{%- endif %}
+}
+
+
+def _existing(tables: set[str]) -> set[str]:
+    return tables & set(sa.inspect(op.get_bind()).get_table_names())
+
+
+def upgrade() -> None:
+    op.add_column(CONVERSATIONS, sa.Column(KEY_COLUMN, sa.UUID(), nullable=True))
+    op.create_foreign_key(
+        op.f(f"{CONVERSATIONS}_{KEY_COLUMN}_fkey"), CONVERSATIONS, "api_keys", [KEY_COLUMN], ["id"], ondelete="SET NULL"
+    )
+    op.create_index(op.f(f"{CONVERSATIONS}_{KEY_COLUMN}_idx"), CONVERSATIONS, [KEY_COLUMN])
+    op.add_column(CONVERSATIONS, sa.Column(LINEAGE_COLUMN, sa.UUID(), nullable=True))
+    op.create_index(op.f(f"{CONVERSATIONS}_{LINEAGE_COLUMN}_idx"), CONVERSATIONS, [LINEAGE_COLUMN])
+    op.add_column(API_KEYS, sa.Column("lineage_id", sa.UUID(), nullable=True))
+    op.execute(f"UPDATE {API_KEYS} SET lineage_id = id")
+    op.alter_column(API_KEYS, "lineage_id", nullable=False)
+    op.create_index(op.f(f"{API_KEYS}_lineage_id_idx"), API_KEYS, ["lineage_id"])
+    op.create_check_constraint(op.f(f"{CONVERSATIONS}_{ONE_PRINCIPAL}_check"), CONVERSATIONS, ONE_PRINCIPAL_CHECK)
+    op.add_column(
+        OBJECTS,
+        sa.Column("purpose", sa.String(16), nullable=False, server_default=StoredObjectPurpose.FILE.value),
+    )
+    if "rag_documents" in _existing({"rag_documents"}):
+        op.execute(
+            f"UPDATE {OBJECTS} o SET purpose = '{StoredObjectPurpose.DOCUMENT.value}'"
+            " WHERE EXISTS (SELECT 1 FROM rag_documents d WHERE d.stored_object_id = o.id)"
+        )
+    op.alter_column(OBJECTS, "purpose", server_default=None)
+    op.create_check_constraint(op.f(PURPOSE_CONSTRAINT), OBJECTS, PURPOSE_CHECK)
+    op.drop_constraint(op.f(AUDIT_CHECK), AUDIT, type_="check")
+    op.create_check_constraint(op.f(AUDIT_CHECK), AUDIT, SYSTEM_ENTRY_CHECK)
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements(_existing(SEGREGATED)):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    # The policies of API keys on stored objects read the column and go with it.
+    op.execute(f'ALTER TABLE "{OBJECTS}" DROP COLUMN purpose CASCADE')
+    op.execute(f"DELETE FROM {AUDIT} WHERE NOT ({PREVIOUS_ENTRY_CHECK}) AND details ? '{ACTOR_KEY_DETAIL}'")
+    op.drop_constraint(op.f(AUDIT_CHECK), AUDIT, type_="check")
+    op.create_check_constraint(op.f(AUDIT_CHECK), AUDIT, PREVIOUS_ENTRY_CHECK)
+    # The rules of conversations without their key, before the column goes.
+    earlier = {CONVERSATIONS: [tenancy.without_key_owners(policy) for policy in tenancy.POLICIES[CONVERSATIONS]]}
+    frozen = {
+        table: tuple(c for c in tenancy.FROZEN_COLUMNS[table] if c not in (KEY_COLUMN, LINEAGE_COLUMN, "lineage_id"))
+        for table in (CONVERSATIONS, API_KEYS)
+    }
+    with (
+        patch.dict(tenancy.POLICIES, earlier),
+        patch.dict(tenancy.FROZEN_COLUMNS, frozen),
+        patch.object(tenancy, "KEY_REACHES", "true"),
+    ):
+        op.execute("SET LOCAL check_function_bodies = off")
+        for statement in segregation_statements(_existing(SEGREGATED)):
+            op.execute(statement)
+    # Without the columns the notices are queued no more (KEY_NOTICES_COLUMN); the triggers of the
+    # lineage and of a demotion go first.
+    for trigger, table in (
+        (tenancy.DEMOTION_TRIGGER, "organization_members"),
+        (tenancy.KEY_LINEAGE_TRIGGER, API_KEYS),
+        (tenancy.KEY_LINEAGE_END_TRIGGER, API_KEYS),
+        (tenancy.KEY_LINEAGE_LOCK_TRIGGER, API_KEYS),
+    ):
+        op.execute(f'DROP TRIGGER IF EXISTS {trigger} ON "{table}"')
+    op.drop_column(CONVERSATIONS, LINEAGE_COLUMN)
+    op.drop_column(CONVERSATIONS, KEY_COLUMN)
+    op.drop_column(API_KEYS, "lineage_id")
+    schema = security_schema("public")
+    # The functions nothing calls any more (queue_key_creator_notices stays: the membership-end
+    # trigger calls it, and it queues nothing without the columns).
+    for function in ADDED_FUNCTIONS:
+        op.execute(f'DROP FUNCTION IF EXISTS "{schema}".{function}')
+    op.execute(
+        f'CREATE OR REPLACE FUNCTION "{schema}".key_holds(scope text) RETURNS boolean LANGUAGE sql STABLE AS'
+        " $$ SELECT false $$"
+    )
+{%- endif %}

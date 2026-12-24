@@ -29,6 +29,7 @@ from pydantic_ai.messages import (
 )
 
 from app.agents.assistant import Deps, get_agent
+from app.core.api_keys import PERSON
 from app.core.config import settings
 from app.services.agent import (
     ASK_USER_TIMEOUT,
@@ -295,6 +296,7 @@ class AgentSession:
             mcp_toolsets = await build_toolsets_for_user(self.user.id)
 {%- endif %}
             assistant = get_agent(
+                principal=PERSON,
                 model_name=data.get("model"),
                 thinking_effort=data.get("thinking_effort"),
 {%- if enable_mcp_client %}
@@ -934,6 +936,7 @@ from langchain.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMess
 from langchain_core.messages.ai import add_usage
 
 from app.agents.langchain_assistant import AgentContext, get_agent
+from app.core.api_keys import PERSON
 from app.services.agent import (
     AgentError,
     send_error,
@@ -1106,6 +1109,7 @@ class AgentSession:
 
         try:
             assistant = get_agent(
+                principal=PERSON,
                 model_name=data.get("model"),
                 thinking_effort=data.get("thinking_effort"),
             )
@@ -1431,6 +1435,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.messages.ai import add_usage
 
 from app.agents.langgraph_assistant import AgentContext, get_agent
+from app.core.api_keys import PERSON
 from app.services.agent import (
     AgentError,
     send_error,
@@ -1602,6 +1607,7 @@ class AgentSession:
 
         try:
             assistant = get_agent(
+                principal=PERSON,
                 model_name=data.get("model"),
                 thinking_effort=data.get("thinking_effort"),
             )
@@ -1928,6 +1934,7 @@ from app.agents.deepagents_assistant import (
     InterruptData,
     get_agent,
 )
+from app.core.api_keys import PERSON
 from app.services.agent import (
     AgentError,
     send_error,
@@ -1989,7 +1996,7 @@ class AgentSession:
 {%- endif %}
         self.thread_id: str = str(uuid.uuid4())
         self.pending_interrupt: InterruptData | None = None
-        self.assistant = get_agent()
+        self.assistant = get_agent(principal=PERSON)
         # Track the thinking effort baked into ``self.assistant``; if the
         # client toggles it between turns we rebuild the assistant so the new
         # setting takes effect (HITL state is per-graph and changing it would
@@ -2169,7 +2176,7 @@ class AgentSession:
         # we rebuild lazily to honor the new setting.
         new_thinking_effort = data.get("thinking_effort")
         if new_thinking_effort != self._current_thinking_effort:
-            self.assistant = get_agent(thinking_effort=new_thinking_effort)
+            self.assistant = get_agent(principal=PERSON, thinking_effort=new_thinking_effort)
             self._current_thinking_effort = new_thinking_effort
 
 {%- if use_database %}
@@ -2589,6 +2596,7 @@ from pydantic_ai.messages import (
 from pydantic_ai_backends import StateBackend
 
 from app.agents.pydantic_deep_assistant import PydanticDeepContext, get_agent, to_model_messages
+from app.core.api_keys import PERSON
 from app.services.agent import (
     AgentError,
     send_error,
@@ -2779,6 +2787,7 @@ class AgentSession:
                 self._workspace_documents = {}
                 self._history_key = conversation_key
             assistant = get_agent(
+                principal=PERSON,
                 model_name=data.get("model"),
                 thinking_effort=data.get("thinking_effort"),
                 conversation_id=conversation_key,

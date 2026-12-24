@@ -30,7 +30,13 @@ from starlette.responses import RedirectResponse, Response, StreamingResponse
 from app.core.config import settings
 from app.core.exceptions import NotFoundError
 from app.core.user_content import user_content_headers
-from app.db.models.stored_object import ORGANIZATION_PREFIX, USER_PREFIX, StoredObject, StoredObjectStatus
+from app.db.models.stored_object import (
+    ORGANIZATION_PREFIX,
+    USER_PREFIX,
+    StoredObject,
+    StoredObjectPurpose,
+    StoredObjectStatus,
+)
 from app.repositories import stored_object_repo
 from app.services.file_storage import BaseFileStorage, get_file_storage
 
@@ -87,9 +93,11 @@ class StoredObjectService:
         owner: ObjectOwner,
         chunks: AsyncIterable[bytes],
         content_type: str,
+        purpose: StoredObjectPurpose,
         max_size: int | None = None,
     ) -> StoredObject:
-        """Record and write an object. ``ObjectTooLargeError`` beyond ``max_size``.
+        """Record and write an object. ``ObjectTooLargeError`` beyond ``max_size``. ``purpose``
+        says what it holds (API keys reach documents only).
 
         On any failure the transaction rolls back and the backend keeps nothing. Bytes written
         by a transaction that rolls back later are removed by ``storage-cleanup --reconcile``.
@@ -106,6 +114,7 @@ class StoredObjectService:
             backend=storage.name,
             storage_key=owner.key(object_id),
             status=StoredObjectStatus.PENDING.value,
+            purpose=purpose.value,
         )
         written = await storage.write(
             stored.storage_key, chunks, content_type=content_type, max_size=max_size

@@ -24,7 +24,7 @@ from starlette.responses import RedirectResponse, StreamingResponse
 from app.core.config import settings
 from app.core.exceptions import NotFoundError
 from app.db.base import Base
-from app.db.models.stored_object import StoredObject
+from app.db.models.stored_object import StoredObject, StoredObjectPurpose
 from app.db.tenancy import Principal
 from app.services import file_storage
 from app.services.file_storage import iter_bytes
@@ -103,7 +103,7 @@ async def setup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 async def _store(setup: Setup, owner: ObjectOwner, data: bytes, user: uuid.UUID, org: uuid.UUID) -> StoredObject:
     async with setup.as_user(user, org) as session:
         return await StoredObjectService(session).store(
-            owner=owner, chunks=iter_bytes(data), content_type="application/pdf"
+            owner=owner, chunks=iter_bytes(data), content_type="application/pdf", purpose=StoredObjectPurpose.DOCUMENT
         )
 
 
@@ -142,6 +142,7 @@ async def test_user_content_cannot_run_in_the_api_origin(setup: Setup) -> None:
             owner=ObjectOwner.user(setup.alice),
             chunks=iter_bytes(b"<script>alert(1)</script>"),
             content_type="text/html",
+            purpose=StoredObjectPurpose.FILE,
         )
         response = await StoredObjectService(session).download(
             stored.id, filename="отчёт 2026.html", disposition="inline"

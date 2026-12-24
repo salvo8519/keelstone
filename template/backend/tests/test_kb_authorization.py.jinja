@@ -25,6 +25,7 @@ from app.repositories import knowledge_base_repo, member_repo, organization_repo
 from app.schemas.knowledge_base import KnowledgeBaseCreate
 from app.services.knowledge_base import KnowledgeBaseService
 from app.services.rag.ingestion import IngestionService
+from tests.overrides import override_person
 
 KB = f"{settings.API_V1_STR}/kb"
 
@@ -86,8 +87,7 @@ def scene(client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> Iterator[Scen
 
     monkeypatch.setattr(knowledge_base_repo, "get_by_id", AsyncMock(return_value=kb))
     monkeypatch.setattr(member_repo, "get", AsyncMock(return_value=membership))
-    app.dependency_overrides[deps.get_current_user] = lambda: user
-    app.dependency_overrides[deps.get_active_organization] = lambda: MagicMock(id=org_id)
+    override_person(app, user, MagicMock(id=org_id))
     app.dependency_overrides[deps.get_rag_document_service] = lambda: documents
     app.dependency_overrides[deps.get_sync_source_service] = lambda: sync_sources
     app.dependency_overrides[deps.get_vectorstore] = lambda: store

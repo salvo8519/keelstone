@@ -33,7 +33,7 @@ from pydantic_ai import Agent
 {%- if enable_rag or enable_charts %}
 from pydantic_ai import Tool as PAITool
 {%- endif %}
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, PrepareTools
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -43,9 +43,11 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model
 from pydantic_ai_backends import StateBackend, StateWorkspace
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_deep import DeepAgentDeps, create_deep_agent
 
 from app.agents.prompts import DEFAULT_SYSTEM_PROMPT
+from app.core.api_keys import ToolPrincipal, tool_allowed
 {%- if enable_rag %}
 from app.agents.prompts import get_system_prompt_with_rag
 {%- if enable_teams %}
@@ -145,8 +147,13 @@ class PydanticDeepAssistant:
         user_name: str | None = None,
         history_messages_path: str | None = None,
         workspace_documents: MutableMapping[str, StateBackend] | None = None,
+        *,
+        principal: ToolPrincipal,
     ):
         self.model_name = model_name or settings.AI_MODEL
+        # Keelstone (block C): who the turns run for, required: an API key's turns are offered only
+        # the tools its scopes allow (TOOL_SCOPES).
+        self.principal = principal
         # Keelstone: the configured thinking applies when the turn does not choose one, as with
         # the other frameworks (upstream ignored AI_THINKING_ENABLED and AI_THINKING_EFFORT here).
         self.thinking_effort = (
@@ -242,7 +249,9 @@ class PydanticDeepAssistant:
 {%- if enable_rag or enable_charts %}
         extra_tools: list[Any] = []
 {%- if enable_rag %}
-        extra_tools.append(PAITool(_rag_search))
+        # Keelstone: named as the prompt names it (get_system_prompt_with_rag) and as the other
+        # frameworks do; upstream's "_rag_search" was a tool the prompt never mentioned.
+        extra_tools.append(PAITool(_rag_search, name="search_documents"))
 {%- endif %}
 {%- if enable_charts %}
         extra_tools.append(PAITool(create_chart_tool))
@@ -285,12 +294,17 @@ class PydanticDeepAssistant:
             # keeps its default, as with the other frameworks. Upstream passed "auto", which is not
             # a thinking level of Pydantic AI (True, False or an effort such as "medium").
             thinking=self.thinking_effort or False,
+            capabilities=[PrepareTools(self._authorized_tools)],
             # Extra tools (e.g. RAG search)
             **({"tools": extra_tools} if extra_tools else {}),
         )
 
         deps = DeepAgentDeps()
         return agent, deps
+
+    async def _authorized_tools(self, ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        """Keelstone (block C): every tool for a person, those its scopes allow for an API key."""
+        return [tool for tool in tool_defs if tool_allowed(tool.name, self.principal)]
 
     async def upload_file(self, filename: str, content: bytes | str) -> str:
         """Make a file available in the workspace of the next run.
@@ -412,6 +426,8 @@ def get_agent(
     user_name: str | None = None,
     history_messages_path: str | None = None,
     workspace_documents: MutableMapping[str, StateBackend] | None = None,
+    *,
+    principal: ToolPrincipal,
 ) -> PydanticDeepAssistant:
     """Create a PydanticDeepAssistant instance.
 
@@ -437,6 +453,7 @@ def get_agent(
         user_name=user_name,
         history_messages_path=history_messages_path,
         workspace_documents=workspace_documents,
+        principal=principal,
     )
 
 
@@ -444,6 +461,8 @@ async def run_agent(
     user_input: str,
     conversation_id: str = "default",
     context: PydanticDeepContext | None = None,
+    *,
+    principal: ToolPrincipal,
 ) -> tuple[str, list[Any], PydanticDeepContext]:
     """One-shot convenience wrapper for running the agent.
 
@@ -455,7 +474,7 @@ async def run_agent(
     Returns:
         Tuple of (output_text, tool_events, context).
     """
-    assistant = get_agent(conversation_id=conversation_id)
+    assistant = get_agent(conversation_id=conversation_id, principal=principal)
     return await assistant.run(user_input, context)
 {%- else %}
 """PydanticDeep Assistant agent — not configured."""

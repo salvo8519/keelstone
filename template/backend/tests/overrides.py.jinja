@@ -30,3 +30,15 @@ def override_user_service(app: Any, service: Any) -> None:
         app.dependency_overrides[provider] = lambda: service
     registry = MemorySessionRegistry()
     app.dependency_overrides[get_session_registry] = lambda: registry
+{%- if enable_teams and use_api_key and use_postgresql and use_jwt %}
+
+
+def override_person(app: Any, user: Any, organization: Any) -> None:
+    """Keelstone (block C): ``user`` signed in and acting in ``organization`` for every route, those
+    open to API keys too (they resolve their caller with ``get_caller``)."""
+    from app.api.deps import Caller, get_active_organization, get_caller, get_current_user
+
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_active_organization] = lambda: organization
+    app.dependency_overrides[get_caller] = lambda: Caller(organization_id=organization.id, user=user, organization=organization)
+{%- endif %}

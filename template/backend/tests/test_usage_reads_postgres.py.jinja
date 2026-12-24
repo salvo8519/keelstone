@@ -44,7 +44,8 @@ PASSWORD = "usage-reads-password-1"
 def _today() -> date:
     """Today in UTC, read at use: a run that crosses midnight must not test yesterday's limits."""
     return datetime.now(UTC).date()
-NOW = datetime.now(UTC)
+
+
 READS = ("summary", "days", "users", "conversations")
 
 
@@ -106,12 +107,12 @@ async def _user(database: SegregatedDatabase, name: str, *, platform_admin: bool
 
 
 def _event(org: uuid.UUID, *, user: uuid.UUID | None = None, model: str = "m1", tokens: int = 10,
-           estimated: bool = False, when: datetime = NOW, conversation: uuid.UUID | None = None,
+           estimated: bool = False, when: datetime | None = None, conversation: uuid.UUID | None = None,
            api_key: uuid.UUID | None = None) -> UsageEvent:
     return UsageEvent(
         organization_id=org, user_id=user, api_key_id=api_key, conversation_id=conversation, provider="openai",
         model=model, input_tokens=tokens, output_tokens=tokens // 2, cached_tokens=1, estimated=estimated,
-        occurred_at=when,
+        occurred_at=when or datetime.now(UTC),
     )
 
 
@@ -141,13 +142,15 @@ async def company(database: SegregatedDatabase) -> Company:
         conversation = await insert_row(
             db, "conversations", user_id=users["owner"].id, organization_id=team.id, title="Quarterly plan"
         )
+        # Seeded per test, not at collection: a run that crosses midnight keeps its days.
+        now = datetime.now(UTC)
         await usage_event_repo.record(db, [
             _event(team.id, user=users["owner"].id, tokens=100, conversation=conversation),
             _event(team.id, user=users["owner"].id, tokens=40, estimated=True, conversation=conversation),
             _event(team.id, user=users["member"].id, model="m2", tokens=20),
-            _event(team.id, user=users["former"].id, tokens=10, when=NOW - timedelta(days=1)),
+            _event(team.id, user=users["former"].id, tokens=10, when=now - timedelta(days=1)),
             # Outside the default period: counted only when the period reaches it.
-            _event(team.id, user=users["member"].id, tokens=5, when=NOW - timedelta(days=40)),
+            _event(team.id, user=users["member"].id, tokens=5, when=now - timedelta(days=40)),
             _event(other.id, user=users["outsider"].id, tokens=1000),
         ])
         await db.commit()

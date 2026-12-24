@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import BadRequestError
@@ -63,6 +64,49 @@ async def test_a_document_deleted_during_ingestion_leaves_no_vectors(monkeypatch
     store.delete_document.assert_awaited_once_with(collection_name="kb", document_id="vectors-1")
     assert result["status"] == "deleted"
     rag_tasks._notify_ws.assert_not_awaited()
+
+
+async def test_a_replacement_removes_the_row_of_the_replaced_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The vectors of the previous version are gone: its row goes too, with its stored original,
+    so the list of documents matches what search finds."""
+    await require_postgres("ingestion")
+    async with segregated_database() as db:
+        async with db.system() as session:
+            owner = await insert_row(session, "users", email="owner@example.com")
+            original = StoredObject(user_id=owner, content_type="text/plain", backend="local", storage_key="rag/a.txt")
+            session.add(original)
+            await session.flush()
+            previous = RAGDocument(collection_name="kb", filename="a.txt", filesize=1, filetype="txt", status="done",
+                                   vector_document_id="vectors-old", stored_object_id=original.id)
+            other = RAGDocument(collection_name="other", filename="a.txt", filesize=1, filetype="txt", status="done",
+                                vector_document_id="vectors-old")
+            document = RAGDocument(collection_name="kb", filename="a.txt", filesize=1, filetype="txt")
+            session.add_all([previous, other, document])
+            await session.commit()
+
+        @asynccontextmanager
+        async def worker_session() -> AsyncIterator[AsyncSession]:
+            async with _managed_session(db.system) as session:
+                yield session
+
+        ingestion = IngestionService(processor=MagicMock(), vector_store=MagicMock())
+        result = IngestionResult(status=IngestionStatus.DONE, document_id="vectors-new", chunk_count=1,
+                                 replaced_id="vectors-old")
+        monkeypatch.setattr(ingestion, "ingest_file", AsyncMock(return_value=result))
+        monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: ingestion)
+        monkeypatch.setattr(rag_tasks, "get_worker_db_context", worker_session)
+        monkeypatch.setattr(rag_tasks, "collection_tenant", AsyncMock(return_value="app"))
+        monkeypatch.setattr(rag_tasks, "_notify_ws", AsyncMock())
+        monkeypatch.setattr(StoredObjectService, "copy_to_file", AsyncMock())
+        removed = AsyncMock()
+        monkeypatch.setattr(StoredObjectService, "delete", removed)
+
+        assert (await rag_tasks._run_ingestion(str(document.id), "kb", str(uuid.uuid4()), True))["status"] == "done"
+        async with db.system() as session:
+            left = {row.id for row in (await session.execute(select(RAGDocument))).scalars()}
+
+    assert left == {document.id, other.id}, "only the replaced row of the same collection goes"
+    removed.assert_awaited_once_with(original.id)
 
 
 async def test_two_retries_at_once_queue_one_ingestion() -> None:

@@ -52,12 +52,15 @@ async def get_conversations_by_user(
 {%- if enable_teams %}
     organization_id: UUID | None = None,
 {%- endif %}
+{%- if enable_teams and use_jwt and use_postgresql %}
+    api_key_lineage: UUID | None = None,
+{%- endif %}
     *,
     skip: int = 0,
     limit: int = 50,
     include_archived: bool = False,
 ) -> list[Conversation]:
-    """Get conversations for a user with pagination."""
+    """Get conversations for a user, or of an API key lineage (Keelstone, block C), with pagination."""
     query = select(Conversation)
 {%- if use_jwt %}
     if user_id:
@@ -66,6 +69,10 @@ async def get_conversations_by_user(
 {%- if enable_teams %}
     if organization_id is not None:
         query = query.where(Conversation.organization_id == organization_id)
+{%- endif %}
+{%- if enable_teams and use_jwt and use_postgresql %}
+    if api_key_lineage is not None:
+        query = query.where(Conversation.api_key_lineage_id == api_key_lineage)
 {%- endif %}
     if not include_archived:
         query = query.where(Conversation.is_archived == False)  # noqa: E712
@@ -257,10 +264,13 @@ async def count_conversations(
 {%- if enable_teams %}
     organization_id: UUID | None = None,
 {%- endif %}
+{%- if enable_teams and use_jwt and use_postgresql %}
+    api_key_lineage: UUID | None = None,
+{%- endif %}
     *,
     include_archived: bool = False,
 ) -> int:
-    """Count conversations for a user."""
+    """Count conversations for a user, or of an API key lineage (Keelstone, block C)."""
     query = select(func.count(Conversation.id))
 {%- if use_jwt %}
     if user_id:
@@ -269,6 +279,10 @@ async def count_conversations(
 {%- if enable_teams %}
     if organization_id is not None:
         query = query.where(Conversation.organization_id == organization_id)
+{%- endif %}
+{%- if enable_teams and use_jwt and use_postgresql %}
+    if api_key_lineage is not None:
+        query = query.where(Conversation.api_key_lineage_id == api_key_lineage)
 {%- endif %}
     if not include_archived:
         query = query.where(Conversation.is_archived == False)  # noqa: E712
@@ -291,10 +305,18 @@ async def create_conversation(
 {%- if use_pydantic_deep and use_jwt %}
     project_id: UUID | None = None,
 {%- endif %}
+{%- if enable_teams and use_jwt and use_postgresql %}
+    api_key_id: UUID | None = None,
+    api_key_lineage_id: UUID | None = None,
+{%- endif %}
     title: str | None = None,
 ) -> Conversation:
     """Create a new conversation."""
     conversation = Conversation(
+{%- if enable_teams and use_jwt and use_postgresql %}
+        api_key_id=api_key_id,
+        api_key_lineage_id=api_key_lineage_id,
+{%- endif %}
 {%- if use_jwt %}
         user_id=user_id,
 {%- endif %}

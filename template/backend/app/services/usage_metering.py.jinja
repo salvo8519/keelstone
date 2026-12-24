@@ -49,7 +49,7 @@ from app.db.models.usage_event import (
     partition_name,
 )
 from app.db.session import system_session
-from app.repositories import usage_event_repo
+from app.repositories import api_key_repo, usage_event_repo
 {%- if enable_session_management and use_jwt %}
 from app.repositories import session_repo
 {%- endif %}
@@ -373,7 +373,9 @@ async def maintain(engine: AsyncEngine, *, today: date | None = None) -> dict[st
     """The daily retention task (decision record 0001): usage partitions created ahead, rows of
     the default partition moved to their month, partitions and daily totals past
     ``USAGE_RETENTION_MONTHS`` removed{% if enable_session_management and use_jwt %}, sessions ended longer ago than ``SESSION_RETENTION_DAYS``
-    deleted{% endif %}. A run while another holds the lease does nothing.
+    deleted{% endif %}, the conversations of API key lineages no key could use for
+    ``INTEGRATION_CONVERSATION_RETENTION_DAYS`` deleted. A run while another holds the lease does
+    nothing.
 
     The lease is a row of ``retention_runs``, taken and released in transactions of their own:
     unlike a session-level advisory lock it holds behind a pooler in transaction mode. The run
@@ -391,6 +393,7 @@ async def maintain(engine: AsyncEngine, *, today: date | None = None) -> dict[st
 {%- if enable_session_management and use_jwt %}
         "sessions_deleted": 0,
 {%- endif %}
+        "key_conversations_deleted": 0,
         "failed_steps": [],
     }
     async with engine.begin() as connection:
@@ -465,6 +468,15 @@ async def _retain(engine: AsyncEngine, today: date, kept_from: date, result: dic
         engine, "sessions", failures, lambda c: session_repo.delete_ended(c, before=ended_before)
     ) or 0
 {%- endif %}
+
+
+    unheld_before = datetime.now(UTC) - timedelta(days=settings.INTEGRATION_CONVERSATION_RETENTION_DAYS)
+    result["key_conversations_deleted"] = await _step(
+        engine,
+        "key conversations",
+        failures,
+        lambda c: api_key_repo.delete_conversations_unheld_since(c, before=unheld_before),
+    ) or 0
 
 
 async def _done(work: Awaitable[None]) -> bool:

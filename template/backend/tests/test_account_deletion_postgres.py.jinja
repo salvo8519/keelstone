@@ -21,6 +21,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
 from app.api.deps import get_redis
+from app.core.api_keys import SCOPES
 from app.core.config import settings
 from app.core.security import (
     DELETION_SCHEDULED,
@@ -775,13 +776,16 @@ async def test_a_kept_conversation_is_not_reachable_by_the_organizations_api_key
         shared = await insert_row(s, "conversations", user_id=ada.id, organization_id=team, title="shared")
         await insert_row(s, "messages", conversation_id=shared, role="user", content="private words")
         await insert_row(s, "conversation_shares", conversation_id=shared, shared_by=ada.id, shared_with=bob.id, permission="edit")
-        by_key = await insert_row(s, "conversations", organization_id=team, title="key")
+        key = await insert_row(s, "api_keys", organization_id=team, name="erp", prefix=f"key_{uuid.uuid4().hex[:12]}",
+                               secret_hash="0" * 64, scopes=list(SCOPES), created_by_user_id=bob.id)
+        by_key = await insert_row(s, "conversations", organization_id=team, title="key", api_key_id=key,
+                                 api_key_lineage_id=key)
         await s.commit()
     await account_deletion.request_deletion(ada.id, actor_id=ada.id)
     await _make_due(database, ada.id)
     assert (await _purge(database)).purged == 1
 
-    service = Principal(organization_id=team, service=True)
+    service = Principal(organization_id=team, service=True, scopes=frozenset(SCOPES), api_key=key, api_key_lineage=key)
 
     async def visible(principal: Principal, table: str) -> set[Any]:
         with acting_as(principal):

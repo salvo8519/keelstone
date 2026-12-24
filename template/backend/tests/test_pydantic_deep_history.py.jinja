@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
 from app.agents.pydantic_deep_assistant import PydanticDeepAssistant, to_model_messages
+from app.core.api_keys import PERSON
 from app.services.agent_session import AgentSession
 
 pytestmark = pytest.mark.anyio
@@ -164,7 +165,7 @@ STORED = [
 
 
 def _assistant(script: _Script) -> PydanticDeepAssistant:
-    assistant = PydanticDeepAssistant(conversation_id=str(uuid4()))
+    assistant = PydanticDeepAssistant(conversation_id=str(uuid4()), principal=PERSON)
     assistant._build_model = lambda: script.model()  # type: ignore[method-assign]
     return assistant
 

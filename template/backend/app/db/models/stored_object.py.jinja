@@ -29,6 +29,17 @@ class StoredObjectStatus(StrEnum):
     MIGRATING = "migrating"  # being copied to another backend; the current copy stays valid
 
 
+class StoredObjectPurpose(StrEnum):
+    """Keelstone (block C): what an object holds, set when it is stored and frozen. API keys reach
+    documents only (app/db/tenancy.py); any other file, chat attachments included, is a file."""
+
+    DOCUMENT = "document"
+    FILE = "file"
+
+
+PURPOSE_CHECK = "purpose IN (" + ", ".join(f"'{purpose.value}'" for purpose in StoredObjectPurpose) + ")"
+
+
 class StoredObject(Base, TimestampMixin):
     """The content of one file, owned by an organization or by a user."""
 
@@ -41,6 +52,7 @@ class StoredObject(Base, TimestampMixin):
             "status IN ('pending', 'available', 'migrating')", name="status"
         ),
         Index("stored_objects_backend_status_idx", "backend", "status"),
+        CheckConstraint(PURPOSE_CHECK, name="purpose"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -69,6 +81,7 @@ class StoredObject(Base, TimestampMixin):
     status_changed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    purpose: Mapped[str] = mapped_column(String(16), nullable=False, default=StoredObjectPurpose.FILE.value)
 
     def __repr__(self) -> str:
         return f"<StoredObject(id={self.id}, backend={self.backend}, status={self.status})>"

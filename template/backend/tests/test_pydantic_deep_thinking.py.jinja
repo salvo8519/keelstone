@@ -12,6 +12,7 @@ from pydantic_ai.models.test import TestModel
 
 from app.agents import pydantic_deep_assistant
 from app.agents.pydantic_deep_assistant import PydanticDeepAssistant
+from app.core.api_keys import PERSON
 from app.core.config import settings
 
 
@@ -25,7 +26,7 @@ def _thinking(monkeypatch: pytest.MonkeyPatch, **options: Any) -> object:
 
     monkeypatch.setattr(pydantic_deep_assistant, "create_deep_agent", create_deep_agent)
     monkeypatch.setattr(PydanticDeepAssistant, "_build_model", lambda self: TestModel())
-    PydanticDeepAssistant(**options)._build_agent_and_deps()
+    PydanticDeepAssistant(**options, principal=PERSON)._build_agent_and_deps()
     return seen["thinking"]
 
 

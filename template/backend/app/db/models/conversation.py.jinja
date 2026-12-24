@@ -193,6 +193,12 @@ from app.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
     from app.db.models.chat_file import ChatFile
+{%- if enable_teams and use_postgresql and use_jwt %}
+
+# Keelstone (block C): the constraint that a conversation has an author or an API key, not both.
+ONE_PRINCIPAL = "one_principal"
+ONE_PRINCIPAL_CHECK = "user_id IS NULL OR (api_key_id IS NULL AND api_key_lineage_id IS NULL)"
+{%- endif %}
 
 
 class Conversation(Base, TimestampMixin):
@@ -211,6 +217,8 @@ class Conversation(Base, TimestampMixin):
 {%- if enable_teams and use_postgresql and use_jwt %}
     __table_args__ = (
         CheckConstraint("NOT author_deleted OR user_id IS NULL", name="deleted_author_has_no_user"),
+        # Keelstone (block C): a conversation has an author or an API key, never both (k0024).
+        CheckConstraint(ONE_PRINCIPAL_CHECK, name=ONE_PRINCIPAL),
         # The few conversations kept after their author's deletion, read by the cleanup that
         # deletes them with their last reader (app/db/tenancy.py).
         Index("conversations_author_deleted_idx", "id", postgresql_where=text("author_deleted")),
@@ -275,6 +283,18 @@ class Conversation(Base, TimestampMixin):
     author_deleted: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    # Keelstone (block C, maintainer decision): the API key that created the conversation (for
+    # the audit; SET NULL when the key is deleted) and its lineage (``api_keys.lineage_id``), whose
+    # keys alone reach it: the keys of one organization are isolated from each other, and a
+    # rotation keeps the history. Set at creation, frozen. The conversations of a lineage whose
+    # last key is deleted are deleted with it (app/db/tenancy.py).
+    api_key_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("api_keys.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    api_key_lineage_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
 {%- endif %}
 {%- if enable_teams and enable_rag and use_jwt %}
     active_knowledge_base_ids: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
