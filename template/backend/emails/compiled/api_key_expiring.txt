@@ -1,0 +1,10 @@
+Subject: API key [[key_name]] of [[org_name]] expires on [[expires_at]]
+
+Hi [[name]],
+
+The API key [[key_name]] ([[key_prefix]]) of [[org_name]] stops working on [[expires_at]]. Rotate it before then, so the systems that use it switch to its replacement and keep their history. A rotation issues a replacement with the same scopes; the old key keeps working for the overlap you choose.
+
+If the key is no longer needed, let it expire or revoke it:
+[[keys_url]]
+
+— The [[app_name]] Team

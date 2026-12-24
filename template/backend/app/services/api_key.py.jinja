@@ -21,8 +21,8 @@ from app.core.config import settings
 from app.core.exceptions import AuthenticationError, BadRequestError, ConflictError, NotFoundError
 from app.db.models.api_key import ApiKey
 from app.db.models.audit_log import ACTOR_KEY_DETAIL
-from app.repositories import api_key_repo, member_repo
-from app.schemas.api_key import ApiKeyCreate, ApiKeyRead
+from app.repositories import api_key_repo, member_repo, organization_repo
+from app.schemas.api_key import ApiKeyCreate, ApiKeyPolicy, ApiKeyRead
 
 logger = logging.getLogger(__name__)
 
@@ -102,17 +102,55 @@ class ApiKeyService:
         )
         return key, token
 
+    async def _max_age_days(self, organization_id: UUID) -> int | None:
+        """Keelstone (block C, #70): the maximum age of the organization's keys, if it sets one."""
+        organization = await organization_repo.get_by_id(self.db, organization_id)
+        return organization.api_key_max_age_days if organization is not None else None
+
+    async def policy(self, organization_id: UUID) -> ApiKeyPolicy:
+        """Keelstone (block C, #70): the key policy of the organization, with the choices it allows."""
+        return ApiKeyPolicy(
+            max_age_days=await self._max_age_days(organization_id),
+            grace_minutes_choices=list(api_keys.GRACE_MINUTES_CHOICES),
+            default_grace_minutes=api_keys.minutes(api_keys.DEFAULT_ROTATION_GRACE),
+            max_age_days_choices=list(api_keys.MAX_AGE_CHOICES_DAYS),
+            expiry_warning_days=max(api_keys.EXPIRY_REMINDER_DAYS),
+        )
+
+    async def set_max_age(self, *, organization_id: UUID, user_id: UUID, max_age_days: int | None) -> ApiKeyPolicy:
+        """Keelstone (block C, #70): set the maximum age of the organization's keys (audited). It
+        applies to the keys created and rotated from now on; the others keep their expiry. The
+        update rule of organizations admits its owners and administrators only."""
+        organization = await organization_repo.get_by_id(self.db, organization_id)
+        if organization is None:
+            raise NotFoundError(message="Organization not found")
+        previous = organization.api_key_max_age_days
+        if previous != max_age_days:
+            organization.api_key_max_age_days = max_age_days
+            await self.db.flush()
+            await record_audit(
+                self.db,
+                actor_user_id=user_id,
+                action="api_key.policy_changed",
+                organization_id=organization_id,
+                target_type="organization",
+                target_id=str(organization_id),
+                details={"max_age_days": max_age_days, "previous": previous},
+            )
+        return await self.policy(organization_id)
+
     async def create(
         self, *, organization_id: UUID, user_id: UUID, data: ApiKeyCreate
     ) -> tuple[ApiKey, str]:
-        if data.expires_at is not None and data.expires_at <= _now():
+        now = _now()
+        if data.expires_at is not None and data.expires_at <= now:
             raise BadRequestError(message="expires_at must be in the future")
         key, token = await self._issue(
             organization_id=organization_id,
             user_id=user_id,
             name=data.name,
             scopes=data.scopes,
-            expires_at=data.expires_at,
+            expires_at=api_keys.capped_expiry(data.expires_at, now, await self._max_age_days(organization_id)),
         )
         await self._audit(key, "created", user_id, scopes=key.scopes)
         return key, token
@@ -153,7 +191,9 @@ class ApiKeyService:
     async def rotate(
         self, *, organization_id: UUID, key_id: UUID, user_id: UUID, grace: timedelta
     ) -> tuple[ApiKey, str]:
-        """Issue a replacement with the same name and scopes; the old key ends after ``grace``."""
+        """Issue a replacement with the same name and scopes; the old key ends after ``grace``, one
+        of ``ROTATION_GRACE_CHOICES``. The replacement has the lifetime of the old key from now,
+        within the organization's maximum age (``api_keys.replacement_expiry``)."""
         # Keelstone (block C): the row is locked, so a second rotation of the same key waits for
         # the first and is refused (409) instead of issuing a second replacement.
         old = await self._get(organization_id, key_id, lock=True)
@@ -162,15 +202,17 @@ class ApiKeyService:
             raise BadRequestError(message="A revoked or expired key cannot be rotated")
         if old.replaced_by_id is not None:
             raise ConflictError(message="This key has already been rotated", details={"key_id": str(key_id)})
-        if grace > api_keys.MAX_ROTATION_GRACE:
-            raise BadRequestError(message="Grace period too long")
+        if grace not in api_keys.ROTATION_GRACE_CHOICES:
+            raise BadRequestError(message="Grace period not allowed")
         await api_key_repo.continue_lineage(self.db, old.lineage_id)
         new, token = await self._issue(
             organization_id=organization_id,
             user_id=user_id,
             name=old.name,
             scopes=list(old.scopes),
-            expires_at=old.expires_at,
+            expires_at=api_keys.replacement_expiry(
+                old.created_at, old.expires_at, now, await self._max_age_days(organization_id)
+            ),
             lineage_id=old.lineage_id,
         )
         await api_key_repo.continue_lineage(self.db, None)

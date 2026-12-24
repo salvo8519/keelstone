@@ -41,3 +41,22 @@ export const usableKeysCreatedBy = <K extends KeyLifetime>(
     (key) =>
       key.created_by_user_id === userId && authenticates(apiKeyState(key, now)),
   )
+
+const DAY = 24 * 60 * 60 * 1000
+
+/** Whole days since `createdAt` at `now` (milliseconds). */
+export const ageInDays = (createdAt: string, now = Date.now()): number =>
+  Math.max(0, Math.floor((now - new Date(createdAt).getTime()) / DAY))
+
+/**
+ * Whether a key that still authenticates expires within `warningDays` (the policy's
+ * expiry_warning_days, the first reminder of its managers).
+ */
+export const expiresSoon = (
+  key: KeyLifetime,
+  warningDays: number,
+  now = Date.now(),
+): boolean =>
+  !!key.expires_at &&
+  authenticates(apiKeyState(key, now)) &&
+  new Date(key.expires_at).getTime() - now <= warningDays * DAY

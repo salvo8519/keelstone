@@ -1,0 +1,10 @@
+Subject: La chiave API [[key_name]] di [[org_name]] scade il [[expires_at]]
+
+Ciao [[name]],
+
+La chiave API [[key_name]] ([[key_prefix]]) di [[org_name]] smette di funzionare il [[expires_at]]. Ruotala prima di allora, così i sistemi che la usano passano alla nuova chiave e ne conservano lo storico. La rotazione emette una chiave sostitutiva con gli stessi permessi; la vecchia chiave funziona ancora per il periodo di sovrapposizione che scegli.
+
+Se la chiave non serve più, lasciala scadere o revocala:
+[[keys_url]]
+
+Il team di [[app_name]]

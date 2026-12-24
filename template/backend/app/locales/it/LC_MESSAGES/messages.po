@@ -153,8 +153,8 @@ msgstr "File non trovato"
 msgid "Forbidden"
 msgstr "Accesso negato"
 
-msgid "Grace period too long"
-msgstr "Periodo di grazia troppo lungo"
+msgid "Grace period not allowed"
+msgstr "Periodo di transizione non consentito"
 
 msgid "Incorrect password"
 msgstr "Password errata"

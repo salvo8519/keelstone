@@ -1,0 +1,40 @@
+{%- if enable_teams and use_postgresql %}
+"""maximum age of the API keys of an organization (Keelstone, block C, #70)
+
+Revision ID: k0025_api_key_max_age
+Revises: k0024_api_key_scopes
+Create Date: 2026-12-24T00:00:00+00:00
+
+Adds organizations.api_key_max_age_days: when an owner or administrator sets it, a key created or
+rotated in the organization expires no later than its creation plus that many days
+(app/services/api_key.py). Keys issued before keep their expiry until their next rotation. The
+column is written under the update rule of organizations, which already admits its owners and
+administrators only (app/db/tenancy.py); a check refuses a maximum that is not a positive number
+of days.
+
+The downgrade drops the column: the keys keep the expiry they were given.
+"""
+
+import sqlalchemy as sa
+from alembic import op
+
+from app.db.models.organization import KEY_MAX_AGE_CHECK, KEY_MAX_AGE_CONSTRAINT
+
+revision = "k0025_api_key_max_age"
+down_revision = "k0024_api_key_scopes"
+branch_labels = None
+depends_on = None
+
+TABLE = "organizations"
+COLUMN = "api_key_max_age_days"
+
+
+def upgrade() -> None:
+    op.add_column(TABLE, sa.Column(COLUMN, sa.Integer(), nullable=True))
+    op.create_check_constraint(op.f(f"{TABLE}_{KEY_MAX_AGE_CONSTRAINT}_check"), TABLE, KEY_MAX_AGE_CHECK)
+
+
+def downgrade() -> None:
+    op.drop_constraint(op.f(f"{TABLE}_{KEY_MAX_AGE_CONSTRAINT}_check"), TABLE, type_="check")
+    op.drop_column(TABLE, COLUMN)
+{%- endif %}

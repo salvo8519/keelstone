@@ -6,10 +6,21 @@ from uuid import UUID
 
 from pydantic import Field, field_validator
 
-from app.core.api_keys import MAX_ROTATION_GRACE, SCOPES, unknown_scopes
+from app.core.api_keys import (
+    DEFAULT_ROTATION_GRACE,
+    GRACE_MINUTES_CHOICES,
+    MAX_AGE_CHOICES_DAYS,
+    SCOPES,
+    minutes,
+    unknown_scopes,
+)
 from app.schemas.base import BaseSchema, StoredText
 
-_MAX_GRACE_MINUTES = int(MAX_ROTATION_GRACE.total_seconds() // 60)
+
+def _one_of(value: int, choices: tuple[int, ...]) -> int:
+    if value not in choices:
+        raise ValueError(f"must be one of: {', '.join(str(choice) for choice in choices)}")
+    return value
 
 
 class ApiKeyCreate(BaseSchema):
@@ -42,11 +53,37 @@ class ApiKeyCreate(BaseSchema):
 
 class ApiKeyRotate(BaseSchema):
     grace_minutes: int = Field(
-        default=60,
-        ge=0,
-        le=_MAX_GRACE_MINUTES,
-        description="How long the old key keeps working after rotation.",
+        default=minutes(DEFAULT_ROTATION_GRACE),
+        description=f"How long the old key keeps working after rotation; one of: {', '.join(map(str, GRACE_MINUTES_CHOICES))}.",
     )
+
+    @field_validator("grace_minutes")
+    @classmethod
+    def allowed_grace(cls, grace_minutes: int) -> int:
+        """Keelstone (block C, #70): one of the overlaps the policy offers (``GET /api-keys/policy``)."""
+        return _one_of(grace_minutes, GRACE_MINUTES_CHOICES)
+
+
+class ApiKeyPolicyUpdate(BaseSchema):
+    """The maximum age of the organization's keys, in days; none for no maximum (Keelstone, #70)."""
+
+    max_age_days: int | None = Field(description=f"None or one of: {', '.join(map(str, MAX_AGE_CHOICES_DAYS))}.")
+
+    @field_validator("max_age_days")
+    @classmethod
+    def allowed_age(cls, max_age_days: int | None) -> int | None:
+        return None if max_age_days is None else _one_of(max_age_days, MAX_AGE_CHOICES_DAYS)
+
+
+class ApiKeyPolicy(BaseSchema):
+    """The key policy of the active organization and the choices it allows: the one source the
+    interface reads (Keelstone, #70)."""
+
+    max_age_days: int | None = None
+    grace_minutes_choices: list[int]
+    default_grace_minutes: int
+    max_age_days_choices: list[int]
+    expiry_warning_days: int = Field(description="A key expiring within this many days is labelled as expiring soon.")
 
 
 class ApiKeyRead(BaseSchema):

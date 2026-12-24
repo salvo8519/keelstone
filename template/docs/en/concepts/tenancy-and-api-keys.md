@@ -257,7 +257,9 @@ the API keys page or at `/api/v1/api-keys`.
 | Storage | Only an HMAC of the secret with the server's `SECRET_KEY`; the token is shown once |
 | Scopes | Each key holds a set of scopes (below); a route open to keys requires one, in the database too |
 | Expiry | Optional date after which the key stops working |
-| Rotation | A replacement key with the same scopes; the old one works for a grace period |
+| Maximum age | Optional, per organization (90, 180 or 365 days); caps the expiry of the keys created and rotated from then on |
+| Rotation | A replacement key with the same scopes and lineage; the old one works for the overlap chosen (none, 1 hour, 24 hours or 7 days) |
+| Reminders | With e-mail, the owners and administrators are told 7 days and 1 day before a key expires |
 | Revocation | Immediate |
 | Limits | Requests are limited per key and per organization |
 | Audit | Creation, rotation and revocation are recorded with the member who acted; a refused use with the key as its actor |
@@ -294,6 +296,33 @@ it ([data lifecycle](data-lifecycle.md)). A workload credential is no key and is
 conversation routes (403).
 `GET /api/v1/api-keys/introspect` returns the scopes a key was granted (`granted_scopes`) and
 those it acts with (`scopes`, with the ones they imply).
+
+### Rotation, maximum age and reminders
+
+A rotation renews a key: the replacement has the lifetime of the key it replaces, counted from
+the rotation (a 90-day key rotated is a new 90-day key; a key without expiry stays without), so
+an integration that rotates in time never stops. The old key keeps working for the overlap the
+owner or administrator chooses, from the choices of `ROTATION_GRACE_CHOICES` in
+`app/core/api_keys.py`: none for a key that leaked, otherwise long enough for the systems that
+use it to switch. The rotation route refuses any other value (`422`).
+
+An owner or administrator can set a maximum age for the organization's keys
+(`PUT /api/v1/api-keys/policy`, audited as `api_key.policy_changed`; the update rule of
+`organizations` admits the owners and administrators only). A key created or rotated from then
+on expires no later than its creation plus the maximum: a key asked without expiry, or with a
+later one, gets the maximum. A key issued before keeps its expiry, so setting a maximum never
+stops a working integration; it is capped at its next rotation. `GET /api/v1/api-keys/policy`
+returns the maximum, the overlaps and their default, and `expiry_warning_days`: the interface
+reads its choices there and labels the keys that expire within it.
+
+With e-mail, the daily retention task (`retention_task`, 04:15 on the scheduler of the task
+backend) writes one
+reminder per key, recipient and threshold of `EXPIRY_REMINDER_DAYS` (7 and 1 day) to the
+transactional outbox, for the active owners and administrators in force. A key found within
+both thresholds gets the nearer one only. A revoked or rotated key gets none, and a reminder is
+discarded when it is sent if the key was revoked, rotated or has expired meanwhile, or if the
+recipient no longer manages the organization. The list of keys shows the age of each key and
+when it expires.
 
 ### Scopes
 

@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 7d51876226e2 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 5befa38a824b -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -268,7 +268,9 @@ nella pagina API keys o su `/api/v1/api-keys`.
 | Conservazione | Solo un HMAC del segreto con la `SECRET_KEY` del server; il token è mostrato una volta |
 | Scope | Ogni chiave ha un insieme di scope (sotto); una route aperta alle chiavi ne richiede uno, anche nel database |
 | Scadenza | Data facoltativa dopo la quale la chiave smette di funzionare |
-| Rotazione | Una chiave sostitutiva con gli stessi scope; la vecchia funziona per un periodo di grazia |
+| Durata massima | Facoltativa, per organizzazione (90, 180 o 365 giorni); limita la scadenza delle chiavi create e ruotate da quel momento |
+| Rotazione | Una chiave sostitutiva con gli stessi scope e la stessa discendenza; la vecchia funziona per la sovrapposizione scelta (nessuna, 1 ora, 24 ore o 7 giorni) |
+| Promemoria | Con l'e-mail, owner e amministratori sono avvisati 7 giorni e 1 giorno prima che una chiave scada |
 | Revoca | Immediata |
 | Limiti | Le richieste sono limitate per chiave e per organizzazione |
 | Audit | Creazione, rotazione e revoca sono registrate con il membro che ha agito; un uso rifiutato con la chiave come autore |
@@ -309,6 +311,35 @@ eliminate con essa ([ciclo di vita dei dati](data-lifecycle.md)). Una credenzial
 è una chiave e le rotte delle conversazioni la rifiutano (403).
 `GET /api/v1/api-keys/introspect` restituisce gli scope concessi alla chiave (`granted_scopes`) e
 quelli con cui agisce (`scopes`, con quelli che implicano).
+
+### Rotazione, durata massima e promemoria
+
+Una rotazione rinnova la chiave: la sostitutiva ha la durata della chiave che sostituisce,
+contata dalla rotazione (una chiave di 90 giorni ruotata è una nuova chiave di 90 giorni; una
+chiave senza scadenza resta senza), così un'integrazione che ruota in tempo non si ferma mai. La
+vecchia chiave continua a funzionare per la sovrapposizione che l'owner o l'amministratore
+sceglie, tra le scelte di `ROTATION_GRACE_CHOICES` in `app/core/api_keys.py`: nessuna per una
+chiave compromessa, altrimenti quanto basta ai sistemi che la usano per passare alla nuova. La
+route di rotazione rifiuta ogni altro valore (`422`).
+
+Un owner o un amministratore può fissare una durata massima per le chiavi dell'organizzazione
+(`PUT /api/v1/api-keys/policy`, registrato nell'audit come `api_key.policy_changed`; la regola di
+aggiornamento di `organizations` ammette solo owner e amministratori). Una chiave creata o
+ruotata da quel momento scade non oltre la sua creazione più la durata massima: una chiave
+chiesta senza scadenza, o con una scadenza successiva, riceve la durata massima. Una chiave
+emessa prima mantiene la sua scadenza, quindi fissare una durata massima non ferma mai
+un'integrazione che funziona; la chiave viene limitata alla rotazione successiva.
+`GET /api/v1/api-keys/policy` restituisce la durata massima, le sovrapposizioni con quella
+predefinita ed `expiry_warning_days`: l'interfaccia legge lì le sue scelte ed evidenzia le chiavi
+che scadono entro quel numero di giorni.
+
+Con l'e-mail, il task giornaliero di retention (`retention_task`, alle 04:15 sullo scheduler del
+backend dei task) scrive nell'outbox transazionale un promemoria per chiave, destinatario e
+soglia di `EXPIRY_REMINDER_DAYS` (7 giorni e 1 giorno), per gli owner e gli amministratori attivi
+con membership in vigore. Una chiave che rientra in entrambe le soglie riceve solo la più vicina.
+Una chiave revocata o ruotata non ne riceve, e un promemoria viene scartato al momento dell'invio
+se nel frattempo la chiave è stata revocata, ruotata o è scaduta, o se il destinatario non
+gestisce più l'organizzazione. L'elenco delle chiavi mostra l'età di ogni chiave e quando scade.
 
 ### Scope
 

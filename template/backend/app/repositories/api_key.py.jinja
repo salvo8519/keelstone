@@ -1,18 +1,23 @@
 {%- if enable_teams and use_postgresql %}
 """ApiKey repository (Keelstone)."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, select, text
+from sqlalchemy import case, delete, func, literal_column, select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
+from app.core.api_keys import EXPIRY_REMINDER_DAYS, EXPIRY_REMINDER_KIND
 from app.db.models.api_key import ApiKey
 from app.db.models.conversation import Conversation
+from app.db.models.organization import ORG_MANAGER_ROLES, OrganizationMember
+from app.db.models.outbox_event import OutboxEvent
 from app.db.results import affected_rows
 from app.db.models.user import User
 from app.db.tenancy import ROTATED_LINEAGE_SETTING
+from app.repositories.member import in_force
 
 
 async def create(db: AsyncSession, **fields: Any) -> ApiKey:
@@ -90,6 +95,54 @@ async def delete_conversations_unheld_since(db: AsyncSession | AsyncConnection, 
     )
     result = await db.execute(
         delete(Conversation).where(Conversation.api_key_lineage_id.is_not(None), ~held.exists())
+    )
+    return affected_rows(result)
+
+
+async def queue_expiry_reminders(db: AsyncSession | AsyncConnection, *, now: datetime) -> int:
+    """Keelstone (block C, #70): write the reminders of the keys that expire within the largest of
+    ``EXPIRY_REMINDER_DAYS``, one outbox event per key, active owner or administrator in force and
+    threshold (the smallest the key has reached: a key found a day before its expiry gets that
+    reminder only); the number written. A key revoked or rotated (``revoked_at`` set) gets none.
+    Idempotent: the key of an event names the key, the threshold and the recipient. Run by the
+    daily retention task in a system transaction; the e-mail checks the key and the recipient
+    again when it is sent (app/services/account_emails.py)."""
+    # Constants as SQL literals: PostgreSQL infers no type for a parameter of these functions.
+    threshold = case(
+        *(
+            (ApiKey.expires_at <= now + timedelta(days=days), literal_column(str(days)))
+            for days in sorted(EXPIRY_REMINDER_DAYS)
+        ),
+    )
+    kind = literal_column(f"'{EXPIRY_REMINDER_KIND}'")
+    due = (
+        select(
+            func.gen_random_uuid(),
+            kind,
+            func.jsonb_build_object(
+                literal_column("'user_id'"), OrganizationMember.user_id,
+                literal_column("'organization_id'"), ApiKey.organization_id,
+                literal_column("'key_id'"), ApiKey.id,
+                literal_column("'days'"), threshold,
+            ),
+            func.concat_ws(literal_column("':'"), kind, ApiKey.id, threshold, OrganizationMember.user_id),
+        )
+        .select_from(ApiKey)
+        .join(OrganizationMember, OrganizationMember.organization_id == ApiKey.organization_id)
+        .join(User, User.id == OrganizationMember.user_id)
+        .where(
+            ApiKey.revoked_at.is_(None),
+            ApiKey.expires_at > now,
+            ApiKey.expires_at <= now + timedelta(days=max(EXPIRY_REMINDER_DAYS)),
+            OrganizationMember.role.in_(ORG_MANAGER_ROLES),
+            in_force(),
+            User.is_active,
+        )
+    )
+    result = await db.execute(
+        insert(OutboxEvent)
+        .from_select(["id", "kind", "payload", "idempotency_key"], due)
+        .on_conflict_do_nothing(index_elements=[OutboxEvent.idempotency_key])
     )
     return affected_rows(result)
 

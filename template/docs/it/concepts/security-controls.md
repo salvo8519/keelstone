@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/security-controls.md source_hash: f8f024c666cd -->
+<!-- i18n source: concepts/security-controls.md source_hash: fe252fb0c13f -->
 # Controlli di sicurezza e conformità
 
 Questa pagina collega i controlli della ISO/IEC 27001:2022 (Annex A) e i Trust Services
@@ -26,7 +26,7 @@ Ogni riga indica la sua evidenza. I test girano nella pipeline del progetto, qui
 | Protezione della sessione | A.8.5, A.8.26 | CC6.1, CC6.7 | Token del browser in cookie HttpOnly e SameSite, fuori dalla portata degli script della pagina; scritture e WebSocket autenticate da cookie accettate solo da origini affidabili (CSRF) | `app/core/session_cookies.py`, `tests/test_session_cookies.py` |
 | Durata e revoca delle sessioni | A.8.5, A.5.15 | CC6.1, CC6.3 | Ogni sessione una riga in PostgreSQL sotto sicurezza a livello di riga; durata assoluta e per inattività; uscita per singolo dispositivo; una chiusura sopravvive a un riavvio di Redis e ferma subito i token di accesso della sessione; l'accesso di un membro a una sola organizzazione può essere sospeso | `app/services/session.py`, `app/services/member.py`, `tests/test_session_registry_postgres.py`, `tests/test_access_revocation_postgres.py`, `tests/test_member_suspension_postgres.py` |
 | Identità delle macchine | A.5.16, A.8.5 | CC6.2 | I job di CI si autenticano con il token OpenID Connect della loro piattaforma rispetto a un trust configurato (issuer, audience, repository, branch); le credenziali scadono entro un'ora e si fermano quando il loro trust viene rimosso, spostato o modificato | `app/core/workload_identity.py`, `tests/test_workload_identity.py` |
-| Ciclo di vita delle API key | A.5.18 | CC6.2 | Per organizzazione, con scope, scadenza, rotazione con periodo di tolleranza, revoca e limiti di frequenza | `app/services/api_key.py`, `tests/test_api_keys.py` |
+| Ciclo di vita delle API key | A.5.18 | CC6.2 | Per organizzazione, con scope, scadenza, durata massima facoltativa, rotazione con sovrapposizione scelta, promemoria di scadenza ai gestori, revoca e limiti di frequenza | `app/services/api_key.py`, `tests/test_api_keys.py`, `tests/test_api_key_routes_postgres.py` |
 
 ## Crittografia e protezione dei dati
 
