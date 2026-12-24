@@ -1,0 +1,315 @@
+# Architecture map and consolidation plan
+
+This page is the maintainer's map of a generated project: its layers, what each layer may
+call, where every cross-cutting rule lives, every rule the database enforces with the test that
+proves it, and a measured inventory of duplicated and dead code. It closes with the plan of
+issue #108, which consolidates the platform before the beta.
+
+The user-facing description of a generated project is in
+[Architecture of a generated project](../concepts/architecture.md). This page is for whoever
+changes the template, human or agent.
+
+!!! note "Sources and measurements"
+    Paths that start with `app/`, `alembic/` or `tests/` are under `template/backend/`;
+    `frontend/` is `template/frontend/`; other paths start at the root of the repository.
+    They name the Jinja source with `.jinja` dropped. Line numbers refer to commit `06fc011`.
+    The counts were measured on five renders of that commit (defaults;
+    `ai_framework=pydantic_deep`; `ai_framework=langgraph`; `task_backend=celery`;
+    `task_backend=arq`) and, for Jinja branches, on every valid combination of the questions
+    that change the context (6,336 contexts). The method of each
+    measurement is stated with its result, so it can be repeated.
+
+## Layers of a generated project
+
+A request crosses the layers from top to bottom. A layer calls the layers below it, never the
+ones above, and the database applies its own rules whatever the code above it does.
+
+```mermaid
+flowchart TB
+  FE[Frontend: routes, components, generated client] -->|HTTPS, JWT or cookies, X-Organization-Id| R
+  R[HTTP routes: app/api/routes/v1] --> D[Dependencies and principals: app/api/deps.py]
+  D --> S[Services: app/services]
+  R --> S
+  A[Agents and tools: app/agents] --> S
+  W[Workers and schedules: app/worker] --> S
+  S --> RP[Repositories: app/repositories]
+  RP --> DB[(PostgreSQL with row level security: app/db/tenancy.py)]
+  S -->|system_session reason| DB
+  S --> O[Outbox: app/services/outbox.py]
+  O --> W
+```
+
+| Layer | Where | Responsibility | May call | Must not call |
+| --- | --- | --- | --- | --- |
+| Frontend | `frontend/src/routes`, `frontend/src/components`, `frontend/src/lib`, `frontend/src/client` (generated) | Screens composed of shared components; session and active organization in `lib/session.ts` only | The generated API client | The API by hand, other origins |
+| HTTP routes | `app/api/routes/v1/*.py`, `app/api/router.py` | Validate, delegate, return; one file per resource | Dependencies, services | Repositories, SQL |
+| Dependencies and principals | `app/api/deps.py` | Who acts (user, API key, workload), the active organization, roles and scopes; binds the principal to the transaction | Services, `app/db/tenancy.py` binders | Business rules |
+| Services | `app/services/` (flat modules, or packages for thick domains: `rag/`, `email/`) | Business rules, domain exceptions, audit, outbox events | Repositories, `app/core`, the system session with a reason | Routes, `app/api` |
+| Repositories | `app/repositories/` | Data access, one module per table; `flush`, never `commit` | SQLAlchemy | Services |
+| Database rules | `app/db/tenancy.py`, `alembic/versions/k*.py` | Row level security, column privileges, security functions, triggers, grants | Nothing above | |
+| Workers and schedules | `app/worker/` (`taskiq_app.py`, `celery_app.py`, `arq_app.py`, `tasks/`, `limits.py`) | Run tasks and periodic jobs with limits | Services, `system_session`, `worker_engine` | Routes |
+| Agents and tools | `app/agents/` (one assistant per framework, `tools/`, `usage.py`) | Agent turns, tools with the caller's scopes, metering hooks | Services | Repositories, SQL |
+| Core | `app/core/` | Settings, security primitives, logging, telemetry, problems, i18n | The standard library and third-party libraries | Services, routes |
+
+### Layer violations measured
+
+An AST scan of the default render found ten imports, in three groups, against the table
+above. They become errors once the layer contract test of slice 3 exists.
+
+| Import | Where | Why it matters |
+| --- | --- | --- |
+| Services import the API layer | `app/services/agent.py:42`, `app/services/agent_session.py:58` (and twice more in that file, `:1959`, `:2619`): `from app.api.deps import get_conversation_service` | A service depends on FastAPI wiring; workers that import the service import the HTTP layer |
+| Core imports services | `app/core/config.py:1135` (`app.services.rag.config`), `app/core/user_content.py:25` (`app.services.file_storage`) | Settings cannot be loaded without the RAG service package |
+| Dependencies import repositories | `app/api/deps.py:255`, `:480`, `:897`, `:973` | Organization and user resolution bypass the service layer |
+
+## Where each cross-cutting concern lives
+
+| Concern | Python | Database | Tests that hold it |
+| --- | --- | --- | --- |
+| Principal and organization binding | `app/api/deps.py`: `get_current_user` (`:369`, binds at `:388`), `get_active_organization` (`:483`, binds at `:501`), `resolve_active_organization` (`:508`), WebSocket twins `get_current_user_ws` (`:718`) and `get_active_organization_ws` (`:844`), API keys `authenticate_api_key` (`:1061`, `bind_service` at `:1101`); `app/db/tenancy.py`: `Principal`, `bind_user`, `bind_organization`, `bind_service`, the `after_begin` listener (`:1833`) and `PrincipalScope` middleware; header name `ORGANIZATION_HEADER` in `app/services/session.py:49` and `frontend/src/lib/session.ts` | Transaction-local settings `app.current_user_id`, `app.current_organization_id`, `app.current_principal`, `app.current_scopes`, `app.current_api_key`, `app.current_api_key_lineage`, read by `current_user_id()`, `current_organization_id()`, `is_service()` | `test_a_request_without_principal_sees_nothing`, `test_a_request_without_an_organization_reaches_no_organization_or_personal_data`, `tests/test_tenant_isolation.py`, `tests/test_agent_principal.py` |
+| Roles and read-only rules | Role sets in `app/db/models/organization.py` (`ORG_WRITER_ROLES`, `ORG_MANAGER_ROLES`); checks in `app/api/deps.py` (`RoleChecker` `:416`, `RequireOrgRole` `:565`), `app/services/member.py` (`require_writer` `:62`, `read_only_refusal` `:53`) and the copies listed under duplication | `has_org_role()`, `_org_writer` and `_MEMBERSHIP_MANAGER` predicates in `app/db/tenancy.py` | `test_a_viewer_reads_the_organization_content_and_does_not_change_it`, `test_a_viewer_writes_no_file_object_or_rating_in_the_organization`, `test_an_admin_manages_members_and_viewers_only`, `tests/test_rbac_teams.py` |
+| API key scopes and lineage | `app/core/api_keys.py` (format, hashing, `Scope`, `SCOPES`), `app/services/api_key.py` (lifecycle), `app/repositories/api_key.py` (`continue_lineage`), `app/api/deps.py` (`require_key_scopes`, `Caller`, `caller_with` `:1219`, aliases `ReadsConversations` and the like) | `key_holds()`, `key_reaches()`, `KEY_CREATES`, lineage triggers, `api_keys.lineage_id` and `conversations.api_key_lineage_id` frozen | `test_an_api_key_reaches_no_more_than_its_scopes`, `test_an_api_key_reaches_only_the_conversations_it_created`, `test_a_key_continues_a_lineage_of_its_organization_by_a_rotation_only`, `tests/test_api_key_routes_postgres.py` |
+| System functions and grants | `app/db/session.py`: `system_session(reason)` (36 calls in 15 modules of the default render), `worker_engine`, `worker_sessions` | `SYSTEM_FUNCTIONS` (revoked from the application login), `REVOKE EXECUTE ... FROM PUBLIC`, `GRANT EXECUTE ... TO <tenant role>` in `segregation_statements` | `test_only_the_application_login_executes_the_security_functions`, `test_organization_lock_migration_and_its_downgrade` |
+| Triggers | Declared as strings in `app/db/tenancy.py` (`_membership_triggers_statement`, `_key_lineage_triggers_statement`, `_project_member_trigger_statement`, `_session_version_statement`, `_non_decreasing_statement`) | Nine `CREATE TRIGGER` statements, `app/db/tenancy.py:1599` to `:1707` | See the catalogue below |
+| Outbox events and e-mails | `app/services/outbox.py` (`enqueue` `:159`, drain, prune), `app/services/account_emails.py` (e-mail kinds), `app/services/vector_cleanup.py`, `app/services/organization_deletion.py`, `app/worker/tasks/outbox_tasks.py`, `app/services/email/` (providers, templates) | `outbox_events` closed to the application login; two SQL writers insert events directly: `queue_workspace_removal` (`app/db/tenancy.py:1250`) and `queue_key_creator_notices` (`:1336`) | `tests/test_outbox_postgres.py` (33 tests), `tests/test_outbox_worker.py`, `tests/test_email_delivery.py` |
+| Retention steps | `app/services/usage_metering.py` (`maintain` `:372`, `_retain` `:437`: usage partitions, daily totals, ended sessions, conversations of ended key lineages), `app/services/outbox.py` (prune), `app/services/account_deletion.py` (purge), `app/worker/tasks/storage_tasks.py` (storage cleanup), `app/services/rag/stale_jobs.py` (stale jobs) | `retention_runs` lease table, closed | `tests/test_usage_postgres.py`, `test_pruning_counts_the_retention_from_when_an_event_finished`, `tests/test_rag_stale_jobs_postgres.py`, `tests/test_account_deletion_postgres.py` |
+| Task registration and limits | One module per task family under `app/worker/tasks/`, each written three times (Taskiq, Celery, ARQ); schedules in `app/worker/tasks/schedules.py` (Taskiq), `app/worker/celery_app.py:53` (`beat_schedule`), `app/worker/arq_app.py` (`functions`, `cron_jobs`); limits in `app/worker/limits.py` | None | `tests/test_worker_taskiq.py`, `tests/test_task_dispatch.py`, `tests/test_rag_time_limits.py`, `tests/test_schedule_timezone.py` |
+| Metering | `app/services/usage_metering.py` (turn and call accounting, writes in system sessions), `app/agents/usage.py`, `app/repositories/usage_events.py`, `app/services/usage_report.py` | `usage_events`, `usage_daily` read-only for the application login | `tests/test_usage_postgres.py`, `tests/test_usage_reads_postgres.py` |
+| Logging privacy | `app/core/log_privacy.py`, `app/core/logging.py` (redaction, JSON records), `app/core/telemetry_context.py`, `app/core/audit.py`, `app/worker/telemetry.py` | Audit table append-only | `tests/test_log_trap.py`, `tests/test_file_names_out_of_logs.py`, `tests/test_audit_secrets.py`, `tests/test_model_repr.py` |
+| Settings | `app/core/config.py` (96 settings in the default render), `app/core/secret_rules.py`, `.env.example`, decision record 0005 | None | `tests/test_settings.py`, `tests/test_production_settings.py` |
+
+## Database security rules
+
+Every rule below is declared in `app/db/tenancy.py` and applied by
+`segregation_statements(tables)`. A migration that changes a rule calls
+`segregation_statements` again, so the migration in the "Installed by" column is the first one
+that applies the rule; each later rules migration (`k0006`, `k0008`, `k0010`, `k0012`, `k0013`,
+`k0015`, `k0020` to `k0024`) applies it again. Counts on the Pydantic Deep render, the largest:
+23 tables with policies, 63 policy declarations, 44 security functions, 9 triggers.
+
+### Roles, grants and column privileges
+
+| Rule | Purpose | Tables | Installed by | Test |
+| --- | --- | --- | --- | --- |
+| Tenant role `<slug>_tenant`, `NOLOGIN NOBYPASSRLS`; default privileges revoked (`role_statements`) | The application login cannot bypass the policies; a table created later stays closed | All | `k0004` | `test_tables_created_later_stay_closed_to_the_application` |
+| Application login (`login_statements`, `_ROLE_NAME`), password as a SCRAM verifier (`password_statement`) | A login without ownership; no password in the statement text | Roles | `k0004` | `test_the_application_login_name_cannot_carry_sql`, `test_any_password_creates_a_working_application_login`, `tests/test_rotate_database_passwords.py` |
+| Security schema `app_security`: `EXECUTE` revoked from `PUBLIC`, granted to the tenant role, revoked again for `SYSTEM_FUNCTIONS` | Definer functions run with the owner's rights: only the application login calls them, and never the system ones | Functions | `k0004`; `SYSTEM_FUNCTIONS` from `k0023` | `test_only_the_application_login_executes_the_security_functions` |
+| `GRANT EXECUTE` on `audit_detail_strings(jsonb)` | The audit index is usable without the right of `PUBLIC` | `app_admin_audit_logs` | `k0015` | `test_the_application_login_writes_entries_without_the_right_of_public` |
+| `CLOSED_TABLES`: row level security without policy, every privilege revoked | No request reads or forges migrations, outbox events or retention leases | `alembic_version`, `outbox_events`, `retention_runs` | `k0004`, `k0011`, `k0022` | `test_every_closed_table_is_closed_after_an_upgrade`, `test_the_application_login_cannot_read_or_write_the_outbox`, `test_a_grant_by_mistake_still_shows_the_application_login_no_event` |
+| `READ_ONLY_TABLES`: `SELECT` only | Usage cannot be forged | `usage_events`, `usage_daily` | `k0022` | `test_usage_is_read_by_the_admins_of_its_organization_only`, `test_a_partition_created_by_the_task_is_not_readable_by_the_application_login` |
+| `UNISOLATED_TABLES` | Billing tables closed (upstream, billing is off in every answer set) | `subscription`, `credit_transaction`, `usage_event` | Not rendered | `test_every_table_has_policies_or_a_reason_to_be_closed` |
+| `HIDDEN_COLUMNS` | Password hashes are read in system sessions only | `users.hashed_password` | `k0004` | `test_password_hashes_are_hidden_from_the_application` |
+| `FROZEN_COLUMNS`: `UPDATE` granted on every other column | Owner, tenant, location and grants of a row are set at creation or by the system | 14 tables, 61 columns | `k0004` and the migration that adds each column | 44 columns attacked by a test; **17 without a test**: `users.oauth_provider`, `users.external_user_id`, `users.purge_started_at`, `chat_files.user_id`, `chat_files.organization_id`, `chat_files.stored_object_id`, `stored_objects.user_id`, `stored_objects.previous_backend`, `stored_objects.previous_key`, `rag_documents.knowledge_base_id`, `rag_documents.collection_name`, `projects.container_name`, `projects.volume_name`, `user_sessions.created_at`, `user_sessions.last_seen_at`, `user_sessions.user_agent`, `user_sessions.ip_prefix` |
+| `NON_DECREASING_COLUMNS` (`refuse_decrease` trigger) | Ended sessions and voided links do not come back | `users.token_epoch`, `users.magic_link_epoch` | `k0009` | `test_a_user_cannot_revive_ended_sessions_or_change_the_address` |
+
+The frozen-column count is a lower bound of what is missing: a column counts as tested when a
+test function both updates its table and assigns the column, which some incidental updates in
+system sessions satisfy.
+
+### Policies by table
+
+| Table | Rule in one line | Installed by | Tests |
+| --- | --- | --- | --- |
+| `users` | Read self and co-members; update self | `k0004` | `test_a_user_cannot_grant_itself_privileges`, `test_password_hashes_are_hidden_from_the_application` |
+| `organizations` | Members in force read; the creator reads it until its first member; owners and admins update; owners delete; no personal or populated insert | `k0004`, `k0021`, `k0023` | `test_organizations_and_members_are_visible_to_members_only`, `test_a_creator_becomes_owner_once_and_cannot_come_back`, `test_a_personal_organization_is_made_by_the_system_only` |
+| `organization_members` | Not API keys; owners manage all, admins members and viewers only; the creator becomes the first owner once | `k0004`, `k0021` | `test_nobody_joins_an_organization_by_writing_a_membership`, `test_an_admin_manages_members_and_viewers_only`, `tests/test_member_suspension_postgres.py` |
+| `invitations`, `api_keys` | Owners and admins of the organization | `k0004` | `test_api_keys_and_invitations_need_owner_or_admin` |
+| `conversations` | In the active organization; author, shares, or the API key lineage that created it; writers create; `conversation_access` decides changes | `k0004`, `k0012`, `k0023`, `k0024` | `test_conversations_are_private_to_their_author_even_in_the_same_organization`, `test_a_conversation_is_read_in_its_organization_only`, `test_conversations_cannot_be_created_for_someone_else_or_another_organization`, `test_an_api_key_reaches_only_the_conversations_it_created` |
+| `conversation_shares` | Written by the conversation's owner, only to active members of its organization | `k0004`, `k0021` | `test_a_share_grants_nothing_outside_the_conversations_organization`, `test_a_share_cannot_be_moved_to_a_conversation_its_author_does_not_own` |
+| `messages`, `tool_calls` | Follow the conversation | `k0004` | `test_nobody_writes_into_another_users_conversation`, `test_tool_calls_and_documents_are_written_only_with_write_access` |
+| `message_ratings` | Own rating of a readable message; written only by writers | `k0004`, `k0023` | `test_a_viewer_writes_no_file_object_or_rating_in_the_organization` |
+| `chat_files` | Uploader before attachment, then the message; personal ones in the personal organization only | `k0004`, `k0023` | `test_an_attached_file_follows_its_conversation`, `test_personal_resources_are_reached_in_the_personal_organization_only` |
+| `user_slash_commands` | Their user | `k0004` | `test_slash_commands_belong_to_their_user` |
+| `stored_objects` | Owner, organization members in the active organization, API keys for documents with a scope; key derived from owner and id | `k0005`, `k0023`, `k0024` | `test_stored_objects_are_visible_to_their_owner_only`, `test_an_own_object_cannot_point_at_another_owners_bytes`, `test_a_stored_object_is_not_created_as_a_storage_migration` |
+| `knowledge_bases` | By scope (personal, organization, application); writers change; no default created by a request | `k0004`, `k0006`, `k0008` | `test_knowledge_bases_follow_their_scope`, `test_a_knowledge_base_keeps_its_scope_owner_and_collection`, `test_two_knowledge_bases_cannot_share_a_collection` |
+| `rag_documents` | Follow their knowledge base; API keys add documents with `knowledge:write` | `k0004`, `k0006`, `k0024` | `test_a_document_cannot_be_planted_in_another_tenants_knowledge_base`, `test_an_api_key_reaches_no_more_than_its_scopes` |
+| `sync_sources`, `sync_logs` | Members read, writers change, a personal knowledge base's stay private; never API keys | `k0004`, `k0006` | `test_a_viewer_reads_the_organization_content_and_does_not_change_it`, `test_a_personal_knowledge_base_keeps_its_documents_and_sources_private` |
+| `user_sessions` | Their user reads and ends them | `k0020` | `test_sessions_are_read_and_ended_by_their_user_only` |
+| `projects`, `project_members` (Pydantic Deep only) | Members in force of the organization by project role, never above the organization role | `k0023` | `test_a_project_is_reached_in_its_organization_by_its_members_in_force`, `test_a_viewer_of_the_organization_is_at_most_a_viewer_of_its_projects`, `test_project_members_hold_a_member_role_and_are_checked_by_managers_only` |
+| `usage_events`, `usage_daily` | Owners and admins read | `k0022` | `test_usage_is_read_by_the_admins_of_its_organization_only`, `test_members_viewers_suspended_admins_and_other_organizations_read_nothing` |
+| `app_admin_audit_logs` | Insert only, with the acting user or the acting key's organization | `k0004`, `k0020` | `test_the_audit_log_is_append_only_for_the_application`, `test_only_the_system_writes_audit_entries_without_an_actor` |
+
+Every table has at least one test. `test_every_table_has_policies_or_a_reason_to_be_closed`
+fails when a table of the models is in none of the declarations.
+
+### Security functions
+
+All in the schema `app_security`, created by `_functions(schema)`. "Definer" functions run as
+the owner, with `search_path = pg_catalog, <schema>, pg_temp`.
+
+| Function | Kind | Purpose | Test |
+| --- | --- | --- | --- |
+| `current_user_id`, `current_organization_id`, `is_service`, `current_api_key_id`, `current_api_key_lineage` | Invoker | Read the principal from the transaction | `test_a_request_without_principal_sees_nothing` |
+| `key_holds`, `key_reaches` | Invoker | Scopes and lineage of the acting key | `test_an_api_key_reaches_no_more_than_its_scopes`, `test_an_api_key_reaches_only_the_conversations_it_created` |
+| `in_organization`, `has_org_role`, `shares_organization`, `own_personal_organization`, `acting_personally`, `created_organization`, `knowledge_base_collection` | Definer | Membership predicates of the policies, members in force only | Policy tests above; `test_a_suspended_member_reaches_nothing_of_the_organization` |
+| `conversation_access`, `conversation_base_access`, `conversation_member`, `attached_object`, `conversation_project_role` | Definer | Who reads or edits a conversation and its files | `test_shared_conversations_are_readable_not_writable_with_view_permission`, `test_an_attached_file_follows_its_conversation` |
+| `project_role`, `project_role_of`, `project_organization_member` | Definer | Project roles (Pydantic Deep) | `test_a_viewer_of_the_organization_is_at_most_a_viewer_of_its_projects` |
+| `lock_organization`, `lock_own_membership`, `lock_conversation_member` | Definer, volatile | Serialise membership changes | `test_two_exits_of_one_organization_decide_one_after_the_other`, `test_two_exits_that_wait_on_each_other_do_not_deadlock`, `test_organization_lock_migration_and_its_downgrade` |
+| `drop_shares_outside_organization`, `drop_unread_kept_conversations` | Definer, volatile | Clean-up after a membership ends | `test_shares_and_links_end_with_the_membership`, the `test_a_kept_conversation_goes_when_*` tests |
+| `hand_over_projects`, `queue_workspace_removal`, `drop_project_members_outside_organization`, `organization_successor`, `drop_project_shares_of`, `queue_key_creator_notices` | System only (`SYSTEM_FUNCTIONS`) | End of a membership: succession, project hand-over, outbox events | `test_a_removed_owner_hands_projects_over_and_does_not_get_them_back`, `test_a_project_passes_to_the_oldest_owner_of_the_organization`, `test_the_owners_are_told_when_the_creator_of_keys_in_force_leaves_or_is_demoted` |
+| `is_member` | Definer | **Called by no policy at head**; only checked to exist by `test_member_suspension_migration_and_its_downgrade` | No behaviour test |
+| `has_members` | Definer | **Called by no policy at head**; read only by the downgrade text of `k0021` (`WITHOUT_MEMBERS`) | No behaviour test |
+
+The project functions are created in every render, also where no project table exists; they
+check `to_regclass` at run time (`app/db/tenancy.py`, `project_tables_missing`). In four of the
+five measured renders they are SQL that no answer set can reach.
+
+### Triggers
+
+| Trigger | Table and event | Purpose | Installed by | Test |
+| --- | --- | --- | --- | --- |
+| `keelstone_token_epoch_ends_sessions` (`end_user_sessions`) | `users`, after update of `token_epoch` | Raising the session version ends the registry rows | `k0020` | `test_raising_the_session_version_ends_every_row`, `test_the_migrated_users_table_guards_its_sessions` |
+| `keelstone_<column>_never_decreases` (`refuse_decrease`) | `users`, before update of `token_epoch`, `magic_link_epoch` | Session version and link epoch only grow | `k0009` | `test_a_user_cannot_revive_ended_sessions_or_change_the_address` |
+| `keelstone_membership_end_drops_shares` | `organization_members`, after delete | Drops what a departing member leaves granting nothing | `k0021` | `test_shares_and_links_end_with_the_membership`, `test_a_kept_conversation_goes_when_its_last_reader_leaves` |
+| `keelstone_first_membership_populates` (`mark_populated`) | `organization_members`, after insert | Marks the organization populated | `k0021` | `test_a_removed_creator_neither_reads_nor_rejoins_the_organization` |
+| `keelstone_demotion_notifies_owners` | `organization_members`, after update of `role` (with e-mail) | Tells the managers when the creator of keys is demoted | `k0024` | `test_the_owners_are_told_when_the_creator_of_keys_in_force_leaves_or_is_demoted`, `test_repeated_demotions_send_one_notice_a_day_per_owner` |
+| `keelstone_key_lineage_of_organization` | `api_keys`, before insert | A new key continues a lineage only by rotation | `k0024` | `test_a_key_continues_a_lineage_of_its_organization_by_a_rotation_only` |
+| `keelstone_key_deletion_locks_lineage`, `keelstone_lineage_end_drops_conversations` | `api_keys`, before and after delete | The last key of a lineage takes its conversations with it | `k0024` | `test_concurrent_deletions_of_the_last_keys_of_a_lineage_delete_its_conversations` |
+| `keelstone_project_member_end_drops_shares` | `project_members`, after delete | A former project member keeps no share or link | `k0023` | `test_a_link_of_a_project_chat_ends_with_its_creator_project_role`, `test_a_viewer_or_a_former_project_member_writes_nothing_in_a_project_chat` |
+
+### SQL built by string formatting
+
+`app/db/tenancy.py` builds every statement with f-strings and `str.replace`. The interpolated
+values are code constants (table, column, role and function names, scope values, enum values),
+the schema name from the migration context, and the login name and password of the deployment.
+
+| Source of the value | Where | Protection today | Risk |
+| --- | --- | --- | --- |
+| Constants of the code (tables, columns, roles, scopes, enum values) | Throughout; quoted by hand in six places (`:351`, `:455`, `:891`, `:1206`, `:1686`, `:1720`) | None needed while the values are literals | Low: a future constant with a quote breaks the SQL; an injection needs a code change |
+| The security schema, written `@` and replaced (`_resolve`, `str.replace('"@"', ...)`) | `table_statements`, `_functions` | The schema comes from the migration (`public` in practice) | Low; the placeholder `@` would also match an `@` inside a string literal of a rule |
+| Login name `POSTGRES_APP_USER` | `login_statements`, `password_statement` | `_ROLE_NAME` regular expression, tested | Low |
+| Password | `password_statement` | Never in the text: a SCRAM verifier is computed in Python | Low |
+| Column privileges | `_column_statements` | `quote_ident` and `format('%I')` inside PL/pgSQL | Low |
+| Downgrade rules rewritten by text (`without_key_owners`, `without_projects`, `ACTIVE_ORGANIZATION_K0022`, `.replace` in `k0012`, `k0021`, `k0023`) | `app/db/tenancy.py:237`, `:478`, `:496`; 17 references in the migrations | Tests of some downgrades | **Medium**: a change of a predicate's text silently stops the replacement from matching, and the downgrade applies the head rule. This is the main source of defects introduced by fixes. |
+
+## Duplication and dead code
+
+### Jinja branches and files that no answer set reaches
+
+Method: every `if`, `elif` and `else` of the 487 Jinja files was evaluated against the 6,336
+valid combinations of the questions that change the context (`web_frontend`, `task_backend`,
+`ai_framework`, `llm_provider`, `vector_database`, `ci_provider`, `kubernetes`, `logfire`,
+`languages`), with every computed variable of `copier.yml` and `copier/vstorm.yml`. A branch is
+dead when its condition is false in every context.
+
+| Measure | Result |
+| --- | --- |
+| Branches evaluated | 3,923 (18 not decidable: loop variables) |
+| Dead branches | 1,128 |
+| Lines inside dead branches | 17,950 of 148,217 template lines (12.1%) |
+| Files dead as a whole | 41 |
+| Variables of `copier/vstorm.yml` fixed to false in every answer set | 80 |
+| Backend files of the template rendered by none of the five measured renders | 130 of 580 (a few are docstring-only packages that the post-generation hook removes by design) |
+
+The largest dead conditions, by lines: `use_telegram or use_slack` 2,524; `enable_billing`
+1,766; `use_sqlmodel` 1,578; `enable_webhooks and use_database` 936; `enable_admin_panel` 884;
+`enable_billing and enable_credits_system` 862; `enable_billing and enable_teams` 702;
+`use_all_pdf_parsers` 558; `enable_charts` 414; `use_prefect` 372; `include_example_crud` 366;
+`enable_rag and enable_google_drive_ingestion` 351; `use_delegated_auth` 338. The `else` of
+fixed-true options (`not enable_teams`, `not use_jwt`, `not use_postgresql`) adds 685 lines.
+
+Files dead as a whole include the chat channels (`app/services/channels/*`, `app/api/routes/v1/slack_webhook.py`, `telegram_webhook.py`, `channels.py`, the three `channel_*` models, `app/core/channel_crypto.py`, `app/commands/channel.py`), the example CRUD (`items` route, model, repository, schema, service, migration `0021`), the RAG connectors and sources for Google Drive and S3, `app/services/rag/image_describer.py`, the agent tools `chart_tool.py`, `fetch_url.py`, `web_search.py`, `app/services/agent_invocation.py`, `app/worker/prefect_app.py`, `app/worker/tasks/cleanup_tasks.py` and `email_tasks.py`, migrations `0019`, `0020`, `0026`, and their tests. Most are upstream code behind options that `FIXED_OPTIONS` in `scripts/upstream/build_vstorm_context.py` turns off.
+
+### Rendered modules that nothing imports
+
+Method: an import graph of each render (AST imports plus string references in configuration
+files); command modules are reached by the discovery of `app/commands/__init__.py`.
+
+| Module | Renders | Note |
+| --- | --- | --- |
+| `app/worker/background/__init__.py` (`fire_and_forget`) | All five | The in-process fallback for a project without a task queue; every answer set has one |
+| `app/agents/utils.py` | Pydantic Deep | Imported by the other assistants only |
+
+### Functions and classes never called
+
+Method: vulture 2.16 at 60% confidence on `app`, `cli`, `alembic` and `tests` of the default
+render, with route, task, command, validator and fixture decorators ignored (129 findings),
+then each name searched in all five renders. Vulture reports 60% for every unused function,
+so each finding below was confirmed by the search: none of them is referenced in any render.
+
+| Where | Never called |
+| --- | --- |
+| `app/core/sanitize.py` (upstream) | `sanitize_html`, `sanitize_filename`, `sanitize_string`, `sanitize_email`, `sanitize_numeric`, `escape_sql_like` |
+| `app/core/exceptions.py` | `DatabaseError`, `InternalError` |
+| `app/schemas/base.py`, `app/schemas/user.py` | `BaseResponse`, `ErrorResponse`, `serializable_dict`, `UserInDB` |
+| `app/services/email/` | `EmailProviderError`, `EmailUnsubscribedError`, `EmailSuppressedError`, `send_newsletter_welcome` |
+| Repositories | `chat_file.sum_size_for_user`, `conversation_share.user_has_access`, `invitation.expire_stale`, `knowledge_base.get_documents_count`, `member.has_owner`, `member.list_orgs_for_user`, `rag_document.sum_filesize_for_org` |
+| Services | `knowledge_base.create_default_for_org`, `message_rating.get_message_ratings`, `rag/ingestion.from_settings`, `rag/retrieval.retrieve_by_document` (two definitions), `rag/vectorstore.is_addressable_collection_name`, `usage_metering.current_turn` (`:186`) |
+| Agents and commands | `agents/assistant.run_agent` (`:516`), `commands/rag._tenant` (`:329`) |
+| Keelstone | `app/db/tenancy.current_principal` (`:1806`), `worker/background.fire_and_forget` |
+| Dependencies (`app/api/deps.py`) | `get_current_active_superuser` and `CurrentSuperuser` (`:456`, `:470`), `RequireOwner` (`:587`); `CurrentAppAdmin` (`:694`) and `require_api_scopes` (`:1128`) are used by tests only |
+
+In total 33 names are defined and never used in any render, plus five dependency aliases. The
+rules file of generated projects, `template/.claude/rules/api-conventions.md`, and
+`docs/en/concepts/tenancy-and-api-keys.md` teach `require_api_scopes`, which no route uses
+(the routes use `caller_with`): an agent that follows the documented pattern writes code on a
+path no route takes.
+
+### Settings
+
+Method: every field of `Settings` in `app/core/config.py` searched outside its declaration, in
+each render. All 96 settings of the default render (102 with Pydantic Deep) are read: nine are
+read only inside `config.py`, by the properties that build the database and Redis URLs, the RAG
+settings and `default_thinking_effort`, which other modules read. No dead setting was found;
+decision record 0005 holds.
+
+### Repeated patterns
+
+| Pattern | Copies | Where |
+| --- | --- | --- |
+| "Viewers are read only" | 9 | `app/services/member.py:70` (`require_writer`), `app/services/knowledge_base.py:492`, `app/services/conversation_share.py:89`, `app/services/agent.py:550`, `app/services/project.py:118`, `:373`, `app/api/deps.py:871`, `app/repositories/member.py:103`, SQL `_org_writer` (`app/db/tenancy.py:354`) |
+| "An admin manages members and viewers only" | 4 | `app/services/member.py:20` (`_ADMIN_ASSIGNABLE_ROLES`), `app/services/invitation.py:33` (`_ADMIN_INVITABLE_ROLES`), `app/db/tenancy.py:320` (`_MEMBERSHIP_MANAGER`, roles as literals), `frontend/src/lib/organizations.ts:68` |
+| Organization roles written as SQL literals while `ORG_MANAGER_ROLES` and `OrgRole` exist | 6 lines | `app/db/tenancy.py:317`, `:321`, `:322`, `:546`, `:547`, `:549` (`ARRAY['owner', 'admin']`, `ARRAY['owner']`, `ARRAY['admin']`, `('member', 'viewer')`) |
+| Platform administrator | 2 predicates | `is_platform_admin` (`app/api/deps.py:602`, the role) and `_require_app_admin` (`:687`, the `is_app_admin` column); `app/api/routes/v1/rag.py` reads the column, `knowledge_bases.py` the role. `test_administrators_grant_and_revoke_the_role_and_the_flag_together` keeps them in step, but they are two sources of one rule |
+| HTTP and WebSocket principal resolution | 2 each | `get_current_user` and `get_current_user_ws`; `get_active_organization` and `get_active_organization_ws` (`app/api/deps.py:369`, `:718`, `:483`, `:844`) |
+| `SECURITY DEFINER SET search_path` written inline instead of `definer_clause` | 12 | `app/db/tenancy.py:918`, `:946`, `:1161`, `:1188`, `:1215`, `:1232`, `:1244`, `:1266`, `:1317`, `:1330`, `:1357`, `:1380` (`definer_clause` covers only `LANGUAGE sql`) |
+| `CREATE TRIGGER` written by hand, with its own "column exists" guard | 9 | `app/db/tenancy.py:1599` to `:1707` |
+| Function lists kept beside the definitions | 3 | `SYSTEM_FUNCTIONS`, `KEY_LINEAGE_FUNCTIONS`, the function names in `test_migrations.py:660` |
+| SQL quoting of a list of literals | 6 | `app/db/tenancy.py:351`, `:455`, `:891`, `:1206`, `:1686`, `:1720` |
+| "Tables that exist" helper in migrations | 7 | `k0004:27`, `k0006:46`, `k0008:34`, `k0011:66`, `k0021:78`, `k0023:143`, `k0024:91` |
+| A task written once per backend | 97 backend branches in 25 modules of `app/` | `app/worker/tasks/rag_tasks.py` (13 branches), `storage_tasks.py` (9), `rag_sweep_tasks.py` (6), `retention_tasks.py`, `outbox_tasks.py`, `account_deletion_tasks.py` (5 each), `app/services/rag_sync.py` (6), `sync_source.py`, `rag_document.py` (4 each) |
+| Enqueue constants | 2 copies each | `ENQUEUE_TIMEOUT` at `outbox_tasks.py:27` and `account_deletion_tasks.py:27`; `PUBLISH_RETRY_POLICY` at `outbox_tasks.py:59` and `account_deletion_tasks.py:48`; `enqueue_drain` and `enqueue_purge` three times each |
+| Schedules | 3 copies of each | `app/worker/tasks/schedules.py:35` to `:80`, `app/worker/celery_app.py:53` to `:105`, `app/worker/arq_app.py:108` to `:125`. They have already drifted: the low-credit alert runs every four hours on Celery and every hour on ARQ (dead code today, but the drift is real) |
+| Outbox event writers | 2 languages | Python `enqueue` (`app/services/outbox.py:159`) and SQL `INSERT INTO outbox_events` (`app/db/tenancy.py:1250`, `:1336`): kinds and idempotency keys are written in both |
+| Retention steps | 5 schedules, 1 lease | Only `usage_metering.maintain` takes the `retention_runs` lease; outbox prune, account purge, storage cleanup and the stale RAG sweep have their own scheduling. Session and key-lineage retention live in the metering module |
+
+## Consolidation plan
+
+The plan executes issue #108 in vertical slices of about 800 changed lines. Each slice is
+green on the render matrix and keeps the existing suites green: they are the behaviour
+contract. The segregation contract is: `test_segregation_postgres.py`, `test_migrations.py`,
+`test_member_suspension_postgres.py`, `test_account_deletion_postgres.py`,
+`test_organization_deletion_postgres.py`, `test_api_key_routes_postgres.py`,
+`test_api_keys_postgres.py`, `test_invitations_postgres.py`, `test_usage_postgres.py`,
+`test_usage_reads_postgres.py`, `test_outbox_postgres.py`, `test_kb_authorization.py`,
+`test_tenant_isolation.py`, `test_rag_tenancy.py`, on the default and the Pydantic Deep render.
+
+The order puts the guards first, so each later slice is checked by them; removes dead code
+before the refactors, so they move less code; and puts the security refactor behind a golden
+test of the SQL it generates.
+
+| Slice | Goal | Files | Behaviour contract | Risk tier |
+| --- | --- | --- | --- | --- |
+| 1. Map (this page) | The map, the catalogue, the inventory and the plan | `docs/en/project/architecture.md`, Italian edition, navigation | `just check`, `just docs` | Small |
+| 2. Reachability guard | A tool and a test that list, for the answer space: Jinja branches no context reaches, template files no render produces, rendered modules nothing imports, settings nothing reads. Today's findings go in a baseline that may only shrink | In the repository: `scripts/reachability.py`, `tests/test_reachability.py`, `tests/reachability_baseline.toml`, `justfile` | `just test` | Small (tooling) |
+| 3. Dead code out | Remove what slice 2 lists, area by area (one pull request each: billing and credits; chat channels; upstream agent tools and RAG options; other fixed-off options; the 33 unused names and five aliases). Fixed-off upstream branches are pruned by the upstream import (`scripts/upstream/`), so a re-sync re-applies the pruning instead of conflicting. A layer contract test (an AST test: routes import no repository, services import no `app.api`, core imports no service) | `scripts/upstream/*`, `template/backend/app/**`, `template/_post_gen.py`, `PROVENANCE.md`, the reachability baseline | Render matrix, `test_upstream_remnants.py`, `just test-affected`; the baseline shrinks to empty | Substantial |
+| 4. Golden SQL of the rules | A test that renders `segregation_statements(all tables)` and `removal_statements` for the default and the Pydantic Deep answers and compares them with committed files; any change to a rule shows as a diff of SQL in review | `template/backend/tests/test_rules_sql.py`, `template/backend/tests/rules/*.sql` (generated), a `make rules-sql` target | Segregation contract | Security |
+| 5. Tenancy split | `app/db/tenancy.py` becomes the package `app/db/tenancy/`: `principal.py` (who acts, binders, listener, middleware), `predicates.py` (the policy language and shared predicates), `rules/` (one module per resource: identity, organizations, conversations, content, knowledge, sessions, usage, audit, projects), `columns.py` (frozen, hidden, non-decreasing), `functions.py`, `triggers.py`, `roles.py` (roles, logins, SCRAM), `registry.py` (collects the declarations, emits the statements). `__init__.py` keeps every public name, so no import changes. A pure move, in two pull requests (functions and triggers; then policies) | `template/backend/app/db/tenancy/*`, `PROVENANCE.md` | Golden SQL byte-identical; segregation contract | Security |
+| 6. Declarations generate the SQL | `SecurityFunction` (name, arguments, return type, language, volatility, definer, system only) emits the `CREATE`, the definer clause and the grants: the 12 inline clauses and `SYSTEM_FUNCTIONS` go. `Trigger` (name, table, timing, events, function, required columns) emits the guarded `CREATE TRIGGER`. Role literals come from `ORG_MANAGER_ROLES` and `ORG_WRITER_ROLES` through one quoting helper. Unused functions `is_member` and `has_members` removed (or kept for a downgrade, by decision). Generated tests: every frozen column (closes the 17 without a test), every system function, every closed and read-only table | `app/db/tenancy/*`, `tests/test_segregation_postgres.py` (generated cases), golden SQL | Golden SQL changes only where named in the pull request; segregation contract | Security |
+| 7. Migrations of rules | A pattern for migrations that change rules: the migration applies the rules as generated at its revision, frozen in a committed file (`alembic/rules/<revision>.sql`, written by a command), and its downgrade applies the file of the previous rules revision. The text transformers (`without_key_owners`, `without_projects`, `ACTIVE_ORGANIZATION_K0022`, `.replace` in migrations) go for new migrations; how far back to convert is a maintainer decision. One test for every rules migration: upgrade, downgrade, and compare `pg_policies`, `pg_proc`, `pg_trigger` and column privileges with the state captured before. One `existing_tables()` helper replaces seven | `alembic/versions/k*.py`, `alembic/rules/`, `app/db/migration_rules.py`, `tests/test_migrations.py` | `test_migrations.py`, segregation contract | Security |
+| 8. Access primitives | One module of organization access: the role sets (writer, manager, admin-assignable) and `require_role(capability)`, used by deps, services and the SQL predicates; the nine viewer checks and four admin-assignable copies replaced; one platform-administrator predicate; one resolver for HTTP and WebSocket principals; the services stop importing `app.api.deps` | `app/services/access.py` (new), `app/api/deps.py`, `app/services/{member,invitation,knowledge_base,conversation_share,agent,agent_session,project}.py`, `frontend/src/lib/organizations.ts` | `test_rbac_teams.py`, `test_services_members.py`, `test_kb_authorization.py`, `test_conversation_write_access.py`, segregation contract | Security |
+| 9. Task primitive | One declaration per task (`@task(name, limits, retries, schedule)`) rendered once per backend by a single Jinja macro: the 97 backend branches, the three schedule tables and the duplicated enqueue constants go. Limits stay in `app/worker/limits.py` | `app/worker/tasks/*`, `app/worker/{taskiq_app,celery_app,arq_app}.py`, `template/_includes/task.jinja` | `test_worker_taskiq.py`, `test_task_dispatch.py`, `test_rag_time_limits.py`, `test_schedule_timezone.py`, `test_outbox_worker.py` on the three backends | Substantial |
+| 10. Outbox and retention primitives | An `OutboxKind` registry (kind, handler, retry horizon, idempotency key) read by the Python writer and by the SQL writers, which call one `app_security.enqueue_event` function instead of inserting rows. A `RetentionStep` registry (name, setting, step) run by one maintenance task under the `retention_runs` lease; session and key-lineage retention leave `usage_metering.py` | `app/services/outbox.py`, `app/services/retention.py` (new), `app/services/usage_metering.py`, `app/db/tenancy/functions.py` | `test_outbox_postgres.py`, `test_usage_postgres.py`, `test_account_deletion_postgres.py`, golden SQL | Security |
+| 11. Pattern guide for agents | An AGENTS.md section "Patterns" (repository and generated project) with one reference implementation per primitive, and skills under `.agents/skills/`: add a resource (model, rules, policies test), add a task, add an outbox kind, add a retention step, add a route open to API keys. The rules files of generated projects teach `caller_with`, not `require_api_scopes`. Mirrors regenerated with `scripts/sync_agents.py` | `AGENTS.md`, `template/AGENTS.md`, `.agents/skills/*`, `template/.claude/rules/*` | `just check` (agent mirrors) | Small |
+| 12. Trial and release gate | The default project used as a user would, with one new feature built only by composing primitives; the end-to-end suite and the full release gate on `main`; findings fixed or filed. Closes #108 | Findings only | Release gate | Substantial |
+
+### Decisions for the maintainer
+
+- Dead upstream branches: prune them at import time (proposed: the re-sync keeps working and
+  `PROVENANCE.md` records one rule instead of many edits), or delete them from `template/` by
+  hand.
+- Rules migrations: convert every existing `k` migration to frozen rules files, or apply the
+  pattern from the next rules migration only and keep the history as it is (proposed: the
+  second, with the test of slice 7 run on all of them).
+- `is_member` and `has_members`: drop them at head, or keep them while a downgrade reads them.
+- Platform administrator: the role, the `is_app_admin` column, or both required.
