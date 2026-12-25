@@ -31,7 +31,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.i18n import N_
-from app.core.log_privacy import CLIENT_ERROR_FIELDS, LOGGED_ERROR_FIELDS, error_fields
+from app.core.log_privacy import CLIENT_ERROR_FIELDS, LOGGED_ERROR_FIELDS, error_fields, private_url
 from app.core.problems import problem_response
 from app.db.results import refused_by_database, sqlstate, unstorable_text
 
@@ -45,14 +45,27 @@ FRAMEWORK_MESSAGES = (
 logger = logging.getLogger(__name__)
 
 
+def _route_template(conn: HTTPConnection) -> str:
+    """The path of ``conn`` with each segment that is the value of a path parameter written as
+    the parameter's name. The route object of a nested router knows only its own part of the
+    path, so the template is rebuilt from the path and the parameters matched."""
+    names = {str(value): name for name, value in (conn.scope.get("path_params") or {}).items()}
+    segments = [f"{{{names[segment]}}}" if segment in names else segment for segment in conn.url.path.split("/")]
+    return private_url("/".join(segments))
+
+
 def _connection_meta(conn: HTTPConnection) -> dict[str, Any]:
     """Common log fields shared by HTTP requests and WebSocket connections.
 
     ``method`` exists only on HTTP ``Request`` — for WebSockets we surface the
     scope type so log filters can still distinguish the two.
+
+    Keelstone (#108): the path is written as its route template
+    (``/api/v1/conversations/shared/{token}``), never with the values of its parameters, which
+    may be credentials, and without the credentials ``private_url`` knows.
     """
     return {
-        "path": conn.url.path,
+        "path": _route_template(conn),
         "method": getattr(conn, "method", None) or conn.scope.get("type", "unknown"),
     }
 

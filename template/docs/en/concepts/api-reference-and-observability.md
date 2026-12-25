@@ -26,7 +26,11 @@ Logs are JSON lines on standard output, ready for Loki, Elasticsearch or CloudWa
 A request rejected by validation (422) is an expected outcome and is not logged as an error. A
 validation error that reaches a log line, in a message, a field or a traceback, is written as the
 location and the type of each failure, never with the values the client sent (a password that
-breaks the password rules, a token).
+breaks the password rules, a token). A database error is written as its type and SQLSTATE,
+without the driver's message, which may quote a parameter's value. Paths are written as their
+route template (`/api/v1/conversations/shared/{token}`), and in every line, the server's access
+lines included, the token of a shared conversation and the `code` and `state` of a sign-in
+callback are replaced with `[REDACTED]`.
 Ingestion and sync never log a file's name, which is often personal data (a CV, a contract):
 their lines name the document by its id, or a file without a document by a reference to its
 path (`file-` and 16 hexadecimal digits of an HMAC-SHA256 keyed from `SECRET_KEY`, so a reader of
@@ -60,7 +64,9 @@ metrics excluded), SQL queries, outgoing httpx calls, Redis commands, agent turn
 calls. Every span carries the identifiers of the logs as attributes: `app.organization.id`,
 `user.id`, `app.principal.type`, `app.api_key.id`, `session.id`, `app.workload.trust`,
 `gen_ai.conversation.id` and `app.turn.id`. The address of a client is kept as its network
-(`/24` for IPv4, `/48` for IPv6). With Pydantic AI, each model call is a span with the OpenTelemetry semantic
+(`/24` for IPv4, `/48` for IPv6), and the URL attributes of a request without the credentials
+the logs hide. An exception recorded on a span keeps its type and frames: its
+`exception.message` is empty, whoever records it. With Pydantic AI, each model call is a span with the OpenTelemetry semantic
 conventions for generative AI (`gen_ai.*`: operation, model, token usage), without the prompt
 or the answer; the other frameworks have no model spans yet.
 `OTEL_TRACES_SAMPLE_RATIO` samples a share of the traces, decided from the trace id; the jobs

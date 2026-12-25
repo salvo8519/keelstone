@@ -29,7 +29,7 @@ from opentelemetry.sdk.trace.sampling import ParentBased, Sampler, TraceIdRatioB
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from app.core.log_privacy import error_trace
+from app.core.log_privacy import error_trace, private_url
 from app.core.sanitize import ip_prefix
 
 
@@ -114,6 +114,53 @@ def truncate_client_address(span: trace.Span, scope: Mapping[str, object] | None
         if isinstance(address, str):
             span.set_attribute(name, ip_prefix(address) or "")
 
+# Keelstone (#108): attributes of an HTTP server span that hold the request's URL or a text made
+# from it, under the old and the new semantic conventions and Logfire's message.
+URL_ATTRIBUTES = (
+    "http.target",
+    "http.url",
+    "url.full",
+    "url.path",
+    "url.query",
+    "logfire.msg",
+)
+
+
+def private_request_attributes(span: trace.Span, scope: Mapping[str, object] | None = None) -> None:
+    """The ``server_request_hook`` of both instrumentations: only the network of the client
+    address (``truncate_client_address``) and the URL without its credentials (``private_url``:
+    a share token, the code and state of a sign-in callback)."""
+    truncate_client_address(span)
+    attributes = getattr(span, "attributes", None) or {}
+    for name in URL_ATTRIBUTES:
+        value = attributes.get(name)
+        if isinstance(value, str) and (private := private_url(value)) != value:
+            span.set_attribute(name, private)
+
+
+def record_exceptions_privately(span: Span) -> None:
+    """Every exception recorded on ``span`` keeps its type and frames, never its message
+    (``error_trace``), the rule ``exit_job`` applies: a validation error quotes the value it
+    rejected, a driver error the value of a parameter. Whoever records (an instrumentation,
+    Logfire, the application), the attributes given here are written last."""
+    record = span.record_exception
+
+    def record_exception(
+        exception: BaseException,
+        attributes: Any = None,
+        timestamp: int | None = None,
+        escaped: bool = False,
+    ) -> None:
+        private = {
+            **dict(attributes or {}),
+            "exception.message": "",
+            "exception.stacktrace": error_trace(exception),
+        }
+        record(exception, attributes=private, timestamp=timestamp, escaped=escaped)
+
+    span.record_exception = record_exception  # ty: ignore[invalid-assignment]
+
+
 # The name under which a job carries the context to the worker: a Taskiq label, a Celery
 # message header, an ARQ keyword argument.
 CARRIER_KEY = "telemetry_context"
@@ -186,8 +233,10 @@ def bind(**values: UUID | str | None) -> None:
 
 
 class ContextSpanProcessor(SpanProcessor):
-    """Gives every span the identifiers known when it starts, and keeps only the network of a
-    client address the span starts with.
+    """Gives every span the identifiers known when it starts, keeps only the network of a
+    client address and the URL without its credentials the span starts with
+    (``private_request_attributes``), and records its exceptions without their messages
+    (``record_exceptions_privately``).
 
     The address is truncated here for whatever reads the span at its start (Logfire's pending
     spans, exported while a request or a WebSocket connection is still open); the ASGI
@@ -196,7 +245,8 @@ class ContextSpanProcessor(SpanProcessor):
     """
 
     def on_start(self, span: Span, parent_context: otel_context.Context | None = None) -> None:
-        truncate_client_address(span)
+        private_request_attributes(span)
+        record_exceptions_privately(span)
         attributes = _span_attributes(current().items())
         if attributes:
             span.set_attributes(attributes)

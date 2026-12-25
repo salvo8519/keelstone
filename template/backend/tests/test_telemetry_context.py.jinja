@@ -586,6 +586,98 @@ async def test_no_span_carries_the_values_of_a_request(
 {%- endif %}
 
 
+@pytest.mark.anyio
+async def test_no_span_carries_the_credentials_of_a_url(
+    monkeypatch: pytest.MonkeyPatch, restore_propagator: None
+) -> None:
+    """A share token in a path, the code and state of a sign-in callback in a query (#108)."""
+    from app.core.config import settings
+
+    share, code, state = "share-" + "canary-3d9a", "code-" + "canary-4e0b", "state-" + "canary-5f1c"
+
+    async def send(client: Any) -> None:
+        await client.get(f"{settings.API_V1_STR}/conversations/shared/{share}")
+        await client.get(f"{settings.API_V1_STR}/oauth/google/callback?code={code}&state={state}")
+
+    from tests.fakes import MemoryRedis
+
+    redis = MemoryRedis()
+    spans = await _server_spans(monkeypatch, send=send, overrides={deps.get_redis: lambda: redis})
+    assert len(spans) == 2, "one server span per request"
+    written = json.dumps(
+        [{"name": span.name, "attributes": _attributes(span)} for span in spans], default=str
+    )
+    assert [value for value in (share, code, state) if value in written] == [], written
+    assert "[REDACTED]" in written, "the URL attributes are kept, without their credentials"
+
+
+# An exception recorded on a span keeps its type and frames, never its message (#108): a
+# validation error quotes the value it rejected, a driver error the value of a parameter.
+EXCEPTION_CANARY = "exception-" + "canary-value-7c1d"
+
+
+def _canary_errors() -> dict[str, Exception]:
+    import asyncpg
+    from pydantic import BaseModel, Field, ValidationError
+    from sqlalchemy.exc import DBAPIError
+
+    class Stored(BaseModel):
+        password: str = Field(min_length=64)
+
+    errors: dict[str, Exception] = {}
+    try:
+        Stored(password=EXCEPTION_CANARY)
+    except ValidationError as error:
+        errors["validation"] = error
+    driver = asyncpg.exceptions.DataError(f"invalid input for query argument $1: '{EXCEPTION_CANARY}'")
+    errors["database"] = DBAPIError("SELECT 1", {}, driver)
+    errors["database"].__cause__ = driver
+    return errors
+
+
+def _exporting_tracer() -> tuple[Any, trace.Tracer]:
+    """An in-memory exporter and a tracer of the application's tracing path."""
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+{%- if enable_logfire %}
+    from app.core.logfire_setup import setup_logfire
+
+    setup_logfire(extra_span_processors=[SimpleSpanProcessor(exporter)])
+    return exporter, trace.get_tracer(__name__)
+{%- else %}
+    from app.core.telemetry import build_provider
+
+    return exporter, build_provider(SimpleSpanProcessor(exporter)).get_tracer(__name__)
+{%- endif %}
+
+
+@pytest.mark.parametrize("kind", ["validation", "database"])
+def test_exception_events_carry_the_type_and_frames_only(
+    kind: str, restore_propagator: None
+) -> None:
+    error = _canary_errors()[kind]
+    exporter, tracer = _exporting_tracer()
+    with tracer.start_as_current_span("recorded") as span:
+        span.record_exception(error)
+    with pytest.raises(type(error)), tracer.start_as_current_span("escaped"):
+        raise error
+
+    events = [
+        dict(event.attributes or {})
+        for span in exporter.get_finished_spans()
+        if span.name in ("recorded", "escaped")
+        for event in span.events
+        if event.name == "exception"
+    ]
+    assert len(events) == 2, events
+    assert all(event["exception.message"] == "" for event in events), events
+    assert all(type(error).__name__ in str(event["exception.type"]) for event in events)
+    assert all("Traceback" in str(event["exception.stacktrace"]) for event in events), events
+    assert EXCEPTION_CANARY not in json.dumps(events, default=str)
+
+
 @pytest.fixture(params=["default", "http/dup"])
 def http_conventions(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """The HTTP semantic conventions of the instrumentation: the default (``net.peer.ip``) and

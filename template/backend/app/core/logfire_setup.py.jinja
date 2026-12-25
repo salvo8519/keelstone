@@ -14,8 +14,8 @@ from app.core.telemetry_context import (
     FIELD_OF_ATTRIBUTE,
     ContextSpanProcessor,
     configure_propagation,
+    private_request_attributes,
     trace_sampler,
-    truncate_client_address,
     valid_identifier,
 )
 
@@ -81,9 +81,10 @@ def setup_logfire(extra_span_processors: Sequence[SpanProcessor] = ()) -> None:
 def instrument_app(app: Any) -> None:
     """Instrument FastAPI app with Logfire."""
 {%- if logfire_fastapi %}
-    # Keelstone: the client address is kept as its network (personal data).
+    # Keelstone: the client address is kept as its network (personal data), the URL without its
+    # credentials (#108).
     logfire.instrument_fastapi(
-        app, server_request_hook=truncate_client_address, request_attributes_mapper=request_attributes
+        app, server_request_hook=private_request_attributes, request_attributes_mapper=request_attributes
     )
 {%- else %}
     pass

@@ -20,7 +20,7 @@ from opentelemetry import trace
 from pydantic import BaseModel
 
 from app.core import telemetry_context
-from app.core.log_privacy import exception_text, validation_summary
+from app.core.log_privacy import URL_SECRET_PATTERNS, error_summary, exception_text
 
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 # Keelstone: the platform administrator acting through an impersonation token, named in every
@@ -103,9 +103,9 @@ def _redact_jwt(match: re.Match[str]) -> str:
 
 
 def _summarised(value: Any) -> Any:
-    """A validation error as its summary without values, anything else as it is."""
+    """A validation or database error as its summary without values, anything else as it is."""
     if isinstance(value, BaseException):
-        summary = validation_summary(value)
+        summary = error_summary(value)
         if summary is not None:
             return f"{type(value).__name__}: {summary}"
     return value
@@ -132,6 +132,9 @@ class PiiRedactionFilter(logging.Filter):
             ),
             r"\1[CONTEXT]",
         ),
+        # Keelstone (#108): credentials of a request URL, in access lines and messages: the token
+        # of a shared conversation, the code and state of a sign-in callback (log_privacy).
+        *URL_SECRET_PATTERNS,
         # Keelstone: the password of a URL ("postgresql://user:password@host/db"), before the
         # e-mail pattern, which would otherwise take "password@host.example" for an address.
         (URL_CREDENTIALS, r"\1[REDACTED]@"),
@@ -189,8 +192,8 @@ class PiiRedactionFilter(logging.Filter):
         logging printed the raw arguments, the password included, to standard error. The
         message is now formatted first and redacted as a whole.
         """
-        # Keelstone (#108): a validation error among the arguments is written as its summary,
-        # without the values it rejected (app/core/log_privacy.py).
+        # Keelstone (#108): a validation or database error among the arguments is written as its
+        # summary, without the values it carries (app/core/log_privacy.py).
         if isinstance(record.args, tuple):
             record.args = tuple(_summarised(arg) for arg in record.args)
         elif isinstance(record.args, Mapping):
@@ -466,7 +469,7 @@ def _key(key: Any, text: Callable[[str], str]) -> Any:
 def _walk(value: Any, name: str, text: Callable[[str], str]) -> Any:
     if name and _is_secret_long_name(name):
         return "[REDACTED]"
-    # Keelstone (#108): a validation error is written without the values it rejected.
+    # Keelstone (#108): a validation or database error is written without the values it carries.
     value = _plain(_summarised(value))
     if isinstance(value, bytes):
         value = value.decode("utf-8", errors="replace")

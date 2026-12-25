@@ -27,8 +27,8 @@ from app.core.config import settings
 from app.core.telemetry_context import (
     ContextSpanProcessor,
     configure_propagation,
+    private_request_attributes,
     trace_sampler,
-    truncate_client_address,
 )
 from app.db.session import engine, system_engine
 
@@ -62,8 +62,9 @@ def instrument_app(app: FastAPI, provider: TracerProvider) -> None:
         app,
         tracer_provider=provider,
         excluded_urls=EXCLUDED_URLS,
-        # Keelstone: the client address is kept as its network (personal data).
-        server_request_hook=truncate_client_address,
+        # Keelstone: the client address is kept as its network (personal data), the URL without
+        # its credentials (#108).
+        server_request_hook=private_request_attributes,
     )
 
 
