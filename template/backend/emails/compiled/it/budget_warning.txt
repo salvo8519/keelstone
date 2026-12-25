@@ -1,0 +1,14 @@
+Subject: [[org_name]] ha usato il [[threshold]]% del budget mensile di token su [[app_name]]
+
+Ciao [[name]],
+
+L'organizzazione [[org_name]] ha usato il [[threshold]]% del budget mensile di [[budget]] token per i turni dell'agente.
+
+Quando il budget è esaurito, i nuovi turni dell'agente vengono rifiutati fino al rinnovo del [[resets_at]], o finché un owner o un admin non lo aumenta.
+
+Verifica l'utilizzo e il budget:
+[[usage_url]]
+
+Ricevi questo avviso perché sei owner o admin di [[org_name]]. Ogni avviso viene inviato una volta al mese.
+
+Il team di [[app_name]]

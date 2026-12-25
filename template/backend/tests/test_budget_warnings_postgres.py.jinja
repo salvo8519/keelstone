@@ -1,0 +1,400 @@
+{%- if enable_teams and use_postgresql %}
+"""Warnings of the monthly token budget of an organization (Keelstone, block B, #69).
+
+Maintainer decisions: the owners and admins of an organization are warned at 80% and 100% of
+its monthly token budget{% if enable_email %}, by e-mail through the outbox{% endif %}. Each threshold is told once per
+organization and month, also when model calls end at once in several workers; the e-mail goes to
+active owners and admins in force only, checked again when it is sent, in the language of each
+recipient, and names no usage beyond the threshold. Against a real PostgreSQL.
+"""
+
+import asyncio
+import uuid
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, date, datetime
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core import usage_limits
+from app.core.config import settings
+from app.db.models.usage_event import UsageEvent, add_months, default_partition_statement, month_of, partition_statement
+from app.db.tenancy import Principal
+from app.repositories import usage_event_repo
+from app.services import usage_limits as usage_limits_service
+from app.services import usage_metering
+from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
+{%- if enable_email %}
+from app.services import outbox
+from app.services.email.service import EmailService
+{%- endif %}
+
+pytestmark = pytest.mark.anyio
+
+BUDGET = 1_000
+
+{%- if enable_email %}
+
+
+@pytest.fixture(autouse=True)
+def no_broker() -> Iterator[None]:
+    """The worker is not asked to deliver now: the tests drain the outbox themselves."""
+    with patch.object(outbox, "request_delivery", AsyncMock()):
+        yield
+{%- endif %}
+
+@pytest.fixture
+async def database() -> AsyncIterator[SegregatedDatabase]:
+    """The partitions of the current and the next month and the default one, as the migration."""
+    await require_postgres("budget warnings")
+    async with segregated_database() as database:
+        month = month_of(datetime.now(UTC).date())
+        async with database.system() as db:
+            for statement in (partition_statement(month), partition_statement(add_months(month, 1))):
+                await db.execute(text(statement))
+            await db.execute(text(default_partition_statement()))
+            await db.commit()
+        yield database
+
+
+@contextmanager
+def _system_sessions(database: SegregatedDatabase) -> Iterator[None]:
+    """The system sessions of metering and of the warnings on the throwaway schema."""
+    from app.db.session import _managed_session
+
+    @asynccontextmanager
+    async def system(reason: str) -> AsyncIterator[AsyncSession]:
+        async with _managed_session(database.system) as session:
+            yield session
+
+    with patch.object(usage_metering, "system_session", system), patch.object(
+        usage_limits_service, "system_session", system
+    ):
+        yield
+
+
+class Company:
+    """An organization with a budget of ``BUDGET`` tokens, in Italian by default: two owners (one
+    without a language of their own, one in Italian), an admin in English, a suspended admin, an inactive owner, a member and a viewer;
+    ``other`` is an organization of its own owner."""
+
+    def __init__(self, ids: dict[str, uuid.UUID], organization: uuid.UUID, other: uuid.UUID) -> None:
+        self.ids, self.id, self.other = ids, organization, other
+
+
+@pytest.fixture
+async def company(database: SegregatedDatabase) -> Company:
+    people = {
+        "owner": ("owner", None, True), "italian": ("owner", "it", True), "admin": ("admin", "en", True),
+        "suspended": ("admin", None, True), "inactive": ("owner", None, False), "member": ("member", None, True),
+        "viewer": ("viewer", None, True), "outsider": (None, None, True),
+    }
+    async with database.system() as db:
+        ids = {
+            name: await insert_row(
+                db, "users", email=f"{name}-{uuid.uuid4().hex[:6]}@example.com", hashed_password="x",
+                full_name=name.title(), locale=locale, is_active=active,
+            )
+            for name, (_, locale, active) in people.items()
+        }
+        organization = await insert_row(
+            db, "organizations", name="Erp", slug=f"erp-{uuid.uuid4().hex[:8]}", created_by_user_id=ids["owner"],
+            monthly_budget=BUDGET, default_locale="it",
+        )
+        other = await insert_row(
+            db, "organizations", name="Other", slug=f"other-{uuid.uuid4().hex[:8]}",
+            created_by_user_id=ids["outsider"], monthly_budget=BUDGET,
+        )
+        for name, (role, _, _) in people.items():
+            if role is not None:
+                await insert_row(db, "organization_members", organization_id=organization, user_id=ids[name], role=role)
+        await insert_row(db, "organization_members", organization_id=other, user_id=ids["outsider"], role="owner")
+        await db.execute(
+            text("UPDATE organization_members SET suspended_at = now() WHERE user_id = :u"), {"u": ids["suspended"]}
+        )
+        await db.commit()
+    return Company(ids, organization, other)
+
+
+async def _use(database: SegregatedDatabase, organization: uuid.UUID, tokens: int) -> None:
+    """Record ``tokens`` of usage of the organization this month, as metering writes them."""
+    async with database.system() as db:
+        await usage_event_repo.record(db, [
+            UsageEvent(organization_id=organization, provider="p", model="m", input_tokens=tokens, output_tokens=0,
+                       cached_tokens=0, occurred_at=datetime.now(UTC))
+        ])
+        await db.commit()
+
+
+async def _warn(database: SegregatedDatabase, organization: uuid.UUID) -> int | None:
+    with _system_sessions(database):
+        return await usage_limits_service.warn_on_budget(organization)
+
+
+async def _warnings(database: SegregatedDatabase) -> list[tuple[Any, ...]]:
+    async with database.system() as db:
+        rows = await db.execute(text("SELECT organization_id, month, threshold FROM budget_warnings ORDER BY 1"))
+        return [tuple(row) for row in rows]
+
+
+async def test_each_threshold_is_recorded_once_per_organization_and_month(
+    database: SegregatedDatabase, company: Company
+) -> None:
+    """Below 80% nothing is recorded; 80% once, then 100% once; another organization is apart."""
+    month = month_of(datetime.now(UTC).date())
+    await _use(database, company.id, 799)
+    assert await _warn(database, company.id) is None
+    await _use(database, company.id, 1)
+    assert await _warn(database, company.id) == 80
+    assert await _warn(database, company.id) is None, "80% is told once"
+    await _use(database, company.id, 199)
+    assert await _warn(database, company.id) is None
+    await _use(database, company.id, 1)
+    assert await _warn(database, company.id) == 100
+    await _use(database, company.id, 500)
+    assert await _warn(database, company.id) is None, "100% is told once"
+    assert await _warnings(database) == [(company.id, month, 100)]
+    assert await _warn(database, company.other) is None
+
+
+async def test_a_call_that_passes_both_thresholds_tells_the_highest_only(
+    database: SegregatedDatabase, company: Company
+) -> None:
+    await _use(database, company.id, BUDGET)
+    assert await _warn(database, company.id) == 100
+    assert await _warn(database, company.id) is None
+
+
+async def test_the_platform_default_and_cap_decide_the_budget_in_force(
+    database: SegregatedDatabase, company: Company, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An organization without its own budget is warned on the platform default; a budget above a
+    cap lowered later is held to the cap (``limit_in_force``)."""
+    async with database.system() as db:
+        await db.execute(text("UPDATE organizations SET monthly_budget = NULL WHERE id = :o"), {"o": company.other})
+        await db.execute(text("UPDATE organizations SET monthly_budget = 1000000 WHERE id = :o"), {"o": company.id})
+        await db.commit()
+    monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET", 100)
+    monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET_CAP", 100)
+    await _use(database, company.other, 80)
+    await _use(database, company.id, 80)
+    assert await _warn(database, company.other) == 80
+    assert await _warn(database, company.id) == 80
+
+
+async def test_calls_ending_at_once_in_several_workers_tell_each_threshold_once(
+    database: SegregatedDatabase, company: Company
+) -> None:
+    """Every worker that commits a call checks the budget; of those that find a threshold at once,
+    one records it{% if enable_email %} and queues its e-mails{% endif %}."""
+    await _use(database, company.id, 900)
+    with _system_sessions(database):
+        results = await asyncio.gather(*(usage_limits_service.warn_on_budget(company.id) for _ in range(12)))
+    assert sorted(results, key=str) == [80] + [None] * 11
+{%- if enable_email %}
+    assert len(await _events(database)) == 3
+{%- endif %}
+
+
+async def test_metering_checks_the_budget_once_the_calls_of_a_turn_are_written(
+    database: SegregatedDatabase, company: Company
+) -> None:
+    with _system_sessions(database):
+        async with usage_metering.metered_turn(uuid.uuid4()) as turn:
+            usage_metering.attribute(organization_id=company.id, user_id=company.ids["member"])
+            usage_metering.start_call("a", provider="p", model="m", input_characters=4)
+            usage_metering.end_call("a", provider=None, model=None, input_tokens=700, output_tokens=100)
+            await asyncio.wait(set(turn.writes))
+    assert [row[2] for row in await _warnings(database)] == [80]
+
+
+async def test_a_check_that_fails_does_not_fail_the_write(
+    database: SegregatedDatabase, company: Company, caplog: pytest.LogCaptureFixture
+) -> None:
+    with _system_sessions(database), patch.object(
+        usage_limits_service, "warn_on_budget", AsyncMock(side_effect=RuntimeError("down"))
+    ):
+        async with usage_metering.metered_turn(uuid.uuid4()):
+            usage_metering.attribute(organization_id=company.id, user_id=company.ids["member"])
+            usage_metering.start_call("a", provider="p", model="m", input_characters=4)
+            usage_metering.end_call("a", provider=None, model=None, input_tokens=900, output_tokens=0)
+    async with database.system() as db:
+        assert (await db.execute(text("SELECT count(*) FROM usage_events"))).scalar_one() == 1
+    assert any(record.message == "budget_warning_failed" for record in caplog.records)
+
+
+async def test_warnings_are_read_by_the_admins_of_the_organization_and_written_by_the_platform_only(
+    database: SegregatedDatabase, company: Company
+) -> None:
+    await _use(database, company.id, 800)
+    await _warn(database, company.id)
+
+    async def visible(user: str) -> list[Any]:
+        with acting_as(Principal(user_id=company.ids[user], organization_id=company.id)):
+            async with database.app() as db:
+                return list((await db.execute(text("SELECT threshold FROM budget_warnings"))).scalars())
+
+    assert await visible("owner") == [80] and await visible("admin") == [80]
+    assert await visible("member") == [] and await visible("suspended") == []
+    for statement in (
+        "INSERT INTO budget_warnings (organization_id, month, threshold) VALUES (:o, date_trunc('month', now()) + interval '1 month', 100)",
+        "UPDATE budget_warnings SET threshold = 100 WHERE organization_id = :o",
+        "DELETE FROM budget_warnings WHERE organization_id = :o",
+    ):
+        with acting_as(Principal(user_id=company.ids["owner"], organization_id=company.id)):
+            async with database.app() as db:
+                with pytest.raises(DBAPIError, match="permission denied"):
+                    await db.execute(text(statement), {"o": company.id})
+
+
+async def test_warnings_past_the_retention_are_deleted(database: SegregatedDatabase, company: Company) -> None:
+    today = datetime.now(UTC).date()
+    old = add_months(month_of(today), -settings.USAGE_RETENTION_MONTHS - 1)
+    async with database.system() as db:
+        for month in (old, month_of(today)):
+            await db.execute(
+                text("INSERT INTO budget_warnings (organization_id, month, threshold) VALUES (:o, :m, 80)"),
+                {"o": company.id, "m": month},
+            )
+        await db.commit()
+    result = await usage_metering.maintain(database.system.kw["bind"])
+    assert result["budget_warnings_deleted"] == 1 and result["failed_steps"] == []
+    assert [row[1] for row in await _warnings(database)] == [month_of(today)]
+
+
+def test_the_check_of_the_table_lists_the_thresholds() -> None:
+    from app.db.models.usage_event import BUDGET_WARNING_CHECK
+
+    assert all(str(threshold) in BUDGET_WARNING_CHECK for threshold in usage_limits.WARNING_THRESHOLDS)
+{%- if enable_email %}
+
+
+# --- E-mails ----------------------------------------------------------------------------------
+
+
+async def _events(database: SegregatedDatabase) -> list[dict[str, Any]]:
+    async with database.system() as db:
+        rows = await db.execute(
+            text("SELECT payload FROM outbox_events WHERE kind = :k ORDER BY created_at, id"),
+            {"k": usage_limits.BUDGET_WARNING_KIND},
+        )
+        return list(rows.scalars())
+
+
+@pytest.fixture
+def mailbox() -> Iterator[MagicMock]:
+    email = MagicMock()
+    email.send_budget_warning = AsyncMock(return_value=MagicMock(accepted=True))
+    with patch("app.services.account_emails.get_email_service", return_value=email):
+        yield email
+
+
+async def _drain(database: SegregatedDatabase) -> outbox.DrainReport:
+    return await outbox.drain(database.system)
+
+
+async def test_each_active_owner_and_admin_in_force_gets_one_email_per_threshold(
+    database: SegregatedDatabase, company: Company
+) -> None:
+    """Not a suspended admin, an inactive owner, a member, a viewer or another organization's
+    owner. The payload names the recipient, the organization, the month and the threshold: no
+    token count."""
+    month = month_of(datetime.now(UTC).date()).isoformat()
+    await _use(database, company.id, 850)
+    with patch.object(outbox, "request_delivery", AsyncMock()) as delivery:
+        assert await _warn(database, company.id) == 80
+    events = await _events(database)
+    recipients = {company.ids[name] for name in ("owner", "italian", "admin")}
+    assert {uuid.UUID(event["user_id"]) for event in events} == recipients and len(events) == 3
+    assert all(set(event) == {"user_id", "organization_id", "month", "threshold"} for event in events)
+    assert all((event["organization_id"], event["month"], event["threshold"]) == (str(company.id), month, 80)
+               for event in events)
+    assert len(delivery.await_args.args[0]) == 3, "the worker is asked to deliver them now"
+    await _use(database, company.id, 150)
+    assert await _warn(database, company.id) == 100
+    assert [event["threshold"] for event in await _events(database)] == [80] * 3 + [100] * 3
+
+
+async def test_a_warning_is_written_in_the_language_of_each_recipient_with_the_budget_in_force(
+    database: SegregatedDatabase, company: Company, mailbox: MagicMock
+) -> None:
+    """The owner's own language, otherwise the organization's (Italian here); the budget in force
+    and when it renews, in UTC; a link to the Usage screen."""
+    await _use(database, company.id, BUDGET)
+    await _warn(database, company.id)
+    report = await _drain(database)
+    assert (report.delivered, report.discarded) == (3, 0)
+    sent = {call.kwargs["name"]: call.kwargs for call in mailbox.send_budget_warning.await_args_list}
+    assert {name: kwargs["language"] for name, kwargs in sent.items()} == {"Owner": "it", "Italian": "it", "Admin": "en"}
+    resets_at = usage_limits.budget_resets_at(datetime.now(UTC))
+    for kwargs in sent.values():
+        assert (kwargs["threshold"], kwargs["exhausted"], kwargs["budget"], kwargs["org_name"]) == (100, True, BUDGET, "Erp")
+        assert kwargs["resets_at"] == f"{resets_at:%Y-%m-%d} 00:00 UTC"
+        assert kwargs["usage_url"].endswith("/usage")
+
+
+async def test_a_recipient_suspended_removed_or_demoted_since_gets_nothing(
+    database: SegregatedDatabase, company: Company, mailbox: MagicMock
+) -> None:
+    await _use(database, company.id, 800)
+    await _warn(database, company.id)
+    async with database.system() as db:
+        await db.execute(text("UPDATE organization_members SET suspended_at = now() WHERE user_id = :u"),
+                         {"u": company.ids["admin"]})
+        await db.execute(text("DELETE FROM organization_members WHERE user_id = :u"), {"u": company.ids["italian"]})
+        await db.commit()
+    report = await _drain(database)
+    assert (report.delivered, report.discarded) == (1, 2)
+    assert [call.kwargs["name"] for call in mailbox.send_budget_warning.await_args_list] == ["Owner"]
+
+
+async def test_a_warning_no_longer_true_when_it_is_sent_is_discarded(
+    database: SegregatedDatabase, company: Company, mailbox: MagicMock
+) -> None:
+    """A budget raised before the e-mail goes out discards it."""
+    await _use(database, company.id, 800)
+    await _warn(database, company.id)
+    async with database.system() as db:
+        await db.execute(text("UPDATE organizations SET monthly_budget = 2000 WHERE id = :o"), {"o": company.id})
+        await db.commit()
+    assert (await _drain(database)).discarded == 3
+    mailbox.send_budget_warning.assert_not_awaited()
+
+
+async def test_a_warning_of_a_month_that_has_ended_is_discarded(
+    database: SegregatedDatabase, company: Company, mailbox: MagicMock
+) -> None:
+    """The budget of that month has renewed: the warning no longer applies."""
+    await _use(database, company.id, 800)
+    await _warn(database, company.id)
+    async with database.system() as db:
+        await db.execute(text("UPDATE outbox_events SET payload = jsonb_set(payload, '{month}', '\"2000-01-01\"')"))
+        await db.commit()
+    assert (await _drain(database)).discarded == 3
+    mailbox.send_budget_warning.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("language", "exhausted", "budget"), [("en", False, "10,000,000"), ("it", True, "10.000.000")])
+async def test_the_templates_state_the_threshold_the_budget_and_the_renewal(
+    language: str, exhausted: bool, budget: str
+) -> None:
+    provider = MagicMock()
+    provider.send = AsyncMock(return_value=MagicMock(accepted=True))
+    await EmailService(provider).send_budget_warning(
+        to="owner@example.com", name="Ada", org_name="Erp", threshold=100 if exhausted else 80,
+        exhausted=exhausted, budget=10_000_000, resets_at="2027-01-01 00:00 UTC",
+        usage_url="https://app.example.com/usage", language=language,
+    )
+    message = provider.send.await_args.args[0]
+    for body in (message.text, message.html):
+        assert "Erp" in body and budget in body and "2027-01-01 00:00 UTC" in body
+        assert "https://app.example.com/usage" in body and "[[" not in body
+    assert ("80%" in message.subject) is not exhausted
+    assert ("budget" in message.subject.lower())
+{%- endif %}
+{%- endif %}

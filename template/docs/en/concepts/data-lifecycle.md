@@ -320,7 +320,32 @@ tokens of model calls already recorded, each written when its call ends: a turn 
 calls of earlier turns are still running is admitted on the tokens recorded so far, and may pass
 a budget those calls then use up. Turn starts are written by the platform only, read by the owners
 and admins of the organization, and deleted with token usage after `USAGE_RETENTION_MONTHS`.
-E-mail warnings to owners and admins are not sent yet.
+
+### Budget warnings
+
+When the tokens of the month reach 80% and 100% of the budget in force, the active owners and
+admins in force of the organization receive an e-mail, each threshold once per organization and
+month. After each model call is written, the platform compares the month's tokens with the budget
+and records the highest threshold reached in `budget_warnings` (one row per organization and
+month) in the transaction that queues the e-mails in the outbox. The record is raised only to a
+higher threshold, so calls that end at once in several workers queue each warning once, and a
+warning is not queued again once the outbox has removed it. A call that takes the month from
+below 80% to 100% sends the 100% warning only. Raising the budget does not send a threshold again
+in the same month. A check that fails is logged as `budget_warning_failed` and does not fail the
+call; the next call checks again.
+
+Each e-mail is checked again when it is sent: it goes only to an owner or admin who is still
+in force with an active account (not suspended, removed or demoted), only within the month it is
+about, and only while the threshold is still reached with the budget in force, so a budget raised
+meanwhile discards it. It states the organization, the threshold, the budget in force and when it
+renews in UTC, with a link to the Usage screen, and no other usage figure. It is written in the
+recipient's language, or the organization's default language when the recipient has not chosen
+one. Warnings are written by the platform only, read by the owners and admins of the
+organization, and deleted with token usage after `USAGE_RETENTION_MONTHS`.
+
+Members, viewers and API keys are not warned before the budget is used up: they read no usage,
+and the generated frontend has no chat screen yet to show it. They learn of the limit from the
+refusal `budget_exhausted`, which names when the budget renews.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

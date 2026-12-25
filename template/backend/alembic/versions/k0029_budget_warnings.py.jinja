@@ -1,0 +1,54 @@
+{%- if enable_teams and use_postgresql %}
+"""warnings of the monthly token budget of an organization (Keelstone, block B, #69)
+
+Revision ID: k0029_budget_warnings
+Revises: k0028_usage_limits
+Create Date: 2026-12-26T12:00:00+00:00
+
+Creates budget_warnings, the highest threshold of its monthly token budget (80 or 100 percent,
+WARNING_THRESHOLDS in app/core/usage_limits.py) an organization's owners and admins were warned
+of in a month: one row per organization and month, written by the platform only, in the
+statement that queues the e-mails, and read by the owners and admins of the organization
+(READ_ONLY_TABLES in app/db/tenancy.py).
+
+The downgrade drops the table; e-mails already queued are still sent.
+"""
+
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects.postgresql import UUID
+
+from app.db.models.usage_event import BUDGET_WARNING_CHECK, BUDGET_WARNING_CONSTRAINT
+from app.db.tenancy import segregation_statements
+
+revision = "k0029_budget_warnings"
+down_revision = "k0028_usage_limits"
+branch_labels = None
+depends_on = None
+
+BUDGET_WARNINGS = "budget_warnings"
+
+
+def upgrade() -> None:
+    op.create_table(
+        BUDGET_WARNINGS,
+        sa.Column(
+            "organization_id",
+            UUID(as_uuid=True),
+            sa.ForeignKey("organizations.id", ondelete="CASCADE"),
+            primary_key=True,
+        ),
+        sa.Column("month", sa.Date(), primary_key=True),
+        sa.Column("threshold", sa.SmallInteger(), nullable=False),
+        sa.Column("warned_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.CheckConstraint(BUDGET_WARNING_CHECK, name=op.f(f"{BUDGET_WARNINGS}_{BUDGET_WARNING_CONSTRAINT}_check")),
+    )
+    op.create_index("budget_warnings_month_idx", BUDGET_WARNINGS, ["month"])
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({BUDGET_WARNINGS}):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    op.drop_table(BUDGET_WARNINGS)
+{%- endif %}

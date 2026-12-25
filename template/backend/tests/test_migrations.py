@@ -973,3 +973,34 @@ class TestMigrations:
         finally:
             self._alembic("upgrade", "head")
         assert state()[0] == 2
+
+    def test_budget_warnings_migration_and_its_downgrade(self):
+        """Keelstone (block B, #69, k0029): the budget warnings are read-only for the application
+        login, one row per organization and month, with a threshold of
+        app/core/usage_limits.py. The downgrade drops the table."""
+        from app.core.usage_limits import WARNING_THRESHOLDS
+        from app.db.tenancy import TENANT_ROLE
+
+        def exists() -> bool:
+            return self._sql("SELECT to_regclass('budget_warnings') IS NOT NULL")[0][0]
+
+        self._alembic("upgrade", "head")
+        assert exists()
+        assert self._sql(
+            "SELECT has_table_privilege(:r, 'budget_warnings', 'SELECT'),"
+            " has_table_privilege(:r, 'budget_warnings', 'INSERT'),"
+            " has_table_privilege(:r, 'budget_warnings', 'UPDATE'),"
+            " has_table_privilege(:r, 'budget_warnings', 'DELETE')",
+            r=TENANT_ROLE,
+        ) == [(True, False, False, False)]
+        check = self._sql(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c'"
+            " AND conrelid = 'budget_warnings'::regclass"
+        )[0][0]
+        assert all(str(threshold) in check for threshold in WARNING_THRESHOLDS), check
+        try:
+            self._alembic("downgrade", "k0028_usage_limits")
+            assert not exists()
+        finally:
+            self._alembic("upgrade", "head")
+        assert exists()

@@ -1,0 +1,14 @@
+Subject: [[org_name]] has used its monthly token budget on [[app_name]]
+
+Hi [[name]],
+
+The organization [[org_name]] has used its monthly budget of [[budget]] tokens for agent turns.
+
+New agent turns are refused until the budget renews on [[resets_at]], or until an owner or admin raises it. Turns already running finish.
+
+Review the usage and the budget:
+[[usage_url]]
+
+You receive this warning because you are an owner or admin of [[org_name]]. Each warning is sent once a month.
+
+— The [[app_name]] Team

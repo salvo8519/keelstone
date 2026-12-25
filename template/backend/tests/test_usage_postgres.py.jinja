@@ -363,7 +363,7 @@ async def test_concurrent_writes_to_the_same_daily_totals_do_not_deadlock(databa
 
 @contextmanager
 def _system_sessions(database: SegregatedDatabase) -> Iterator[None]:
-    """Metering's system sessions on the throwaway schema."""
+    """Metering's system sessions on the throwaway schema, those of the budget warnings included."""
     from app.db.session import _managed_session
 
     @asynccontextmanager
@@ -371,7 +371,10 @@ def _system_sessions(database: SegregatedDatabase) -> Iterator[None]:
         async with _managed_session(database.system) as session:
             yield session
 
-    with patch.object(usage_metering, "system_session", system):
+    # Keelstone (#69): and the budget warnings checked after each write.
+    from app.services import usage_limits
+
+    with patch.object(usage_metering, "system_session", system), patch.object(usage_limits, "system_session", system):
         yield
 
 

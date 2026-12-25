@@ -6,6 +6,10 @@ import logging
 import uuid
 from datetime import timedelta
 from typing import Any
+{%- if enable_teams and use_postgresql %}
+
+from babel.numbers import format_decimal
+{%- endif %}
 
 from app.core.config import settings
 from app.core.i18n import N_, current_language, gettext, supported
@@ -33,6 +37,8 @@ class EmailKey(enum.StrEnum):
     KEY_CREATOR_LEFT = "key_creator_left"
     KEY_CREATOR_DEMOTED = "key_creator_demoted"
     API_KEY_EXPIRING = "api_key_expiring"
+    BUDGET_WARNING = "budget_warning"
+    BUDGET_EXHAUSTED = "budget_exhausted"
 {%- endif %}
 {%- if enable_billing %}
     PAYMENT_SUCCEEDED = "payment_succeeded"
@@ -69,6 +75,8 @@ _CATEGORIES: dict[EmailKey, EmailCategory] = {
     EmailKey.KEY_CREATOR_LEFT: EmailCategory.TRANSACTIONAL,
     EmailKey.KEY_CREATOR_DEMOTED: EmailCategory.TRANSACTIONAL,
     EmailKey.API_KEY_EXPIRING: EmailCategory.TRANSACTIONAL,
+    EmailKey.BUDGET_WARNING: EmailCategory.TRANSACTIONAL,
+    EmailKey.BUDGET_EXHAUSTED: EmailCategory.TRANSACTIONAL,
 {%- endif %}
 {%- if enable_billing %}
     EmailKey.PAYMENT_SUCCEEDED: EmailCategory.TRANSACTIONAL,
@@ -302,6 +310,27 @@ class EmailService:
             key=EmailKey.API_KEY_EXPIRING,
             to=to,
             context={"name": name, "keys": keys, "keys_url": keys_url, "app_name": "{{ project_name }}"},
+            language=language,
+            delivery_id=delivery_id,
+        )
+
+    async def send_budget_warning(
+        self, *, to: str, name: str, org_name: str, threshold: int, exhausted: bool, budget: int,
+        resets_at: str, usage_url: str, language: str | None = None, delivery_id: str | None = None,
+    ) -> SendResult:
+        """Keelstone (#69): the warning to an owner or administrator that the organization has used
+        ``threshold`` percent of its monthly token ``budget`` (``exhausted``: all of it, new agent
+        turns are refused) until ``resets_at``. The budget is written with the digit grouping of
+        the e-mail's language."""
+        language = self.language(language)
+        return await self.send(
+            key=EmailKey.BUDGET_EXHAUSTED if exhausted else EmailKey.BUDGET_WARNING,
+            to=to,
+            context={
+                "name": name, "org_name": org_name, "threshold": threshold,
+                "budget": format_decimal(budget, locale=language), "resets_at": resets_at,
+                "usage_url": usage_url, "app_name": "{{ project_name }}",
+            },
             language=language,
             delivery_id=delivery_id,
         )

@@ -33,6 +33,9 @@ from app.core.exceptions import NotFoundError, ValidationError
 from app.db.models.organization import Organization
 from app.db.session import system_session
 from app.repositories import organization_repo, usage_event_repo
+{%- if enable_email %}
+from app.services import outbox
+{%- endif %}
 {%- if use_jwt %}
 from app.schemas.usage import UsageLimits, UsageLimitsUpdate
 {%- endif %}
@@ -91,6 +94,49 @@ async def admit_turn(
             db, organization_id=organization_id, user_id=user_id, turn_id=turn_id
         )
     return Admission(start_id=start_id)
+
+
+async def warn_on_budget(organization_id: UUID | str, *, now: datetime | None = None) -> int | None:
+    """Warn the owners and admins of the organization when the tokens of the month reach a
+    threshold of ``WARNING_THRESHOLDS`` of the budget in force (maintainer decision: 80% and
+    100%); the threshold warned of, or None. Called by metering once the calls it wrote are
+    committed (``usage_metering._write``), so of calls ending at once the last to commit sees them
+    all. The threshold is recorded in ``budget_warnings``, raised only to a higher one
+    (``usage_event_repo.record_budget_warning``){% if enable_email %}, and the e-mails are queued in the same
+    transaction, so each threshold is told once per organization and month, by however many
+    workers{% endif %}. A threshold passed over (a call taking the month from below 80% to 100%) is not
+    told. Raising the budget does not tell a threshold again in the same month."""
+    now = now or datetime.now(UTC)
+    organization_id = UUID(str(organization_id))
+    month = usage_limits.month_start(now).date()
+{%- if enable_email %}
+    events: list[UUID] = []
+{%- endif %}
+    async with system_session("usage: budget warnings") as db:
+        organization = await organization_repo.get_by_id(db, organization_id)
+        if organization is None:
+            return None
+        used = await usage_event_repo.tokens_since(db, organization_id, month)
+        threshold = usage_limits.threshold_reached(used, budget_in_force(organization))
+        if threshold is None:
+            return None
+        warned = await usage_event_repo.warned_threshold(db, organization_id, month)
+        if warned is not None and warned >= threshold:
+            return None
+        if not await usage_event_repo.record_budget_warning(
+            db, organization_id=organization_id, month=month, threshold=threshold
+        ):
+            return None
+{%- if enable_email %}
+        events = await usage_event_repo.queue_budget_warnings(
+            db, organization_id=organization_id, month=month, threshold=threshold
+        )
+{%- endif %}
+    logger.info("budget_warning_recorded", extra={"organization_id": str(organization_id), "threshold": threshold})
+{%- if enable_email %}
+    await outbox.request_delivery(events)
+{%- endif %}
+    return threshold
 
 
 async def withdraw_turn(start_id: UUID) -> None:
