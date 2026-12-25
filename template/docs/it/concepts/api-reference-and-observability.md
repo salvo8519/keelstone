@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 4c1c29425037 -->
+<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 4994cbbf965c -->
 # Riferimento API e osservabilità
 
 ## Riferimento API
@@ -25,7 +25,11 @@ I log sono righe JSON sullo standard output, pronte per Loki, Elasticsearch o Cl
 (`LOG_FORMAT=text` per il terminale). Ogni record riporta `timestamp`, `level`, `logger`,
 `message`, gli eventuali campi passati con `extra=`, il `request_id` della richiesta HTTP e,
 con il tracing attivo, `trace_id` e `span_id`. Indirizzi email, token e password vengono
-oscurati per ogni logger. Ingestione e sincronizzazione non scrivono mai nei log il nome di un
+oscurati per ogni logger. Una richiesta respinta dalla validazione (422) è un esito previsto e
+non viene registrata come errore. Un errore di validazione che arriva in una riga di log, nel
+messaggio, in un campo o in un traceback, è scritto come posizione e tipo di ogni violazione,
+mai con i valori inviati dal client (una password che non rispetta le regole, un token).
+Ingestione e sincronizzazione non scrivono mai nei log il nome di un
 file, che spesso è un dato personale (un CV, un contratto): le loro righe indicano il documento
 con il suo id, o un file senza documento con un riferimento al suo percorso (`file-` e 16 cifre
 esadecimali di un HMAC-SHA256 con chiave derivata da `SECRET_KEY`, così chi legge i log non può

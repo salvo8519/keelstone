@@ -20,6 +20,7 @@ from opentelemetry import trace
 from pydantic import BaseModel
 
 from app.core import telemetry_context
+from app.core.log_privacy import exception_text, validation_summary
 
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 # Keelstone: the platform administrator acting through an impersonation token, named in every
@@ -101,6 +102,15 @@ def _redact_jwt(match: re.Match[str]) -> str:
     return run
 
 
+def _summarised(value: Any) -> Any:
+    """A validation error as its summary without values, anything else as it is."""
+    if isinstance(value, BaseException):
+        summary = validation_summary(value)
+        if summary is not None:
+            return f"{type(value).__name__}: {summary}"
+    return value
+
+
 class PiiRedactionFilter(logging.Filter):
     """Logging filter that redacts personally identifiable information.
 
@@ -179,6 +189,12 @@ class PiiRedactionFilter(logging.Filter):
         logging printed the raw arguments, the password included, to standard error. The
         message is now formatted first and redacted as a whole.
         """
+        # Keelstone (#108): a validation error among the arguments is written as its summary,
+        # without the values it rejected (app/core/log_privacy.py).
+        if isinstance(record.args, tuple):
+            record.args = tuple(_summarised(arg) for arg in record.args)
+        elif isinstance(record.args, Mapping):
+            record.args = {key: _summarised(arg) for key, arg in record.args.items()}
         record.msg = self._redact(record.getMessage())
         record.args = None
         return True
@@ -450,7 +466,8 @@ def _key(key: Any, text: Callable[[str], str]) -> Any:
 def _walk(value: Any, name: str, text: Callable[[str], str]) -> Any:
     if name and _is_secret_long_name(name):
         return "[REDACTED]"
-    value = _plain(value)
+    # Keelstone (#108): a validation error is written without the values it rejected.
+    value = _plain(_summarised(value))
     if isinstance(value, bytes):
         value = value.decode("utf-8", errors="replace")
     if isinstance(value, str):
@@ -511,7 +528,24 @@ class ContextFilter(logging.Filter):
         return True
 
 
-class JsonFormatter(logging.Formatter):
+class _SafeExceptionFormatter(logging.Formatter):
+    """Keelstone (#108): exceptions written with ``exception_text``, so no validation error in
+    their chain prints the values it rejected (app/core/log_privacy.py)."""
+
+    def formatException(self, ei: Any) -> str:
+        return exception_text(ei)
+
+    def format(self, record: logging.LogRecord) -> str:
+        # Another handler may have cached the text of the exception with a plain formatter.
+        record.exc_text = None
+        return super().format(record)
+
+
+class TextFormatter(_SafeExceptionFormatter):
+    """Lines of text (``LOG_FORMAT=text``), for a terminal."""
+
+
+class JsonFormatter(_SafeExceptionFormatter):
     """One JSON object per line, ready for Loki, Elasticsearch or CloudWatch."""
 
     def format(self, record: logging.LogRecord) -> str:
@@ -556,7 +590,7 @@ def setup_logging(level: str = "INFO", fmt: str = "json", *, exclusive: bool = F
     handler of the root logger too (a worker, whose command line installed its own).
     """
     handler = _AppHandler(sys.stdout)
-    handler.setFormatter(JsonFormatter() if fmt == "json" else logging.Formatter(TEXT_FORMAT))
+    handler.setFormatter(JsonFormatter() if fmt == "json" else TextFormatter(TEXT_FORMAT))
     # Filters on a handler run for records propagated from every logger. Upstream attached the
     # redaction filter to the root logger, where it only saw records logged on the root itself.
     handler.addFilter(PiiRedactionFilter())

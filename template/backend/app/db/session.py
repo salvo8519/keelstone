@@ -15,6 +15,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
 
+from fastapi.exceptions import RequestValidationError, WebSocketRequestValidationError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -26,6 +27,16 @@ system_logger = logging.getLogger("app.db.system")
 
 # Marks the sessions of the application login; read by the listener in app/db/tenancy.py.
 REQUEST_SESSION = "keelstone_request"
+
+# Keelstone (#108): errors that are an expected outcome of a request, rolled back without an error
+# log: application errors (not found, forbidden, conflict) and a request that fails validation
+# (422). The text of a validation error carries the values the client sent (a password that breaks
+# the password rules, a token), and a rejected body is not a failure of the server.
+EXPECTED_ERRORS: tuple[type[Exception], ...] = (
+    AppException,
+    RequestValidationError,
+    WebSocketRequestValidationError,
+)
 
 # A way to open a session, for work that opens several (workers, the command line, tests).
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
@@ -79,8 +90,8 @@ async def _managed_session(
         try:
             yield session
             await session.commit()
-        except AppException:
-            # An expected outcome (not found, forbidden, conflict): undo, no error log.
+        except EXPECTED_ERRORS:
+            # An expected outcome (EXPECTED_ERRORS): undo, no error log.
             await session.rollback()
             raise
         except Exception:

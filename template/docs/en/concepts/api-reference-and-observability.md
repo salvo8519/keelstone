@@ -23,6 +23,10 @@ Logs are JSON lines on standard output, ready for Loki, Elasticsearch or CloudWa
 (`LOG_FORMAT=text` for a terminal). Each record carries `timestamp`, `level`, `logger`,
 `message`, any `extra=` fields, the `request_id` of the HTTP request and, when tracing is on,
 `trace_id` and `span_id`. E-mail addresses, tokens and passwords are redacted for every logger.
+A request rejected by validation (422) is an expected outcome and is not logged as an error. A
+validation error that reaches a log line, in a message, a field or a traceback, is written as the
+location and the type of each failure, never with the values the client sent (a password that
+breaks the password rules, a token).
 Ingestion and sync never log a file's name, which is often personal data (a CV, a contract):
 their lines name the document by its id, or a file without a document by a reference to its
 path (`file-` and 16 hexadecimal digits of an HMAC-SHA256 keyed from `SECRET_KEY`, so a reader of

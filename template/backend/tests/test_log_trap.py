@@ -17,8 +17,10 @@ from urllib.parse import quote
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, Field, ValidationError
 
+from app.core.log_privacy import validation_summary
 from app.core.logging import JsonFormatter, _AppHandler, scrub, setup_logging, without_secrets
 
 
@@ -43,6 +45,23 @@ SECRETS = {
     "provider key": PROVIDER_KEY,
     "e-mail": EMAIL,
 }
+
+
+class _PasswordForm(BaseModel):
+    password: str = Field(min_length=64)
+
+
+def _validation_error() -> ValidationError:
+    """A pydantic error whose rejected input is the password (what a 422 carries)."""
+    try:
+        _PasswordForm(password=PASSWORD)
+    except ValidationError as error:
+        return error
+    raise AssertionError("the password was accepted")
+
+
+def _request_validation_error() -> RequestValidationError:
+    return RequestValidationError(_validation_error().errors())
 
 
 @pytest.fixture(params=["json", "text"])
@@ -75,6 +94,12 @@ def _emit_everything() -> None:
         raise RuntimeError(f"request failed for {EMAIL} with {API_KEY} and Bearer {JWT}")
     except RuntimeError:
         log.exception("statement failed for token=%s", JWT)
+    # Keelstone (#108): validation errors carry the rejected input; none of it is written.
+    for error in (_validation_error(), _request_validation_error()):
+        try:
+            raise RuntimeError("request failed") from error
+        except RuntimeError:
+            log.exception("rejected %s", error, extra={"error": error, "errors": [error]})
 
 
 def test_secrets_never_reach_the_logs(captured: io.StringIO) -> None:
@@ -744,3 +769,30 @@ def test_a_sentence_dot_after_a_jwt_stays() -> None:
 )
 def test_dotted_names_are_not_taken_for_jwts(text: str) -> None:
     assert scrub(text) == text
+
+
+# --- Validation errors (#108) ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("make", [_validation_error, _request_validation_error])
+def test_a_validation_error_is_summarised_without_its_input(make: Callable[[], Exception]) -> None:
+    summary = validation_summary(make())
+    assert summary is not None
+    assert "password" in summary and "string_too_short" in summary, summary
+    assert PASSWORD not in summary and "input" not in summary and "64" not in summary
+
+
+def test_a_logged_validation_error_keeps_its_type_and_location(
+    captured: io.StringIO,
+) -> None:
+    try:
+        raise _request_validation_error()
+    except RequestValidationError:
+        logging.getLogger("app.trap").exception("rejected")
+    written = captured.getvalue()
+    assert "RequestValidationError" in written and "string_too_short" in written, written
+    assert PASSWORD not in written and "'input'" not in written, written
+
+
+def test_other_errors_have_no_validation_summary() -> None:
+    assert validation_summary(RuntimeError("x")) is None
