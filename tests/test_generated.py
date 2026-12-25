@@ -92,7 +92,8 @@ def test_pydantic_deep_agent_keeps_its_history(render: Render) -> None:
     summary = _run(
         ["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *PYDANTIC_DEEP_TESTS], backend
     )
-    # The schema equivalence needs PostgreSQL: a skip means it did not run.
+    # None of these may skip: the agent tests always run, and the schema equivalence needs
+    # PostgreSQL, so a skip would mean it did not run.
     assert "skipped" not in summary.splitlines()[-1], summary[-3000:]
 
 

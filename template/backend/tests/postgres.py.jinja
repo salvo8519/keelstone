@@ -51,6 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 import app.db.models  # noqa: E402, F401  (registers every table on the metadata)
 from app.db.base import Base  # noqa: E402
+from app.db.models.usage_event import default_partition_statement  # noqa: E402
 from app.db.session import ENGINE_SETTINGS, REQUEST_SESSION  # noqa: E402
 from app.db.tenancy import TENANT_ROLE, Principal, _principal, segregation_statements  # noqa: E402
 
@@ -67,6 +68,9 @@ def create_segregated_schema(connection: Connection, schema: str) -> None:
     rules of ``segregation_statements``: how the tests build a database instead of running the
     migrations. tests/test_schema_equivalence_postgres.py proves that both give one catalogue."""
     Base.metadata.create_all(connection)
+    # The default partition of usage_events, as k0022 creates it (the monthly ones depend on the
+    # date; the tests that write usage create them).
+    connection.execute(text(default_partition_statement()))
     connection.execute(text("SET LOCAL check_function_bodies = off"))
     for statement in segregation_statements(set(Base.metadata.tables), schema):
         connection.execute(text(statement))

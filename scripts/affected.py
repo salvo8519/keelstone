@@ -122,12 +122,17 @@ SHARED = (
     "template/*tenan*",
 )
 
-# The migrations and the rules of row level security. Their equivalence test
-# (tests/test_schema_equivalence_postgres.py) runs on the default project with the backend tests
-# and on the Pydantic Deep project, whose projects add rules, with the answers check.
+# What the database rules are built from: the migrations, the rules of row level security, the
+# models (columns, defaults, constraints) and the schema of the security tests. Their
+# equivalence test (tests/test_schema_equivalence_postgres.py) runs on the default project with
+# the backend tests and on the Pydantic Deep project, whose projects add rules, with the answers
+# check. The migrations and the rules are in SHARED too, which runs every check of the default
+# project but not the answers check: these entries add it, so a change to them is compared on
+# both projects.
 RULES = (
     "template/backend/alembic/versions/*",
     "template/backend/app/db/tenancy*",
+    "template/backend/app/db/models/*",
     "template/backend/tests/postgres.py*",
     "template/backend/tests/test_schema_equivalence_postgres.py*",
 )

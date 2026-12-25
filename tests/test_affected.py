@@ -66,6 +66,7 @@ def test_shared_infrastructure_runs_everything(path: str) -> None:
         "template/backend/alembic/versions/k0025_api_key_max_age.py.jinja",
         "template/backend/alembic/versions/0016_user_onboarding_at.py",  # no Jinja block
         "template/backend/app/db/tenancy.py.jinja",
+        "template/backend/app/db/models/mcp_connection.py",  # no Jinja block
         "template/backend/tests/postgres.py.jinja",
         "template/backend/tests/test_schema_equivalence_postgres.py.jinja",
     ],
