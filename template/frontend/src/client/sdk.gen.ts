@@ -2105,8 +2105,9 @@ export class ApiKeysService {
     /**
      * Rotate Api Key
      *
-     * Replace a key; the old one keeps working for ``grace_minutes``, one of the policy's choices.
-     * The replacement has the lifetime of the old key from now, within the maximum key age.
+     * Replace a key; the old one keeps working for ``grace_minutes``. The replacement has the
+     * lifetime of the old key from now, or the ``expires_at`` given (null: no expiry), within the
+     * maximum key age.
      */
     public static rotateApiKey<ThrowOnError extends boolean = true>(options: Options<apiKeysRotateApiKeyData, ThrowOnError>): RequestResult<apiKeysRotateApiKeyResponses, apiKeysRotateApiKeyErrors, ThrowOnError> {
         return (options.client ?? client).post<apiKeysRotateApiKeyResponses, apiKeysRotateApiKeyErrors, ThrowOnError>({

@@ -1,4 +1,5 @@
-// Keelstone: create an API key for the active organization.
+// Keelstone: create an API key for the active organization, with an expiry chosen from the
+// presets of the key policy or as a custom date (ExpiryField).
 import { zodResolver } from "@hookform/resolvers/zod"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Plus } from "lucide-react"
@@ -7,6 +8,7 @@ import { useForm } from "react-hook-form"
 import { z } from "zod"
 
 import { type ApiKeyCreate, ApiKeysService } from "@/client"
+import ExpiryField from "@/components/ApiKeys/ExpiryField"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -31,8 +33,10 @@ import { Input } from "@/components/ui/input"
 import { LoadingButton } from "@/components/ui/loading-button"
 import useCustomToast from "@/hooks/useCustomToast"
 import { t } from "@/i18n"
+import { defaultExpiryChoice, resolveExpiry } from "@/lib/periods"
 import { onOrganization } from "@/lib/session"
 import { handleError } from "@/utils"
+import { useApiKeyPolicy } from "./policy"
 
 const formSchema = z.object({
   name: z
@@ -42,7 +46,6 @@ const formSchema = z.object({
   scopes: z
     .array(z.string())
     .min(1, { message: t("Choose at least one scope") }),
-  expires_on: z.string().optional(),
 })
 
 type FormData = z.infer<typeof formSchema>
@@ -58,6 +61,12 @@ const CreateApiKey = ({
   onCreated: (token: string) => void
 }) => {
   const [isOpen, setIsOpen] = useState(false)
+  // The expiry: null until the person chooses, then the default of the policy applies.
+  const [expiry, setExpiry] = useState<string | null>(null)
+  const [customDate, setCustomDate] = useState("")
+  const [openedAt, setOpenedAt] = useState(() => Date.now())
+  const { data: policy } = useApiKeyPolicy(organizationId)
+  const choice = expiry ?? (policy ? defaultExpiryChoice(policy) : "")
   const queryClient = useQueryClient()
   const { showErrorToast } = useCustomToast()
   const { data: scopes } = useQuery({
@@ -67,7 +76,7 @@ const CreateApiKey = ({
 
   const form = useForm<FormData>({
     resolver: zodResolver(formSchema),
-    defaultValues: { name: "", scopes: [], expires_on: "" },
+    defaultValues: { name: "", scopes: [] },
   })
 
   const mutation = useMutation({
@@ -75,6 +84,8 @@ const CreateApiKey = ({
       ApiKeysService.createApiKey({ ...onOrganization(organizationId), body }),
     onSuccess: (response) => {
       form.reset()
+      setExpiry(null)
+      setCustomDate("")
       setIsOpen(false)
       onCreated(response.data.token)
     },
@@ -83,16 +94,24 @@ const CreateApiKey = ({
       queryClient.invalidateQueries({ queryKey: apiKeysQueryKey }),
   })
 
-  const onSubmit = ({ name, scopes: chosen, expires_on }: FormData) => {
+  const onSubmit = ({ name, scopes: chosen }: FormData) => {
+    if (!policy) return
+    const resolved = resolveExpiry(choice, customDate, policy, Date.now())
+    if (!("expiresAt" in resolved)) return
     mutation.mutate({
       name,
       scopes: chosen,
-      expires_at: expires_on ? new Date(expires_on).toISOString() : null,
+      expires_at: resolved.expiresAt?.toISOString() ?? null,
     })
   }
 
+  const onOpenChange = (open: boolean) => {
+    if (open) setOpenedAt(Date.now())
+    setIsOpen(open)
+  }
+
   return (
-    <Dialog open={isOpen} onOpenChange={setIsOpen}>
+    <Dialog open={isOpen} onOpenChange={onOpenChange}>
       <DialogTrigger asChild>
         <Button className="my-4">
           <Plus className="mr-2" />
@@ -159,19 +178,17 @@ const CreateApiKey = ({
                   </FormItem>
                 )}
               />
-              <FormField
-                control={form.control}
-                name="expires_on"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>{t("Expires on (optional)")}</FormLabel>
-                    <FormControl>
-                      <Input type="date" {...field} />
-                    </FormControl>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
+              {policy && (
+                <ExpiryField
+                  id="new-key-expiry"
+                  policy={policy}
+                  choice={choice}
+                  onChoice={setExpiry}
+                  customDate={customDate}
+                  onCustomDate={setCustomDate}
+                  now={openedAt}
+                />
+              )}
             </div>
             <DialogFooter>
               <DialogClose asChild>
@@ -179,7 +196,11 @@ const CreateApiKey = ({
                   {t("Cancel")}
                 </Button>
               </DialogClose>
-              <LoadingButton type="submit" loading={mutation.isPending}>
+              <LoadingButton
+                type="submit"
+                loading={mutation.isPending}
+                disabled={!policy}
+              >
                 {t("Create")}
               </LoadingButton>
             </DialogFooter>

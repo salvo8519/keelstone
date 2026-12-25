@@ -28,17 +28,31 @@ SEPARATOR = "."
 
 # Rotation keeps the previous key valid for a grace period, so clients can switch over. Keelstone
 # (block C, #70): an owner or administrator chooses one of these overlaps (none, for a key that
-# leaked); the interface reads them from ``GET /api-keys/policy``.
+# leaked) or any whole number of minutes up to ``MAX_ROTATION_GRACE``; the interface reads the
+# presets and the maximum from ``GET /api-keys/policy`` and offers a custom value in hours.
 ROTATION_GRACE_CHOICES: tuple[timedelta, ...] = (
     timedelta(0), timedelta(hours=1), timedelta(hours=24), timedelta(days=7)
 )
 DEFAULT_ROTATION_GRACE = timedelta(hours=1)
 MAX_ROTATION_GRACE = max(ROTATION_GRACE_CHOICES)
 
+# Keelstone (#70): the longest a key may be issued for, in days. A custom expiry lies within it
+# (a key without expiry is the separate choice "no expiry"), and so does a custom maximum age.
+# It also bounds the lifetime a rotation renews, so no stored expiry can push a replacement past
+# the calendar.
+MAX_KEY_LIFETIME_DAYS = 3650
+# The expiries the interface offers at creation and rotation, in days, besides a custom date (and
+# "no expiry" where the organization sets no maximum); the first choice of a new key is
+# ``DEFAULT_EXPIRY_DAYS``, capped by the maximum age.
+EXPIRY_CHOICES_DAYS: tuple[int, ...] = (7, 30, 60, 90)
+DEFAULT_EXPIRY_DAYS = 30
+
 # Keelstone (block C, #70): the maximum ages, in days, an organization may set for its keys
-# (``organizations.api_key_max_age_days``; none means no maximum). A key created or rotated under
-# a maximum expires no later than its creation plus the maximum.
+# (``organizations.api_key_max_age_days``; none means no maximum): these presets or any whole
+# number of days from ``MIN_MAX_AGE_DAYS`` to ``MAX_KEY_LIFETIME_DAYS``. A key created or rotated
+# under a maximum expires no later than its creation plus the maximum.
 MAX_AGE_CHOICES_DAYS: tuple[int, ...] = (90, 180, 365)
+MIN_MAX_AGE_DAYS = 1
 # Days before its expiry when the managers of an organization are reminded of a key, once per key
 # and threshold (``api_keys.expiry_reminder_days`` records the last), in one e-mail a day per
 # recipient listing every key that reached one (the daily retention task,
@@ -58,15 +72,41 @@ def minutes(duration: timedelta) -> int:
 
 
 GRACE_MINUTES_CHOICES: tuple[int, ...] = tuple(minutes(grace) for grace in ROTATION_GRACE_CHOICES)
+MAX_GRACE_MINUTES = minutes(MAX_ROTATION_GRACE)
+
+
+def out_of_bounds(value: int, low: int, high: int) -> str | None:
+    """Why ``value`` is refused as a custom period, or None when it lies from ``low`` to ``high``."""
+    return None if low <= value <= high else f"must be from {low} to {high}"
+
+
+EXPIRY_IN_PAST = "must be in the future"
+EXPIRY_TOO_FAR = f"must be within {MAX_KEY_LIFETIME_DAYS} days"
+
+
+def expiry_problem(expires_at: datetime, now: datetime) -> str | None:
+    """Keelstone (#70): why ``expires_at`` cannot be the expiry of a key issued at ``now``, or None.
+    The one rule of a requested expiry, applied by the schemas (422) and the service (400): in the
+    future and within ``MAX_KEY_LIFETIME_DAYS``. A later expiry than the organization's maximum age
+    is not refused: it is capped (``capped_expiry``), and the answer states the expiry given."""
+    if expires_at <= now:
+        return EXPIRY_IN_PAST
+    if expires_at > now + timedelta(days=MAX_KEY_LIFETIME_DAYS):
+        return EXPIRY_TOO_FAR
+    return None
 
 
 def replacement_expiry(
     created_at: datetime, expires_at: datetime | None, now: datetime, max_age_days: int | None
 ) -> datetime | None:
-    """Keelstone (block C, #70): when the replacement of a key expires. A rotation renews a key:
-    the replacement has the lifetime of the key it replaces, counted from ``now`` (none for a key
-    without expiry), within the organization's maximum age."""
-    renewed = None if expires_at is None else now + (expires_at - created_at)
+    """Keelstone (block C, #70): when the replacement of a key expires when the rotation keeps the
+    same duration. A rotation renews a key: the replacement has the lifetime of the key it replaces
+    (at most ``MAX_KEY_LIFETIME_DAYS``), counted from ``now`` (none for a key without expiry),
+    within the organization's maximum age."""
+    if expires_at is None:
+        renewed = None
+    else:
+        renewed = now + min(expires_at - created_at, timedelta(days=MAX_KEY_LIFETIME_DAYS))
     return capped_expiry(renewed, now, max_age_days)
 
 

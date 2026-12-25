@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 61444f4acf5e -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: d480742919ff -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -267,9 +267,9 @@ nella pagina API keys o su `/api/v1/api-keys`.
 | Formato | `key_` e 12 caratteri (il prefisso, mostrato nell'interfaccia) seguiti da un segreto |
 | Conservazione | Solo un HMAC del segreto con la `SECRET_KEY` del server; il token è mostrato una volta |
 | Scope | Ogni chiave ha un insieme di scope (sotto); una route aperta alle chiavi ne richiede uno, anche nel database |
-| Scadenza | Data facoltativa dopo la quale la chiave smette di funzionare |
-| Durata massima | Facoltativa, per organizzazione (90, 180 o 365 giorni); limita la scadenza delle chiavi create e ruotate da quel momento |
-| Rotazione | Una chiave sostitutiva con gli stessi scope e la stessa discendenza; la vecchia funziona per la sovrapposizione scelta (nessuna, 1 ora, 24 ore o 7 giorni) |
+| Scadenza | 7, 30, 60 o 90 giorni, una data personalizzata entro 3650 giorni, o nessuna dove l'organizzazione non fissa una durata massima |
+| Durata massima | Facoltativa, per organizzazione (90, 180 o 365 giorni, o un numero personalizzato da 1 a 3650); limita la scadenza delle chiavi create e ruotate da quel momento |
+| Rotazione | Una chiave sostitutiva con gli stessi scope e la stessa discendenza, con la stessa durata di prima o una nuova scadenza; la vecchia funziona per la sovrapposizione scelta (nessuna, 1 ora, 24 ore, 7 giorni, o un numero di ore personalizzato fino a 7 giorni) |
 | Promemoria | Con l'e-mail, owner e amministratori sono avvisati 7 giorni e 1 giorno prima che una chiave scada, con un'e-mail al giorno che elenca le chiavi |
 | Revoca | Immediata |
 | Limiti | Le richieste sono limitate per chiave e per organizzazione |
@@ -316,18 +316,33 @@ quelli con cui agisce (`scopes`, con quelli che implicano).
 
 Una rotazione rinnova la chiave: la sostitutiva ha la durata della chiave che sostituisce,
 contata dalla rotazione (una chiave di 90 giorni ruotata è una nuova chiave di 90 giorni; una
-chiave senza scadenza resta senza), così un'integrazione che ruota in tempo non si ferma mai. La
-vecchia chiave continua a funzionare per la sovrapposizione che l'owner o l'amministratore
-sceglie, tra le scelte di `ROTATION_GRACE_CHOICES` in `app/core/api_keys.py`: nessuna per una
-chiave compromessa, altrimenti quanto basta ai sistemi che la usano per passare alla nuova. La
-route di rotazione rifiuta ogni altro valore (`422`). La finestra di rotazione indica la scadenza
-che avrà la sostitutiva (`renewed_expires_at` nell'elenco delle chiavi) e avverte che senza
-sovrapposizione i sistemi che usano la chiave si fermano subito. La voce di audit
+chiave senza scadenza resta senza), così un'integrazione che ruota in tempo non si ferma mai.
+L'owner o l'amministratore può invece dare alla sostitutiva una nuova scadenza, come per una
+chiave nuova: la route di rotazione rinnova quando il corpo non contiene `expires_at`, e applica
+quella indicata altrimenti (null per nessuna). La vecchia chiave continua a funzionare per la
+sovrapposizione scelta, una delle scelte predefinite di `ROTATION_GRACE_CHOICES` in
+`app/core/api_keys.py` o un numero intero di minuti fino a `MAX_ROTATION_GRACE` (l'interfaccia lo
+chiede in ore): nessuna per una chiave compromessa, altrimenti quanto basta ai sistemi che la
+usano per passare alla nuova. La route di rotazione rifiuta un valore fuori da questi limiti
+(`422`). La finestra di rotazione indica la scadenza che avrà la sostitutiva
+(`renewed_expires_at` nell'elenco delle chiavi per la stessa durata) e avverte che senza
+sovrapposizione i sistemi che usano la chiave si fermano subito.
+
+L'interfaccia propone i periodi come GitHub e GitLab: scelte predefinite e un valore
+personalizzato, con la data risultante e il limite in vigore sotto il campo. Ogni scelta e ogni
+limite sono definiti una sola volta in `app/core/api_keys.py` e restituiti da
+`GET /api/v1/api-keys/policy`; l'interfaccia non contiene durate. Una scadenza richiesta, alla
+creazione o alla rotazione, deve essere nel futuro ed entro `MAX_KEY_LIFETIME_DAYS` (3650 giorni);
+altrimenti l'API risponde `422` (`400` dal servizio per un altro chiamante). Una scadenza
+successiva alla durata massima dell'organizzazione non viene rifiutata: viene limitata alla durata
+massima, l'unica regola di creazione e rotazione, e la risposta indica la scadenza assegnata.
+L'interfaccia non propone una data successiva. La voce di audit
 `api_key.rotated` registra la scadenza della sostitutiva (`expires_at`) e quella della chiave che
 sostituisce (`previous_expires_at`).
 
-Un owner o un amministratore può fissare una durata massima per le chiavi dell'organizzazione
-(`PUT /api/v1/api-keys/policy`, registrato nell'audit come `api_key.policy_changed`, confermato
+Un owner o un amministratore può fissare una durata massima per le chiavi dell'organizzazione,
+una delle scelte di `MAX_AGE_CHOICES_DAYS` o un numero intero di giorni da `MIN_MAX_AGE_DAYS` (1)
+a `MAX_KEY_LIFETIME_DAYS` (`PUT /api/v1/api-keys/policy`, registrato nell'audit come `api_key.policy_changed`, confermato
 nell'interfaccia prima del salvataggio). Come per la gestione dei membri, un amministratore può
 solo restringerla (fissarne una dove non c'è, o abbassarla); solo un owner la alza o la toglie, e
 altrimenti un amministratore riceve `403`. Il database applica la stessa regola
@@ -337,8 +352,9 @@ ruotata da quel momento scade non oltre la sua creazione più la durata massima:
 chiesta senza scadenza, o con una scadenza successiva, riceve la durata massima. Una chiave
 emessa prima mantiene la sua scadenza, quindi fissare una durata massima non ferma mai
 un'integrazione che funziona; la chiave viene limitata alla rotazione successiva.
-`GET /api/v1/api-keys/policy` restituisce la durata massima, le sovrapposizioni con quella
-predefinita ed `expiry_warning_days`: l'interfaccia legge lì le sue scelte ed evidenzia le chiavi
+`GET /api/v1/api-keys/policy` restituisce la durata massima, le scelte e i limiti di ogni periodo
+(`grace_minutes_choices`, `max_grace_minutes`, `expiry_days_choices`, `default_expiry_days`,
+`max_age_days_choices`, `min_max_age_days`, `max_key_lifetime_days`) ed `expiry_warning_days`: l'interfaccia legge lì le sue scelte ed evidenzia le chiavi
 che scadono entro quel numero di giorni.
 
 Con l'e-mail, il task giornaliero di retention (`retention_task`, alle 04:15 sullo scheduler del

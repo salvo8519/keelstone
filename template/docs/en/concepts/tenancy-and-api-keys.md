@@ -256,9 +256,9 @@ the API keys page or at `/api/v1/api-keys`.
 | Format | `key_` and 12 characters (the prefix, shown in the interface) followed by a secret |
 | Storage | Only an HMAC of the secret with the server's `SECRET_KEY`; the token is shown once |
 | Scopes | Each key holds a set of scopes (below); a route open to keys requires one, in the database too |
-| Expiry | Optional date after which the key stops working |
-| Maximum age | Optional, per organization (90, 180 or 365 days); caps the expiry of the keys created and rotated from then on |
-| Rotation | A replacement key with the same scopes and lineage; the old one works for the overlap chosen (none, 1 hour, 24 hours or 7 days) |
+| Expiry | 7, 30, 60 or 90 days, a custom date within 3650 days, or none where the organization sets no maximum age |
+| Maximum age | Optional, per organization (90, 180 or 365 days, or a custom number from 1 to 3650); caps the expiry of the keys created and rotated from then on |
+| Rotation | A replacement key with the same scopes and lineage, with the same duration as before or a new expiry; the old one works for the overlap chosen (none, 1 hour, 24 hours, 7 days, or a custom number of hours up to 7 days) |
 | Reminders | With e-mail, the owners and administrators are told 7 days and 1 day before a key expires, in one e-mail a day listing the keys |
 | Revocation | Immediate |
 | Limits | Requests are limited per key and per organization |
@@ -301,17 +301,30 @@ those it acts with (`scopes`, with the ones they imply).
 
 A rotation renews a key: the replacement has the lifetime of the key it replaces, counted from
 the rotation (a 90-day key rotated is a new 90-day key; a key without expiry stays without), so
-an integration that rotates in time never stops. The old key keeps working for the overlap the
-owner or administrator chooses, from the choices of `ROTATION_GRACE_CHOICES` in
-`app/core/api_keys.py`: none for a key that leaked, otherwise long enough for the systems that
-use it to switch. The rotation route refuses any other value (`422`). The rotation dialog states
-the expiry the replacement will get (`renewed_expires_at` in the list of keys) and warns that
-without an overlap the systems that use the key stop at once. The audit entry `api_key.rotated`
+an integration that rotates in time never stops. The owner or administrator can instead give the
+replacement a new expiry, as for a new key: the rotation route renews when its body has no
+`expires_at`, and applies the one given otherwise (null for none). The old key keeps working for
+the overlap chosen, a preset of `ROTATION_GRACE_CHOICES` in `app/core/api_keys.py` or any whole
+number of minutes up to `MAX_ROTATION_GRACE` (the interface asks for hours): none for a key that
+leaked, otherwise long enough for the systems that use it to switch. The rotation route refuses
+a value outside these bounds (`422`). The rotation dialog states the expiry the replacement will
+get (`renewed_expires_at` in the list of keys for the same duration) and warns that without an
+overlap the systems that use the key stop at once.
+
+The interface offers the periods as GitHub and GitLab do: presets and a custom value, with the
+resulting date and the limit in force under the field. Every preset and bound is defined once in
+`app/core/api_keys.py` and returned by `GET /api/v1/api-keys/policy`; the interface holds no
+duration. A requested expiry, at creation or rotation, must lie in the future and within
+`MAX_KEY_LIFETIME_DAYS` (3650 days); otherwise the API answers `422` (`400` from the service for
+another caller). An expiry later than the organization's maximum age is not refused: it is
+capped to the maximum, the one rule of creation and rotation, and the answer states the expiry
+given. The interface does not offer a later date. The audit entry `api_key.rotated`
 records the expiry of the replacement (`expires_at`) and of the key it replaces
 (`previous_expires_at`).
 
-An owner or administrator can set a maximum age for the organization's keys
-(`PUT /api/v1/api-keys/policy`, audited as `api_key.policy_changed`, confirmed in the interface
+An owner or administrator can set a maximum age for the organization's keys, a preset of
+`MAX_AGE_CHOICES_DAYS` or any whole number of days from `MIN_MAX_AGE_DAYS` (1) to
+`MAX_KEY_LIFETIME_DAYS` (`PUT /api/v1/api-keys/policy`, audited as `api_key.policy_changed`, confirmed in the interface
 before it is saved). As for member management, an administrator may only tighten it (set one
 where there is none, or lower it); only an owner raises or removes it, and an administrator gets
 `403` otherwise. The database applies the same rule (`KEY_MAX_AGE_TRIGGER` in
@@ -320,8 +333,10 @@ acting in that organization only. A key created or rotated from then
 on expires no later than its creation plus the maximum: a key asked without expiry, or with a
 later one, gets the maximum. A key issued before keeps its expiry, so setting a maximum never
 stops a working integration; it is capped at its next rotation. `GET /api/v1/api-keys/policy`
-returns the maximum, the overlaps and their default, and `expiry_warning_days`: the interface
-reads its choices there and labels the keys that expire within it.
+returns the maximum, the presets and bounds of every period (`grace_minutes_choices`,
+`max_grace_minutes`, `expiry_days_choices`, `default_expiry_days`, `max_age_days_choices`,
+`min_max_age_days`, `max_key_lifetime_days`) and `expiry_warning_days`: the interface reads its
+choices there and labels the keys that expire within it.
 
 With e-mail, the daily retention task (`retention_task`, 04:15 on the scheduler of the task
 backend) writes the reminders of the keys that reach a threshold of `EXPIRY_REMINDER_DAYS` (7

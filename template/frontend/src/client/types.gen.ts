@@ -230,7 +230,7 @@ export type ApiKeyCreate = {
     /**
      * Expires At
      *
-     * When the key stops working; none for no expiry.
+     * When the key stops working, in the future and within 3650 days; none for no expiry. Under the organization's maximum key age, a later expiry or none is capped to the maximum.
      */
     expires_at?: string | null;
 };
@@ -330,8 +330,8 @@ export type ApiKeyIntrospection = {
 /**
  * ApiKeyPolicy
  *
- * The key policy of the active organization and the choices it allows: the one source the
- * interface reads (Keelstone, #70).
+ * The key policy of the active organization, the presets and the bounds of its custom values:
+ * the one source the interface reads (Keelstone, #70).
  */
 export type ApiKeyPolicy = {
     /**
@@ -347,9 +347,39 @@ export type ApiKeyPolicy = {
      */
     default_grace_minutes: number;
     /**
+     * Max Grace Minutes
+     *
+     * The longest overlap of a rotation, in minutes.
+     */
+    max_grace_minutes: number;
+    /**
      * Max Age Days Choices
      */
     max_age_days_choices: Array<number>;
+    /**
+     * Min Max Age Days
+     *
+     * The shortest maximum key age, in days.
+     */
+    min_max_age_days: number;
+    /**
+     * Max Key Lifetime Days
+     *
+     * The longest a key may be issued for, in days: the bound of a custom expiry and of a maximum age.
+     */
+    max_key_lifetime_days: number;
+    /**
+     * Expiry Days Choices
+     *
+     * The expiries offered at creation and rotation, in days.
+     */
+    expiry_days_choices: Array<number>;
+    /**
+     * Default Expiry Days
+     *
+     * The first expiry offered for a new key, in days.
+     */
+    default_expiry_days: number;
     /**
      * Expiry Warning Days
      *
@@ -367,7 +397,7 @@ export type ApiKeyPolicyUpdate = {
     /**
      * Max Age Days
      *
-     * None or one of: 90, 180, 365.
+     * None, one of the presets (90, 180, 365) or any number of days from 1 to 3650.
      */
     max_age_days: number | null;
 };
@@ -433,9 +463,15 @@ export type ApiKeyRotate = {
     /**
      * Grace Minutes
      *
-     * How long the old key keeps working after rotation; one of: 0, 60, 1440, 10080.
+     * How long the old key keeps working after rotation, in minutes: one of the presets (0, 60, 1440, 10080) or any value from 0 to 10080.
      */
     grace_minutes?: number;
+    /**
+     * Expires At
+     *
+     * Omitted: the new key keeps the duration of the old one, from now. Given: when the new key stops working, in the future and within 3650 days, or null for no expiry. Under the organization's maximum key age, a later expiry or none is capped to the maximum.
+     */
+    expires_at?: string | null;
 };
 
 /**
