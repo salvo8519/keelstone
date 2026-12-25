@@ -28,7 +28,7 @@ from app.db.models.user import User
 from app.db.session import _managed_session
 from app.db.tenancy import Principal
 from app.main import app
-from app.repositories import user_repo
+from app.repositories import conversation_share_repo, user_repo
 from app.schemas.conversation_share import ORGANIZATION_LINKS_PAGE
 from app.schemas.organization import OrganizationCreate
 from app.services.agent import AgentError, TurnRefused, persist_user_turn
@@ -511,6 +511,40 @@ async def test_a_public_link_works_only_while_its_creator_is_an_active_member(cl
         ).all()
     assert [tuple(row)[:3] for row in audited] == [(team.users["member"].id, team.id, str(conversation))]
     assert audited[0].ip_address is not None
+
+
+async def test_a_public_link_token_is_shown_once_and_stored_as_its_hash(
+    client, team, database
+) -> None:
+    """Keelstone (#114): the token of a public link is in the answer that creates it and nowhere
+    else; the database keeps its keyed hash, which opens nothing, and a wrong token opens nothing."""
+    conversation = await _conversation(database, team, "member", team.id)
+    headers = team.headers("member", team.id)
+    created = await client.post(
+        f"{API}/conversations/{conversation}/shares", json={"generate_link": True}, headers=headers
+    )
+    assert created.status_code == 201, created.text
+    token = created.json()["share_token"]
+    assert token
+
+    async with database.system() as db:
+        stored = (
+            await db.execute(
+                text("SELECT * FROM conversation_shares WHERE id = :i"), {"i": created.json()["id"]}
+            )
+        ).mappings().one()
+    assert token not in {str(value) for value in stored.values()}
+    assert stored["share_token_hash"] == conversation_share_repo.token_hash(token)
+
+    opened = await client.get(f"{API}/conversations/shared/{token}")
+    assert opened.status_code == 200, opened.text
+    assert "share_token" not in opened.json()["share"]
+    listed = await client.get(f"{API}/conversations/{conversation}/shares", headers=headers)
+    assert [item["share_token"] for item in listed.json()["items"]] == [None]
+
+    altered = token[:-1] + ("B" if token[-1] == "A" else "A")
+    for wrong in (altered, stored["share_token_hash"]):
+        assert (await client.get(f"{API}/conversations/shared/{wrong}")).status_code == 404
 
 
 async def test_a_message_is_added_over_http(client, team, database) -> None:

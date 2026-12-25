@@ -97,6 +97,12 @@ names this principle "organization segregation". It has these consequences:
   the organization's links, a page at a time (`GET /api/v1/orgs/{org_id}/links`, with the conversation's title
   and the creator, never the messages) and revoke any of them
   (`DELETE /api/v1/orgs/{org_id}/links/{id}`), also from the organizations screen.
+- The token of a public link is shown once, to its creator, in the answer that creates it
+  (`share_token`). The database keeps only its keyed hash (HMAC-SHA256 under `SECRET_KEY`, the
+  scheme of API keys), so a copy of the table, a backup or a replica opens no link; the list of
+  shares and the page of a link never return it. Migration `k0027` hashes the tokens of existing
+  links in place, so links already shared keep working; its downgrade deletes the public links,
+  which must then be created again. Rotating `SECRET_KEY` invalidates every public link.
 - When a membership ends, by any path (a removal, leaving, the deletion of an account), the
   shares with that user and the public links they created in the organization are deleted by
   the database in the same transaction; a share being created at that moment holds the

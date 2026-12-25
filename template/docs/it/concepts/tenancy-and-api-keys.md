@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 2ddc7be9e9d0 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 5ac33f223872 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -100,6 +100,13 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   Owner e admin elencano i link dell'organizzazione, una pagina alla volta (`GET /api/v1/orgs/{org_id}/links`, con il
   titolo della conversazione e l'autore, mai i messaggi) e revocano qualsiasi link
   (`DELETE /api/v1/orgs/{org_id}/links/{id}`), anche dalla schermata delle organizzazioni.
+- Il token di un link pubblico si mostra una sola volta, al suo autore, nella risposta che lo
+  crea (`share_token`). Il database conserva solo il suo hash con chiave (HMAC-SHA256 con
+  `SECRET_KEY`, lo schema delle API key), quindi una copia della tabella, un backup o una replica
+  non aprono alcun link; l'elenco delle condivisioni e la pagina di un link non lo restituiscono
+  mai. La migrazione `k0027` sostituisce con il loro hash i token dei link esistenti, che quindi
+  continuano a funzionare; il suo downgrade elimina i link pubblici, da creare di nuovo. Ruotare
+  `SECRET_KEY` invalida tutti i link pubblici.
 - Quando un'appartenenza finisce, per qualunque via (una rimozione, l'uscita, l'eliminazione di
   un account), le condivisioni con quell'utente e i link pubblici che ha creato
   nell'organizzazione vengono eliminati dal database nella stessa transazione; una

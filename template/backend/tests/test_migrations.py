@@ -564,6 +564,82 @@ class TestMigrations:
             self._alembic("upgrade", "head")
             self._sql("DELETE FROM organizations WHERE id = :o", o=org)
 
+    def test_public_link_tokens_are_hashed_and_the_downgrade_drops_the_links(self):
+        """Keelstone (#114, k0027): the migration replaces the token of every public link with its
+        keyed hash, so the links already shared keep working; the downgrade cannot restore a token
+        from its hash, so it deletes the public links and keeps the shares with a member."""
+        from app.db.tenancy import TENANT_ROLE
+        from app.repositories.conversation_share import token_hash
+
+        author, reader, org, conversation, link, share = (uuid.uuid4() for _ in range(6))
+        sent = f"sent-{uuid.uuid4().hex}"
+        self._alembic("upgrade", "head")
+        self._alembic("downgrade", "k0026_api_key_period_bounds")
+        try:
+            for who in (author, reader):
+                self._sql(
+                    "INSERT INTO users (id, email, is_active, role, is_app_admin) VALUES (:u, :e, true, 'user', false)",
+                    u=who,
+                    e=f"{who}@example.com",
+                )
+            self._sql(
+                "INSERT INTO organizations (id, name, slug, is_personal, populated) VALUES (:o, 'o', :s, false, false)",
+                o=org,
+                s=str(org),
+            )
+            for who in (author, reader):
+                self._sql(
+                    "INSERT INTO organization_members (id, organization_id, user_id, role)"
+                    " VALUES (gen_random_uuid(), :o, :u, 'member')",
+                    o=org,
+                    u=who,
+                )
+            self._sql(
+                "INSERT INTO conversations (id, user_id, organization_id, is_archived, is_demo)"
+                " VALUES (:c, :u, :o, false, false)",
+                c=conversation,
+                u=author,
+                o=org,
+            )
+            for row, to, token in ((link, None, sent), (share, reader, None)):
+                self._sql(
+                    "INSERT INTO conversation_shares (id, conversation_id, shared_by, shared_with, share_token, permission)"
+                    " VALUES (:s, :c, :by, :to, :t, 'view')",
+                    s=row,
+                    c=conversation,
+                    by=author,
+                    to=to,
+                    t=token,
+                )
+
+            self._alembic("upgrade", "head")
+
+            assert self._sql(
+                "SELECT id, share_token_hash FROM conversation_shares WHERE conversation_id = :c ORDER BY share_token_hash",
+                c=conversation,
+            ) == [(link, token_hash(sent)), (share, None)]
+            assert self._sql(
+                "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public'"
+                " AND table_name = 'conversation_shares' AND column_name = 'share_token'"
+            ) == [(0,)]
+            # The column grants are applied again: the application login reads the hash, and
+            # writes it only with a new row.
+            assert self._sql(
+                "SELECT has_column_privilege(:r, 'conversation_shares', 'share_token_hash', 'SELECT'),"
+                " has_column_privilege(:r, 'conversation_shares', 'share_token_hash', 'INSERT')",
+                r=TENANT_ROLE,
+            ) == [(True, True)]
+
+            self._alembic("downgrade", "k0026_api_key_period_bounds")
+
+            assert self._sql(
+                "SELECT id, share_token FROM conversation_shares WHERE conversation_id = :c", c=conversation
+            ) == [(share, None)]
+        finally:
+            self._alembic("upgrade", "head")
+            self._sql("DELETE FROM organizations WHERE id = :o", o=org)
+            self._sql("DELETE FROM users WHERE id IN (:a, :b)", a=author, b=reader)
+
     def test_session_registry_migration_and_its_downgrade(self):
         """Keelstone (block B, k0020): the registry, its row level security and the trigger that
         ends its rows with the session version come with the migration and go with its downgrade."""

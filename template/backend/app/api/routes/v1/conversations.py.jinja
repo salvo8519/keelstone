@@ -466,7 +466,10 @@ async def share_conversation(
         permission=data.permission,
         ip_address=request.client.host if request.client else None,
     )
-    return result["share"]
+    # Keelstone (#114): the token of a public link is shown to its creator in this answer only.
+    return ConversationShareRead.model_validate(result["share"]).model_copy(
+        update={"share_token": result.get("share_token")}
+    )
 
 
 @router.get(

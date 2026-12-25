@@ -40,7 +40,10 @@ class ConversationShareRead(BaseSchema):
     conversation_id: UUID
     shared_by: UUID | None = Field(default=None, description="User who shared it; null once their account is deleted")
     shared_with: UUID | None = None
-    share_token: str | None = None
+    # Keelstone (#114): the database keeps a hash of the token, so it is never read back.
+    share_token: str | None = Field(
+        default=None, description="Token of a public link, only in the answer that creates it"
+    )
     permission: Literal["view", "edit"] = "view"
     shared_with_email: str | None = Field(default=None, description="Email of the user shared with")
     shared_by_email: str | None = Field(default=None, description="Email of the user who shared")
@@ -98,7 +101,6 @@ class SharedConversationContent(BaseSchema):
 class SharedLinkRead(BaseSchema):
     id: UUID
     permission: str
-    share_token: str | None = None
 
 
 class OrganizationLinkRead(BaseSchema):

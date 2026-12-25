@@ -1,0 +1,72 @@
+{%- if enable_teams and use_postgresql %}
+"""public links keep the hash of their token, not the token (Keelstone, #114)
+
+Revision ID: k0027_share_token_hash
+Revises: k0026_api_key_period_bounds
+Create Date: 2026-12-25T00:00:00+00:00
+
+conversation_shares.share_token held the token of every public link in clear: a read of the table,
+of a backup or of a replica opened every shared conversation. The column becomes
+conversation_shares.share_token_hash, the HMAC-SHA256 of the token under SECRET_KEY in the context
+of public links, with the function of the application (app/repositories/conversation_share.py,
+token_hash). The upgrade hashes the existing tokens in place, so the links already shared keep
+working (with the SECRET_KEY of the deployment that runs it). The column keeps its privileges and
+its unique constraint, renamed as the models name it; the rules of the table are applied again, so
+the application login holds exactly the column grants of the head.
+
+The downgrade cannot restore a token from its hash: it deletes the public links, which no one
+could open any more, and keeps the shares with a member. The links must be created again.
+"""
+
+import sqlalchemy as sa
+from alembic import op
+
+from app.db.tenancy import segregation_statements
+from app.repositories.conversation_share import token_hash
+
+revision = "k0027_share_token_hash"
+down_revision = "k0026_api_key_period_bounds"
+branch_labels = None
+depends_on = None
+
+TABLE = "conversation_shares"
+CLEAR = "share_token"
+HASHED = "share_token_hash"
+# The unique constraint of the column as 0004 created it and as the models name it
+# (app/db/base.py, NAMING_CONVENTION).
+CLEAR_UNIQUE = f"{TABLE}_{CLEAR}_key"
+HASHED_UNIQUE = f"{TABLE}_{HASHED}_key"
+# Rows hashed per statement batch.
+BATCH = 500
+
+
+def _apply_rules() -> None:
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({TABLE}):
+        op.execute(statement)
+
+
+def _shares() -> sa.TableClause:
+    return sa.table(TABLE, sa.column("id", sa.Uuid()), sa.column(HASHED, sa.String(64)))
+
+
+def upgrade() -> None:
+    op.alter_column(TABLE, CLEAR, new_column_name=HASHED)
+    op.execute(f'ALTER TABLE "{TABLE}" RENAME CONSTRAINT "{CLEAR_UNIQUE}" TO "{HASHED_UNIQUE}"')
+    shares = _shares()
+    connection = op.get_bind()
+    rows = connection.execute(sa.select(shares.c.id, shares.c[HASHED]).where(shares.c[HASHED].is_not(None))).all()
+    update = sa.update(shares).where(shares.c.id == sa.bindparam("share_id")).values({HASHED: sa.bindparam("hash")})
+    for start in range(0, len(rows), BATCH):
+        batch = rows[start : start + BATCH]
+        connection.execute(update, [{"share_id": share_id, "hash": token_hash(token)} for share_id, token in batch])
+    _apply_rules()
+
+
+def downgrade() -> None:
+    shares = _shares()
+    op.execute(sa.delete(shares).where(shares.c[HASHED].is_not(None)))
+    op.execute(f'ALTER TABLE "{TABLE}" RENAME CONSTRAINT "{HASHED_UNIQUE}" TO "{CLEAR_UNIQUE}"')
+    op.alter_column(TABLE, HASHED, new_column_name=CLEAR)
+    _apply_rules()
+{%- endif %}

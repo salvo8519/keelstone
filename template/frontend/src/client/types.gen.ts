@@ -949,6 +949,8 @@ export type ConversationShareRead = {
     shared_with?: string | null;
     /**
      * Share Token
+     *
+     * Token of a public link, only in the answer that creates it
      */
     share_token?: string | null;
     /**
@@ -2805,10 +2807,6 @@ export type SharedLinkRead = {
      * Permission
      */
     permission: string;
-    /**
-     * Share Token
-     */
-    share_token?: string | null;
 };
 
 /**
