@@ -1,4 +1,4 @@
-<!-- i18n source: reference/api.md source_hash: 2c373d04d979 -->
+<!-- i18n source: reference/api.md source_hash: af49ca4861f6 -->
 # API
 
 Tutti gli endpoint delle API, raggruppati per tag, generati dal codice a ogni build di questo
@@ -10,7 +10,10 @@ Una richiesta che non supera la validazione risponde 422 con `detail`, l'elenco 
 violazioni, ciascuna con `loc` (dove), `msg` (perché, in inglese) e `type` (un codice stabile su
 cui decidere). I valori inviati non vengono ripetuti: i campi `input` e `ctx`, che lo schema del
 documento OpenAPI ammette, non sono mai valorizzati, così un proxy o un log di accesso che
-registra i corpi delle risposte non contiene mai una password o un token.
+registra i corpi delle risposte non contiene mai una password o un token. Una WebSocket respinta
+dalla validazione si chiude con il codice 1008 e un motivo che riporta le stesse violazioni in
+JSON compatto; quando non stanno nei 123 byte del motivo di chiusura sono riportate senza `msg`,
+e quando neppure così ci stanno il motivo è `Request validation failed`.
 
 ## Il contratto
 

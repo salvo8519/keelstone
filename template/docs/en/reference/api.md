@@ -9,7 +9,10 @@ A request that fails validation answers 422 with `detail`, the list of its failu
 `loc` (where), `msg` (why, in English) and `type` (a stable code to branch on). The values sent
 are not repeated: the `input` and `ctx` fields that the schema of the OpenAPI document allows
 are never filled, so a proxy or an access log that records response bodies never holds a
-password or a token.
+password or a token. A WebSocket refused by validation closes with code 1008 and a reason with
+the same failures as compact JSON; when they do not fit the 123 bytes of a close reason, they
+are given without `msg`, and when even that does not fit, the reason is
+`Request validation failed`.
 
 ## The contract
 

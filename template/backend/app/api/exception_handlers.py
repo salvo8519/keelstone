@@ -6,14 +6,18 @@ handled too — Starlette closes the socket with 403 and we just log the
 incident; we cannot return an HTTP body for a non-HTTP scope.
 """
 
+import json
 import logging
+from collections.abc import Sequence
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.encoders import jsonable_encoder
-from fastapi.exceptions import RequestValidationError
+from fastapi.exceptions import RequestValidationError, WebSocketRequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.requests import HTTPConnection
+from starlette.status import WS_1008_POLICY_VIOLATION
+from starlette.websockets import WebSocket
 
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -27,7 +31,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.i18n import N_
-from app.core.log_privacy import CLIENT_ERROR_FIELDS, error_fields
+from app.core.log_privacy import CLIENT_ERROR_FIELDS, LOGGED_ERROR_FIELDS, error_fields
 from app.core.problems import problem_response
 from app.db.results import refused_by_database, sqlstate, unstorable_text
 
@@ -104,6 +108,29 @@ async def request_validation_handler(request: HTTPConnection, exc: RequestValida
         status_code=422,
         content={"detail": jsonable_encoder(error_fields(exc.errors(), CLIENT_ERROR_FIELDS))},
     )
+
+
+# RFC 6455: the reason of a close frame has at most 123 bytes (125 less the code); a longer one
+# fails the close in the server's WebSocket library.
+WS_CLOSE_REASON_MAX_BYTES = 123
+WS_VALIDATION_REASON = "Request validation failed"
+
+
+def _close_reason(errors: Sequence[Any]) -> str:
+    """The failures as compact JSON, with their messages when they fit a close frame, without
+    them otherwise, and a fixed text when even that does not fit: never a cut list."""
+    for fields in (CLIENT_ERROR_FIELDS, LOGGED_ERROR_FIELDS):
+        reason = json.dumps(jsonable_encoder(error_fields(errors, fields)), separators=(",", ":"))
+        if len(reason.encode()) <= WS_CLOSE_REASON_MAX_BYTES:
+            return reason
+    return WS_VALIDATION_REASON
+
+
+async def websocket_validation_handler(websocket: WebSocket, exc: WebSocketRequestValidationError) -> None:
+    """Keelstone (#108): FastAPI's close of a WebSocket refused by validation (policy violation,
+    1008), with a reason that carries no value the client sent (``CLIENT_ERROR_FIELDS``) and fits
+    a close frame. FastAPI's own reason was the list of failures with their input, and not text."""
+    await websocket.close(code=WS_1008_POLICY_VIOLATION, reason=_close_reason(exc.errors()))
 
 
 async def unhandled_exception_handler(
@@ -205,5 +232,6 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AppException, app_exception_handler)  # ty: ignore[invalid-argument-type]
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)  # ty: ignore[invalid-argument-type]
     app.add_exception_handler(RequestValidationError, request_validation_handler)  # ty: ignore[invalid-argument-type]
+    app.add_exception_handler(WebSocketRequestValidationError, websocket_validation_handler)  # ty: ignore[invalid-argument-type]
     app.add_exception_handler(DBAPIError, database_exception_handler)  # ty: ignore[invalid-argument-type]
     app.add_exception_handler(Exception, unhandled_exception_handler)  # ty: ignore[invalid-argument-type]
