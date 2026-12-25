@@ -65,3 +65,41 @@ def test_an_organization_is_held_to_its_own_limit_or_the_default_never_above_the
     own: int | None, cap: int, in_force: int
 ) -> None:
     assert usage_limits.limit_in_force(own, 200, cap) == in_force
+{%- if enable_teams and use_postgresql %}
+
+
+@pytest.mark.parametrize(
+    ("setting", "cap_setting", "maximum"),
+    [
+        ("USAGE_MONTHLY_BUDGET", "USAGE_MONTHLY_BUDGET_CAP", usage_limits.MAX_MONTHLY_BUDGET),
+        ("USAGE_DAILY_TURNS_PER_USER", "USAGE_DAILY_TURNS_PER_USER_CAP", usage_limits.MAX_DAILY_TURNS_PER_USER),
+    ],
+)
+def test_a_platform_cap_lies_between_the_default_and_the_technical_maximum(
+    setting: str, cap_setting: str, maximum: int
+) -> None:
+    """Maintainer decision (#69): the operator may cap what owners and admins set; without a cap
+    set, the cap is the technical maximum, so nothing changes."""
+    from pydantic import ValidationError as SettingsError
+
+    from app.core.config import Settings
+
+    assert getattr(Settings(_env_file=None), cap_setting) == maximum
+    assert getattr(Settings(_env_file=None, **{setting: 100, cap_setting: 100}), cap_setting) == 100
+    for cap in (99, maximum + 1):
+        with pytest.raises(SettingsError):
+            Settings(_env_file=None, **{setting: 100, cap_setting: cap})
+
+
+def test_a_refused_cap_does_not_print_the_environment() -> None:
+    """A rule across settings is reported without the values of the environment (#69 review)."""
+    from pydantic import ValidationError as SettingsError
+
+    from app.core.config import Settings
+
+    marker = "marker-of-an-environment-value"
+    with pytest.raises(SettingsError) as refused:
+        Settings(_env_file=None, PROJECT_NAME=marker, USAGE_MONTHLY_BUDGET=100, USAGE_MONTHLY_BUDGET_CAP=99)
+    assert "USAGE_MONTHLY_BUDGET_CAP" in str(refused.value)
+    assert marker not in str(refused.value) and "input_value" not in str(refused.value)
+{%- endif %}

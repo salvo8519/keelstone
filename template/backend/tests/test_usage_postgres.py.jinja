@@ -1032,6 +1032,20 @@ async def test_a_budget_stored_above_a_cap_lowered_later_is_held_to_the_cap(
     assert turns.errors() == ["budget_exhausted"]
 
 
+async def test_a_quota_stored_above_a_cap_lowered_later_is_held_to_the_cap(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await _set_limits(database, turns.company, daily_turns_per_user=50)
+        monkeypatch.setattr(settings, "USAGE_DAILY_TURNS_PER_USER", 1)
+        monkeypatch.setattr(settings, "USAGE_DAILY_TURNS_PER_USER_CAP", 1)
+        await turns.turn({"message": "and now?"})
+        await turns.turn({"message": "and now?"})
+    assert turns.errors() == ["turn_quota_exhausted"]
+    assert len(calls) == 1
+
+
 async def test_a_turn_running_when_the_budget_is_reached_finishes(
     database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:

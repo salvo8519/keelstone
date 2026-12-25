@@ -485,3 +485,13 @@ def test_the_command_line_uses_the_configured_values(monkeypatch: pytest.MonkeyP
     assert rag_settings.chunk_size == 321
     assert rag_settings.embeddings_config.model == "configured-embedding-model"
 {%- endif %}
+
+
+def test_a_refused_setting_is_reported_without_its_value() -> None:
+    """Keelstone: a startup error names the setting and the reason, not the value: pydantic quoted
+    the input, which for a secret printed some of its characters (hide_input_in_errors)."""
+    marker = "marker-of-an-environment-value"
+    with pytest.raises(ValidationError) as refused:
+        Settings(_env_file=None, DEBUG=marker)
+    assert "DEBUG" in str(refused.value)
+    assert marker not in str(refused.value) and "input_value" not in str(refused.value)

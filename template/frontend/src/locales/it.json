@@ -283,5 +283,6 @@
   "Save limits": "Salva i limiti",
   "Months and days are counted in UTC; times are shown in your time zone. A turn already running when the budget is used up finishes.": "Mesi e giorni sono contati in UTC; gli orari sono mostrati nel tuo fuso orario. Un turno già in corso quando il budget si esaurisce arriva alla fine.",
   "The usage limits could not be loaded.": "Non è stato possibile caricare i limiti di utilizzo.",
-  "The budget renews on {{date}}.": "Il budget si rinnova il {{date}}."
+  "The budget renews on {{date}}.": "Il budget si rinnova il {{date}}.",
+  "Held to the platform maximum of {{max}}.": "Ricondotto al massimo della piattaforma di {{max}}."
 }

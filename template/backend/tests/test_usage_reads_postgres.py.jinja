@@ -364,29 +364,6 @@ async def test_the_database_refuses_limits_out_of_their_bounds(company: Company,
                 await db.execute(text(f"UPDATE organizations SET {column} = :v WHERE id = :o"), {"v": value, "o": company.id})
 
 
-@pytest.mark.parametrize(
-    ("setting", "cap_setting", "maximum"),
-    [
-        ("USAGE_MONTHLY_BUDGET", "USAGE_MONTHLY_BUDGET_CAP", MAX_MONTHLY_BUDGET),
-        ("USAGE_DAILY_TURNS_PER_USER", "USAGE_DAILY_TURNS_PER_USER_CAP", MAX_DAILY_TURNS_PER_USER),
-    ],
-)
-def test_a_platform_cap_lies_between_the_default_and_the_technical_maximum(
-    setting: str, cap_setting: str, maximum: int
-) -> None:
-    """Maintainer decision (#69): the operator may cap what owners and admins set; without a cap
-    set, the cap is the technical maximum, so nothing changes."""
-    from pydantic import ValidationError as SettingsError
-
-    from app.core.config import Settings
-
-    assert getattr(Settings(_env_file=None), cap_setting) == maximum
-    assert getattr(Settings(_env_file=None, **{setting: 100, cap_setting: 100}), cap_setting) == 100
-    for cap in (99, maximum + 1):
-        with pytest.raises(SettingsError):
-            Settings(_env_file=None, **{setting: 100, cap_setting: cap})
-
-
 async def test_the_platform_cap_bounds_what_owners_set_and_what_is_in_force(
     client: AsyncClient, company: Company, database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:

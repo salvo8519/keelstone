@@ -19,9 +19,15 @@ import useCustomToast from "@/hooks/useCustomToast"
 import { N_, t } from "@/i18n"
 import { formatDateTime } from "@/lib/dates"
 import { formatCount } from "@/lib/numbers"
-import { boundedInteger, CUSTOM, NONE } from "@/lib/periods"
+import { NONE } from "@/lib/periods"
 import { onOrganization, tenantQueryOptions } from "@/lib/session"
-import { type BudgetState, budgetState } from "@/lib/usage"
+import {
+  type BudgetState,
+  budgetState,
+  type LimitDraft,
+  limitDraft,
+  limitValue,
+} from "@/lib/usage"
 import { handleError } from "@/utils"
 
 const usageLimitsQueryKey = ["usage", "limits"]
@@ -37,27 +43,6 @@ const STATE: Record<BudgetState, { tone: StatusTone; label: string }> = {
     label: N_("Monthly budget used up: new agent turns are refused"),
   },
 }
-
-// One limit as the form holds it: the platform default (NONE) or a custom number, as typed.
-interface Draft {
-  choice: string
-  custom: string
-}
-
-const draftOf = (value: number | null | undefined): Draft =>
-  value
-    ? { choice: CUSTOM, custom: String(value) }
-    : { choice: NONE, custom: "" }
-
-// The value a draft sends: null for the default, the number, or undefined when it is refused.
-const draftValue = (
-  draft: Draft,
-  min: number,
-  max: number,
-): number | null | undefined =>
-  draft.choice === NONE
-    ? null
-    : (boundedInteger(draft.custom, min, max) ?? undefined)
 
 export const UsageLimits = ({
   organizationId,
@@ -109,16 +94,23 @@ interface LimitsFormProps {
 
 // The form starts from the limits in force (mounted again when they change).
 const LimitsForm = ({ limits, saving, onSave }: LimitsFormProps) => {
-  const [budget, setBudget] = useState<Draft>(draftOf(limits.monthly_budget))
-  const [turns, setTurns] = useState<Draft>(
-    draftOf(limits.daily_turns_per_user),
+  // A value stored above a cap lowered later starts at the cap, with a notice.
+  const budgetStart = limitDraft(
+    limits.monthly_budget,
+    limits.max_monthly_budget,
   )
-  const budgetValue = draftValue(
+  const turnsStart = limitDraft(
+    limits.daily_turns_per_user,
+    limits.max_daily_turns_per_user,
+  )
+  const [budget, setBudget] = useState<LimitDraft>(budgetStart.draft)
+  const [turns, setTurns] = useState<LimitDraft>(turnsStart.draft)
+  const budgetValue = limitValue(
     budget,
     limits.min_monthly_budget,
     limits.max_monthly_budget,
   )
-  const turnsValue = draftValue(
+  const turnsValue = limitValue(
     turns,
     limits.min_daily_turns_per_user,
     limits.max_daily_turns_per_user,
@@ -160,6 +152,7 @@ const LimitsForm = ({ limits, saving, onSave }: LimitsFormProps) => {
           max={limits.max_monthly_budget}
           customLabel={t("Custom, in tokens")}
           unit={t("tokens")}
+          heldToCap={budgetStart.heldToCap}
           disabled={saving}
         />
         <LimitField
@@ -172,6 +165,7 @@ const LimitsForm = ({ limits, saving, onSave }: LimitsFormProps) => {
           max={limits.max_daily_turns_per_user}
           customLabel={t("Custom, in turns")}
           unit={t("turns")}
+          heldToCap={turnsStart.heldToCap}
           disabled={saving}
         />
       </div>
@@ -208,14 +202,16 @@ const LimitsForm = ({ limits, saving, onSave }: LimitsFormProps) => {
 interface LimitFieldProps {
   id: string
   label: string
-  draft: Draft
-  onChange: (draft: Draft) => void
+  draft: LimitDraft
+  onChange: (draft: LimitDraft) => void
   platformDefault: number
   min: number
   max: number
   customLabel: string
   unit: string
   disabled: boolean
+  /** The value stored is above the platform cap and is held to it. */
+  heldToCap: boolean
 }
 
 // One limit: the platform default, or a whole number from `min` to `max`.
@@ -226,6 +222,7 @@ const LimitField = ({
   min,
   max,
   unit,
+  heldToCap,
   ...field
 }: LimitFieldProps) => (
   <PresetOrCustom
@@ -244,12 +241,19 @@ const LimitField = ({
     onCustomChange={(custom) => onChange({ ...draft, custom })}
     input={{ kind: "number", min, max, unit }}
     error={
-      draftValue(draft, min, max) === undefined
+      limitValue(draft, min, max) === undefined
         ? t("Enter a whole number from {{min}} to {{max}}.", {
             min: formatCount(min),
             max: formatCount(max),
           })
         : null
+    }
+    hint={
+      heldToCap
+        ? t("Held to the platform maximum of {{max}}.", {
+            max: formatCount(max),
+          })
+        : undefined
     }
   />
 )

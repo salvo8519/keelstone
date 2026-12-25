@@ -224,6 +224,10 @@ class Settings(BaseSettings):
         env_file=find_env_file(),
         env_ignore_empty=True,
         extra="ignore",
+        # Keelstone: a refused setting is reported by name and reason, without the values: pydantic
+        # quoted the input (every variable of the environment for a rule across settings), so a
+        # startup error could print characters of a secret.
+        hide_input_in_errors=True,
     )
 
     PROJECT_NAME: str = "{{ project_name }}"
