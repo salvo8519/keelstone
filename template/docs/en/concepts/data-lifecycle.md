@@ -298,16 +298,19 @@ are checked by the API and by the database. Months and days are calendar months 
 The answer of `GET /usage/limits` gives the tokens the month has used, the share of the budget,
 the highest warning threshold reached and when the budget renews (`budget_resets_at`): the Usage
 screen warns from 80% and at 100%, and shows that moment in the reader's time zone. At 100%, a
-new turn is refused before its prompt is stored or the model runs, with the code
-`budget_exhausted`; it starts again as soon as an owner or admin raises the budget. A person who
+new turn is refused before the model runs, with the code `budget_exhausted`, and leaves no
+conversation, prompt or turn start; it starts again as soon as an owner or admin raises the budget. A person who
 has started the turns allowed today gets `turn_quota_exhausted`. Both refusals carry `resets_at`,
 the moment the limit renews in ISO 8601 (UTC), for the client to show in local time, and their
 message names that moment in UTC. A turn already running when the budget is reached finishes,
 and its answers to the agent's questions and its resumes after an approval are not refused.
 
-The quota counts turns as they start: the platform records each admitted turn in `turn_starts`
-before the model runs, in the transaction of the check and under a lock per person and
-organization, so turns started at once from several tabs are counted one after the other. A turn
+The quota counts turns as they start: the admission is the last step before the turn's
+conversation and prompt are committed, and the platform records each admitted turn in
+`turn_starts` in the transaction of the check, under a lock per person and organization, so turns
+started at once from several tabs are counted one after the other. A turn that waits more than a
+few seconds for that lock, or whose check cannot run, is refused with `turn_failed`; a turn whose
+conversation or prompt is not committed after its admission has its start withdrawn. A turn
 resumed after an approval is the same turn and is not counted again. The budget counts the
 tokens of model calls already recorded, each written when its call ends: a turn started while the
 calls of earlier turns are still running is admitted on the tokens recorded so far, and may pass

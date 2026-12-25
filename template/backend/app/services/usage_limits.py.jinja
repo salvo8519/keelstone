@@ -6,20 +6,24 @@ after each run and logs a low balance; it refuses nothing before a turn and coun
 person. They are new, on Keelstone's usage metering (``usage_daily``, decision record 0001) and
 the turn starts (``turn_starts``), with the bounds and thresholds of app/core/usage_limits.py.
 
-``admit_turn`` is the check a new turn passes (``persist_user_turn`` in app/services/agent.py):
-the organization's token budget of the month, then the turns the person started today; an
-admitted turn is recorded as started in the same transaction, under a lock per person and
-organization, so turns started at once are counted one after the other. The budget counts the
+``admit_turn`` is the check a new turn passes (``persist_user_turn`` in app/services/agent.py,
+the last step before the turn's conversation and prompt are committed): the organization's token
+budget of the month, then the turns the person started today; an admitted turn is recorded as
+started in the same transaction, under a lock per person and organization (waited for at most
+``ADMISSION_LOCK_TIMEOUT``), so turns started at once are counted one after the other. A turn
+whose conversation or prompt is then not committed withdraws its start (``withdraw_turn``). The budget counts the
 tokens of model calls already recorded: turns started before the calls of earlier turns end may
 pass a budget those calls use up, and a turn running when the budget is reached finishes
 (maintainer decisions). It runs in a system session: members read no usage, and only the
 platform writes turn starts.
 """
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import usage_limits
@@ -34,13 +38,21 @@ from app.schemas.usage import UsageLimits, UsageLimitsUpdate
 {%- endif %}
 
 
+logger = logging.getLogger(__name__)
+
+# How long an admission waits for the lock of the person's turns (the admission of another of
+# their turns) before it fails, which refuses the turn.
+ADMISSION_LOCK_TIMEOUT = "3s"
+
+
 @dataclass(frozen=True)
 class Admission:
     """What a new turn found: when the limit it reached renews (the budget or the quota), or
-    neither when it was admitted and recorded as started."""
+    neither when it was admitted and recorded as started (``start_id``)."""
 
     budget_resets_at: datetime | None = None
     quota_resets_at: datetime | None = None
+    start_id: UUID | None = None
 
 
 def budget_in_force(organization: Organization) -> int:
@@ -59,6 +71,7 @@ async def admit_turn(
     now = now or datetime.now(UTC)
     organization_id = UUID(str(organization_id))
     async with system_session("agent turn: budget and quota") as db:
+        await db.execute(text(f"SET LOCAL lock_timeout = '{ADMISSION_LOCK_TIMEOUT}'"))
         organization = await organization_repo.get_by_id(db, organization_id)
         if organization is None:
             # The turn's organization was checked a moment ago: a failure, which refuses the turn.
@@ -70,8 +83,20 @@ async def admit_turn(
         turns = await usage_event_repo.turns_since(db, organization_id, user_id, usage_limits.day_start(now))
         if turns >= daily_turns_in_force(organization):
             return Admission(quota_resets_at=usage_limits.quota_resets_at(now))
-        await usage_event_repo.record_turn_start(db, organization_id=organization_id, user_id=user_id, turn_id=turn_id)
-    return Admission()
+        start_id = await usage_event_repo.record_turn_start(
+            db, organization_id=organization_id, user_id=user_id, turn_id=turn_id
+        )
+    return Admission(start_id=start_id)
+
+
+async def withdraw_turn(start_id: UUID) -> None:
+    """Delete the start of an admitted turn whose conversation or prompt was not committed: the
+    turn did not run. A failure is logged; the start then counts until the day ends."""
+    try:
+        async with system_session("agent turn: withdraw a turn start") as db:
+            await usage_event_repo.delete_turn_start(db, start_id)
+    except Exception:
+        logger.warning("turn_start_not_withdrawn", exc_info=True)
 {%- if use_jwt %}
 
 

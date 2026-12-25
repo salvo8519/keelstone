@@ -178,9 +178,16 @@ async def turns_since(db: AsyncSession, organization_id: UUID, user_id: UUID, st
     return int((await db.execute(query)).scalar_one())
 
 
-async def record_turn_start(db: AsyncSession, *, organization_id: UUID, user_id: UUID, turn_id: UUID | None) -> None:
-    db.add(TurnStart(organization_id=organization_id, user_id=user_id, turn_id=turn_id))
+async def record_turn_start(db: AsyncSession, *, organization_id: UUID, user_id: UUID, turn_id: UUID | None) -> UUID:
+    """Record a turn start; its id."""
+    start = TurnStart(organization_id=organization_id, user_id=user_id, turn_id=turn_id)
+    db.add(start)
     await db.flush()
+    return start.id
+
+
+async def delete_turn_start(db: AsyncSession, start_id: UUID) -> None:
+    await db.execute(delete(TurnStart).where(TurnStart.id == start_id))
 
 
 async def delete_turn_starts(db: AsyncConnection, *, before: date) -> int:

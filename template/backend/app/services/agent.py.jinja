@@ -13,6 +13,7 @@ Framework-specific concerns (multimodal input, streaming events) stay in the rou
 import logging
 from collections.abc import Awaitable
 from enum import StrEnum
+from string import Formatter
 from typing import Any, TypeVar
 {%- if use_database %}
 import json
@@ -222,10 +223,27 @@ async def send_error(
 ) -> bool:
     """Keelstone: send an ``error`` event with its stable code, a translated message (with the
     ``values`` it names) and the ``details`` of the code (``TurnRefused.details``)."""
-    message = gettext(AGENT_ERROR_MESSAGES[code])
-    if values:
-        message = message.format_map(values)
+    message = error_message(code, values or {})
     return await send_event(websocket, "error", {"code": code.value, "message": message, **details})
+
+
+def _placeholders(template: str) -> set[str]:
+    return {name for _, name, _, _ in Formatter().parse(template) if name is not None}
+
+
+def error_message(code: AgentError, values: dict[str, str]) -> str:
+    """Keelstone (#69): the translated message of ``code`` with the ``values`` it names. A
+    translation whose placeholders differ from the English text's (dropped, renamed, malformed)
+    gives way to the English text, so the values are never lost and the event is always sent."""
+    source = AGENT_ERROR_MESSAGES[code]
+    translated = gettext(source)
+    for template in (translated, source):
+        try:
+            if _placeholders(template) == _placeholders(source):
+                return template.format_map(values)
+        except (KeyError, IndexError, ValueError):
+            continue
+    return source
 
 
 async def send_refusal(websocket: WebSocket, refused: "TurnRefused") -> bool:
@@ -413,7 +431,7 @@ async def _persist_user_turn(
     if requested_conversation_id is not None and not _is_uuid(requested_conversation_id):
         raise NotFoundError(message="Conversation not found")
     try:
-        async with get_db_context() as db:
+        async with {% if enable_teams and use_postgresql and websocket_auth_jwt %}_TurnStart() as start, {% endif %}get_db_context() as db:
             conv_service = get_conversation_service(db)
 {%- if enable_teams and websocket_auth_jwt %}
             # Keelstone: the connection's organization is checked at every turn (membership_refusal,
@@ -421,13 +439,6 @@ async def _persist_user_turn(
             # running turns charged to it.
             if active_organization is not None:
                 refusal = await membership_refusal(db, user.id, active_organization)
-{%- if use_postgresql %}
-                # Keelstone (block B, #69): a turn in a new conversation is refused by the budget
-                # or the quota before the conversation is created; one that continues a
-                # conversation, once the conversation's organization is checked (below).
-                if refusal is None and not (requested_conversation_id or current_conversation_id):
-                    refusal = await limit_refusal(active_organization, user.id)
-{%- endif %}
 {%- endif %}
 
             # Keelstone: a turn that continues the connection's conversation without naming it
@@ -461,10 +472,6 @@ async def _persist_user_turn(
                     raise NotFoundError(message="Conversation not found")
                 if active_organization is not None:
                     organization_id = str(active_organization)
-{%- if websocket_auth_jwt %}
-                    if refusal is None:
-                        refusal = await limit_refusal(active_organization, user.id)
-{%- endif %}
 {%- endif %}
                 if {% if enable_teams %}refusal is None and {% endif %}not conv.title and user_message:
                     await conv_service.update_conversation(
@@ -505,6 +512,15 @@ async def _persist_user_turn(
 {%- if enable_teams %}
             if refusal is None:
                 await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
+{%- if use_postgresql and websocket_auth_jwt %}
+            # Keelstone (block B, #69): the last step before the conversation and the prompt are
+            # committed: the budget and the quota admit the turn and record its start, which
+            # ``_TurnStart`` withdraws if the commit fails. A refused turn leaves nothing.
+            if refusal is None and active_organization is not None:
+                refusal = await limit_refusal(active_organization, user.id, start)
+                if refusal is not None:
+                    await db.rollback()
+{%- endif %}
 {%- else %}
             await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
 {%- endif %}
@@ -587,17 +603,35 @@ async def membership_refusal(db: Any, user_id: Any, organization_id: UUID | str)
 {%- if use_postgresql %}
 
 
-async def limit_refusal(organization_id: UUID | str, user_id: Any) -> TurnRefused | None:
+class _TurnStart:
+    """Keelstone (block B, #69): the start an admitted turn recorded, withdrawn when the request
+    transaction around it fails (the turn does not run). Entered before that transaction, so it
+    sees the failure of its commit."""
+
+    def __init__(self) -> None:
+        self.start_id: UUID | None = None
+
+    async def __aenter__(self) -> "_TurnStart":
+        return self
+
+    async def __aexit__(self, kind: type[BaseException] | None, *_: object) -> None:
+        if kind is not None and self.start_id is not None:
+            await usage_limits.withdraw_turn(self.start_id)
+
+
+async def limit_refusal(organization_id: UUID | str, user_id: Any, start: _TurnStart) -> TurnRefused | None:
     """Keelstone (block B, #69): admit a new turn by the budget and the quota of the organization
-    and record its start (``usage_limits.admit_turn``), or refuse it with when the limit renews
-    (``resets_at``, ISO 8601 in UTC, for the client to show in local time). Not checked when a
-    paused turn goes on: a turn already running finishes. A check that cannot run refuses the
-    turn."""
+    and record its start in ``start`` (``usage_limits.admit_turn``), or refuse it with when the
+    limit renews (``resets_at``, ISO 8601 in UTC, for the client to show in local time). Not
+    checked when a paused turn goes on: a turn already running finishes. A check that cannot run
+    (its lock not obtained within ``usage_limits.ADMISSION_LOCK_TIMEOUT``, the database
+    unavailable) refuses the turn with ``turn_failed``."""
     try:
         admission = await usage_limits.admit_turn(organization_id, user_id, turn_id=_turn_uuid())
     except Exception:
         logger.warning("turn_limit_check_unavailable", exc_info=True)
         return TurnRefused(AgentError.TURN_FAILED)
+    start.start_id = admission.start_id
     if admission.budget_resets_at is not None:
         return _limit_refused(AgentError.BUDGET_EXHAUSTED, admission.budget_resets_at)
     if admission.quota_resets_at is not None:

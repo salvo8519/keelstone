@@ -314,8 +314,13 @@ async def test_usage_is_read_by_the_admins_of_its_organization_only(database: Se
         await db.commit()
     await _record(database, _events(org_a, member_a, 10, ["m", "m"]))
     await _record(database, _events(org_b, owner_b, 20, ["m", "m"]))
+    # Keelstone (#69): the turns people started, which the daily quota counts.
+    async with database.system() as db:
+        for org, user in ((org_a, member_a), (org_b, owner_b)):
+            await insert_row(db, "turn_starts", organization_id=org, user_id=user)
+        await db.commit()
 
-    for table in ("usage_events", "usage_daily"):
+    for table in ("usage_events", "usage_daily", "turn_starts"):
         assert set(await _visible(database, Principal(user_id=owner_a, organization_id=org_a), table)) == {org_a}
         assert set(await _visible(database, Principal(user_id=owner_b, organization_id=org_b), table)) == {org_b}
         assert await _visible(database, Principal(user_id=member_a, organization_id=org_a), table) == []
@@ -332,12 +337,16 @@ async def test_usage_is_read_by_the_admins_of_its_organization_only(database: Se
         "INSERT INTO usage_events (id, organization_id, provider, model) VALUES (gen_random_uuid(), :o, 'p', 'm')",
         "UPDATE usage_daily SET input_tokens = 0 WHERE organization_id = :o",
         "DELETE FROM usage_events WHERE organization_id = :o",
+        "INSERT INTO turn_starts (id, organization_id) VALUES (gen_random_uuid(), :o)",
+        "UPDATE turn_starts SET started_at = now() - interval '2 days' WHERE organization_id = :o",
+        "DELETE FROM turn_starts WHERE organization_id = :o",
     ):
         with acting_as(Principal(user_id=owner_a, organization_id=org_a)):
             async with database.app() as db:
                 with pytest.raises(DBAPIError, match="permission denied"):
                     await db.execute(text(statement), {"o": org_a})
     assert await _count(database, where=f"organization_id = '{org_a}'") == 2
+    assert await _count(database, "turn_starts", f"organization_id = '{org_a}'") == 1
 
 
 async def test_concurrent_writes_to_the_same_daily_totals_do_not_deadlock(database: SegregatedDatabase) -> None:
@@ -1081,6 +1090,105 @@ async def test_two_turns_started_before_any_model_call_ends_count_two(
         await usage_metering.finish_writes()
     assert turns.errors() == ["turn_quota_exhausted"]
     assert await _turn_starts(database, turns.user.id) == 1
+
+
+async def test_a_turn_whose_conversation_is_not_committed_after_its_admission_leaves_no_turn_start(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The admission is the last step before the request transaction commits; a commit that
+    fails after it withdraws the turn start: the turn did not run and does not use the quota."""
+    from app.db.session import _managed_session
+    from app.services import agent as agent_service
+
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+
+        @asynccontextmanager
+        async def commit_fails() -> AsyncIterator[AsyncSession]:
+            async with _managed_session(database.app) as session:
+                yield session
+                raise ConnectionResetError("the connection was lost at the commit")
+
+        monkeypatch.setattr(agent_service, "get_db_context", commit_fails)
+        await turns.turn({"message": "hello"})
+        started = await _turn_starts(database, turns.user.id)
+    assert turns.errors() == ["turn_not_recorded"]
+    assert started == 0 and calls == []
+
+
+async def test_a_prompt_that_cannot_be_stored_leaves_no_turn_start(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await turns.turn({"message": "hello\x00"})
+        started = await _turn_starts(database, turns.user.id)
+    assert turns.errors() == ["turn_not_recorded"]
+    assert started == 0 and calls == []
+
+
+async def test_an_admission_that_waits_too_long_for_its_lock_refuses_the_turn(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The admission waits at most ADMISSION_LOCK_TIMEOUT for the lock of the person's turns."""
+    from app.services import usage_limits as usage_limits_service
+
+    monkeypatch.setattr(usage_limits_service, "ADMISSION_LOCK_TIMEOUT", "200ms")
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        async with database.system() as holder:
+            key = f"turn_starts:{turns.company}:{turns.user.id}"
+            await holder.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": key})
+            await turns.turn({"message": "and now?"})
+            await holder.rollback()
+        started = await _turn_starts(database, turns.user.id)
+    assert turns.errors() == ["turn_failed"]
+    assert started == 0 and calls == []
+
+
+@pytest.mark.parametrize(
+    "translated",
+    ["Budget esaurito.", "Budget esaurito fino al {reset}.", "Budget esaurito fino al {resets_at"],
+    ids=["dropped", "renamed", "malformed"],
+)
+def test_a_translation_that_loses_the_reset_time_gives_way_to_the_english_text(
+    monkeypatch: pytest.MonkeyPatch, translated: str
+) -> None:
+    from app.services import agent as agent_service
+    from app.services.agent import AGENT_ERROR_MESSAGES, AgentError, error_message
+
+    values = {"resets_at": "2027-01-01 00:00 UTC"}
+    monkeypatch.setattr(agent_service, "gettext", lambda _message: translated)
+    assert error_message(AgentError.BUDGET_EXHAUSTED, values) == AGENT_ERROR_MESSAGES[
+        AgentError.BUDGET_EXHAUSTED
+    ].format_map(values)
+    monkeypatch.setattr(agent_service, "gettext", lambda _message: "I nuovi turni ripartono dal {resets_at}.")
+    assert error_message(AgentError.BUDGET_EXHAUSTED, values) == "I nuovi turni ripartono dal 2027-01-01 00:00 UTC."
+
+
+async def test_a_limit_check_that_fails_is_logged_without_the_values_of_its_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The traceback of ``turn_limit_check_unavailable`` goes through the redaction of the logs."""
+    import io
+
+    from app.core.logging import _AppHandler, setup_logging
+    from app.services import agent as agent_service
+
+    async def failing(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("admission failed for someone@example.com")
+
+    monkeypatch.setattr(agent_service.usage_limits, "admit_turn", failing)
+    setup_logging(level="INFO", fmt="json")
+    stream = io.StringIO()
+    next(h for h in logging.getLogger().handlers if isinstance(h, _AppHandler)).setStream(stream)
+    try:
+        refused = await agent_service.limit_refusal(uuid.uuid4(), uuid.uuid4(), agent_service._TurnStart())
+    finally:
+        setup_logging()
+    lines = [line for line in stream.getvalue().splitlines() if "turn_limit_check_unavailable" in line]
+    assert refused is not None and refused.code == "turn_failed"
+    assert lines and "someone@example.com" not in lines[0] and "[EMAIL_REDACTED]" in lines[0]
 {%- if use_pydantic_ai %}
 
 

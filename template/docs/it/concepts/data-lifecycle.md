@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: b8838667472c
+source_hash: 811b053293fd
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -324,17 +324,21 @@ dal database. Mesi e giorni sono mesi e giorni di calendario in UTC.
 La risposta di `GET /usage/limits` indica i token usati nel mese, la quota del budget, la soglia di
 avviso più alta raggiunta e il momento in cui il budget si rinnova (`budget_resets_at`): la
 schermata Consumi avvisa dall'80% e al 100%, e mostra quel momento nel fuso orario di chi legge.
-Al 100% un nuovo turno è rifiutato prima che il suo prompt sia salvato o il modello eseguito, con
-il codice `budget_exhausted`; riparte appena un owner o un admin aumenta il budget. Una persona
+Al 100% un nuovo turno è rifiutato prima che il modello sia eseguito, con il codice
+`budget_exhausted`, e non lascia conversazione, prompt o avvio del turno; riparte appena un owner o un admin aumenta il budget. Una persona
 che ha avviato i turni consentiti per oggi riceve `turn_quota_exhausted`. Entrambi i rifiuti
 riportano `resets_at`, il momento in cui il limite si rinnova in ISO 8601 (UTC), che il client
 mostra nell'ora locale, e il loro messaggio indica quel momento in UTC. Un turno già in corso
 quando il budget si esaurisce arriva alla fine, e le sue risposte alle domande dell'agente e le
 sue riprese dopo un'approvazione non vengono rifiutate.
 
-La quota conta i turni quando partono: la piattaforma registra ogni turno ammesso in `turn_starts`
-prima che il modello sia eseguito, nella transazione del controllo e sotto un lock per persona e
-organizzazione, quindi turni avviati insieme da più schede sono contati uno dopo l'altro. Un turno
+La quota conta i turni quando partono: l'ammissione è l'ultimo passo prima che la conversazione e
+il prompt del turno siano confermati, e la piattaforma registra ogni turno ammesso in
+`turn_starts` nella transazione del controllo, sotto un lock per persona e organizzazione, quindi
+turni avviati insieme da più schede sono contati uno dopo l'altro. Un turno che attende quel lock
+per più di qualche secondo, o il cui controllo non può essere eseguito, è rifiutato con
+`turn_failed`; un turno la cui conversazione o il cui prompt non vengono confermati dopo
+l'ammissione vede ritirato il proprio avvio. Un turno
 ripreso dopo un'approvazione è lo stesso turno e non viene contato di nuovo. Il budget conta i
 token delle chiamate al modello già registrate, ognuna scritta quando la chiamata termina: un turno
 avviato mentre le chiamate di turni precedenti sono ancora in corso è ammesso sui token registrati
