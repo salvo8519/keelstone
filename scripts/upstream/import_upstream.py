@@ -7,6 +7,9 @@ Sources (both MIT, see THIRD_PARTY_NOTICES.md and PROVENANCE.md):
   changes so that Copier can render them:
   - the ``cookiecutter.`` prefix is dropped from every Jinja expression;
   - files that contain Jinja get the ``.jinja`` suffix (Copier renders only those).
+  The branches that Keelstone's fixed options never render are pruned (``prune.py``), and the
+  files that every project removes because of those options are not imported
+  (``VSTORM_PRUNED_PATHS``), so a re-sync does not bring them back.
   Its Next.js frontend is not imported.
 * fastapi/full-stack-fastapi-template: the React frontend, copied verbatim.
 
@@ -25,7 +28,13 @@ import argparse
 import re
 import shutil
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
+
+# The pruner sits next to this script; scripts/ is the root of the tooling's imports.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from upstream.prune import fixed_values, prune_text
 
 VSTORM_PROJECT_DIR = Path("template") / "{{cookiecutter.project_slug}}"
 VSTORM_HOOK = Path("template") / "hooks" / "post_gen_project.py"
@@ -40,6 +49,49 @@ VSTORM_EXCLUDED_TOP_LEVEL = {
 VSTORM_RELOCATED_TOP_LEVEL = {
     # The email loader resolves emails/ next to app/, and only backend/ is in the image.
     "emails": Path("backend") / "emails",
+}
+
+# Upstream files (relative to the generated project root, without ``.jinja``) that every
+# Keelstone project removes, because the options they serve are fixed off. Grouped by the areas
+# of prune.PRUNED_VARIABLES.
+VSTORM_PRUNED_PATHS: dict[str, tuple[str, ...]] = {
+    # Credit billing: the upstream hook removes these whenever billing or credits are off.
+    "billing": (
+        ".claude/skills/billing-stripe",
+        "backend/app/api/routes/v1/billing.py",
+        "backend/app/commands/sync_stripe_plans.py",
+        "backend/app/db/models/credit_transaction.py",
+        "backend/app/db/models/plan.py",
+        "backend/app/db/models/stripe_event.py",
+        "backend/app/db/models/subscription.py",
+        "backend/app/repositories/credit_transaction.py",
+        "backend/app/repositories/plan.py",
+        "backend/app/repositories/stripe_event.py",
+        "backend/app/repositories/subscription.py",
+        "backend/app/repositories/usage_event.py",
+        "backend/app/schemas/billing.py",
+        "backend/app/services/anomaly_detection.py",
+        "backend/app/services/billing",
+        "backend/app/services/usage.py",
+        "backend/app/worker/tasks/anomaly_tasks.py",
+        "backend/app/worker/tasks/cleanup_tasks.py",
+        "backend/app/worker/tasks/email_tasks.py",
+        "backend/tests/test_stripe_seats.py",
+        # Emails that only the billing services send (after the move of emails/ to backend/).
+        *(
+            f"backend/emails/compiled/{name}.{kind}"
+            for name in (
+                "low_credits",
+                "payment_failed",
+                "payment_succeeded",
+                "subscription_canceled",
+                "subscription_changed",
+                "trial_ending",
+                "trial_expired",
+            )
+            for kind in ("html", "txt")
+        ),
+    ),
 }
 
 JINJA_MARKERS = ("{{", "{%", "{#")
@@ -85,7 +137,15 @@ def _convert_text(text: str) -> str:
     return text.replace("cookiecutter.", "")
 
 
-def import_vstorm(vstorm_root: Path, dest: Path) -> int:
+def _pruned_path(rel: Path) -> bool:
+    return any(
+        rel == Path(pruned) or Path(pruned) in rel.parents
+        for paths in VSTORM_PRUNED_PATHS.values()
+        for pruned in paths
+    )
+
+
+def import_vstorm(vstorm_root: Path, dest: Path, fixed: Mapping[str, Any]) -> int:
     src_root = vstorm_root / VSTORM_PROJECT_DIR
     if not src_root.is_dir():
         raise FileNotFoundError(src_root)
@@ -98,11 +158,14 @@ def import_vstorm(vstorm_root: Path, dest: Path) -> int:
             continue
         if rel.parts[0] in VSTORM_RELOCATED_TOP_LEVEL:
             rel = VSTORM_RELOCATED_TOP_LEVEL[rel.parts[0]].joinpath(*rel.parts[1:])
-        target = dest / Path(_convert_text(str(rel)))
+        rel = Path(_convert_text(str(rel)))
+        if _pruned_path(rel):
+            continue
+        target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         if _is_text(src):
             text = src.read_text(encoding="utf-8")
-            converted = _house_style(_convert_text(text))
+            converted = prune_text(_house_style(_convert_text(text)), fixed)
             if any(marker in converted for marker in JINJA_MARKERS):
                 target = target.with_name(target.name + ".jinja")
             target.write_text(converted, encoding="utf-8")
@@ -111,7 +174,7 @@ def import_vstorm(vstorm_root: Path, dest: Path) -> int:
         shutil.copymode(src, target)
         count += 1
     hook = vstorm_root / VSTORM_HOOK
-    hook_text = _house_style(_convert_text(hook.read_text(encoding="utf-8")))
+    hook_text = prune_text(_house_style(_convert_text(hook.read_text(encoding="utf-8"))), fixed)
     (dest / POST_GEN_NAME).write_text(hook_text, encoding="utf-8")
     return count
 
@@ -143,6 +206,12 @@ def main(argv: list[str] | None = None) -> int:
         "--official", type=Path, required=True, help="clone of fastapi/full-stack-fastapi-template"
     )
     parser.add_argument("--dest", type=Path, required=True, help="empty directory to import into")
+    parser.add_argument(
+        "--context",
+        type=Path,
+        default=Path("copier/vstorm.yml"),
+        help="values of the fixed options whose branches are pruned",
+    )
     args = parser.parse_args(argv)
 
     if args.dest.exists() and any(args.dest.iterdir()):
@@ -150,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     args.dest.mkdir(parents=True, exist_ok=True)
 
-    n_backend = import_vstorm(args.vstorm, args.dest)
+    n_backend = import_vstorm(args.vstorm, args.dest, fixed_values(args.context))
     n_frontend = import_official_frontend(args.official, args.dest)
     print(f"imported {n_backend} files from vstorm, {n_frontend} from the official frontend")
     return 0

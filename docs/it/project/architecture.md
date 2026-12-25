@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: 7569bc328325
+source_hash: ea02df222920
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -282,7 +282,7 @@ che altri moduli leggono. Nessuna impostazione morta; il decision record 0005 re
 | Funzione "tabelle che esistono" nelle migrazioni | 7 | `k0004:27`, `k0006:46`, `k0008:34`, `k0011:66`, `k0021:78`, `k0023:143`, `k0024:91` |
 | Un task scritto una volta per backend | 97 rami per backend in 25 moduli di `app/` | `app/worker/tasks/rag_tasks.py` (13 rami), `storage_tasks.py` (9), `rag_sweep_tasks.py` (6), `retention_tasks.py`, `outbox_tasks.py`, `account_deletion_tasks.py` (5 ciascuno), `app/services/rag_sync.py` (6), `sync_source.py`, `rag_document.py` (4 ciascuno) |
 | Costanti di accodamento | 2 copie ciascuna | `ENQUEUE_TIMEOUT` a `outbox_tasks.py:27` e `account_deletion_tasks.py:27`; `PUBLISH_RETRY_POLICY` a `outbox_tasks.py:59` e `account_deletion_tasks.py:48`; `enqueue_drain` ed `enqueue_purge` tre volte ciascuna |
-| Pianificazioni | 3 copie di ciascuna | Da `app/worker/tasks/schedules.py:35` a `:80`, da `app/worker/celery_app.py:53` a `:105`, da `app/worker/arq_app.py:108` a `:125`. Sono già divergenti: l'avviso di credito basso gira ogni quattro ore su Celery e ogni ora su ARQ (codice morto oggi, ma la divergenza è reale) |
+| Pianificazioni | 3 copie di ciascuna | Da `app/worker/tasks/schedules.py:35` a `:80`, da `app/worker/celery_app.py:53` a `:105`, da `app/worker/arq_app.py:108` a `:125`. Erano già divergenti: l'avviso di credito basso girava ogni quattro ore su Celery e ogni ora su ARQ (codice morto, tolto con la fatturazione a crediti in #108, ma la divergenza era reale) |
 | Scrittori di eventi di outbox | 2 linguaggi | `enqueue` in Python (`app/services/outbox.py:159`) e `INSERT INTO outbox_events` in SQL (`app/db/tenancy.py:1250`, `:1336`): tipi e chiavi di idempotenza sono scritti in entrambi |
 | Passi di conservazione | 5 pianificazioni, 1 lease | Solo `usage_metering.maintain` prende il lease `retention_runs`; potatura dell'outbox, purge degli account, pulizia dello storage e pulizia dei job RAG hanno pianificazioni proprie. La conservazione di sessioni e lineage delle chiavi vive nel modulo della misura dei consumi |
 

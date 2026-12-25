@@ -1,67 +1,4 @@
 {%- if enable_teams and enable_rag and use_jwt %}
-{%- if use_sqlmodel %}
-"""KnowledgeBase model — scoped RAG collections (personal / org / app)."""
-
-import enum
-import uuid
-
-from sqlalchemy import Boolean, Column, ForeignKey, String
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
-from sqlmodel import Field, SQLModel
-
-from app.db.base import TimestampMixin
-
-
-class KBScope(enum.StrEnum):
-    PERSONAL = "personal"
-    ORG = "org"
-    APP = "app"
-
-
-class KnowledgeBase(TimestampMixin, SQLModel, table=True):
-    """Named, scoped wrapper around a vector-store collection."""
-
-    __tablename__ = "knowledge_bases"
-
-    id: uuid.UUID = Field(
-        default_factory=uuid.uuid4,
-        sa_column=Column(PG_UUID(as_uuid=True), primary_key=True),
-    )
-    name: str = Field(sa_column=Column(String(128), nullable=False))
-    description: str | None = Field(default=None, sa_column=Column(String(500), nullable=True))
-    scope: str = Field(
-        default=KBScope.PERSONAL.value,
-        sa_column=Column(String(16), nullable=False, default=KBScope.PERSONAL.value, index=True),
-    )
-    # Keelstone: one knowledge base per collection; its vectors carry that knowledge base's tenant.
-    collection_name: str = Field(sa_column=Column(String(255), nullable=False, index=True, unique=True))
-    is_default: bool = Field(
-        default=False,
-        sa_column=Column(Boolean, nullable=False, default=False),
-    )
-    owner_user_id: uuid.UUID | None = Field(
-        default=None,
-        sa_column=Column(
-            PG_UUID(as_uuid=True),
-            ForeignKey("users.id", ondelete="SET NULL"),
-            nullable=True,
-            index=True,
-        ),
-    )
-    organization_id: uuid.UUID | None = Field(
-        default=None,
-        sa_column=Column(
-            PG_UUID(as_uuid=True),
-            ForeignKey("organizations.id", ondelete="SET NULL"),
-            nullable=True,
-            index=True,
-        ),
-    )
-
-    def __repr__(self) -> str:
-        return f"<KnowledgeBase(id={self.id}, name={self.name!r}, scope={self.scope})>"
-
-{%- elif use_sqlalchemy %}
 """KnowledgeBase model — scoped RAG collections (personal / org / app)."""
 
 import enum
@@ -109,8 +46,6 @@ class KnowledgeBase(TimestampMixin, Base):
 
     def __repr__(self) -> str:
         return f"<KnowledgeBase(id={self.id}, name={self.name!r}, scope={self.scope})>"
-
-{%- endif %}
 {%- else %}
 """KnowledgeBase model — not configured (enable_teams, enable_rag, or use_jwt is false)."""
 {%- endif %}

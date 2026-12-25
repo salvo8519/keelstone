@@ -18,11 +18,7 @@ from sqlalchemy.engine import make_url
 
 from app.core.config import settings
 from app.db import memory_pool
-{%- if use_sqlmodel %}
-from sqlmodel import SQLModel
-{%- else %}
 from app.db.base import Base
-{%- endif %}
 from app.db.memory_pool import CappedMemoryStore, MemoryQuotaExceededError
 from app.db.migration_filters import EXTERNALLY_MANAGED_TABLES, include_name
 from app.services.user_memory import forget_user_memory
@@ -116,7 +112,7 @@ async def test_autogenerate_leaves_the_memory_tables_alone(store) -> None:
             context = MigrationContext.configure(
                 connection, opts={"include_name": include_name}
             )
-            diff = compare_metadata(context, {% if use_sqlmodel %}SQLModel{% else %}Base{% endif %}.metadata)
+            diff = compare_metadata(context, Base.metadata)
     finally:
         engine.dispose()
 

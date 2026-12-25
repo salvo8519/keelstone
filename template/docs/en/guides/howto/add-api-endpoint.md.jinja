@@ -37,7 +37,6 @@ class NotificationResponse(BaseModel):
 
 ```python
 # app/db/models/notification.py
-{%- if use_sqlalchemy %}
 from uuid import uuid4
 
 from sqlalchemy import Boolean, DateTime, String, func
@@ -60,21 +59,6 @@ class Notification(Base):
     created_at: Mapped[DateTime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
-{%- elif use_sqlmodel %}
-from uuid import UUID, uuid4
-
-from sqlmodel import SQLModel, Field
-
-
-class Notification(SQLModel, table=True):
-    __tablename__ = "notifications"
-
-    id: UUID = Field(default_factory=uuid4, primary_key=True)
-    title: str = Field(max_length=255)
-    body: str = ""
-    channel: str = "email"
-    is_read: bool = False
-{%- endif %}
 ```
 
 Don't forget to import it in `app/db/models/__init__.py`.

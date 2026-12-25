@@ -31,11 +31,7 @@ dependencies = [
 {%- endif %}
     "logfire[{{ logfire_extras | join(',') }}]>=4.30.0",
 {%- endif %}
-{%- if use_sqlmodel %}
-    "sqlmodel>=0.0.38",
-{%- else %}
     "sqlalchemy[asyncio]>=2.0.40",
-{%- endif %}
     "asyncpg>=0.31.0",
     "psycopg2-binary>=2.9.0",
     "alembic>=1.18.0",
@@ -308,9 +304,6 @@ dependencies = [
 {%- endif %}
 {%- if use_slack %}
     "slack-sdk>=3.35.0",
-{%- endif %}
-{%- if enable_billing %}
-    "stripe>=11.0.0",
 {%- endif %}
 ]
 

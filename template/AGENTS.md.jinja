@@ -6,10 +6,7 @@ This file provides guidance for AI coding agents (Codex, Copilot, Cursor, Zed, O
 
 **{{ project_name }}** - FastAPI application generated with [Full-Stack AI Agent Template](https://github.com/vstorm-co/full-stack-ai-agent-template).
 
-**Stack:** FastAPI + Pydantic v2
-{%- if True %}, PostgreSQL{%- endif %}
-{%- if False %}, MongoDB{%- endif %}
-{%- if False %}, SQLite{%- endif %}
+**Stack:** FastAPI + Pydantic v2, PostgreSQL
 , JWT + API Key auth
 {%- if enable_redis %}, Redis{%- endif %}
 , {{ ai_framework }} ({{ llm_provider }})

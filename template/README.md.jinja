@@ -28,9 +28,6 @@
 {%- if use_frontend %}
 | **Frontend** | React 19, TypeScript, Vite, TanStack Router and Query, Tailwind CSS, shadcn/ui |
 {%- endif %}
-{%- if enable_billing %}
-| **Billing** | Stripe |
-{%- endif %}
 
 ---
 
@@ -204,12 +201,6 @@ GOOGLE_API_KEY=…
 
 # Single sign-on: OpenID Connect providers (see the documentation, Concepts > Sign-in)
 OIDC_PROVIDERS=[{"name": "entra", "label": "Microsoft", "issuer": "…", "client_id": "…", "client_secret": "…"}]
-{%- endif %}
-{%- if enable_billing %}
-
-# Stripe billing
-STRIPE_SECRET_KEY=sk_test_…
-STRIPE_WEBHOOK_SECRET=whsec_…
 {%- endif %}
 {%- if enable_email %}
 

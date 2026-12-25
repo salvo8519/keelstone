@@ -14,9 +14,6 @@ from app.db.tenancy import bind_organization
 {%- endif %}
 from app.schemas.organization import OrganizationCreate, OrganizationRead, OrganizationUpdate
 from app.services.file_storage import AVATAR_MAX_BYTES, AVATAR_TYPES, avatar_folder, avatar_path, replace_avatar
-{%- if enable_billing and enable_credits_system %}
-from app.services.billing.credit_service import CreditService
-{%- endif %}
 
 logger = logging.getLogger(__name__)
 
@@ -129,15 +126,6 @@ class OrganizationService:
             user_id=user_id,
             role=OrgRole.OWNER.value,
         )
-{%- if enable_billing and enable_credits_system %}
-        if settings.CREDITS_FREE_TIER_GRANT > 0:
-            try:
-                await CreditService(self.db).grant_signup_bonus(organization_id=org.id)
-            except Exception:
-                logger.exception(
-                    "free_tier_grant_failed", extra={"org_id": str(org.id)}
-                )
-{%- endif %}
         return org
 
     async def update(

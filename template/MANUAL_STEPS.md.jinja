@@ -138,20 +138,6 @@ These are used to sign JWTs and the secrets of organization API keys. Rotate at 
 - [ ] Managed: Upstash / Redis Cloud / ElastiCache. Set `REDIS_URL` in `.env`.
 {%- endif %}
 
-{%- if enable_billing %}
-
-## Stripe billing
-
-- [ ] Create account at https://dashboard.stripe.com/.
-- [ ] Get API keys (Developers → API keys): set `STRIPE_SECRET_KEY` + `STRIPE_PUBLISHABLE_KEY` in `.env`.
-- [ ] Create products + prices in Stripe Dashboard, then sync IDs to seed migration or your `plans` table.
-- [ ] Set up webhook endpoint:
-  - Endpoint URL: `https://your-backend/api/v1/billing/webhook`
-  - Events: `checkout.session.completed`, `customer.subscription.{created,updated,deleted}`, `invoice.{paid,payment_failed}`, `payment_intent.succeeded`
-  - Copy signing secret → set `STRIPE_WEBHOOK_SECRET` in `.env`.
-- [ ] Test via Stripe CLI: `stripe listen --forward-to localhost:{{ backend_port }}/api/v1/billing/webhook`.
-{%- endif %}
-
 {%- if enable_email %}
 
 ## Transactional email
@@ -214,7 +200,6 @@ These are used to sign JWTs and the secrets of organization API keys. Rotate at 
 - [ ] Run database migrations: `alembic upgrade head` (CI step or post-deploy job).
 - [ ] Smoke test `/api/v1/health` returns `{"status": "ok"}`.
 {% if use_frontend %}- [ ] Frontend loads, login → dashboard flow works.
-{% endif %}{% if enable_billing %}- [ ] Stripe webhook delivers (check Stripe Dashboard → Developers → Webhooks → recent deliveries).
 {% endif %}- [ ] Logs flowing to your aggregator.
 
 ---

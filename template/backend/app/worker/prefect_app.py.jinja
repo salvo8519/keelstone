@@ -24,18 +24,6 @@ from app.worker.tasks.rag_tasks import (
 {%- endif %}
 )
 {%- endif %}
-{%- if enable_email and enable_billing %}
-from app.worker.tasks.email_tasks import send_trial_reminders_flow
-{%- endif %}
-{%- if enable_email and enable_credits_system %}
-from app.worker.tasks.email_tasks import send_low_credits_alerts_flow
-{%- endif %}
-{%- if enable_billing and enable_credits_system %}
-from app.worker.tasks.cleanup_tasks import (
-    cleanup_usage_events_flow,
-    refresh_usage_matview_flow,
-)
-{%- endif %}
 
 logger = logging.getLogger(__name__)
 
@@ -54,28 +42,6 @@ async def main() -> None:
     deployments.append(await check_scheduled_syncs_flow.ato_deployment(
         name="rag-sync-check",
         schedules=[IntervalSchedule(interval=60)],
-    ))
-{%- endif %}
-{%- if enable_email and enable_billing %}
-    deployments.append(await send_trial_reminders_flow.ato_deployment(
-        name="trial-reminders",
-        schedules=[CronSchedule(cron="0 9 * * *", timezone="{{ timezone }}")],
-    ))
-{%- endif %}
-{%- if enable_email and enable_credits_system %}
-    deployments.append(await send_low_credits_alerts_flow.ato_deployment(
-        name="low-credits-alerts",
-        schedules=[CronSchedule(cron="0 */4 * * *", timezone="{{ timezone }}")],
-    ))
-{%- endif %}
-{%- if enable_billing and enable_credits_system %}
-    deployments.append(await cleanup_usage_events_flow.ato_deployment(
-        name="cleanup-usage-events",
-        schedules=[CronSchedule(cron="0 3 * * 0", timezone="{{ timezone }}")],
-    ))
-    deployments.append(await refresh_usage_matview_flow.ato_deployment(
-        name="refresh-usage-matview",
-        schedules=[IntervalSchedule(interval=300)],
     ))
 {%- endif %}
     logger.info("Starting Prefect runner with %d deployments", len(deployments))

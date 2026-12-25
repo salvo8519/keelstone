@@ -14,9 +14,6 @@ from app.db.models.organization import Organization, OrganizationMember
 {%- if use_postgresql %}
 from app.db.tenancy import security_schema
 {%- endif %}
-{%- if enable_credits_system %}
-from app.db.models.user import User
-{%- endif %}
 
 
 def _slugify(text: str) -> str:
@@ -142,52 +139,6 @@ async def count_members(db: AsyncSession, org_id: UUID) -> int:
         )
     )
     return result.scalar() or 0
-
-{%- if enable_billing %}
-
-
-async def get_by_stripe_customer(db: AsyncSession, customer_id: str) -> Organization | None:
-    result = await db.execute(
-        select(Organization).where(Organization.stripe_customer_id == customer_id)
-    )
-    return result.scalar_one_or_none()
-
-
-async def update_billing(
-    db: AsyncSession,
-    *,
-    db_org: Organization,
-    update_data: dict,
-) -> Organization:
-    for field, value in update_data.items():
-        setattr(db_org, field, value)
-    await db.flush()
-    await db.refresh(db_org)
-    return db_org
-{%- endif %}
-
-{%- if enable_credits_system %}
-
-
-async def get_with_low_credits(
-    db: AsyncSession, *, threshold: int
-) -> list[tuple[Organization, str, str]]:
-    """Return (org, owner_email, owner_name) for orgs with credits below threshold."""
-    result = await db.execute(
-        select(Organization, User.email, User.full_name)
-        .join(
-            OrganizationMember,
-            (OrganizationMember.organization_id == Organization.id)
-            & (OrganizationMember.role == "owner"),
-        )
-        .join(User, User.id == OrganizationMember.user_id)
-        .where(
-            Organization.credits_balance >= 0,
-            Organization.credits_balance < threshold,
-        )
-    )
-    return [(row[0], row[1], row[2] or row[1]) for row in result.all()]
-{%- endif %}
 
 
 {%- else %}
