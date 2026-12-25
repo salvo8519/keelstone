@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 8c80b3b6c433 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 2ddc7be9e9d0 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -345,12 +345,27 @@ personalizzata significa valida fino a quel giorno compreso: la chiave scade all
 locale scelto, e il campo lo dice ("valida fino al"). La sovrapposizione e la durata massima sono
 numeri interi: una stringa, un decimale o un booleano vengono rifiutati (`422`).
 
-Anche il database applica i limiti, per una scrittura che non passa dall'API. Il vincolo di
-`organizations.api_key_max_age_days` accetta da `MIN_MAX_AGE_DAYS` a `MAX_KEY_LIFETIME_DAYS`,
-ricavati dalle costanti (migrazione `k0026`); una chiave non scade mai all'infinito; e la scadenza
-di una chiave, una volta emessa, è bloccata per il login applicativo (`FROZEN_COLUMNS` in
-`app/db/tenancy.py`): un amministratore non può estenderla né toglierla, nemmeno in SQL. Una
-rotazione emette invece una chiave nuova. La voce di audit
+Il database applica le stesse regole a una scrittura che non passa dall'API, fatta con il login
+applicativo (un owner o un amministratore in SQL), con la migrazione `k0026`:
+
+- il vincolo di `organizations.api_key_max_age_days` accetta da `MIN_MAX_AGE_DAYS` a
+  `MAX_KEY_LIFETIME_DAYS`, ricavati dalle costanti, e nessuna chiave scade all'infinito;
+- la scadenza e l'ora di creazione di una chiave sono bloccate una volta emessa (`FROZEN_COLUMNS`
+  in `app/db/tenancy.py`), e il login applicativo non cancella chiavi (nessun privilegio né
+  regola `DELETE` su `api_keys`), quindi una chiave non si può prolungare, privare della
+  scadenza, né cancellare e reinserire senza;
+- una chiave inserita da una persona è creata adesso (`created_at` fissato dal database) e deve
+  scadere nel futuro, entro `MAX_KEY_LIFETIME_DAYS` ed entro la durata massima della sua
+  organizzazione, con un minuto di tolleranza sull'orologio (`ISSUE_CLOCK_TOLERANCE`;
+  `KEY_ISSUE_TRIGGER`);
+- una volta impostato, `revoked_at` resta o si anticipa soltanto, per ogni login
+  (`KEY_REVOCATION_TRIGGER`): nessuno annulla la revoca di una chiave.
+
+Una chiave termina con la revoca, un aggiornamento; le chiavi si cancellano solo con la loro
+organizzazione o con l'eliminazione definitiva di chi le ha create, in sessioni di sistema. Il
+login di sistema, proprietario delle tabelle e che esegue le migrazioni, non è vincolato dalle
+colonne bloccate né dal controllo all'emissione (crea e ripristina chiavi); una rotazione emette
+una chiave nuova. La voce di audit
 `api_key.rotated` registra la scadenza della sostitutiva (`expires_at`) e quella della chiave che
 sostituisce (`previous_expires_at`).
 

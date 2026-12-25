@@ -131,6 +131,25 @@ describe("the expiry of a key", () => {
   })
 })
 
+describe("the last custom day across a change of daylight saving time", () => {
+  test("is the previous calendar day, not the day 24 hours earlier", () => {
+    const zone = process.env.TZ
+    process.env.TZ = "Europe/Rome"
+    try {
+      // 23:30 on 27 March 2027 in Rome; a day later the clocks have moved forward: 00:30 on 29
+      // March. That day ends after the latest expiry, so the last custom day is 28 March.
+      const before = Date.parse("2027-03-27T22:30:00Z")
+      const spring = { ...policy, max_age_days: 1 }
+      assert.equal(dateInputValue(lastCustomDay(spring, before)), "2027-03-28")
+      // The autumn change: 00:30 on 31 October follows 00:30 on 30 October by 25 hours.
+      const autumn = Date.parse("2027-10-29T22:30:00Z")
+      assert.equal(dateInputValue(lastCustomDay(spring, autumn)), "2027-10-30")
+    } finally {
+      process.env.TZ = zone
+    }
+  })
+})
+
 describe("the overlap of a rotation", () => {
   test("is a preset or a custom number of hours within the longest overlap", () => {
     assert.equal(maxGraceHours(policy), 168)

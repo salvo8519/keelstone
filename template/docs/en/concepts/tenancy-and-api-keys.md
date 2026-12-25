@@ -327,11 +327,25 @@ means valid through that day: the key expires at the end of the local day chosen
 says so ("valid through"). The overlap and the maximum age are whole numbers: a string, a decimal
 or a boolean is refused (`422`).
 
-The database applies the bounds too, for a write that does not go through the API. The check of
-`organizations.api_key_max_age_days` accepts `MIN_MAX_AGE_DAYS` to `MAX_KEY_LIFETIME_DAYS`, rendered
-from the constants (migration `k0026`); a key never expires at infinity; and the expiry of a key
-is frozen for the application login once it is issued (`FROZEN_COLUMNS` in `app/db/tenancy.py`):
-an administrator cannot extend or remove it, even in SQL. A rotation issues a new key instead. The audit entry `api_key.rotated`
+The database applies the same rules to a write that does not go through the API, made with the
+application login (an owner or administrator in SQL), in migration `k0026`:
+
+- the check of `organizations.api_key_max_age_days` accepts `MIN_MAX_AGE_DAYS` to
+  `MAX_KEY_LIFETIME_DAYS`, rendered from the constants, and no key expires at infinity;
+- the expiry and the creation time of a key are frozen once it is issued (`FROZEN_COLUMNS` in
+  `app/db/tenancy.py`), and the application login deletes no key (no `DELETE` privilege or
+  policy on `api_keys`), so a key cannot be extended, have its expiry removed, or be deleted and
+  inserted again without it;
+- a key a person inserts is created now (`created_at` set by the database) and must expire in
+  the future, within `MAX_KEY_LIFETIME_DAYS` and within the maximum age of its organization, one
+  minute of clock difference allowed (`ISSUE_CLOCK_TOLERANCE`; `KEY_ISSUE_TRIGGER`);
+- once set, `revoked_at` only stays or comes earlier, for every login (`KEY_REVOCATION_TRIGGER`):
+  nobody un-revokes a key.
+
+A key ends by revocation, an update; keys are deleted only with their organization or their
+creator's purge, in system sessions. The system login, which owns the tables and runs the
+migrations, is not bound by the frozen columns or by the issue check (it seeds and restores
+keys); a rotation issues a new key. The audit entry `api_key.rotated`
 records the expiry of the replacement (`expires_at`) and of the key it replaces
 (`previous_expires_at`).
 

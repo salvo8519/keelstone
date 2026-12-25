@@ -12,12 +12,18 @@ stored value above the bound is lowered to it, which tightens the policy.
 
 A key expires at a moment or never (NULL), never at infinity (KEY_EXPIRY_CHECK): a stored
 'infinity' becomes NULL (it never expired) and '-infinity' the time of the migration (it had
-expired). Its expiry is set when it is issued and frozen for the application login
-(FROZEN_COLUMNS of app/db/tenancy.py): an administrator cannot extend or remove it, a rotation
-issues a new key. The rules of API keys are applied again for the new column privileges.
+expired). Its expiry and its creation time are set when it is issued and frozen for the
+application login (FROZEN_COLUMNS of app/db/tenancy.py), which no longer deletes keys
+(UNDELETABLE_TABLES: no DELETE privilege or policy), so a key cannot be deleted and inserted again
+without its expiry. A key a person inserts is issued within the policy (KEY_ISSUE_TRIGGER: created
+now, expiring in the future, within the longest lifetime and the maximum age of its
+organization), and a revocation only stays or comes earlier (KEY_REVOCATION_TRIGGER). The rules
+of API keys are applied again.
 
-The downgrade writes the check of k0025 back, drops the check of the expiry and applies the rules
-of API keys without the frozen expiry: the stored values stay as the upgrade left them.
+The downgrade drops the check of the expiry (which removes the triggers when the rules are applied
+again), writes the check of k0025 back, applies the rules of API keys as k0025 left them (deletion
+by owners and administrators, expiry and creation time not frozen) and drops the functions of the
+triggers: the stored values stay as the upgrade left them.
 """
 
 from unittest.mock import patch
@@ -29,7 +35,7 @@ from app.core.api_keys import MAX_KEY_LIFETIME_DAYS
 from app.db import tenancy
 from app.db.models.api_key import KEY_EXPIRY_CHECK, KEY_EXPIRY_CONSTRAINT
 from app.db.models.organization import KEY_MAX_AGE_CHECK, KEY_MAX_AGE_CONSTRAINT
-from app.db.tenancy import segregation_statements
+from app.db.tenancy import Policy, security_schema, segregation_statements
 
 revision = "k0026_api_key_period_bounds"
 down_revision = "k0025_api_key_max_age"
@@ -42,6 +48,10 @@ MAX_AGE = tenancy.KEY_MAX_AGE_COLUMN
 EXPIRY = "expires_at"
 # The check of the maximum as k0025 wrote it, written here as it was then.
 PREVIOUS_MAX_AGE_CHECK = f"{MAX_AGE} IS NULL OR {MAX_AGE} > 0"
+# The rule of API keys from k0004 to k0025 (every command, deletion included), written as it was.
+PREVIOUS_RULE = f"{tenancy.S}.has_org_role(organization_id, ARRAY['owner', 'admin'])"
+# The columns of API keys k0026 freezes.
+FROZEN_HERE = (EXPIRY, "created_at")
 
 
 def _apply() -> None:
@@ -80,7 +90,13 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_constraint(op.f(f"{API_KEYS}_{KEY_EXPIRY_CONSTRAINT}_check"), API_KEYS, type_="check")
     _max_age_check(PREVIOUS_MAX_AGE_CHECK)
-    frozen = tuple(column for column in tenancy.FROZEN_COLUMNS[API_KEYS] if column != EXPIRY)
-    with patch.dict(tenancy.FROZEN_COLUMNS, {API_KEYS: frozen}):
+    frozen = tuple(column for column in tenancy.FROZEN_COLUMNS[API_KEYS] if column not in FROZEN_HERE)
+    with (
+        patch.dict(tenancy.FROZEN_COLUMNS, {API_KEYS: frozen}),
+        patch.dict(tenancy.POLICIES, {API_KEYS: [Policy("ALL", using=PREVIOUS_RULE, check=PREVIOUS_RULE)]}),
+        patch.object(tenancy, "UNDELETABLE_TABLES", frozenset()),
+    ):
         _apply()
+    for function in tenancy.KEY_PERIOD_FUNCTIONS:
+        op.execute(f'DROP FUNCTION IF EXISTS "{security_schema("public")}".{function}')
 {%- endif %}

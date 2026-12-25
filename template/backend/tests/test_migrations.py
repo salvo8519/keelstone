@@ -779,15 +779,22 @@ class TestMigrations:
 
     def test_key_period_bounds_migration_and_its_downgrade(self):
         """Keelstone (#70, k0026): the database bounds the maximum key age with the constants of
-        app/core/api_keys.py, refuses an infinite key expiry and freezes the expiry of a key for
-        the application login; out-of-bounds values already stored are brought within the bounds.
-        The downgrade writes the check of k0025 back, drops the new one and unfreezes the expiry."""
+        app/core/api_keys.py, refuses an infinite key expiry, freezes the expiry and creation time
+        of a key for the application login, which deletes no key, and checks the keys a person
+        issues and their revocation; out-of-bounds values already stored are brought within the
+        bounds. The downgrade writes the rules of k0025 back and drops the triggers' functions."""
         from app.core.api_keys import MAX_KEY_LIFETIME_DAYS
+        from app.db import tenancy
         from app.db.tenancy import TENANT_ROLE
 
         def state() -> tuple:
             (frozen,) = self._sql(
-                "SELECT NOT has_column_privilege(:r, 'api_keys', 'expires_at', 'UPDATE')", r=TENANT_ROLE
+                "SELECT NOT has_column_privilege(:r, 'api_keys', 'expires_at', 'UPDATE')"
+                " AND NOT has_column_privilege(:r, 'api_keys', 'created_at', 'UPDATE')"
+                " AND NOT has_table_privilege(:r, 'api_keys', 'DELETE')"
+                " AND (SELECT count(*) FROM pg_trigger WHERE tgname IN (:i, :v)) = 2"
+                " AND NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'api_keys' AND cmd IN ('DELETE', 'ALL'))",
+                r=TENANT_ROLE, i=tenancy.KEY_ISSUE_TRIGGER, v=tenancy.KEY_REVOCATION_TRIGGER,
             )[0]
             checks = sorted(
                 row[0]
@@ -808,6 +815,13 @@ class TestMigrations:
             frozen, checks = state()
             assert not frozen and str(MAX_KEY_LIFETIME_DAYS) not in checks and "isfinite" not in checks, checks
             assert "> 0" in checks
+            assert self._sql(
+                "SELECT has_table_privilege(:r, 'api_keys', 'DELETE'),"
+                " has_column_privilege(:r, 'api_keys', 'expires_at', 'UPDATE'),"
+                " (SELECT count(*) FROM pg_trigger WHERE tgname IN (:i, :v)),"
+                " (SELECT count(*) FROM pg_proc WHERE proname IN ('key_issued_within_policy', 'key_revocation_kept'))",
+                r=TENANT_ROLE, i=tenancy.KEY_ISSUE_TRIGGER, v=tenancy.KEY_REVOCATION_TRIGGER,
+            ) == [(True, True, 0, 0)]
             # Values the bounds refuse, stored before k0026, are brought within them by its upgrade.
             org = self._sql(
                 "INSERT INTO organizations (id, name, slug, is_personal, populated, api_key_max_age_days)"

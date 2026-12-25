@@ -81,7 +81,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.core.api_keys import ISSUE_CLOCK_TOLERANCE, MAX_KEY_LIFETIME_DAYS
 from app.core.api_keys import Scope as KeyScope
+from app.db.models.api_key import KEY_EXPIRY_CONSTRAINT
 from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION, SUBJECT_DETAIL
 from app.db.models.organization import ORG_MANAGER_ROLES, ORG_WRITER_ROLES, OrgRole
 {%- if use_pydantic_deep and use_jwt %}
@@ -147,6 +149,20 @@ KEY_LINEAGE_LOCK_TRIGGER = f"{POLICY_PREFIX}key_deletion_locks_lineage"
 KEY_MAX_AGE_COLUMN = "api_key_max_age_days"
 KEY_MAX_AGE_TRIGGER = f"{POLICY_PREFIX}key_max_age_loosened_by_owner"
 KEY_MAX_AGE_FUNCTION = "key_max_age_loosened_by_owner()"
+# Keelstone (#70, k0026): a key inserted by a person is issued within the policy (its creation time
+# set by the database; an expiry in the future, within MAX_KEY_LIFETIME_DAYS and the maximum age of
+# its organization), and the revocation of a key only stays or comes earlier. The system, which
+# acts for no user, issues keys unchecked (seeds, restores); a revocation binds it too. Installed
+# once the expiry check of k0026 exists (KEY_EXPIRY_CONSTRAINT); their functions are dropped by
+# the downgrade of k0026.
+KEY_ISSUE_TRIGGER = f"{POLICY_PREFIX}key_issued_within_policy"
+KEY_REVOCATION_TRIGGER = f"{POLICY_PREFIX}key_revocation_kept"
+KEY_PERIOD_FUNCTIONS = ("key_issued_within_policy()", "key_revocation_kept()")
+KEY_EXPIRY_CONSTRAINT_NAME = f"api_keys_{KEY_EXPIRY_CONSTRAINT}_check"
+# Keelstone (#70, k0026): tables whose rows the application login never deletes: a key ends by
+# revocation (an UPDATE) and goes with its organization or its creator's purge, in system sessions.
+# Deleting a key and inserting it again would otherwise drop its expiry.
+UNDELETABLE_TABLES = frozenset({"api_keys"})
 # Keelstone (block C): the functions only the triggers of the lineage use, dropped by the
 # downgrade of k0024.
 KEY_LINEAGE_FUNCTIONS = (
@@ -575,7 +591,12 @@ POLICIES: dict[str, list[Policy]] = {
         Policy("DELETE", using=f"{_MEMBERSHIP_MANAGER} OR user_id = {ME}"),
     ],
     "invitations": _all(_ORG_ADMIN),
-    "api_keys": _all(_ORG_ADMIN),
+    # Keelstone (#70, k0026): no DELETE (UNDELETABLE_TABLES).
+    "api_keys": [
+        Policy("SELECT", using=_ORG_ADMIN),
+        Policy("INSERT", check=_ORG_ADMIN),
+        Policy("UPDATE", using=_ORG_ADMIN, check=_ORG_ADMIN),
+    ],
     "conversations": [
         # Keelstone: conversation_access is the one rule of who reads a conversation, the API
         # key that created it included (a conversation without an author is that key's, with its
@@ -814,7 +835,7 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     # daily retention task (app/repositories/api_key.py, ``queue_expiry_reminders``).
     # Keelstone (#70, k0026): and its expiry, set at its issue: no one extends or removes the
     # expiry of a key; a rotation issues a new one.
-    "api_keys": ("organization_id", "lineage_id", "expiry_reminder_days", "expires_at"),
+    "api_keys": ("organization_id", "lineage_id", "expiry_reminder_days", "expires_at", "created_at"),
     "conversation_shares": ("shared_by",),
     # Keelstone (#88): where a chat file lives is set at its upload.
     "chat_files": ("user_id", "organization_id", "stored_object_id"),
@@ -1393,6 +1414,45 @@ def _functions(schema: str) -> list[str]:
                 END IF;
                 RETURN NEW;
             END $$""",
+        # Keelstone (#70): trigger of KEY_ISSUE_TRIGGER. A person issues a key within the policy the
+        # service applies (app/services/api_key.py): created now, expiring in the future, within
+        # the longest key lifetime and the maximum age of its organization, with the clock
+        # tolerance of ISSUE_CLOCK_TOLERANCE. Bounds rendered from app/core/api_keys.py.
+        f"""CREATE OR REPLACE FUNCTION {S}.key_issued_within_policy() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ DECLARE max_age integer; BEGIN
+                IF {ME} IS NULL THEN
+                    RETURN NEW;
+                END IF;
+                NEW.created_at := now();
+                IF NEW.expires_at IS NOT NULL AND NEW.expires_at <= now() THEN
+                    RAISE EXCEPTION 'an API key must expire in the future' USING ERRCODE = 'check_violation';
+                END IF;
+                IF NEW.expires_at > now() + make_interval(days => {MAX_KEY_LIFETIME_DAYS})
+                        + make_interval(secs => {int(ISSUE_CLOCK_TOLERANCE.total_seconds())}) THEN
+                    RAISE EXCEPTION 'an API key expires within the longest key lifetime'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                SELECT o.{KEY_MAX_AGE_COLUMN} INTO max_age FROM {_t('organizations')} o WHERE o.id = NEW.organization_id;
+                IF max_age IS NOT NULL AND (NEW.expires_at IS NULL OR NEW.expires_at > now()
+                        + make_interval(days => LEAST(max_age, {MAX_KEY_LIFETIME_DAYS}))
+                        + make_interval(secs => {int(ISSUE_CLOCK_TOLERANCE.total_seconds())})) THEN
+                    RAISE EXCEPTION 'an API key expires within the maximum age of its organization'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NEW;
+            END $$""",
+        # Keelstone (#70): trigger of KEY_REVOCATION_TRIGGER. Once set, the end of a key stays or
+        # comes earlier (a revocation during the overlap of a rotation), for everyone.
+        f"""CREATE OR REPLACE FUNCTION {S}.key_revocation_kept() RETURNS trigger LANGUAGE plpgsql
+            SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                IF OLD.revoked_at IS NOT NULL AND (NEW.revoked_at IS NULL OR NEW.revoked_at > OLD.revoked_at) THEN
+                    RAISE EXCEPTION 'the revocation of an API key only stays or comes earlier'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NEW;
+            END $$""",
         # Trigger of NON_DECREASING_COLUMNS; the column is the trigger's argument.
         f"""CREATE OR REPLACE FUNCTION {S}.refuse_decrease() RETURNS trigger LANGUAGE plpgsql AS
             $$ BEGIN
@@ -1576,7 +1636,9 @@ def _drop_policies(table: str, schema: str) -> str:
 
 
 def _privileges(table: str) -> str:
-    return "SELECT" if table in READ_ONLY_TABLES else "SELECT, INSERT, UPDATE, DELETE"
+    if table in READ_ONLY_TABLES:
+        return "SELECT"
+    return "SELECT, INSERT, UPDATE" if table in UNDELETABLE_TABLES else "SELECT, INSERT, UPDATE, DELETE"
 
 
 def table_statements(table: str, schema: str = "public") -> list[str]:
@@ -1585,6 +1647,7 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
         f'ALTER TABLE "{table}" ENABLE ROW LEVEL SECURITY',
         # A read-only table loses any other privilege it was given before.
         *([f'REVOKE ALL ON "{table}" FROM "{TENANT_ROLE}"'] if table in READ_ONLY_TABLES else []),
+        *([f'REVOKE DELETE ON "{table}" FROM "{TENANT_ROLE}"'] if table in UNDELETABLE_TABLES else []),
         f'GRANT {_privileges(table)} ON "{table}" TO "{TENANT_ROLE}"',
         _drop_policies(table, schema),
     ]
@@ -1610,6 +1673,7 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
         statements.append(_project_member_trigger_statement(schema))
     if table == "api_keys":
         statements.append(_key_lineage_triggers_statement(schema))
+        statements.append(_key_period_triggers_statement(schema))
     if table == "organizations":
         statements.append(_key_max_age_trigger_statement(schema))
     return statements
@@ -1666,6 +1730,27 @@ def _key_lineage_triggers_statement(schema: str) -> str:
                 CREATE TRIGGER {KEY_LINEAGE_END_TRIGGER} AFTER DELETE ON "api_keys"
                     REFERENCING OLD TABLE AS gone
                     FOR EACH STATEMENT EXECUTE FUNCTION {S}.drop_conversations_of_ended_lineages();
+            END IF;
+        END $$
+        """,
+        schema,
+    )
+
+
+def _key_period_triggers_statement(schema: str) -> str:
+    """The triggers of ``KEY_ISSUE_TRIGGER`` and ``KEY_REVOCATION_TRIGGER`` (Keelstone, #70), once
+    k0026 has added the expiry check (earlier migrations apply the policies of api_keys too)."""
+    return _resolve(
+        f"""
+        DO $$ BEGIN
+            DROP TRIGGER IF EXISTS {KEY_ISSUE_TRIGGER} ON "api_keys";
+            DROP TRIGGER IF EXISTS {KEY_REVOCATION_TRIGGER} ON "api_keys";
+            IF EXISTS (SELECT 1 FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace
+                       WHERE n.nspname = '{schema}' AND c.conname = '{KEY_EXPIRY_CONSTRAINT_NAME}') THEN
+                CREATE TRIGGER {KEY_ISSUE_TRIGGER} BEFORE INSERT ON "api_keys"
+                    FOR EACH ROW EXECUTE FUNCTION {S}.key_issued_within_policy();
+                CREATE TRIGGER {KEY_REVOCATION_TRIGGER} BEFORE UPDATE OF revoked_at ON "api_keys"
+                    FOR EACH ROW EXECUTE FUNCTION {S}.key_revocation_kept();
             END IF;
         END $$
         """,

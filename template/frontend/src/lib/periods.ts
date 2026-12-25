@@ -80,9 +80,10 @@ export const latestExpiry = (policy: ExpiryPolicy, now: number): Date =>
 /** The last day a custom expiry may name: the key stays valid through it, within `latestExpiry`. */
 export const lastCustomDay = (policy: ExpiryPolicy, now: number): Date => {
   const latest = latestExpiry(policy, now)
-  return endOfDay(latest).getTime() <= latest.getTime()
-    ? latest
-    : addDays(latest.getTime(), -1)
+  if (endOfDay(latest).getTime() <= latest.getTime()) return latest
+  // The previous calendar day, not 24 hours earlier: a change of daylight saving time makes a
+  // day 23 or 25 hours long.
+  return new Date(latest.getFullYear(), latest.getMonth(), latest.getDate() - 1)
 }
 
 /** The expiry presets the organization allows: those within its maximum age. */

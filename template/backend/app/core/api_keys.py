@@ -41,6 +41,10 @@ MAX_ROTATION_GRACE = max(ROTATION_GRACE_CHOICES)
 # It also bounds the lifetime a rotation renews, so no stored expiry can push a replacement past
 # the calendar.
 MAX_KEY_LIFETIME_DAYS = 3650
+# Keelstone (#70): the clock difference the database allows between the expiry the service
+# computes and the start of its transaction, when it checks a new key (KEY_ISSUE_TRIGGER in
+# app/db/tenancy.py).
+ISSUE_CLOCK_TOLERANCE = timedelta(minutes=1)
 # The expiries the interface offers at creation and rotation, in days, besides a custom date (and
 # "no expiry" where the organization sets no maximum); the first choice of a new key is
 # ``DEFAULT_EXPIRY_DAYS``, capped by the maximum age.
