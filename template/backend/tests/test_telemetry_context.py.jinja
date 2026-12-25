@@ -470,9 +470,15 @@ def restore_propagator() -> Iterator[None]:
 
 
 async def _server_spans(
-    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str]
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str] | None = None,
+    *,
+    send: Callable[[Any], Awaitable[Any]] | None = None,
+    overrides: dict[Any, Any] | None = None,
 ) -> list[ReadableSpan]:
-    """The server spans of one real request through the instrumented application."""
+    """The server spans of real requests through the instrumented application: ``send`` makes
+    them with the client, by default one request for the current user with ``headers``;
+    ``overrides`` replace dependencies of the application."""
     from httpx import ASGITransport, AsyncClient
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -504,11 +510,15 @@ async def _server_spans(
     telemetry_context.configure_propagation(settings.TRUST_INBOUND_TRACE_CONTEXT)
     instrument_app(app, build_provider(SimpleSpanProcessor(exporter)))
 {%- endif %}
+    app.dependency_overrides.update(overrides or {})
     try:
         async with AsyncClient(
             transport=ASGITransport(app=app, client=CLIENT), base_url="http://test"
         ) as client:
-            await client.get(f"{settings.API_V1_STR}/users/me", headers=headers)
+            if send is None:
+                await client.get(f"{settings.API_V1_STR}/users/me", headers=headers or {})
+            else:
+                await send(client)
     finally:
 {%- if enable_logfire %}
         pass
@@ -516,6 +526,64 @@ async def _server_spans(
         FastAPIInstrumentor.uninstrument_app(app)
 {%- endif %}
     return [span for span in exporter.get_finished_spans() if span.kind == SpanKind.SERVER]
+
+
+# Values a client sends that no span may carry (#108): rejected ones (a short password, a short
+# token, a malformed address) and accepted ones (a reset token, which the instrumentation's
+# scrubbing does not recognise by its name).
+SENT_VALUES = {
+    "short password": "Wk7" + "qZx",
+    "short token": "tiny-" + "tok",
+    "malformed address": "not-an-" + "address",
+    "reset token": "reset-" + "canary-token-0123456789",
+}
+
+
+@pytest.mark.anyio
+async def test_no_span_carries_the_values_of_a_request(
+    monkeypatch: pytest.MonkeyPatch, restore_propagator: None
+) -> None:
+    from app.core.config import settings
+    from tests.fakes import MemoryRedis
+
+    redis = MemoryRedis()
+    api = settings.API_V1_STR
+
+    async def send(client: Any) -> None:
+        bodies = {
+            "/auth/register": {"email": "ada@example.com", "password": SENT_VALUES["short password"]},
+            "/auth/magic-link/verify": {"token": SENT_VALUES["short token"]},
+            "/auth/password-reset/request": {"email": SENT_VALUES["malformed address"]},
+            "/auth/password-reset/confirm": {
+                "token": SENT_VALUES["reset token"],
+                "new_password": "long-enough-password-1",
+            },
+        }
+        for path, body in bodies.items():
+            await client.post(f"{api}{path}", json=body)
+
+    spans = await _server_spans(monkeypatch, send=send, overrides={deps.get_redis: lambda: redis})
+    assert len(spans) == 4, "one server span per request"
+    written = json.dumps(
+        [
+            {"attributes": _attributes(span), "events": [dict(e.attributes or {}) for e in span.events]}
+            for span in spans
+        ],
+        default=str,
+    )
+    leaked = [name for name, value in SENT_VALUES.items() if value in written]
+    assert leaked == [], f"values of a request reached the spans: {leaked}\n{written}"
+{%- if enable_logfire %}
+    # Logfire records where and why a body failed, not what it carried (app/core/logfire_setup.py).
+    failures = [
+        json.loads(str(_attributes(span)["fastapi.arguments.errors"]))
+        for span in spans
+        if "fastapi.arguments.errors" in _attributes(span)
+    ]
+    assert {"loc": ["body", "password"], "type": "string_too_short"} in [
+        failure for request in failures for failure in request
+    ]
+{%- endif %}
 
 
 @pytest.fixture(params=["default", "http/dup"])

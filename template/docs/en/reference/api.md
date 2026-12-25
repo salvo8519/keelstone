@@ -5,6 +5,12 @@ The interactive reference, with schemas and requests you can send, is at `/docs`
 instance (local, development and staging environments). Errors follow the
 [Problem Details format](../concepts/languages.md#errors).
 
+A request that fails validation answers 422 with `detail`, the list of its failures, each with
+`loc` (where), `msg` (why, in English) and `type` (a stable code to branch on). The values sent
+are not repeated: the `input` and `ctx` fields that the schema of the OpenAPI document allows
+are never filled, so a proxy or an access log that records response bodies never holds a
+password or a token.
+
 ## The contract
 
 The OpenAPI document is kept in the repository, in `openapi/openapi.json`, and published with

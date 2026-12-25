@@ -98,7 +98,9 @@ Projects generated with `logfire` use Logfire for tracing instead, which is itse
 OpenTelemetry. The same rules apply: identifiers on every span (kept by Logfire's scrubbing
 only when they have the form of an identifier), client addresses as networks, incoming trace
 context only with `TRUST_INBOUND_TRACE_CONTEXT`, no baggage, and model call spans without the
-prompt or the answer.
+prompt or the answer. The FastAPI instrumentation records no argument of a request (bodies hold
+passwords, tokens and messages, and Logfire's scrubbing recognises some of them by name only);
+a request rejected by validation records the location and the type of each failure.
 
 Known limits: with ARQ, the two lines the worker writes before its start-up hook (the list of
 functions and the Redis version) are plain text, and the lines ARQ writes around each job

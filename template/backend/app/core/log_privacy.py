@@ -15,13 +15,18 @@ Two rules shared by every writer of logs and spans:
   token, an address) and the ``ctx`` of each error, and a custom validator's message may quote
   the input. ``exception_text`` is a traceback with every validation error of its chain
   summarised so; the log formatters write exceptions with it (app/core/logging.py).
+* ``error_fields`` is the one rule for the failures of a validation error wherever they go:
+  ``LOGGED_ERROR_FIELDS`` to logs and spans (app/core/logfire_setup.py),
+  ``CLIENT_ERROR_FIELDS`` to the client in the 422 (app/api/exception_handlers.py). Neither has
+  ``input`` or ``ctx``, so a proxy or an access log that records response bodies never holds the
+  values either.
 """
 
 import functools
 import hashlib
 import hmac
 import traceback
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
 from fastapi.exceptions import ValidationException
@@ -53,6 +58,22 @@ def error_trace(error: BaseException) -> str:
     return f"Traceback (most recent call last):\n{frames}{type(error).__module__}.{type(error).__qualname__}"
 
 
+# What each failure of a validation error may carry, by reader: never its input or context.
+LOGGED_ERROR_FIELDS = ("loc", "type")
+CLIENT_ERROR_FIELDS = ("loc", "msg", "type")
+
+
+def error_fields(
+    errors: Iterable[Any], fields: tuple[str, ...] = LOGGED_ERROR_FIELDS
+) -> list[dict[str, Any]]:
+    """The failures of a validation error with ``fields`` only (see the module)."""
+    return [
+        {field: error[field] for field in fields if field in error}
+        for error in errors
+        if isinstance(error, Mapping)
+    ]
+
+
 def _error_line(error: Any) -> str:
     location = ".".join(str(part) for part in error.get("loc", ())) or "-"
     return f"{location} [type={error.get('type', 'unknown')}]"
@@ -63,12 +84,13 @@ def validation_summary(error: BaseException) -> str | None:
     module); None for any other error."""
     if isinstance(error, ValidationError):
         title = f" for {error.title}"
-        errors = error.errors(include_url=False, include_context=False, include_input=False)
+        raw: Iterable[Any] = error.errors(include_url=False, include_context=False, include_input=False)
     elif isinstance(error, ValidationException):
         title = ""
-        errors = [entry for entry in error.errors() if isinstance(entry, dict)]
+        raw = error.errors()
     else:
         return None
+    errors = error_fields(raw)
     count = len(errors)
     heading = f"{count} validation error{'' if count == 1 else 's'}{title}"
     return "\n".join([heading, *(f"  {_error_line(entry)}" for entry in errors)])

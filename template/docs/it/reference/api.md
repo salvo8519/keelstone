@@ -1,10 +1,16 @@
-<!-- i18n source: reference/api.md source_hash: d4b7e57aedd7 -->
+<!-- i18n source: reference/api.md source_hash: 2c373d04d979 -->
 # API
 
 Tutti gli endpoint delle API, raggruppati per tag, generati dal codice a ogni build di questo
 sito. Il riferimento interattivo, con gli schemi e le richieste da inviare, è su `/docs` di
 un'istanza avviata (ambienti local, development e staging). Gli errori seguono il
 [formato Problem Details](../concepts/languages.md#errori).
+
+Una richiesta che non supera la validazione risponde 422 con `detail`, l'elenco delle sue
+violazioni, ciascuna con `loc` (dove), `msg` (perché, in inglese) e `type` (un codice stabile su
+cui decidere). I valori inviati non vengono ripetuti: i campi `input` e `ctx`, che lo schema del
+documento OpenAPI ammette, non sono mai valorizzati, così un proxy o un log di accesso che
+registra i corpi delle risposte non contiene mai una password o un token.
 
 ## Il contratto
 

@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 4994cbbf965c -->
+<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 1640a2d569b5 -->
 # Riferimento API e osservabilità
 
 ## Riferimento API
@@ -104,7 +104,10 @@ I progetti generati con `logfire` usano invece Logfire per il tracing, anch'esso
 OpenTelemetry. Valgono le stesse regole: identificatori su ogni span (mantenuti dallo scrubbing
 di Logfire solo se hanno la forma di un identificatore), indirizzi dei client come reti,
 contesto di traccia in arrivo solo con `TRUST_INBOUND_TRACE_CONTEXT`, nessun baggage, e span
-delle chiamate al modello senza il prompt né la risposta.
+delle chiamate al modello senza il prompt né la risposta. La strumentazione di FastAPI non
+registra nessun argomento di una richiesta (i corpi contengono password, token e messaggi, e lo
+scrubbing di Logfire ne riconosce alcuni solo dal nome); per una richiesta respinta dalla
+validazione registra posizione e tipo di ogni violazione.
 
 Limiti noti: con ARQ, le due righe che il worker scrive prima del suo hook di avvio (l'elenco
 delle funzioni e la versione di Redis) sono testo semplice, e le righe che ARQ scrive attorno a

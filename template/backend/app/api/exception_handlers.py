@@ -10,6 +10,8 @@ import logging
 from typing import Any
 
 from fastapi import FastAPI
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.requests import HTTPConnection
 
@@ -25,6 +27,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.i18n import N_
+from app.core.log_privacy import CLIENT_ERROR_FIELDS, error_fields
 from app.core.problems import problem_response
 from app.db.results import refused_by_database, sqlstate, unstorable_text
 
@@ -90,6 +93,16 @@ async def app_exception_handler(
         details=exc.details,
         request_id=getattr(request.state, "request_id", None),
         headers=headers,
+    )
+
+
+async def request_validation_handler(request: HTTPConnection, exc: RequestValidationError) -> JSONResponse:
+    """Keelstone (#108): FastAPI's 422 without the values the client sent. Each failure keeps
+    ``loc``, ``msg`` and ``type`` and loses ``input`` and ``ctx`` (app/core/log_privacy.py), so a
+    proxy or an access log that records response bodies never holds a password or a token."""
+    return JSONResponse(
+        status_code=422,
+        content={"detail": jsonable_encoder(error_fields(exc.errors(), CLIENT_ERROR_FIELDS))},
     )
 
 
@@ -191,5 +204,6 @@ def register_exception_handlers(app: FastAPI) -> None:
     # which Starlette's HTTP-handler type doesn't model.
     app.add_exception_handler(AppException, app_exception_handler)  # ty: ignore[invalid-argument-type]
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)  # ty: ignore[invalid-argument-type]
+    app.add_exception_handler(RequestValidationError, request_validation_handler)  # ty: ignore[invalid-argument-type]
     app.add_exception_handler(DBAPIError, database_exception_handler)  # ty: ignore[invalid-argument-type]
     app.add_exception_handler(Exception, unhandled_exception_handler)  # ty: ignore[invalid-argument-type]

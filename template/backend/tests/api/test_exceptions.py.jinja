@@ -114,6 +114,25 @@ async def test_register_duplicate_email_returns_409(error_client: AsyncClient):
 
 
 @pytest.mark.anyio
+async def test_a_rejected_body_is_not_echoed_in_the_422(error_client: AsyncClient):
+    """Keelstone (#108): a 422 names where and why a body failed, never the values it carried,
+    so a proxy or an access log that records response bodies never holds a password."""
+    password = "Wk7" + "qZx"
+    response = await error_client.post(
+        f"{settings.API_V1_STR}/auth/register",
+        json={"email": "ada@example.com", "password": password},
+    )
+    assert response.status_code == 422
+    (failure,) = response.json()["detail"]
+    assert failure == {
+        "loc": ["body", "password"],
+        "msg": "String should have at least 8 characters",
+        "type": "string_too_short",
+    }
+    assert password not in response.text
+
+
+@pytest.mark.anyio
 async def test_invalid_login_returns_401(error_client: AsyncClient):
     """Test that invalid login credentials return 401."""
     response = await error_client.post(
