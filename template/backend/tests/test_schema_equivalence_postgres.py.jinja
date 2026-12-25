@@ -1,0 +1,373 @@
+{%- if use_postgresql and enable_teams %}
+"""The migrations and the tests build one catalogue (Keelstone, #108).
+
+The security tests build their schema with ``create_all`` and ``segregation_statements``
+(tests/postgres.py); production runs ``alembic upgrade head``. A migration that forgets a grant,
+a policy, a trigger or a function would leave the tests green and production different. These
+tests build one database each way and compare what the rules of the tenant and application
+roles depend on. The only differences allowed are in ``EXCEPTIONS``, each with its reason.
+"""
+
+import difflib
+import os
+import re
+import subprocess
+import sys
+import uuid
+from collections.abc import Callable, Iterator
+from fnmatch import fnmatch
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import Connection, create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
+
+from app.core.config import settings
+from app.db.tenancy import TENANT_ROLE, security_schema
+from tests.postgres import create_segregated_schema
+
+BACKEND = Path(__file__).resolve().parents[1]
+SCHEMA = "public"
+PREFIX = "eq_"  # the databases these tests create, and only those, are dropped at the end
+# The roles the rules are written for; PUBLIC is every role.
+ROLES = (TENANT_ROLE, settings.POSTGRES_APP_USER, "PUBLIC")
+
+# Relations one way of building has and the other has not, by design: (name pattern, reason).
+EXCEPTIONS: tuple[tuple[str, str], ...] = (
+    (
+        "alembic_version",
+        "the version table of Alembic exists only in a migrated database; test_migrations.py"
+        " checks that it is closed (CLOSED_TABLES)",
+    ),
+    (
+        "usage_events_*",
+        "the monthly partitions of usage_events are created by k0022 and the retention task, not"
+        " by create_all; the application reaches them only through the partitioned table",
+    ),
+)
+
+Catalogue = dict[str, list[str]]
+
+# Column defaults compare one way. A server default only the migrations set is allowed: the
+# model sets the value in Python, so no test relies on it. A default the tests have and the
+# migrated database has not, or has another one, fails: production would miss it.
+DEFAULTS = "column defaults"
+BODIES = "function bodies"
+UNIQUE_INDEX = re.compile(r"^CREATE UNIQUE INDEX \S+ ON \S+ ")
+
+
+def _excluded(relation: str) -> bool:
+    return any(fnmatch(relation, pattern) for pattern, _ in EXCEPTIONS)
+
+
+def _grantee(name: str | None) -> str:
+    return name or "PUBLIC"
+
+
+def _acl_lines(connection: Connection, query: str) -> list[str]:
+    """``query`` returns (object, grantee or NULL for PUBLIC, privilege, grantable)."""
+    return [
+        f"{name} {_grantee(grantee)} {privilege}{' WITH GRANT OPTION' if grantable else ''}"
+        for name, grantee, privilege, grantable in connection.execute(text(query), {"schema": SCHEMA})
+        if _grantee(grantee) in ROLES
+    ]
+
+
+def _normalized(sql: str | None) -> str:
+    return " ".join((sql or "").split())
+
+
+def catalogue(connection: Connection) -> Catalogue:
+    """What the rules depend on, as sorted lines per section; relations of EXCEPTIONS left out."""
+    security = security_schema(SCHEMA)
+    relations = "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+    in_schema = "WHERE n.nspname = :schema AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')"
+    sections: Catalogue = {}
+    sections["table privileges"] = _acl_lines(
+        connection,
+        "SELECT c.relname, pg_get_userbyid(nullif(a.grantee, 0)), a.privilege_type, a.is_grantable"
+        f" {relations}, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a {in_schema}",
+    )
+    sections["column privileges"] = _acl_lines(
+        connection,
+        "SELECT c.relname || '.' || t.attname, pg_get_userbyid(nullif(a.grantee, 0)), a.privilege_type,"
+        " a.is_grantable FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid"
+        " JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(t.attacl) a"
+        " WHERE n.nspname = :schema AND t.attnum > 0 AND NOT t.attisdropped",
+    )
+    sections["row level security"] = [
+        f"{name} enabled={enabled} forced={forced}"
+        for name, enabled, forced in connection.execute(
+            text(
+                f"SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity {relations} {in_schema}"
+                " AND c.relkind IN ('r', 'p')"
+            ),
+            {"schema": SCHEMA},
+        )
+    ]
+    sections["policies"] = [
+        f"{table} {name} {command} {permissive} to {','.join(sorted(roles))}"
+        f" using ({_normalized(using)}) check ({_normalized(check)})"
+        for table, name, command, permissive, roles, using, check in connection.execute(
+            text(
+                "SELECT tablename, policyname, cmd, permissive, roles, qual, with_check"
+                " FROM pg_policies WHERE schemaname = :schema"
+            ),
+            {"schema": SCHEMA},
+        )
+    ]
+    sections["triggers"] = [
+        f"{table} {_normalized(definition)} enabled={enabled}"
+        for table, definition, enabled in connection.execute(
+            text(
+                "SELECT c.relname, pg_get_triggerdef(t.oid), t.tgenabled FROM pg_trigger t"
+                " JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace"
+                " WHERE n.nspname = :schema AND NOT t.tgisinternal"
+            ),
+            {"schema": SCHEMA},
+        )
+    ]
+    functions = "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"
+    # Functions of extensions (pgvector) belong to the extension, not to the rules.
+    in_schemas = (
+        "WHERE n.nspname IN (:schema, :security) AND NOT EXISTS (SELECT 1 FROM pg_depend d"
+        " WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')"
+    )
+    signature = "n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'"
+    names = {"schema": SCHEMA, "security": security}
+    sections["functions"] = [
+        f"{name} returns {result} {language} volatility={volatility} definer={definer} config={config}"
+        for name, result, language, volatility, definer, config in connection.execute(
+            text(
+                f"SELECT {signature}, pg_get_function_result(p.oid), l.lanname, p.provolatile, p.prosecdef,"
+                f" p.proconfig {functions} JOIN pg_language l ON l.oid = p.prolang {in_schemas}"
+            ),
+            names,
+        )
+    ]
+    sections["function privileges"] = [
+        f"{name} {_grantee(grantee)} {privilege}"
+        for name, grantee, privilege in connection.execute(
+            text(
+                f"SELECT {signature}, pg_get_userbyid(nullif(a.grantee, 0)), a.privilege_type"
+                f" {functions}, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a {in_schemas}"
+            ),
+            names,
+        )
+        if _grantee(grantee) in ROLES
+    ]
+    # Line by line, so a failure shows the lines of a body that differ.
+    sections[BODIES] = [
+        f"{name} | {line.strip()}"
+        for name, body in connection.execute(
+            text(f"SELECT {signature}, p.prosrc {functions} {in_schemas} ORDER BY 1, 2"), names
+        )
+        for line in body.splitlines()
+        if line.strip()
+    ]
+    sections["schema privileges"] = [
+        f"{name} {_grantee(grantee)} {privilege}"
+        for name, grantee, privilege in connection.execute(
+            text(
+                "SELECT n.nspname, pg_get_userbyid(nullif(a.grantee, 0)), a.privilege_type FROM pg_namespace n,"
+                " aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a WHERE n.nspname IN (:schema, :security)"
+            ),
+            names,
+        )
+        if _grantee(grantee) in ROLES
+    ]
+    sections["default privileges"] = [
+        f"{kind} {_grantee(grantee)} {privilege}"
+        for kind, grantee, privilege in connection.execute(
+            text(
+                "SELECT d.defaclobjtype, pg_get_userbyid(nullif(a.grantee, 0)), a.privilege_type"
+                " FROM pg_default_acl d JOIN pg_namespace n ON n.oid = d.defaclnamespace,"
+                " aclexplode(d.defaclacl) a WHERE n.nspname = :schema"
+            ),
+            {"schema": SCHEMA},
+        )
+        if _grantee(grantee) in ROLES
+    ]
+    columns = (
+        "FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace"
+        " WHERE n.nspname = :schema AND c.relkind IN ('r', 'p') AND t.attnum > 0 AND NOT t.attisdropped"
+    )
+    sections["columns"] = [
+        f"{table}.{column} {kind} not_null={not_null}"
+        for table, column, kind, not_null in connection.execute(
+            text(f"SELECT c.relname, t.attname, format_type(t.atttypid, t.atttypmod), t.attnotnull {columns}"),
+            {"schema": SCHEMA},
+        )
+    ]
+    sections[DEFAULTS] = [
+        f"{table}.{column} default {_normalized(default)}"
+        for table, column, default in connection.execute(
+            text(
+                "SELECT c.relname, t.attname, pg_get_expr(d.adbin, d.adrelid)"
+                f" {columns.replace(' WHERE', ' JOIN pg_attrdef d ON d.adrelid = t.attrelid AND d.adnum = t.attnum WHERE')}"
+            ),
+            {"schema": SCHEMA},
+        )
+    ]
+    # Primary keys, checks, references and exclusions by definition (their names may differ);
+    # uniqueness from the unique indexes, whether a constraint or an index declares it.
+    sections["constraints"] = [
+        f"{table} {_normalized(definition)}"
+        for table, definition in connection.execute(
+            text(
+                "SELECT c.relname, pg_get_constraintdef(k.oid) FROM pg_constraint k"
+                " JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace"
+                " WHERE n.nspname = :schema AND k.contype IN ('c', 'f', 'p', 'x')"
+            ),
+            {"schema": SCHEMA},
+        )
+    ] + [
+        f"{table} UNIQUE {UNIQUE_INDEX.sub('', definition)}"
+        for table, definition in connection.execute(
+            text(
+                "SELECT c.relname, pg_get_indexdef(i.indexrelid) FROM pg_index i"
+                " JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace"
+                " WHERE n.nspname = :schema AND i.indisunique AND NOT i.indisprimary"
+            ),
+            {"schema": SCHEMA},
+        )
+    ]
+    kept = {
+        section: [line for line in lines if not _excluded(line.split(" ")[0].split(".")[0])]
+        for section, lines in sections.items()
+    }
+    # The bodies keep the order of their lines; every other section is a set.
+    return {section: lines if section == BODIES else sorted(set(lines)) for section, lines in kept.items()}
+
+
+def difference(
+    expected: Catalogue, actual: Catalogue, expected_name: str, actual_name: str, *, one_way: bool = False
+) -> str:
+    """A unified diff per section that differs; empty when the catalogues agree. With
+    ``one_way``, a default of ``expected`` on a column without one in ``actual`` is left out."""
+    parts = []
+    for section in expected:
+        wanted = expected[section]
+        if one_way and section == DEFAULTS:
+            defaulted = {line.split(" ")[0] for line in actual[section]}
+            wanted = [line for line in wanted if line.split(" ")[0] in defaulted]
+        if wanted != actual[section]:
+            lines = difflib.unified_diff(wanted, actual[section], expected_name, actual_name, lineterm="", n=1)
+            parts.append(f"== {section}\n" + "\n".join(lines))
+    return "\n\n".join(parts)
+
+
+def _url(database: str) -> str:
+    return make_url(settings.DATABASE_URL_SYNC).set(database=database).render_as_string(hide_password=False)
+
+
+@pytest.fixture(scope="module")
+def database() -> Iterator[Callable[[], str]]:
+    """A factory of empty databases, dropped at the end of the module."""
+    admin = create_engine(settings.DATABASE_URL_SYNC, isolation_level="AUTOCOMMIT", connect_args={"connect_timeout": 5})
+    try:
+        admin.connect().close()
+    except OperationalError:
+        admin.dispose()
+        pytest.skip("No live PostgreSQL for the schema equivalence tests")
+    created: list[str] = []
+
+    def create() -> str:
+        name = f"{PREFIX}{uuid.uuid4().hex[:12]}"
+        with admin.connect() as connection:
+            connection.execute(text(f'CREATE DATABASE "{name}"'))
+        created.append(name)
+        return name
+
+    try:
+        yield create
+    finally:
+        with admin.connect() as connection:
+            for name in created:
+                connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        admin.dispose()
+
+
+def alembic(database: str, *args: str) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", *args],
+        capture_output=True,
+        text=True,
+        cwd=BACKEND,
+        env={**os.environ, "POSTGRES_DB": database},
+    )
+    assert result.returncode == 0, f"alembic {' '.join(args)} failed:\n{result.stderr}"
+
+
+def relations(database: str) -> set[str]:
+    engine = create_engine(_url(database))
+    try:
+        with engine.connect() as connection:
+            return set(
+                connection.scalars(
+                    text(
+                        "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+                        " WHERE n.nspname = :schema AND c.relkind IN ('r', 'p')"
+                    ),
+                    {"schema": SCHEMA},
+                )
+            )
+    finally:
+        engine.dispose()
+
+
+def catalogue_of(database: str, build: Callable[[Connection], Any] | None = None) -> Catalogue:
+    engine = create_engine(_url(database))
+    try:
+        if build is not None:
+            with engine.begin() as connection:
+                build(connection)
+        with engine.connect() as connection:
+            return catalogue(connection)
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture(scope="module")
+def migrated(database: Callable[[], str]) -> tuple[str, Catalogue]:
+    """A database built by the migrations, and its catalogue."""
+    name = database()
+    alembic(name, "upgrade", "head")
+    return name, catalogue_of(name)
+
+
+def test_the_migrations_and_the_tests_build_the_same_rules(
+    database: Callable[[], str], migrated: tuple[str, Catalogue]
+) -> None:
+    name, expected = migrated
+    # The comparison sees the rules (a catalogue read wrong would compare nothing), and every
+    # declared exception is still needed.
+    assert all(expected[section] for section in ("policies", "triggers", "functions", "column privileges"))
+    present = relations(name)
+    assert all(any(fnmatch(relation, pattern) for relation in present) for pattern, _ in EXCEPTIONS), (
+        "An exception matches no relation of the migrated database: remove it from EXCEPTIONS"
+    )
+    actual = catalogue_of(database(), lambda connection: create_segregated_schema(connection, SCHEMA))
+    diff = difference(
+        expected, actual, "alembic upgrade head", "create_all + segregation_statements", one_way=True
+    )
+    assert not diff, (
+        "The schema of the tests differs from the migrated one. Fix the migration (or the rules) so"
+        " that both agree, or declare the difference in EXCEPTIONS with its reason.\n\n" + diff
+    )
+
+
+def test_the_latest_migration_downgrades_and_upgrades_to_the_same_rules(
+    migrated: tuple[str, Catalogue],
+) -> None:
+    name, expected = migrated
+    alembic(name, "downgrade", "-1")
+    alembic(name, "upgrade", "head")
+    diff = difference(expected, catalogue_of(name), "upgrade head", "upgrade head, downgrade -1, upgrade head")
+    assert not diff, (
+        "Downgrading the latest migration and upgrading again does not give the catalogue of a fresh"
+        " upgrade: the downgrade removes or changes what the upgrade does not apply again.\n\n" + diff
+    )
+{%- endif %}

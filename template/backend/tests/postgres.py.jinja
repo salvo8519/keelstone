@@ -46,7 +46,7 @@ from typing import Any  # noqa: E402
 
 import jwt  # noqa: E402
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import Connection, text  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine  # noqa: E402
 
 import app.db.models  # noqa: E402, F401  (registers every table on the metadata)
@@ -60,6 +60,16 @@ class SegregatedDatabase:
     system: async_sessionmaker[AsyncSession]  # the owner login, outside the policies
     app: async_sessionmaker[AsyncSession]  # the application role, under the policies
     schema: str = "public"  # the throwaway schema, for engines a test creates itself
+
+
+def create_segregated_schema(connection: Connection, schema: str) -> None:
+    """Every table of the project in ``schema`` (the search path of ``connection``), with the
+    rules of ``segregation_statements``: how the tests build a database instead of running the
+    migrations. tests/test_schema_equivalence_postgres.py proves that both give one catalogue."""
+    Base.metadata.create_all(connection)
+    connection.execute(text("SET LOCAL check_function_bodies = off"))
+    for statement in segregation_statements(set(Base.metadata.tables), schema):
+        connection.execute(text(statement))
 
 
 @asynccontextmanager
@@ -79,10 +89,7 @@ async def segregated_database() -> AsyncIterator[SegregatedDatabase]:
         connect_args={"server_settings": {"search_path": schema, **ENGINE_SETTINGS["system"]}},
     )
     async with system_engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-        await connection.execute(text("SET LOCAL check_function_bodies = off"))
-        for statement in segregation_statements(set(Base.metadata.tables), schema):
-            await connection.execute(text(statement))
+        await connection.run_sync(create_segregated_schema, schema)
     app_engine = create_async_engine(
         settings.DATABASE_URL,
         connect_args={"server_settings": {"search_path": schema, "role": TENANT_ROLE, **ENGINE_SETTINGS["application"]}},

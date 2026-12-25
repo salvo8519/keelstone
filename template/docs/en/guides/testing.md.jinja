@@ -114,7 +114,7 @@ bun test:e2e --headed
 
 ## Test Database
 
-Tests don't hit a real database. The `client` fixture in `tests/conftest.py` overrides
+The API tests don't hit a real database. The `client` fixture in `tests/conftest.py` overrides
 `get_db_session` with a mocked async session (`AsyncMock`) via FastAPI's
 `app.dependency_overrides`, so the suite runs fast and needs no Postgres container:
 
@@ -124,3 +124,32 @@ Tests don't hit a real database. The `client` fixture in `tests/conftest.py` ove
 
 For tests that need to exercise real SQL, instantiate your own async engine/session
 inside the test rather than relying on a shared fixture.
+{%- if use_postgresql and enable_teams %}
+
+## PostgreSQL tests and the schema equivalence
+
+The tests named `*_postgres.py`, `tests/test_migrations.py` and the tenancy tests run against a
+live PostgreSQL (`POSTGRES_HOST`, `POSTGRES_PASSWORD`, `POSTGRES_DB` of the settings). Without
+one they are skipped locally; the pipeline always runs them.
+
+They do not run the migrations: `segregated_database()` in `tests/postgres.py` builds every table
+with `create_all` and the rules of `segregation_statements` (`create_segregated_schema`), in a
+throwaway schema. Production runs `alembic upgrade head`. So that the two cannot drift,
+`tests/test_schema_equivalence_postgres.py` builds one database each way and compares, for the
+tenant role and the application login: table and column privileges, row level security,
+policies, triggers, the functions of the security schema (arguments, security definer, settings,
+privileges and bodies), schema privileges, columns, defaults and constraints. A migration that
+forgets a grant, a policy or a trigger fails it with a diff of the two catalogues. It also
+checks that downgrading the latest migration and upgrading again gives the catalogue of a fresh
+upgrade.
+
+Two differences are expected and declared in `EXCEPTIONS`, each with its reason: the
+`alembic_version` table and the monthly partitions of `usage_events`. Column defaults compare
+one way: a server default that only the migrations set is allowed, because the model sets the
+value in Python. The test creates its databases with the prefix `eq_` and drops them at the end.
+
+```bash
+cd backend
+pytest tests/test_schema_equivalence_postgres.py -v
+```
+{%- endif %}
