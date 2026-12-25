@@ -74,16 +74,27 @@ def test_other_answers_pass_lint_and_type_checks(
     _run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *quick], backend)
 
 
-# The agent tests of Pydantic Deep: history across turns and resumed conversations (#92).
-PYDANTIC_DEEP_TESTS = ["tests/test_pydantic_deep_history.py", "tests/test_conversation_resume.py"]
+# The agent tests of Pydantic Deep: history across turns and resumed conversations (#92); and
+# the equivalence of its migrated and test schemas, which have the rules of projects (#108).
+PYDANTIC_DEEP_TESTS = [
+    "tests/test_pydantic_deep_history.py",
+    "tests/test_conversation_resume.py",
+    "tests/test_schema_equivalence_postgres.py",
+]
 
 
 def test_pydantic_deep_agent_keeps_its_history(render: Render) -> None:
-    """The agent tests of Pydantic Deep, which only the end-to-end run of its answers reaches."""
+    """The tests of Pydantic Deep that only a run of its answers reaches: the agent, and the
+    schema equivalence with the rules of projects."""
     answers = next(a for a in TYPE_CHECKED_ANSWERS if a.get("ai_framework") == "pydantic_deep")
     backend = render({"project_name": "acme_service", **answers}) / "backend"
     _run(SYNC, backend)
-    _run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *PYDANTIC_DEEP_TESTS], backend)
+    summary = _run(
+        ["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *PYDANTIC_DEEP_TESTS], backend
+    )
+    # None of these may skip: the agent tests always run, and the schema equivalence needs
+    # PostgreSQL, so a skip would mean it did not run.
+    assert "skipped" not in summary.splitlines()[-1], summary[-3000:]
 
 
 def test_pydantic_deep_agent_survives_a_lock_upgrade(render: Render, tmp_path: Path) -> None:
