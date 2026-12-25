@@ -1448,6 +1448,7 @@ def get_admin_user_service(db: AdminDBSession, background: BackgroundTasks) -> U
 
 
 AdminUserSvc = Annotated[UserService, Depends(get_admin_user_service)]
+from app.services.usage_limits import UsageLimitsService
 from app.services.usage_report import UsageReport
 
 
@@ -1465,6 +1466,15 @@ async def get_any_usage_report(organization_id: UUID, db: AdminDBSession) -> Usa
 
 
 OrganizationUsage = Annotated[UsageReport, Depends(get_usage_report)]
+
+
+def get_usage_limits_service(org: RequireAdminPlus, db: DBSession) -> UsageLimitsService:
+    """Keelstone (block B, #69): the budget and quota of the active organization, read and set by
+    its owners and admins in the request's session (row level security)."""
+    return UsageLimitsService(db, org.id)
+
+
+UsageLimitsSvc = Annotated[UsageLimitsService, Depends(get_usage_limits_service)]
 AnyOrganizationUsage = Annotated[UsageReport, Depends(get_any_usage_report)]
 {%- if use_ai %}
 

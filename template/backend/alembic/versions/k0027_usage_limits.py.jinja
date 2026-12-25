@@ -1,0 +1,49 @@
+{%- if enable_teams and use_postgresql %}
+"""monthly token budget and daily turns per person of an organization (Keelstone, block B, #69)
+
+Revision ID: k0027_usage_limits
+Revises: k0026_api_key_period_bounds
+Create Date: 2026-12-25T12:00:00+00:00
+
+Adds organizations.monthly_budget and organizations.daily_turns_per_user, set by the
+owners and admins of the organization under its existing update rule (ORGANIZATION_UPDATE in
+app/db/tenancy.py); NULL is the platform default. Checks bound both with the constants of
+app/core/usage_limits.py. The rules of organizations are applied again, so the application login
+also gets the column grants of the new columns.
+
+The downgrade drops the checks and the columns (their grants go with them).
+"""
+
+import sqlalchemy as sa
+from alembic import op
+
+from app.db.models.organization import BUDGET_CHECK, BUDGET_CONSTRAINT, TURN_QUOTA_CHECK, TURN_QUOTA_CONSTRAINT
+from app.db.tenancy import segregation_statements
+
+revision = "k0027_usage_limits"
+down_revision = "k0026_api_key_period_bounds"
+branch_labels = None
+depends_on = None
+
+ORGANIZATIONS = "organizations"
+# column -> (type, constraint, check)
+LIMITS = {
+    "monthly_budget": (sa.BigInteger(), BUDGET_CONSTRAINT, BUDGET_CHECK),
+    "daily_turns_per_user": (sa.Integer(), TURN_QUOTA_CONSTRAINT, TURN_QUOTA_CHECK),
+}
+
+
+def upgrade() -> None:
+    for column, (type_, constraint, check) in LIMITS.items():
+        op.add_column(ORGANIZATIONS, sa.Column(column, type_, nullable=True))
+        op.create_check_constraint(op.f(f"{ORGANIZATIONS}_{constraint}_check"), ORGANIZATIONS, check)
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({ORGANIZATIONS}):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    for column, (_, constraint, _) in LIMITS.items():
+        op.drop_constraint(op.f(f"{ORGANIZATIONS}_{constraint}_check"), ORGANIZATIONS, type_="check")
+        op.drop_column(ORGANIZATIONS, column)
+{%- endif %}

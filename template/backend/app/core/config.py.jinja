@@ -26,6 +26,14 @@ from pydantic import Field
 from app.core.oidc import OidcProvider
 {%- endif %}
 
+{%- if enable_teams and use_postgresql %}
+from app.core.usage_limits import (
+    DEFAULT_DAILY_TURNS_PER_USER,
+    DEFAULT_MONTHLY_BUDGET,
+    MAX_DAILY_TURNS_PER_USER,
+    MAX_MONTHLY_BUDGET,
+)
+{%- endif %}
 from app.core.secret_rules import (  # noqa: F401 - re-exported, the settings' rules
     DATABASE_PASSWORDS as DATABASE_PASSWORDS,
     DEPLOYED_ENVIRONMENTS as DEPLOYED_ENVIRONMENTS,
@@ -972,6 +980,11 @@ class Settings(BaseSettings):
     # (app/db/models/usage_event.py). Whole monthly partitions are dropped: an event is kept at
     # least this long and less than a month longer.
     USAGE_RETENTION_MONTHS: int = Field(default=13, ge=1, le=120)
+    # Keelstone (block B, #69): the platform defaults of the monthly token budget of an
+    # organization and of the agent turns each person may start per day in it, for an
+    # organization whose owners and admins have not set their own (app/core/usage_limits.py).
+    USAGE_MONTHLY_BUDGET: int = Field(default=DEFAULT_MONTHLY_BUDGET, ge=1, le=MAX_MONTHLY_BUDGET)
+    USAGE_DAILY_TURNS_PER_USER: int = Field(default=DEFAULT_DAILY_TURNS_PER_USER, ge=1, le=MAX_DAILY_TURNS_PER_USER)
 {%- if enable_session_management and use_jwt %}
     # Keelstone: days an ended or expired session stays in the registry (user_sessions), counted
     # from its end, before the daily task deletes it.

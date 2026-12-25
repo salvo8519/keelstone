@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: d76e1abcdac2
+source_hash: 0f87b2ba6ed5
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -79,7 +79,7 @@ tabella. Diventano errori quando esiste il test del contratto dei livelli della 
 | Eventi di outbox ed e-mail | `app/services/outbox.py` (`enqueue` `:159`, consegna, potatura), `app/services/account_emails.py` (tipi di e-mail), `app/services/vector_cleanup.py`, `app/services/organization_deletion.py`, `app/worker/tasks/outbox_tasks.py`, `app/services/email/` (provider, modelli) | `outbox_events` chiusa al login applicativo; due scrittori SQL inseriscono eventi direttamente: `queue_workspace_removal` (`app/db/tenancy.py:1250`) e `queue_key_creator_notices` (`:1336`) | `tests/test_outbox_postgres.py` (33 test), `tests/test_outbox_worker.py`, `tests/test_email_delivery.py` |
 | Passi di conservazione | `app/services/usage_metering.py` (`maintain` `:372`, `_retain` `:437`: partizioni dei consumi, totali giornalieri, sessioni concluse, conversazioni di lineage di chiavi concluse), `app/services/outbox.py` (potatura), `app/services/account_deletion.py` (purge), `app/worker/tasks/storage_tasks.py` (pulizia dello storage), `app/services/rag/stale_jobs.py` (job rimasti a metà) | Tabella di lease `retention_runs`, chiusa | `tests/test_usage_postgres.py`, `test_pruning_counts_the_retention_from_when_an_event_finished`, `tests/test_rag_stale_jobs_postgres.py`, `tests/test_account_deletion_postgres.py` |
 | Registrazione dei task e limiti | Un modulo per famiglia di task sotto `app/worker/tasks/`, ciascuno scritto tre volte (Taskiq, Celery, ARQ); pianificazioni in `app/worker/tasks/schedules.py` (Taskiq), `app/worker/celery_app.py:53` (`beat_schedule`), `app/worker/arq_app.py` (`functions`, `cron_jobs`); limiti in `app/worker/limits.py` | Nessuno | `tests/test_worker_taskiq.py`, `tests/test_task_dispatch.py`, `tests/test_rag_time_limits.py`, `tests/test_schedule_timezone.py` |
-| Misura dei consumi | `app/services/usage_metering.py` (conteggio per turno e per chiamata, scritture in sessioni di sistema), `app/agents/usage.py`, `app/repositories/usage_events.py`, `app/services/usage_report.py` | `usage_events`, `usage_daily` in sola lettura per il login applicativo | `tests/test_usage_postgres.py`, `tests/test_usage_reads_postgres.py` |
+| Misura dei consumi | `app/services/usage_metering.py` (conteggio per turno e per chiamata, scritture in sessioni di sistema), `app/agents/usage.py`, `app/repositories/usage_events.py`, `app/services/usage_report.py`, `app/services/usage_limits.py` (budget e quota dei nuovi turni) | `usage_events`, `usage_daily` in sola lettura per il login applicativo | `tests/test_usage_postgres.py`, `tests/test_usage_reads_postgres.py` |
 | Riservatezza dei log | `app/core/log_privacy.py`, `app/core/logging.py` (oscuramento, record JSON), `app/core/telemetry_context.py`, `app/core/audit.py`, `app/worker/telemetry.py` | Tabella di audit in sola aggiunta | `tests/test_log_trap.py`, `tests/test_file_names_out_of_logs.py`, `tests/test_audit_secrets.py`, `tests/test_model_repr.py` |
 | Impostazioni | `app/core/config.py` (96 impostazioni nel render predefinito), `app/core/secret_rules.py`, `.env.example`, decision record 0005 | Nessuno | `tests/test_settings.py`, `tests/test_production_settings.py` |
 
@@ -89,7 +89,7 @@ Ogni regola che segue è dichiarata in `app/db/tenancy.py` e applicata da
 `segregation_statements(tables)`. Una migrazione che cambia una regola chiama di nuovo
 `segregation_statements`, quindi la migrazione nella colonna "Installata da" è la prima che
 applica la regola; ogni migrazione di regole successiva (`k0006`, `k0008`, `k0010`, `k0012`,
-`k0013`, `k0015`, da `k0020` a `k0026`) la applica di nuovo. Conteggi sul render Pydantic
+`k0013`, `k0015`, da `k0020` a `k0027`) la applica di nuovo. Conteggi sul render Pydantic
 Deep, il più grande: 23 tabelle con policy, 65 dichiarazioni di policy, 47 funzioni di
 sicurezza, 12 trigger.
 
@@ -117,7 +117,7 @@ alcuni aggiornamenti incidentali in sessioni di sistema soddisfano.
 | Tabella | La regola in una riga | Installata da | Test |
 | --- | --- | --- | --- |
 | `users` | Legge sé e i co-membri; aggiorna sé | `k0004` | `test_a_user_cannot_grant_itself_privileges`, `test_password_hashes_are_hidden_from_the_application` |
-| `organizations` | Leggono i membri in vigore; il creatore la legge fino al primo membro; owner e admin aggiornano nell'organizzazione attiva; gli owner eliminano; nessun inserimento personale o già popolato | `k0004`, `k0021`, `k0023`, `k0025` | `test_organizations_and_members_are_visible_to_members_only`, `test_a_creator_becomes_owner_once_and_cannot_come_back`, `test_a_personal_organization_is_made_by_the_system_only` |
+| `organizations` | Leggono i membri in vigore; il creatore la legge fino al primo membro; owner e admin aggiornano nell'organizzazione attiva (budget e quota compresi, `k0027`); gli owner eliminano; nessun inserimento personale o già popolato | `k0004`, `k0021`, `k0023`, `k0025` | `test_organizations_and_members_are_visible_to_members_only`, `test_a_creator_becomes_owner_once_and_cannot_come_back`, `test_a_personal_organization_is_made_by_the_system_only` |
 | `organization_members` | Non le API key; gli owner gestiscono tutti, gli admin solo member e viewer; il creatore diventa primo owner una volta | `k0004`, `k0021` | `test_nobody_joins_an_organization_by_writing_a_membership`, `test_an_admin_manages_members_and_viewers_only`, `tests/test_member_suspension_postgres.py` |
 | `invitations`, `api_keys` | Owner e admin dell'organizzazione; nessuna cancellazione di chiavi (`UNDELETABLE_TABLES`, `k0026`) | `k0004` | `test_api_keys_and_invitations_need_owner_or_admin`, `test_a_manager_cannot_delete_and_reinsert_a_key_to_escape_its_expiry` |
 | `conversations` | Nell'organizzazione attiva; l'autore, le condivisioni, o la lineage della API key che l'ha creata; creano i writer; `conversation_access` decide le modifiche | `k0004`, `k0012`, `k0023`, `k0024` | `test_conversations_are_private_to_their_author_even_in_the_same_organization`, `test_a_conversation_is_read_in_its_organization_only`, `test_conversations_cannot_be_created_for_someone_else_or_another_organization`, `test_an_api_key_reaches_only_the_conversations_it_created` |

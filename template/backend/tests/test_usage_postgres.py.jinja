@@ -936,6 +936,103 @@ async def test_a_member_demoted_to_viewer_runs_no_more_turns_and_records_no_usag
     assert len(calls) == 1
 
 
+# --- Budgets and quotas (block B, #69, maintainer decisions) ----------------------------------
+
+
+async def _set_limits(database: SegregatedDatabase, organization: uuid.UUID | None, **limits: int | None) -> None:
+    async with database.system() as db:
+        for column, value in limits.items():
+            await db.execute(text(f"UPDATE organizations SET {column} = :v WHERE id = :o"), {"v": value, "o": organization})
+        await db.commit()
+
+
+async def _messages(database: SegregatedDatabase) -> int:
+    return await _count(database, "messages")
+
+
+async def test_new_turns_are_refused_once_the_monthly_budget_is_used_and_run_again_when_it_is_raised(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At 100% of the organization's monthly token budget a new turn is refused, with a clear
+    message and when the budget renews, before its prompt is stored or the model runs; an owner
+    or admin raising the budget lets turns run again."""
+    from app.core.usage_limits import budget_resets_at
+
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await turns.turn({"message": "what time is it?"})
+        used = sum(row["input_tokens"] + row["output_tokens"] for row in await turns.rows())
+        await _set_limits(database, turns.company, monthly_budget=used)
+        stored = await _messages(database)
+        await turns.turn({"message": "and now?"})
+        refused = turns.error_events()
+        assert len(await turns.rows()) == CALLS_PER_TURN[0] and await _messages(database) == stored
+        await _set_limits(database, turns.company, monthly_budget=used + 1)
+        await turns.turn({"message": "and now?"})
+        rows = await turns.rows()
+    assert [(event["code"], event["resets_at"]) for event in refused] == [
+        ("budget_exhausted", budget_resets_at(datetime.now(UTC)).isoformat())
+    ]
+    assert "budget" in refused[0]["message"]
+    assert len(calls) == 2 and len(rows) == sum(CALLS_PER_TURN)
+
+
+async def test_the_platform_default_budget_applies_to_an_organization_without_its_own(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch) as turns:
+        await turns.turn({"message": "and now?"})
+        used = sum(row["input_tokens"] + row["output_tokens"] for row in await turns.rows())
+        monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET", used)
+        await turns.turn({"message": "and now?"})
+        assert turns.errors() == ["budget_exhausted"]
+        # The organization's own budget takes the place of the default.
+        await _set_limits(database, turns.organization.id, monthly_budget=used + 1)
+        await turns.turn({"message": "and now?"})
+    assert turns.errors() == ["budget_exhausted"]
+
+
+async def test_a_turn_running_when_the_budget_is_reached_finishes(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The budget is checked when a turn starts: a turn that passes it makes all its calls."""
+    _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await _set_limits(database, turns.company, monthly_budget=1)
+        await turns.turn({"message": "what time is it?"})
+        rows = await turns.rows()
+    assert turns.errors() == []
+    assert len(rows) == CALLS_PER_TURN[0]
+
+
+async def test_each_person_runs_at_most_the_daily_turns_of_the_organization(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Turns per user per day: one person cannot spend the budget of everyone. The turns of
+    other people, and of the days before, do not count."""
+    from app.core.usage_limits import quota_resets_at
+
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        other, _ = await _people(database)
+        async with database.system() as db:
+            yesterday = datetime.now(UTC) - timedelta(days=1)
+            await usage_event_repo.record(db, [
+                UsageEvent(organization_id=turns.company, user_id=user, turn_id=uuid.uuid4(), provider="p", model="m",
+                           input_tokens=1, output_tokens=1, cached_tokens=0, occurred_at=when)
+                for user, when in ((other, datetime.now(UTC)), (other, datetime.now(UTC)), (turns.user.id, yesterday))
+            ])
+            await db.commit()
+        await _set_limits(database, turns.company, daily_turns_per_user=1)
+        await turns.turn({"message": "and now?"})
+        await turns.turn({"message": "and now?"})
+    assert [(event["code"], event["resets_at"]) for event in turns.error_events()] == [
+        ("turn_quota_exhausted", quota_resets_at(datetime.now(UTC)).isoformat())
+    ]
+    assert len(calls) == 1
+
+
 {%- if use_pydantic_ai %}
 
 
@@ -1166,7 +1263,11 @@ async def _turn_in_personal_organization(
             return await store(*args, **kwargs)
 
         monkeypatch.setattr(conversation_repo, "create_message", deleted_meanwhile)
-    with acting_as(Principal(user_id=user.id, organization_id=personal.id)):
+    from app.main import app
+    from tests.postgres import serving
+
+    # Every system session of the turn (its budget and quota, #69) on the throwaway schema.
+    with serving(app, database), acting_as(Principal(user_id=user.id, organization_id=personal.id)):
         return await persist_user_turn(
             user, message, [], requested_conversation_id=str(chat), current_conversation_id=None
         ), chat
@@ -1443,7 +1544,10 @@ async def test_the_agent_chat_does_not_continue_a_project_conversation(
             yield session
 
     monkeypatch.setattr(agent_service, "get_db_context", application_session)
-    with acting_as(Principal(user_id=user.id, organization_id=personal.id)):
+    from app.main import app
+    from tests.postgres import serving
+
+    with serving(app, database), acting_as(Principal(user_id=user.id, organization_id=personal.id)):
         with pytest.raises(TurnRefused) as refused:
             await persist_user_turn(user, "hello", [], requested_conversation_id=str(chat), current_conversation_id=None)
         assert refused.value.code == "conversation_not_available"

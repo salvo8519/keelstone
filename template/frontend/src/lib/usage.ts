@@ -28,3 +28,21 @@ export function usagePrincipal(row: UsageAuthor): UsagePrincipal {
     return { kind: "api_key", label: row.api_key_name ?? row.api_key_id }
   return { kind: "deleted" }
 }
+
+// Keelstone (block B, #69): the state of the monthly token budget a screen shows, from the
+// highest warning threshold the API reports (GET /usage/limits): the last threshold refuses new
+// agent turns.
+export type BudgetState = "within" | "warning" | "exhausted"
+
+interface BudgetReading {
+  threshold_reached?: number | null
+  warning_thresholds: number[]
+}
+
+export function budgetState(limits: BudgetReading): BudgetState {
+  const reached = limits.threshold_reached
+  if (reached === null || reached === undefined) return "within"
+  return reached >= Math.max(...limits.warning_thresholds)
+    ? "exhausted"
+    : "warning"
+}

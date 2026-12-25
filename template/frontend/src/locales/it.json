@@ -265,5 +265,21 @@
   "days": "giorni",
   "hours": "ore",
   "Choose today or a later day.": "Scegli oggi o un giorno successivo.",
-  "The key is valid through {{date}}.": "La chiave è valida fino al {{date}} compreso."
+  "The key is valid through {{date}}.": "La chiave è valida fino al {{date}} compreso.",
+  "Within the monthly budget": "Entro il budget mensile",
+  "Most of the monthly budget is used": "Gran parte del budget mensile è usata",
+  "Monthly budget used up: new agent turns are refused": "Budget mensile esaurito: i nuovi turni con l'agente sono rifiutati",
+  "Usage limits saved": "Limiti di utilizzo salvati",
+  "Tokens used this month": "Token usati questo mese",
+  "{{percent}}% of the monthly budget, warnings at {{thresholds}}%": "{{percent}}% del budget mensile, avvisi al {{thresholds}}%",
+  "Agent turns per person per day": "Turni con l'agente per persona al giorno",
+  "Monthly token budget": "Budget mensile di token",
+  "Platform default ({{value}})": "Predefinito della piattaforma ({{value}})",
+  "Custom, in tokens": "Personalizzato, in token",
+  "tokens": "token",
+  "Enter a whole number from {{min}} to {{max}}.": "Inserisci un numero intero da {{min}} a {{max}}.",
+  "Custom, in turns": "Personalizzato, in turni",
+  "turns": "turni",
+  "Save limits": "Salva i limiti",
+  "Months and days are counted in UTC. A turn already running when the budget is used up finishes.": "Mesi e giorni sono contati in UTC. Un turno già in corso quando il budget si esaurisce arriva alla fine."
 }

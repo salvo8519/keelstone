@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 
-import { usagePrincipal } from "./usage.ts"
+import { budgetState, usagePrincipal } from "./usage.ts"
 
 describe("usagePrincipal", () => {
   test("names a member by name and address", () => {
@@ -40,5 +40,26 @@ describe("usagePrincipal", () => {
 
   test("marks usage whose author was deleted", () => {
     assert.deepEqual(usagePrincipal({}), { kind: "deleted" })
+  })
+})
+
+describe("budgetState", () => {
+  const thresholds = [80, 100]
+  test("is within the budget below the first threshold", () => {
+    assert.equal(
+      budgetState({ threshold_reached: null, warning_thresholds: thresholds }),
+      "within",
+    )
+  })
+
+  test("warns from the first threshold and is exhausted at the last", () => {
+    assert.equal(
+      budgetState({ threshold_reached: 80, warning_thresholds: thresholds }),
+      "warning",
+    )
+    assert.equal(
+      budgetState({ threshold_reached: 100, warning_thresholds: thresholds }),
+      "exhausted",
+    )
   })
 })

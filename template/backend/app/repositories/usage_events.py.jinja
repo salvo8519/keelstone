@@ -150,6 +150,26 @@ async def delete_daily(db: AsyncConnection, *, before: date) -> int:
     return affected_rows(await db.execute(delete(UsageDaily).where(UsageDaily.day < before)))
 
 
+# --- What the budgets and quotas count (Keelstone, block B, #69) -------------------------------
+
+
+async def tokens_since(db: AsyncSession, organization_id: UUID, start: date) -> int:
+    """The input and output tokens of the organization from the day ``start`` (UTC) on, from the
+    daily totals (cached tokens are part of the input)."""
+    used = func.coalesce(func.sum(UsageDaily.input_tokens + UsageDaily.output_tokens), 0)
+    query = select(used).where(UsageDaily.organization_id == organization_id, UsageDaily.day >= start)
+    return int((await db.execute(query)).scalar_one())
+
+
+async def turns_since(db: AsyncSession, organization_id: UUID, user_id: UUID, start: datetime) -> int:
+    """The agent turns ``user_id`` ran in the organization from ``start`` on: the turns with at
+    least one model call recorded."""
+    query = select(func.count(func.distinct(UsageEvent.turn_id))).where(
+        UsageEvent.organization_id == organization_id, UsageEvent.user_id == user_id, UsageEvent.occurred_at >= start
+    )
+    return int((await db.execute(query)).scalar_one())
+
+
 # --- Reads of one organization's usage (Keelstone, block B) ------------------------------------
 # Every read names the organization: under row level security (the request's session) only its
 # owners and admins get rows; in a system session (the platform administration) the condition

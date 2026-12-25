@@ -2,7 +2,7 @@
 """Token usage of an organization (Keelstone, block B).
 
 ``/usage``: the active organization (``X-Organization-Id``), for its owners and admins, under row
-level security. ``/admin/usage/{organization_id}``: any organization, for the platform
+level security, with its budget and quota (``/usage/limits``, block B, #69). ``/admin/usage/{organization_id}``: any organization, for the platform
 administration. Both serve the same reads: the totals of a period, and one page at a time of its
 breakdown per day and model, per person or API key, and per conversation.
 """
@@ -13,12 +13,14 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import get_any_usage_report, get_usage_report
+from app.api.deps import CurrentUser, UsageLimitsSvc, get_any_usage_report, get_usage_report
 from app.schemas.usage import (
     USAGE_MAX_SKIP,
     USAGE_PAGE,
     UsageConversationList,
     UsageDayList,
+    UsageLimits,
+    UsageLimitsUpdate,
     UsageSummary,
     UsageUserList,
 )
@@ -70,6 +72,21 @@ def _usage_router(report: Callable[..., Any]) -> APIRouter:
 
 
 router = _usage_router(get_usage_report)
+
+
+@router.get("/limits", response_model=UsageLimits)
+async def read_usage_limits(service: UsageLimitsSvc) -> Any:
+    """The monthly token budget and the turns per person per day of the active organization, the
+    platform defaults, and how much of the budget the month has used (warnings at 80 and 100
+    percent; at 100 new agent turns are refused until the next month or a higher budget)."""
+    return await service.read()
+
+
+@router.put("/limits", response_model=UsageLimits)
+async def update_usage_limits(data: UsageLimitsUpdate, service: UsageLimitsSvc, user: CurrentUser) -> Any:
+    """Set the budget and the quota of the active organization (owners and admins; audited as
+    ``usage.limits_changed``); null for the platform default."""
+    return await service.update(user_id=user.id, data=data)
 # The system session of the platform administration is opened only after the admin check
 # (AdminDBSession), so the organization is looked up for administrators only.
 admin_router = _usage_router(get_any_usage_report)

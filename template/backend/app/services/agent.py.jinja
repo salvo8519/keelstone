@@ -64,7 +64,7 @@ from app.core.logging import acting_admin_var
 from app.db.session import system_session
 from app.db.tenancy import bound_organization
 from app.repositories import conversation_repo
-from app.services import usage_metering
+from app.services import usage_limits, usage_metering
 {%- if not (use_pydantic_ai or use_pydantic_deep) %}
 # Registers the callback that meters every LangChain model call (app/agents/usage.py).
 import app.agents.usage  # noqa: F401
@@ -123,6 +123,11 @@ class AgentError(StrEnum):
     # Keelstone (#88, maintainer decision): a viewer of the organization reads its conversations
     # and does not chat with the agent, whose cost the organization pays.
     READ_ONLY = "read_only"
+    # Keelstone (block B, #69, maintainer decisions): the organization has used its monthly token
+    # budget, or the user has started the turns allowed per day in it; the event says when the
+    # limit renews (``resets_at``). Codes of app/services/usage_limits.py (``LimitReached``).
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    TURN_QUOTA_EXHAUSTED = "turn_quota_exhausted"
 
 
 # The reason of a turn that ended without an answer, in its terminal ``complete`` event.
@@ -144,6 +149,13 @@ AGENT_ERROR_MESSAGES: dict[AgentError, str] = {
     AgentError.DECISIONS_MISMATCH: N_("The decisions do not match the pending actions."),
     AgentError.MEMBERSHIP_SUSPENDED: N_("Your access to the organization of this conversation is suspended."),
     AgentError.READ_ONLY: N_("Viewers read the organization's conversations and do not chat with the agent."),
+    AgentError.BUDGET_EXHAUSTED: N_(
+        "This organization has used its monthly token budget. New turns start again next month, or as soon as"
+        " an owner or administrator raises the budget."
+    ),
+    AgentError.TURN_QUOTA_EXHAUSTED: N_(
+        "You have started the agent turns allowed per day in this organization. Try again tomorrow."
+    ),
 }
 
 
@@ -400,6 +412,12 @@ async def _persist_user_turn(
             # running turns charged to it.
             if active_organization is not None:
                 refusal = await membership_refusal(db, user.id, active_organization)
+{%- if use_postgresql %}
+                # Keelstone (block B, #69): a new turn is refused, before its prompt is stored or
+                # its conversation created, once the budget or the quota is reached.
+                if refusal is None:
+                    refusal = await limit_refusal(active_organization, user.id)
+{%- endif %}
 {%- endif %}
 
             # Keelstone: a turn that continues the connection's conversation without naming it
@@ -550,6 +568,20 @@ async def membership_refusal(db: Any, user_id: Any, organization_id: UUID | str)
     if membership.role == OrgRole.VIEWER.value:
         return TurnRefused(AgentError.READ_ONLY)
     return None
+
+
+{%- if use_postgresql %}
+
+
+async def limit_refusal(organization_id: UUID | str, user_id: Any) -> TurnRefused | None:
+    """Keelstone (block B, #69): the refusal of a new turn by the budget or the quota of the
+    organization (``usage_limits.limit_reached``), with when the limit renews; None while both
+    allow it. Not checked when a paused turn goes on: a turn already running finishes."""
+    reached = await usage_limits.limit_reached(organization_id, user_id)
+    if reached is None:
+        return None
+    return TurnRefused(AgentError(reached.limit.value), resets_at=reached.resets_at.isoformat())
+{%- endif %}
 
 
 async def continuation_refusal(
