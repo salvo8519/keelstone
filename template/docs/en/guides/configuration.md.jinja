@@ -133,7 +133,7 @@ docker compose --env-file backend/.env -f docker-compose.prod.yml exec db sh -c 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SECRET_KEY` | (insecure default) | JWT signing key. **Must** be changed in production. Generate with: `openssl rand -hex 32` |
+| `SECRET_KEY` | (insecure default) | Signs the session tokens and keys the HMAC of the secrets of API keys, of invitation tokens and of public link tokens. **Must** be changed in production. Rotating it ends every session and invalidates every API key, every invitation link already sent and every public link of a conversation. Generate with: `openssl rand -hex 32` |
 | `AUDIT_PSEUDONYM_KEY` | (insecure default) | Key of the pseudonyms that replace a deleted account in the audit log. **Must** be changed in production, and never rotated afterwards. Generate with: `openssl rand -hex 32` |
 | `DATA_ENCRYPTION_KEYS` | (empty) | Keys for secrets stored in the database (connector credentials, MCP tokens), newest first, comma separated. Required in production; separate from `SECRET_KEY`. To rotate, put a new key in front: older values still decrypt |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Access token lifetime |

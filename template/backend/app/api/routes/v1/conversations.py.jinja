@@ -47,8 +47,8 @@ from app.schemas.conversation import (
 {%- if use_jwt %}
 from app.schemas.conversation_share import (
     ConversationShareCreate,
+    ConversationShareCreated,
     ConversationShareList,
-    ConversationShareRead,
     SharedConversationRead,
 )
 from app.schemas.message_rating import (
@@ -446,7 +446,7 @@ async def remove_rating(
 
 @router.post(
     "/{conversation_id}/shares",
-    response_model=ConversationShareRead,
+    response_model=ConversationShareCreated,
     status_code=status.HTTP_201_CREATED,
     dependencies=IN_ACTIVE_ORGANIZATION,
 )
@@ -466,7 +466,10 @@ async def share_conversation(
         permission=data.permission,
         ip_address=request.client.host if request.client else None,
     )
-    return result["share"]
+    # Keelstone (#114): the token of a public link is shown to its creator in this answer only.
+    return ConversationShareCreated.model_validate(result["share"]).model_copy(
+        update={"share_token": result.get("share_token")}
+    )
 
 
 @router.get(

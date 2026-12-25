@@ -7,12 +7,25 @@ from uuid import UUID
 from sqlalchemy import Select, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import api_keys
+from app.core.config import settings
 from app.db.models.conversation import Conversation
 from app.db.models.conversation_share import ConversationShare
 from app.db.models.user import User
 {%- if enable_teams and use_postgresql %}
 from app.db.tenancy import security_schema
 {%- endif %}
+
+# Keelstone (#114): the context that separates the hashes of public link tokens from those of
+# invitation tokens and key secrets (the same HMAC under the same key).
+SHARE_HASH_CONTEXT = "keelstone/share-token"
+
+
+def token_hash(token: str) -> str:
+    """Keelstone (#114): what the database keeps of the token of a public link, its HMAC under
+    ``SECRET_KEY`` (``app/core/api_keys.py``): a copy of the table or of a backup opens no link.
+    Migration k0027 hashes with it too."""
+    return api_keys.hash_token(SHARE_HASH_CONTEXT, token, settings.SECRET_KEY)
 
 
 async def get_by_id(db: AsyncSession, share_id: UUID) -> ConversationShare | None:
@@ -47,11 +60,17 @@ async def member_project_role(db: AsyncSession, user_id: UUID, project_id: UUID)
 
 
 async def get_by_token(db: AsyncSession, token: str) -> ConversationShare | None:
-    """Get a share by its public token."""
+    """The public link of ``token``, found by the hash of the token and checked against it in
+    constant time (Keelstone, #114)."""
     result = await db.execute(
-        select(ConversationShare).where(ConversationShare.share_token == token)
+        select(ConversationShare).where(ConversationShare.share_token_hash == token_hash(token))
     )
-    return result.scalar_one_or_none()
+    share = result.scalar_one_or_none()
+    if share is None or share.share_token_hash is None:
+        return None
+    if not api_keys.token_matches(SHARE_HASH_CONTEXT, token, share.share_token_hash, settings.SECRET_KEY):
+        return None
+    return share
 
 
 async def get_shares_for_conversation(
@@ -119,12 +138,12 @@ async def create(
     share_token: str | None = None,
     permission: str = "view",
 ) -> ConversationShare:
-    """Create a new conversation share."""
+    """Create a new conversation share; a public link keeps the hash of ``share_token`` only."""
     share = ConversationShare(
         conversation_id=conversation_id,
         shared_by=shared_by,
         shared_with=shared_with,
-        share_token=share_token,
+        share_token_hash=token_hash(share_token) if share_token is not None else None,
         permission=permission,
     )
     db.add(share)
@@ -166,7 +185,7 @@ def _links_of(organization_id: UUID) -> Select[ConversationShare, str | None, st
         select(ConversationShare, Conversation.title, User.email)
         .join(Conversation, Conversation.id == ConversationShare.conversation_id)
         .outerjoin(User, User.id == ConversationShare.shared_by)
-        .where(Conversation.organization_id == organization_id, ConversationShare.share_token.is_not(None))
+        .where(Conversation.organization_id == organization_id, ConversationShare.share_token_hash.is_not(None))
     )
 
 

@@ -25,7 +25,7 @@ def token_hash(token: str) -> str:
     """Keelstone: what the database keeps of a token, the HMAC-SHA256 under ``SECRET_KEY`` of the
     helper of API keys (``app/core/api_keys.py``), in the context of invitations: a copy of the
     table or of a backup yields no usable invitation. Migration k0014 hashes with it too."""
-    return api_keys.hash_secret(f"{INVITATION_HASH_CONTEXT}:{token}", settings.SECRET_KEY)
+    return api_keys.hash_token(INVITATION_HASH_CONTEXT, token, settings.SECRET_KEY)
 
 
 async def get_by_token(db: AsyncSession, token: str) -> Invitation | None:

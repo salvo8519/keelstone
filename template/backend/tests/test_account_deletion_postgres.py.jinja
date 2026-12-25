@@ -611,7 +611,7 @@ async def test_the_purge_deletes_keeps_and_pseudonymises_as_decided(client, data
         for conversation in (private, in_personal, in_solo_by_key):
             await insert_row(s, "messages", conversation_id=conversation, role="user", content="secret")
         await insert_row(s, "conversation_shares", conversation_id=shared, shared_by=ada.id, shared_with=bob.id, permission="view")
-        link = await insert_row(s, "conversation_shares", conversation_id=shared, shared_by=ada.id, share_token=uuid.uuid4().hex)
+        link = await insert_row(s, "conversation_shares", conversation_id=shared, shared_by=ada.id, share_token_hash=uuid.uuid4().hex)
         await insert_row(s, "conversation_shares", conversation_id=bobs, shared_by=bob.id, shared_with=ada.id, permission="view")
         await insert_row(s, "message_ratings", message_id=message, user_id=ada.id, rating=1)
         attachment = await _object(s, user=ada.id)

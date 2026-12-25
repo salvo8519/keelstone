@@ -248,6 +248,18 @@ def secret_matches(secret: str, stored_hash: str, server_key: str) -> bool:
     return hmac.compare_digest(hash_secret(secret, server_key), stored_hash)
 
 
+def hash_token(context: str, token: str, server_key: str) -> str:
+    """Keelstone (#114): what the database keeps of a token that grants access (an invitation, a
+    public link): the HMAC of key secrets, under a context of its own, so a token never hashes
+    alike in two contexts and one set of hashes cannot stand for another."""
+    return hash_secret(f"{context}:{token}", server_key)
+
+
+def token_matches(context: str, token: str, stored_hash: str, server_key: str) -> bool:
+    """Constant-time check of a token of ``context`` against its stored hash."""
+    return hmac.compare_digest(hash_token(context, token, server_key), stored_hash)
+
+
 def unknown_scopes(scopes: list[str]) -> list[str]:
     """Scopes not in ``SCOPES``, in the order given."""
     return [scope for scope in scopes if scope not in SCOPES]

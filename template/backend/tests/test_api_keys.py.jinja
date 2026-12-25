@@ -53,6 +53,20 @@ def test_secret_is_stored_as_keyed_hash() -> None:
     assert not api_keys.secret_matches(secret + "x", stored, "server-key")
 
 
+def test_a_token_hash_is_bound_to_its_context() -> None:
+    """Keelstone (#114): invitation tokens and public link tokens are hashed with the scheme of
+    key secrets, each under its own context, so a hash of one kind never stands for another."""
+    _, secret, _ = api_keys.generate()
+    stored = api_keys.hash_token("links", secret, "server-key")
+    assert secret not in stored
+    assert stored != api_keys.hash_secret(secret, "server-key")
+    assert stored != api_keys.hash_token("invitations", secret, "server-key")
+    assert api_keys.token_matches("links", secret, stored, "server-key")
+    assert not api_keys.token_matches("invitations", secret, stored, "server-key")
+    assert not api_keys.token_matches("links", secret, stored, "another-server-key")
+    assert not api_keys.token_matches("links", secret + "x", stored, "server-key")
+
+
 def test_unknown_scopes_are_refused() -> None:
     with pytest.raises(ValidationError, match="unknown scopes"):
         ApiKeyCreate(name="ci", scopes=["conversations:read", "everything"])
