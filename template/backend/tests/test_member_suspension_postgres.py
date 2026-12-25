@@ -540,7 +540,9 @@ async def test_a_public_link_token_is_shown_once_and_stored_as_its_hash(
     assert opened.status_code == 200, opened.text
     assert "share_token" not in opened.json()["share"]
     listed = await client.get(f"{API}/conversations/{conversation}/shares", headers=headers)
-    assert [item["share_token"] for item in listed.json()["items"]] == [None]
+    assert listed.status_code == 200, listed.text
+    assert [item["id"] for item in listed.json()["items"]] == [created.json()["id"]]
+    assert "share_token" not in listed.json()["items"][0]
 
     altered = token[:-1] + ("B" if token[-1] == "A" else "A")
     for wrong in (altered, stored["share_token_hash"]):

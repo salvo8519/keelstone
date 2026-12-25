@@ -6,6 +6,7 @@ These tests ensure that:
 3. The upgrade/downgrade cycle is idempotent
 """
 
+import re
 import subprocess
 import sys
 import uuid
@@ -166,11 +167,13 @@ class TestMigrations:
         assert (magic_link_trigger is not None) == bool(has_magic_links)
 
     @staticmethod
-    def _alembic(*args: str) -> None:
+    def _alembic(*args: str) -> str:
+        """Run alembic; its log (stderr)."""
         result = subprocess.run(
             [sys.executable, "-m", "alembic", *args], capture_output=True, text=True, cwd="."
         )
         assert result.returncode == 0, f"alembic {' '.join(args)} failed:\n{result.stderr}"
+        return result.stderr
 
     @staticmethod
     def _closed_tables_state() -> dict[str, tuple[bool, bool]]:
@@ -612,8 +615,10 @@ class TestMigrations:
                     t=token,
                 )
 
-            self._alembic("upgrade", "head")
+            log = self._alembic("upgrade", "head")
 
+            # The upgrade says how many tokens it hashed, with the key of the run.
+            assert re.search(r"k0027 hashed the tokens of [1-9]\d* public links", log), log
             assert self._sql(
                 "SELECT id, share_token_hash FROM conversation_shares WHERE conversation_id = :c ORDER BY share_token_hash",
                 c=conversation,
@@ -622,13 +627,14 @@ class TestMigrations:
                 "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public'"
                 " AND table_name = 'conversation_shares' AND column_name = 'share_token'"
             ) == [(0,)]
-            # The column grants are applied again: the application login reads the hash, and
-            # writes it only with a new row.
+            # The column grants are applied again: the application login reads the hash and
+            # writes it only with a new row (FROZEN_COLUMNS).
             assert self._sql(
                 "SELECT has_column_privilege(:r, 'conversation_shares', 'share_token_hash', 'SELECT'),"
-                " has_column_privilege(:r, 'conversation_shares', 'share_token_hash', 'INSERT')",
+                " has_column_privilege(:r, 'conversation_shares', 'share_token_hash', 'INSERT'),"
+                " has_column_privilege(:r, 'conversation_shares', 'share_token_hash', 'UPDATE')",
                 r=TENANT_ROLE,
-            ) == [(True, True)]
+            ) == [(True, True, False)]
 
             self._alembic("downgrade", "k0026_api_key_period_bounds")
 

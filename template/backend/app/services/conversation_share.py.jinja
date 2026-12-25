@@ -118,7 +118,7 @@ class ConversationShareService:
             )
 {%- endif %}
             # Keelstone (#114): the token is in this answer only; the database keeps its hash.
-            return {"share": share, "share_token": share_token, "share_url": f"/shared/{share_token}"}
+            return {"share": share, "share_token": share_token}
 
         if shared_with is None:
             raise NotFoundError(message="Must provide shared_with user ID or generate_link=true")

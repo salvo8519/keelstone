@@ -103,6 +103,8 @@ names this principle "organization segregation". It has these consequences:
   shares and the page of a link never return it. Migration `k0027` hashes the tokens of existing
   links in place, so links already shared keep working; its downgrade deletes the public links,
   which must then be created again. Rotating `SECRET_KEY` invalidates every public link.
+  Run the upgrade with the `SECRET_KEY` of the deployment: under another key the existing links
+  stop working. The migration logs how many tokens it converted.
 - When a membership ends, by any path (a removal, leaving, the deletion of an account), the
   shares with that user and the public links they created in the organization are deleted by
   the database in the same transaction; a share being created at that moment holds the

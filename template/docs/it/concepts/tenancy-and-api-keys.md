@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 5ac33f223872 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 4901d08b680f -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -106,7 +106,9 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   non aprono alcun link; l'elenco delle condivisioni e la pagina di un link non lo restituiscono
   mai. La migrazione `k0027` sostituisce con il loro hash i token dei link esistenti, che quindi
   continuano a funzionare; il suo downgrade elimina i link pubblici, da creare di nuovo. Ruotare
-  `SECRET_KEY` invalida tutti i link pubblici.
+  `SECRET_KEY` invalida tutti i link pubblici. L'upgrade va eseguito con la `SECRET_KEY` del
+  deploy: con un'altra chiave i link esistenti smettono di funzionare. La migrazione registra nel
+  log quanti token ha convertito.
 - Quando un'appartenenza finisce, per qualunque via (una rimozione, l'uscita, l'eliminazione di
   un account), le condivisioni con quell'utente e i link pubblici che ha creato
   nell'organizzazione vengono eliminati dal database nella stessa transazione; una

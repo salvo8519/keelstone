@@ -859,6 +859,8 @@ async def test_a_share_cannot_be_moved_to_a_conversation_its_author_does_not_own
     await _refused(world, owner, "UPDATE conversation_shares SET shared_by = :u", u=world.a2)
     # Nor be given to someone outside the organization.
     await _refused(world, owner, "UPDATE conversation_shares SET shared_with = :u", u=world.c)
+    # Keelstone (#114): nor get the hash of a token of the author's choice (FROZEN_COLUMNS).
+    await _refused(world, owner, "UPDATE conversation_shares SET share_token_hash = :h", h="chosen")
     assert await _ids(world, _user(world, world.a2, world.org_a), "conversations") == {world.conv_a1, world.conv_a2}
     await _allowed(world, owner, "UPDATE conversation_shares SET permission = 'edit'")
 

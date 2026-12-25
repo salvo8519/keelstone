@@ -908,6 +908,59 @@ export type ConversationShareCreate = {
 };
 
 /**
+ * ConversationShareCreated
+ *
+ * Keelstone (#114): the answer that creates a share. The token of a public link is in this
+ * answer only: the database keeps its hash, so no other answer can return it.
+ */
+export type ConversationShareCreated = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Conversation Id
+     */
+    conversation_id: string;
+    /**
+     * Shared By
+     *
+     * User who shared it; null once their account is deleted
+     */
+    shared_by?: string | null;
+    /**
+     * Shared With
+     */
+    shared_with?: string | null;
+    /**
+     * Permission
+     */
+    permission?: 'view' | 'edit';
+    /**
+     * Shared With Email
+     *
+     * Email of the user shared with
+     */
+    shared_with_email?: string | null;
+    /**
+     * Shared By Email
+     *
+     * Email of the user who shared
+     */
+    shared_by_email?: string | null;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Share Token
+     *
+     * Token of a public link (null for a share with a member); shown once
+     */
+    share_token?: string | null;
+};
+
+/**
  * ConversationShareList
  *
  * Paginated list of conversation shares.
@@ -947,12 +1000,6 @@ export type ConversationShareRead = {
      * Shared With
      */
     shared_with?: string | null;
-    /**
-     * Share Token
-     *
-     * Token of a public link, only in the answer that creates it
-     */
-    share_token?: string | null;
     /**
      * Permission
      */
@@ -5360,7 +5407,7 @@ export type conversationsShareConversationResponses = {
     /**
      * Successful Response
      */
-    201: ConversationShareRead;
+    201: ConversationShareCreated;
 };
 
 export type conversationsShareConversationResponse = conversationsShareConversationResponses[keyof conversationsShareConversationResponses];
