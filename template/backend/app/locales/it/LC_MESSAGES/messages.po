@@ -514,6 +514,12 @@ msgstr "Non hai il permesso di modificare questa conversazione"
 msgid "expires_at must be in the future"
 msgstr "expires_at deve essere nel futuro"
 
+msgid "expires_at is beyond the longest key lifetime"
+msgstr "expires_at supera la durata massima di una chiave"
+
+msgid "max_age_days is out of bounds"
+msgstr "max_age_days è fuori dai limiti ammessi"
+
 msgid "the organization"
 msgstr "l'organizzazione"
 

@@ -50,7 +50,8 @@ async def _org_and_user(session: AsyncSession) -> tuple[Organization, User]:
 
 async def _create(session, org, user, **fields):
     data = ApiKeyCreate(name="ci", scopes=["agent:run"], **fields)
-    return await ApiKeyService(session).create(organization_id=org.id, user_id=user.id, data=data)
+    issued = await ApiKeyService(session).create(organization_id=org.id, user_id=user.id, data=data)
+    return issued.key, issued.token
 
 
 async def test_create_authenticate_and_audit(sessions) -> None:
@@ -161,14 +162,14 @@ async def test_rotation_keeps_the_old_key_for_the_grace_period(sessions) -> None
         org, user = await _org_and_user(session)
         service = ApiKeyService(session)
         old, old_token = await _create(session, org, user)
-        new, new_token = await service.rotate(
+        new, new_token, _ = await service.rotate(
             organization_id=org.id, key_id=old.id, user_id=user.id, grace=timedelta(hours=1)
         )
         assert new.scopes == old.scopes and new.id != old.id
         assert (await service.authenticate(old_token)).id == old.id
         assert (await service.authenticate(new_token)).id == new.id
 
-        newer, _ = await service.rotate(
+        newer, _, _ = await service.rotate(
             organization_id=org.id, key_id=new.id, user_id=user.id, grace=timedelta(0)
         )
         with pytest.raises(AuthenticationError):
