@@ -284,6 +284,25 @@ AI_AVAILABLE_MODELS=[{% if use_anthropic %}"claude-opus-4-7","claude-sonnet-4-6"
 ```
 {%- endif %}
 
+{%- if enable_teams and use_postgresql %}
+
+## Agent budgets and quotas
+
+Each organization has a monthly token budget and a number of agent turns each person may start
+per day. Its owners and admins set them on the Usage screen; these settings are the platform
+defaults and the platform caps. See `docs/en/concepts/data-lifecycle.md` (Budgets and quotas).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `USAGE_MONTHLY_BUDGET` | `10000000` | Tokens per month of an organization that has not set its own budget |
+| `USAGE_DAILY_TURNS_PER_USER` | `200` | Turns per person per day of an organization that has not set its own quota |
+| `USAGE_MONTHLY_BUDGET_CAP` | `1000000000000` | Largest budget owners and admins may set; from the default to the technical maximum (the default value) |
+| `USAGE_DAILY_TURNS_PER_USER_CAP` | `100000` | Largest quota owners and admins may set; from the default to the technical maximum (the default value) |
+
+A cap below the default is refused at start. A value an organization stored before the cap was
+lowered is held to the cap.
+{%- endif %}
+
 {%- if enable_logfire %}
 
 ## Observability (Logfire)

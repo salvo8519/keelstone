@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: 164aa0e18641
+source_hash: 7569bc328325
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -89,7 +89,7 @@ Ogni regola che segue è dichiarata in `app/db/tenancy.py` e applicata da
 `segregation_statements(tables)`. Una migrazione che cambia una regola chiama di nuovo
 `segregation_statements`, quindi la migrazione nella colonna "Installata da" è la prima che
 applica la regola; ogni migrazione di regole successiva (`k0006`, `k0008`, `k0010`, `k0012`,
-`k0013`, `k0015`, da `k0020` a `k0027`) la applica di nuovo. Conteggi sul render Pydantic
+`k0013`, `k0015`, da `k0020` a `k0028`) la applica di nuovo. Conteggi sul render Pydantic
 Deep, il più grande: 24 tabelle con policy, 66 dichiarazioni di policy, 47 funzioni di
 sicurezza, 12 trigger.
 
@@ -102,7 +102,7 @@ sicurezza, 12 trigger.
 | Schema di sicurezza `app_security`: `EXECUTE` revocato a `PUBLIC`, concesso al ruolo tenant, revocato di nuovo per `SYSTEM_FUNCTIONS` | Le funzioni definer girano con i diritti del proprietario: solo il login applicativo le chiama, e mai quelle di sistema | Funzioni | `k0004`; `SYSTEM_FUNCTIONS` da `k0023` | `test_only_the_application_login_executes_the_security_functions` |
 | `GRANT EXECUTE` su `audit_detail_strings(jsonb)` | L'indice di audit si usa senza il diritto di `PUBLIC` | `app_admin_audit_logs` | `k0015` | `test_the_application_login_writes_entries_without_the_right_of_public` |
 | `CLOSED_TABLES`: row level security senza policy, ogni privilegio revocato | Nessuna richiesta legge o falsifica migrazioni, eventi di outbox o lease della conservazione | `alembic_version`, `outbox_events`, `retention_runs` | `k0004`, `k0011`, `k0022` | `test_every_closed_table_is_closed_after_an_upgrade`, `test_the_application_login_cannot_read_or_write_the_outbox`, `test_a_grant_by_mistake_still_shows_the_application_login_no_event` |
-| `READ_ONLY_TABLES`: solo `SELECT` | Consumi e avvii dei turni non si falsificano | `usage_events`, `usage_daily`, `turn_starts` | `k0022`, `k0027` | `test_usage_is_read_by_the_admins_of_its_organization_only`, `test_a_partition_created_by_the_task_is_not_readable_by_the_application_login`, `test_usage_limits_migration_and_its_downgrade` |
+| `READ_ONLY_TABLES`: solo `SELECT` | Consumi e avvii dei turni non si falsificano | `usage_events`, `usage_daily`, `turn_starts` | `k0022`, `k0028` | `test_usage_is_read_by_the_admins_of_its_organization_only`, `test_a_partition_created_by_the_task_is_not_readable_by_the_application_login`, `test_usage_limits_migration_and_its_downgrade` |
 | `UNISOLATED_TABLES` | Tabelle di fatturazione chiuse (upstream, la fatturazione è spenta in ogni insieme di risposte) | `subscription`, `credit_transaction`, `usage_event` | Non generata | `test_every_table_has_policies_or_a_reason_to_be_closed` |
 | `HIDDEN_COLUMNS` | Gli hash delle password si leggono solo in sessioni di sistema | `users.hashed_password` | `k0004` | `test_password_hashes_are_hidden_from_the_application` |
 | `FROZEN_COLUMNS`: `UPDATE` concesso su ogni altra colonna | Proprietario, tenant, posizione e permessi di una riga si fissano alla creazione o dal sistema | 14 tabelle, 63 colonne | `k0004` e la migrazione che aggiunge ciascuna colonna | 47 colonne attaccate da un test; **17 senza test**: `users.oauth_provider`, `users.external_user_id`, `users.purge_started_at`, `chat_files.user_id`, `chat_files.organization_id`, `chat_files.stored_object_id`, `stored_objects.user_id`, `stored_objects.previous_backend`, `stored_objects.previous_key`, `rag_documents.knowledge_base_id`, `rag_documents.collection_name`, `projects.container_name`, `projects.volume_name`, `user_sessions.created_at`, `user_sessions.last_seen_at`, `user_sessions.user_agent`, `user_sessions.ip_prefix` |
@@ -117,7 +117,7 @@ alcuni aggiornamenti incidentali in sessioni di sistema soddisfano.
 | Tabella | La regola in una riga | Installata da | Test |
 | --- | --- | --- | --- |
 | `users` | Legge sé e i co-membri; aggiorna sé | `k0004` | `test_a_user_cannot_grant_itself_privileges`, `test_password_hashes_are_hidden_from_the_application` |
-| `organizations` | Leggono i membri in vigore; il creatore la legge fino al primo membro; owner e admin aggiornano nell'organizzazione attiva (budget e quota compresi, `k0027`); gli owner eliminano; nessun inserimento personale o già popolato | `k0004`, `k0021`, `k0023`, `k0025` | `test_organizations_and_members_are_visible_to_members_only`, `test_a_creator_becomes_owner_once_and_cannot_come_back`, `test_a_personal_organization_is_made_by_the_system_only` |
+| `organizations` | Leggono i membri in vigore; il creatore la legge fino al primo membro; owner e admin aggiornano nell'organizzazione attiva (budget e quota compresi, `k0028`); gli owner eliminano; nessun inserimento personale o già popolato | `k0004`, `k0021`, `k0023`, `k0025` | `test_organizations_and_members_are_visible_to_members_only`, `test_a_creator_becomes_owner_once_and_cannot_come_back`, `test_a_personal_organization_is_made_by_the_system_only` |
 | `organization_members` | Non le API key; gli owner gestiscono tutti, gli admin solo member e viewer; il creatore diventa primo owner una volta | `k0004`, `k0021` | `test_nobody_joins_an_organization_by_writing_a_membership`, `test_an_admin_manages_members_and_viewers_only`, `tests/test_member_suspension_postgres.py` |
 | `invitations`, `api_keys` | Owner e admin dell'organizzazione; nessuna cancellazione di chiavi (`UNDELETABLE_TABLES`, `k0026`) | `k0004` | `test_api_keys_and_invitations_need_owner_or_admin`, `test_a_manager_cannot_delete_and_reinsert_a_key_to_escape_its_expiry` |
 | `conversations` | Nell'organizzazione attiva; l'autore, le condivisioni, o la lineage della API key che l'ha creata; creano i writer; `conversation_access` decide le modifiche | `k0004`, `k0012`, `k0023`, `k0024` | `test_conversations_are_private_to_their_author_even_in_the_same_organization`, `test_a_conversation_is_read_in_its_organization_only`, `test_conversations_cannot_be_created_for_someone_else_or_another_organization`, `test_an_api_key_reaches_only_the_conversations_it_created` |
@@ -132,7 +132,7 @@ alcuni aggiornamenti incidentali in sessioni di sistema soddisfano.
 | `sync_sources`, `sync_logs` | Leggono i membri, modificano i writer, quelle di una knowledge base personale restano private; mai le API key | `k0004`, `k0006` | `test_a_viewer_reads_the_organization_content_and_does_not_change_it`, `test_a_personal_knowledge_base_keeps_its_documents_and_sources_private` |
 | `user_sessions` | Il loro utente le legge e le conclude | `k0020` | `test_sessions_are_read_and_ended_by_their_user_only` |
 | `projects`, `project_members` (solo Pydantic Deep) | Membri in vigore dell'organizzazione secondo il ruolo nel progetto, mai sopra il ruolo nell'organizzazione | `k0023` | `test_a_project_is_reached_in_its_organization_by_its_members_in_force`, `test_a_viewer_of_the_organization_is_at_most_a_viewer_of_its_projects`, `test_project_members_hold_a_member_role_and_are_checked_by_managers_only` |
-| `usage_events`, `usage_daily`, `turn_starts` | Leggono owner e admin | `k0022`, `k0027` | `test_usage_is_read_by_the_admins_of_its_organization_only`, `test_members_viewers_suspended_admins_and_other_organizations_read_nothing` |
+| `usage_events`, `usage_daily`, `turn_starts` | Leggono owner e admin | `k0022`, `k0028` | `test_usage_is_read_by_the_admins_of_its_organization_only`, `test_members_viewers_suspended_admins_and_other_organizations_read_nothing` |
 | `app_admin_audit_logs` | Solo inserimento, con l'utente che agisce o l'organizzazione della chiave che agisce | `k0004`, `k0020` | `test_the_audit_log_is_append_only_for_the_application`, `test_only_the_system_writes_audit_entries_without_an_actor` |
 
 Ogni tabella ha almeno un test. `test_every_table_has_policies_or_a_reason_to_be_closed`

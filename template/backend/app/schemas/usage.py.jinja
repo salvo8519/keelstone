@@ -94,10 +94,10 @@ class UsageLimitsUpdate(BaseSchema):
     null for the platform default (Keelstone, block B, #69)."""
 
     monthly_budget: Annotated[StrictInt | None, Field(ge=MIN_MONTHLY_BUDGET, le=MAX_MONTHLY_BUDGET)] = Field(
-        description=f"Input and output tokens of agent turns per calendar month (UTC), from {MIN_MONTHLY_BUDGET} to {MAX_MONTHLY_BUDGET}."
+        description=f"Input and output tokens of agent turns per calendar month (UTC), from {MIN_MONTHLY_BUDGET} to the platform cap (at most {MAX_MONTHLY_BUDGET})."
     )
     daily_turns_per_user: Annotated[StrictInt | None, Field(ge=MIN_DAILY_TURNS_PER_USER, le=MAX_DAILY_TURNS_PER_USER)] = Field(
-        description=f"Agent turns each person may start per day (UTC), from {MIN_DAILY_TURNS_PER_USER} to {MAX_DAILY_TURNS_PER_USER}."
+        description=f"Agent turns each person may start per day (UTC), from {MIN_DAILY_TURNS_PER_USER} to the platform cap (at most {MAX_DAILY_TURNS_PER_USER})."
     )
 
 
@@ -110,9 +110,9 @@ class UsageLimits(BaseSchema):
     default_monthly_budget: int
     default_daily_turns_per_user: int
     min_monthly_budget: int
-    max_monthly_budget: int
+    max_monthly_budget: int = Field(description="The largest budget accepted: the platform cap.")
     min_daily_turns_per_user: int
-    max_daily_turns_per_user: int
+    max_daily_turns_per_user: int = Field(description="The largest quota accepted: the platform cap.")
     budget_in_force: int
     daily_turns_in_force: int
     month_start: date = Field(description="The first day (UTC) of the month the budget counts.")

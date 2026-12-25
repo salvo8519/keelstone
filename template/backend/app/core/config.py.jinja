@@ -34,6 +34,7 @@ from app.core.usage_limits import (
     MAX_MONTHLY_BUDGET,
     MIN_DAILY_TURNS_PER_USER,
     MIN_MONTHLY_BUDGET,
+    cap_problem,
 )
 {%- endif %}
 from app.core.secret_rules import (  # noqa: F401 - re-exported, the settings' rules
@@ -991,6 +992,23 @@ class Settings(BaseSettings):
     USAGE_DAILY_TURNS_PER_USER: int = Field(
         default=DEFAULT_DAILY_TURNS_PER_USER, ge=MIN_DAILY_TURNS_PER_USER, le=MAX_DAILY_TURNS_PER_USER
     )
+    # Keelstone (#69, maintainer decision): the largest budget and quota owners and admins may set,
+    # from the default to the technical maximum (the cap when none is set); a value stored above a
+    # cap lowered later is held to the cap.
+    USAGE_MONTHLY_BUDGET_CAP: int = Field(default=MAX_MONTHLY_BUDGET, ge=MIN_MONTHLY_BUDGET, le=MAX_MONTHLY_BUDGET)
+    USAGE_DAILY_TURNS_PER_USER_CAP: int = Field(
+        default=MAX_DAILY_TURNS_PER_USER, ge=MIN_DAILY_TURNS_PER_USER, le=MAX_DAILY_TURNS_PER_USER
+    )
+
+    @model_validator(mode="after")
+    def _usage_caps_cover_the_defaults(self) -> "Settings":
+        for name, default, cap in (
+            ("USAGE_MONTHLY_BUDGET_CAP", self.USAGE_MONTHLY_BUDGET, self.USAGE_MONTHLY_BUDGET_CAP),
+            ("USAGE_DAILY_TURNS_PER_USER_CAP", self.USAGE_DAILY_TURNS_PER_USER, self.USAGE_DAILY_TURNS_PER_USER_CAP),
+        ):
+            if problem := cap_problem(default, cap):
+                raise ValueError(f"{name}: {problem}")
+        return self
 {%- if enable_session_management and use_jwt %}
     # Keelstone: days an ended or expired session stays in the registry (user_sessions), counted
     # from its end, before the daily task deletes it.

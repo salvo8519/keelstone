@@ -24,10 +24,24 @@ MAX_DAILY_TURNS_PER_USER = 100_000
 # The platform defaults, for an organization that has not set its own.
 DEFAULT_MONTHLY_BUDGET = 10_000_000
 DEFAULT_DAILY_TURNS_PER_USER = 200
+# The platform operator may cap what owners and admins set (``USAGE_MONTHLY_BUDGET_CAP``,
+# ``USAGE_DAILY_TURNS_PER_USER_CAP``): from the default to the technical maximum, which is the cap
+# when none is set.
 # The shares of the budget, in percent, at which owners and admins are warned; the last one
 # refuses new turns.
 WARNING_THRESHOLDS = (80, 100)
 EXHAUSTED = WARNING_THRESHOLDS[-1]
+
+
+def limit_in_force(own: int | None, default: int, cap: int) -> int:
+    """The limit an organization is held to: its own value, or the platform default, never above
+    the platform cap (a value stored before the cap was lowered is held to the cap)."""
+    return min(own or default, cap)
+
+
+def cap_problem(default: int, cap: int) -> str | None:
+    """Why a platform cap is refused, or None: it may not be below the platform default."""
+    return f"the cap ({cap}) is below the default ({default})" if cap < default else None
 
 
 def threshold_reached(tokens_used: int, budget: int) -> int | None:

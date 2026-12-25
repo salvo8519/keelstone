@@ -927,7 +927,7 @@ class TestMigrations:
         assert state()[0]
 
     def test_usage_limits_migration_and_its_downgrade(self):
-        """Keelstone (block B, #69, k0027): the monthly token budget and the turns per person per
+        """Keelstone (block B, #69, k0028): the monthly token budget and the turns per person per
         day of an organization are writable by the application login on a migrated database (the
         column grants are applied again) and bounded by the constants of app/core/usage_limits.py.
         The table of turn starts is read-only for the application login. The downgrade drops both
@@ -968,7 +968,7 @@ class TestMigrations:
             r=TENANT_ROLE,
         ) == [(True, True)]
         try:
-            self._alembic("downgrade", "k0026_api_key_period_bounds")
+            self._alembic("downgrade", "k0027_share_token_hash")
             assert state() == (0, "", False)
         finally:
             self._alembic("upgrade", "head")

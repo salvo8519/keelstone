@@ -1,8 +1,8 @@
 {%- if enable_teams and use_postgresql %}
 """monthly token budget and daily turns per person of an organization (Keelstone, block B, #69)
 
-Revision ID: k0027_usage_limits
-Revises: k0026_api_key_period_bounds
+Revision ID: k0028_usage_limits
+Revises: k0027_share_token_hash
 Create Date: 2026-12-25T12:00:00+00:00
 
 Adds organizations.monthly_budget and organizations.daily_turns_per_user, set by the
@@ -25,8 +25,8 @@ from sqlalchemy.dialects.postgresql import UUID
 from app.db.models.organization import BUDGET_CHECK, BUDGET_CONSTRAINT, TURN_QUOTA_CHECK, TURN_QUOTA_CONSTRAINT
 from app.db.tenancy import segregation_statements
 
-revision = "k0027_usage_limits"
-down_revision = "k0026_api_key_period_bounds"
+revision = "k0028_usage_limits"
+down_revision = "k0027_share_token_hash"
 branch_labels = None
 depends_on = None
 

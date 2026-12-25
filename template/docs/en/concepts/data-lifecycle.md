@@ -292,8 +292,12 @@ Each organization has a monthly token budget for its agent turns (input and outp
 tokens included in the input) and a number of turns each person may start per day in it, so that
 one person cannot spend the budget of everyone. Its owners and admins set both on the Usage
 screen and at `GET` and `PUT /api/v1/usage/limits` (audited as `usage.limits_changed`); an empty
-value is the platform default (`USAGE_MONTHLY_BUDGET`, `USAGE_DAILY_TURNS_PER_USER`). The bounds
-are checked by the API and by the database. Months and days are calendar months and days in UTC.
+value is the platform default (`USAGE_MONTHLY_BUDGET`, `USAGE_DAILY_TURNS_PER_USER`). They may
+raise either above the default up to the cap the platform operator sets
+(`USAGE_MONTHLY_BUDGET_CAP`, `USAGE_DAILY_TURNS_PER_USER_CAP`; without one, the technical maximum):
+a higher value is refused with 422, the answer of `GET /usage/limits` gives the cap as the largest
+value accepted, and a value stored before the cap was lowered is held to the cap. The technical
+bounds are checked by the API and by the database. Months and days are calendar months and days in UTC.
 
 The answer of `GET /usage/limits` gives the tokens the month has used, the share of the budget,
 the highest warning threshold reached and when the budget renews (`budget_resets_at`): the Usage
@@ -322,3 +326,5 @@ E-mail warnings to owners and admins are not sent yet.
 | --- | --- | --- |
 | `USAGE_MONTHLY_BUDGET` | `10000000` | Monthly token budget of an organization that has not set its own (1 to 1000000000000) |
 | `USAGE_DAILY_TURNS_PER_USER` | `200` | Agent turns per person per day in an organization that has not set its own quota (1 to 100000) |
+| `USAGE_MONTHLY_BUDGET_CAP` | `1000000000000` | Largest monthly budget an organization may set (from the default to 1000000000000) |
+| `USAGE_DAILY_TURNS_PER_USER_CAP` | `100000` | Largest daily turns per person an organization may set (from the default to 100000) |

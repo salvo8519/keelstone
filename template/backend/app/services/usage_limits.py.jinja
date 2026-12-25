@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import usage_limits
 from app.core.audit import record_audit
 from app.core.config import settings
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import NotFoundError, ValidationError
 from app.db.models.organization import Organization
 from app.db.session import system_session
 from app.repositories import organization_repo, usage_event_repo
@@ -56,11 +56,15 @@ class Admission:
 
 
 def budget_in_force(organization: Organization) -> int:
-    return organization.monthly_budget or settings.USAGE_MONTHLY_BUDGET
+    return usage_limits.limit_in_force(
+        organization.monthly_budget, settings.USAGE_MONTHLY_BUDGET, settings.USAGE_MONTHLY_BUDGET_CAP
+    )
 
 
 def daily_turns_in_force(organization: Organization) -> int:
-    return organization.daily_turns_per_user or settings.USAGE_DAILY_TURNS_PER_USER
+    return usage_limits.limit_in_force(
+        organization.daily_turns_per_user, settings.USAGE_DAILY_TURNS_PER_USER, settings.USAGE_DAILY_TURNS_PER_USER_CAP
+    )
 
 
 async def admit_turn(
@@ -100,6 +104,14 @@ async def withdraw_turn(start_id: UUID) -> None:
 {%- if use_jwt %}
 
 
+def _within_cap(field: str, value: int | None, cap: int) -> None:
+    """Refuse a limit above the cap the platform operator set (422)."""
+    if value is not None and value > cap:
+        raise ValidationError(
+            message="The limit is above the maximum the platform allows", details={"field": field, "max": cap}
+        )
+
+
 class UsageLimitsService:
     """The budget and quota of one organization, as its owners and admins read and set them, in
     the request's session (row level security: the update rule of organizations admits them)."""
@@ -126,9 +138,9 @@ class UsageLimitsService:
             default_monthly_budget=settings.USAGE_MONTHLY_BUDGET,
             default_daily_turns_per_user=settings.USAGE_DAILY_TURNS_PER_USER,
             min_monthly_budget=usage_limits.MIN_MONTHLY_BUDGET,
-            max_monthly_budget=usage_limits.MAX_MONTHLY_BUDGET,
+            max_monthly_budget=settings.USAGE_MONTHLY_BUDGET_CAP,
             min_daily_turns_per_user=usage_limits.MIN_DAILY_TURNS_PER_USER,
-            max_daily_turns_per_user=usage_limits.MAX_DAILY_TURNS_PER_USER,
+            max_daily_turns_per_user=settings.USAGE_DAILY_TURNS_PER_USER_CAP,
             budget_in_force=budget,
             daily_turns_in_force=daily_turns_in_force(organization),
             month_start=start,
@@ -142,6 +154,8 @@ class UsageLimitsService:
     async def update(self, *, user_id: UUID, data: UsageLimitsUpdate) -> UsageLimits:
         """Set the budget and the quota (audited as ``usage.limits_changed`` when they change).
         A raised budget lets new turns start at once."""
+        _within_cap("monthly_budget", data.monthly_budget, settings.USAGE_MONTHLY_BUDGET_CAP)
+        _within_cap("daily_turns_per_user", data.daily_turns_per_user, settings.USAGE_DAILY_TURNS_PER_USER_CAP)
         organization = await self._organization()
         previous = {
             "monthly_budget": organization.monthly_budget,

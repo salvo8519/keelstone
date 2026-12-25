@@ -54,3 +54,14 @@ def test_the_bounds_start_at_one_and_the_last_threshold_refuses() -> None:
     assert usage_limits.MIN_MONTHLY_BUDGET == usage_limits.MIN_DAILY_TURNS_PER_USER == 1
     assert usage_limits.DEFAULT_MONTHLY_BUDGET <= usage_limits.MAX_MONTHLY_BUDGET
     assert usage_limits.EXHAUSTED == max(usage_limits.WARNING_THRESHOLDS) == 100
+
+
+@pytest.mark.parametrize(
+    ("own", "cap", "in_force"),
+    [(None, 1_000, 200), (500, 1_000, 500), (5_000, 1_000, 1_000), (None, 100, 100)],
+    ids=["default", "own", "own above a cap lowered later", "default above the cap"],
+)
+def test_an_organization_is_held_to_its_own_limit_or_the_default_never_above_the_cap(
+    own: int | None, cap: int, in_force: int
+) -> None:
+    assert usage_limits.limit_in_force(own, 200, cap) == in_force

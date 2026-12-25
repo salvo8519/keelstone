@@ -772,3 +772,6 @@ msgstr "Il periodo è fuori dall'intervallo ammesso"
 
 msgid "The period starts before the oldest usage kept"
 msgstr "Il periodo inizia prima dei consumi più vecchi conservati"
+
+msgid "The limit is above the maximum the platform allows"
+msgstr "Il limite supera il massimo consentito dalla piattaforma"

@@ -3346,6 +3346,8 @@ export type UsageLimits = {
     min_monthly_budget: number;
     /**
      * Max Monthly Budget
+     *
+     * The largest budget accepted: the platform cap.
      */
     max_monthly_budget: number;
     /**
@@ -3354,6 +3356,8 @@ export type UsageLimits = {
     min_daily_turns_per_user: number;
     /**
      * Max Daily Turns Per User
+     *
+     * The largest quota accepted: the platform cap.
      */
     max_daily_turns_per_user: number;
     /**
@@ -3410,13 +3414,13 @@ export type UsageLimitsUpdate = {
     /**
      * Monthly Budget
      *
-     * Input and output tokens of agent turns per calendar month (UTC), from 1 to 1000000000000.
+     * Input and output tokens of agent turns per calendar month (UTC), from 1 to the platform cap (at most 1000000000000).
      */
     monthly_budget: number | null;
     /**
      * Daily Turns Per User
      *
-     * Agent turns each person may start per day (UTC), from 1 to 100000.
+     * Agent turns each person may start per day (UTC), from 1 to the platform cap (at most 100000).
      */
     daily_turns_per_user: number | null;
 };

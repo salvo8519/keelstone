@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 811b053293fd
+source_hash: f7062cb51f34
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -318,8 +318,12 @@ output, con i token in cache compresi nell'input) e un numero di turni che ogni 
 avviare al giorno, perché una sola persona non consumi il budget di tutti. Owner e admin li
 impostano nella schermata Consumi e su `GET` e `PUT /api/v1/usage/limits` (registrato nell'audit
 come `usage.limits_changed`); un valore vuoto è il predefinito della piattaforma
-(`USAGE_MONTHLY_BUDGET`, `USAGE_DAILY_TURNS_PER_USER`). I limiti ammessi sono verificati dall'API e
-dal database. Mesi e giorni sono mesi e giorni di calendario in UTC.
+(`USAGE_MONTHLY_BUDGET`, `USAGE_DAILY_TURNS_PER_USER`). Possono alzare entrambi sopra il
+predefinito fino al tetto fissato dall'operatore della piattaforma (`USAGE_MONTHLY_BUDGET_CAP`,
+`USAGE_DAILY_TURNS_PER_USER_CAP`; senza tetto, il massimo tecnico): un valore più alto è rifiutato
+con 422, la risposta di `GET /usage/limits` indica il tetto come valore massimo accettato, e un
+valore salvato prima che il tetto fosse abbassato è ricondotto al tetto. I limiti tecnici sono
+verificati dall'API e dal database. Mesi e giorni sono mesi e giorni di calendario in UTC.
 
 La risposta di `GET /usage/limits` indica i token usati nel mese, la quota del budget, la soglia di
 avviso più alta raggiunta e il momento in cui il budget si rinnova (`budget_resets_at`): la
@@ -351,3 +355,5 @@ non sono ancora inviati.
 | --- | --- | --- |
 | `USAGE_MONTHLY_BUDGET` | `10000000` | Budget mensile di token di un'organizzazione che non ha impostato il proprio (da 1 a 1000000000000) |
 | `USAGE_DAILY_TURNS_PER_USER` | `200` | Turni con l'agente per persona al giorno in un'organizzazione che non ha impostato la propria quota (da 1 a 100000) |
+| `USAGE_MONTHLY_BUDGET_CAP` | `1000000000000` | Budget mensile massimo che un'organizzazione può impostare (dal predefinito a 1000000000000) |
+| `USAGE_DAILY_TURNS_PER_USER_CAP` | `100000` | Turni al giorno per persona massimi che un'organizzazione può impostare (dal predefinito a 100000) |

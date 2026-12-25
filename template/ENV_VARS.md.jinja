@@ -162,6 +162,8 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 | `USAGE_RETENTION_MONTHS` | optional | `13` | Months the token usage of model calls is kept, events and daily totals (1 to 120). Whole monthly partitions are dropped, so an event is kept less than a month longer. See `docs/en/concepts/data-lifecycle.md` |
 | `USAGE_MONTHLY_BUDGET` | optional | `10000000` | Monthly budget of agent turns, in input and output tokens, of an organization whose owners and admins have not set their own (1 to 1000000000000). At 100% new turns are refused until the next month (UTC); warnings at 80% and 100%. See `docs/en/concepts/data-lifecycle.md` |
 | `USAGE_DAILY_TURNS_PER_USER` | optional | `200` | Agent turns each person may start per day (UTC) in an organization that has not set its own quota (1 to 100000) |
+| `USAGE_MONTHLY_BUDGET_CAP` | optional | `1000000000000` | Largest monthly budget owners and admins may set, from `USAGE_MONTHLY_BUDGET` to 1000000000000 (the default: no cap). A budget stored above a cap lowered later is held to the cap |
+| `USAGE_DAILY_TURNS_PER_USER_CAP` | optional | `100000` | Largest daily turns per person owners and admins may set, from `USAGE_DAILY_TURNS_PER_USER` to 100000 (the default: no cap). A quota stored above a cap lowered later is held to the cap |
 {%- if enable_session_management and use_jwt %}
 | `SESSION_RETENTION_DAYS` | optional | `30` | Days an ended or expired sign-in session stays in the session registry, counted from its end (1 to 3650) |
 {%- endif %}

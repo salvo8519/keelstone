@@ -274,7 +274,7 @@ KEY_MAX_AGE_CHECK = (
     f"api_key_max_age_days IS NULL OR api_key_max_age_days BETWEEN {MIN_MAX_AGE_DAYS} AND {MAX_KEY_LIFETIME_DAYS}"
 )
 
-# Keelstone (block B, #69, k0027): the budget and the quota an organization sets lie within the
+# Keelstone (block B, #69, k0028): the budget and the quota an organization sets lie within the
 # bounds of app/core/usage_limits.py (the one source the API applies too); NULL is the platform
 # default.
 BUDGET_CONSTRAINT = "monthly_budget"
