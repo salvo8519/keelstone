@@ -232,7 +232,12 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func, text
 
 from app.core.api_keys import MAX_KEY_LIFETIME_DAYS, MIN_MAX_AGE_DAYS
-from app.core.usage_limits import MAX_DAILY_TURNS_PER_USER, MAX_MONTHLY_BUDGET
+from app.core.usage_limits import (
+    MAX_DAILY_TURNS_PER_USER,
+    MAX_MONTHLY_BUDGET,
+    MIN_DAILY_TURNS_PER_USER,
+    MIN_MONTHLY_BUDGET,
+)
 from app.db.base import Base, TimestampMixin
 
 
@@ -269,13 +274,15 @@ KEY_MAX_AGE_CHECK = (
     f"api_key_max_age_days IS NULL OR api_key_max_age_days BETWEEN {MIN_MAX_AGE_DAYS} AND {MAX_KEY_LIFETIME_DAYS}"
 )
 
-# Keelstone (block B, #69, k0027): the budget and the quota an organization sets lie from 1 to the
+# Keelstone (block B, #69, k0027): the budget and the quota an organization sets lie within the
 # bounds of app/core/usage_limits.py (the one source the API applies too); NULL is the platform
 # default.
 BUDGET_CONSTRAINT = "monthly_budget"
-BUDGET_CHECK = f"monthly_budget IS NULL OR monthly_budget BETWEEN 1 AND {MAX_MONTHLY_BUDGET}"
+BUDGET_CHECK = f"monthly_budget IS NULL OR monthly_budget BETWEEN {MIN_MONTHLY_BUDGET} AND {MAX_MONTHLY_BUDGET}"
 TURN_QUOTA_CONSTRAINT = "daily_turns_per_user"
-TURN_QUOTA_CHECK = f"daily_turns_per_user IS NULL OR daily_turns_per_user BETWEEN 1 AND {MAX_DAILY_TURNS_PER_USER}"
+TURN_QUOTA_CHECK = (
+    f"daily_turns_per_user IS NULL OR daily_turns_per_user BETWEEN {MIN_DAILY_TURNS_PER_USER} AND {MAX_DAILY_TURNS_PER_USER}"
+)
 
 
 class Organization(Base, TimestampMixin):

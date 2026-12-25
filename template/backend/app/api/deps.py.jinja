@@ -1466,6 +1466,7 @@ async def get_any_usage_report(organization_id: UUID, db: AdminDBSession) -> Usa
 
 
 OrganizationUsage = Annotated[UsageReport, Depends(get_usage_report)]
+AnyOrganizationUsage = Annotated[UsageReport, Depends(get_any_usage_report)]
 
 
 def get_usage_limits_service(org: RequireAdminPlus, db: DBSession) -> UsageLimitsService:
@@ -1475,7 +1476,6 @@ def get_usage_limits_service(org: RequireAdminPlus, db: DBSession) -> UsageLimit
 
 
 UsageLimitsSvc = Annotated[UsageLimitsService, Depends(get_usage_limits_service)]
-AnyOrganizationUsage = Annotated[UsageReport, Depends(get_any_usage_report)]
 {%- if use_ai %}
 
 

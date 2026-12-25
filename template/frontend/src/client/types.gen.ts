@@ -3296,9 +3296,17 @@ export type UsageLimits = {
      */
     default_daily_turns_per_user: number;
     /**
+     * Min Monthly Budget
+     */
+    min_monthly_budget: number;
+    /**
      * Max Monthly Budget
      */
     max_monthly_budget: number;
+    /**
+     * Min Daily Turns Per User
+     */
+    min_daily_turns_per_user: number;
     /**
      * Max Daily Turns Per User
      */
@@ -3317,6 +3325,12 @@ export type UsageLimits = {
      * The first day (UTC) of the month the budget counts.
      */
     month_start: string;
+    /**
+     * Budget Resets At
+     *
+     * When the budget of the month renews: the next month, in UTC.
+     */
+    budget_resets_at: string;
     /**
      * Tokens Used
      *

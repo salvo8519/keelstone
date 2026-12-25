@@ -11,11 +11,15 @@ running finishes. Warnings at 80% and 100%. Months and days are calendar months 
 those of the usage tables.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
-# The largest monthly budget, in tokens (input and output), and the most turns per person per
-# day: beyond any real use, within the integer columns that store them.
+from app.core.utc_calendar import add_months, midnight, month_of, utc_day
+
+# The bounds of a monthly budget, in tokens (input and output), and of the turns per person per
+# day: from one, up to beyond any real use, within the integer columns that store them.
+MIN_MONTHLY_BUDGET = 1
 MAX_MONTHLY_BUDGET = 1_000_000_000_000
+MIN_DAILY_TURNS_PER_USER = 1
 MAX_DAILY_TURNS_PER_USER = 100_000
 # The platform defaults, for an organization that has not set its own.
 DEFAULT_MONTHLY_BUDGET = 10_000_000
@@ -38,23 +42,20 @@ def percent_used(tokens_used: int, budget: int) -> int:
 
 
 def month_start(now: datetime) -> datetime:
-    """The first moment of the month of ``now``, in UTC: the start of the budget in force."""
-    now = now.astimezone(UTC)
-    return datetime(now.year, now.month, 1, tzinfo=UTC)
+    """The first instant (UTC) of the month of ``now``: the start of the budget in force."""
+    return midnight(month_of(utc_day(now)))
 
 
 def budget_resets_at(now: datetime) -> datetime:
-    """When the budget of the month of ``now`` renews: the first moment of the next month (UTC)."""
-    start = month_start(now)
-    return datetime(start.year + start.month // 12, start.month % 12 + 1, 1, tzinfo=UTC)
+    """When the budget of the month of ``now`` renews: the first instant (UTC) of the next month."""
+    return midnight(add_months(utc_day(now), 1))
 
 
 def day_start(now: datetime) -> datetime:
-    """The first moment of the day of ``now``, in UTC: the start of the turn quota in force."""
-    now = now.astimezone(UTC)
-    return datetime(now.year, now.month, now.day, tzinfo=UTC)
+    """The first instant (UTC) of the day of ``now``: the start of the turn quota in force."""
+    return midnight(utc_day(now))
 
 
 def quota_resets_at(now: datetime) -> datetime:
     """When the turn quota of the day of ``now`` renews: the next midnight (UTC)."""
-    return day_start(now) + timedelta(days=1)
+    return midnight(utc_day(now) + timedelta(days=1))

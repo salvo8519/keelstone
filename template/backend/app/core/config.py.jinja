@@ -32,6 +32,8 @@ from app.core.usage_limits import (
     DEFAULT_MONTHLY_BUDGET,
     MAX_DAILY_TURNS_PER_USER,
     MAX_MONTHLY_BUDGET,
+    MIN_DAILY_TURNS_PER_USER,
+    MIN_MONTHLY_BUDGET,
 )
 {%- endif %}
 from app.core.secret_rules import (  # noqa: F401 - re-exported, the settings' rules
@@ -983,8 +985,12 @@ class Settings(BaseSettings):
     # Keelstone (block B, #69): the platform defaults of the monthly token budget of an
     # organization and of the agent turns each person may start per day in it, for an
     # organization whose owners and admins have not set their own (app/core/usage_limits.py).
-    USAGE_MONTHLY_BUDGET: int = Field(default=DEFAULT_MONTHLY_BUDGET, ge=1, le=MAX_MONTHLY_BUDGET)
-    USAGE_DAILY_TURNS_PER_USER: int = Field(default=DEFAULT_DAILY_TURNS_PER_USER, ge=1, le=MAX_DAILY_TURNS_PER_USER)
+    USAGE_MONTHLY_BUDGET: int = Field(
+        default=DEFAULT_MONTHLY_BUDGET, ge=MIN_MONTHLY_BUDGET, le=MAX_MONTHLY_BUDGET
+    )
+    USAGE_DAILY_TURNS_PER_USER: int = Field(
+        default=DEFAULT_DAILY_TURNS_PER_USER, ge=MIN_DAILY_TURNS_PER_USER, le=MAX_DAILY_TURNS_PER_USER
+    )
 {%- if enable_session_management and use_jwt %}
     # Keelstone: days an ended or expired session stays in the registry (user_sessions), counted
     # from its end, before the daily task deletes it.

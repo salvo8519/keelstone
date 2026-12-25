@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 9f61ff6c762f
+source_hash: b8838667472c
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -300,7 +300,18 @@ il suo uso compare senza titolo (l'amministrazione della piattaforma vede tutti 
 non leggono nulla. L'amministrazione della piattaforma legge qualsiasi organizzazione su
 `/api/v1/admin/usage/{organization_id}/...`.
 
-### Budget e quote {#budgets}
+Il registro delle sessioni conserva una sessione terminata (uscita, revocata, scaduta o inattiva
+oltre la sua durata) per `SESSION_RETENTION_DAYS` dalla fine, poi il task la elimina. Lo stesso
+task elimina le conversazioni di una discendenza di chiavi API nessuna delle cui chiavi è stata
+utilizzabile per `INTEGRATION_CONVERSATION_RETENTION_DAYS`.
+
+| Impostazione | Predefinito | Significato |
+| --- | --- | --- |
+| `USAGE_RETENTION_MONTHS` | `13` | Mesi di conservazione dell'uso dei token (da 1 a 120) |
+| `SESSION_RETENTION_DAYS` | `30` | Giorni di conservazione di una sessione terminata (da 1 a 3650) |
+| `INTEGRATION_CONVERSATION_RETENTION_DAYS` | `30` | Giorni di conservazione delle conversazioni di una discendenza di chiavi API quando nessuna sua chiave è più utilizzabile (da 1 a 3650) |
+
+## Budget e quote {#budgets}
 
 Ogni organizzazione ha un budget mensile di token per i suoi turni con l'agente (token di input e di
 output, con i token in cache compresi nell'input) e un numero di turni che ogni persona può
@@ -310,26 +321,29 @@ come `usage.limits_changed`); un valore vuoto è il predefinito della piattaform
 (`USAGE_MONTHLY_BUDGET`, `USAGE_DAILY_TURNS_PER_USER`). I limiti ammessi sono verificati dall'API e
 dal database. Mesi e giorni sono mesi e giorni di calendario in UTC.
 
-La risposta di `GET /usage/limits` indica i token usati nel mese, la quota del budget e la soglia di
-avviso più alta raggiunta: la schermata Consumi avvisa dall'80% e al 100%. Al 100% un nuovo turno è
-rifiutato prima che il suo prompt sia salvato o il modello eseguito, con il codice
-`budget_exhausted` e il momento in cui il budget si rinnova (`resets_at`, il primo giorno del mese
-successivo); riparte appena un owner o un admin aumenta il budget. Una persona che ha avviato i
-turni consentiti per oggi riceve `turn_quota_exhausted`, con la mezzanotte successiva come
-`resets_at`. Un turno già in corso quando il budget si esaurisce arriva alla fine, e le sue risposte
-alle domande dell'agente non vengono rifiutate. I conteggi sono quelli delle chiamate al modello
-già registrate: turni avviati nello stesso momento possono superare ciascuno un limite che solo uno
-di loro avrebbe superato. Gli avvisi via email a owner e admin non sono ancora inviati.
+La risposta di `GET /usage/limits` indica i token usati nel mese, la quota del budget, la soglia di
+avviso più alta raggiunta e il momento in cui il budget si rinnova (`budget_resets_at`): la
+schermata Consumi avvisa dall'80% e al 100%, e mostra quel momento nel fuso orario di chi legge.
+Al 100% un nuovo turno è rifiutato prima che il suo prompt sia salvato o il modello eseguito, con
+il codice `budget_exhausted`; riparte appena un owner o un admin aumenta il budget. Una persona
+che ha avviato i turni consentiti per oggi riceve `turn_quota_exhausted`. Entrambi i rifiuti
+riportano `resets_at`, il momento in cui il limite si rinnova in ISO 8601 (UTC), che il client
+mostra nell'ora locale, e il loro messaggio indica quel momento in UTC. Un turno già in corso
+quando il budget si esaurisce arriva alla fine, e le sue risposte alle domande dell'agente e le
+sue riprese dopo un'approvazione non vengono rifiutate.
 
-Il registro delle sessioni conserva una sessione terminata (uscita, revocata, scaduta o inattiva
-oltre la sua durata) per `SESSION_RETENTION_DAYS` dalla fine, poi il task la elimina. Lo stesso
-task elimina le conversazioni di una discendenza di chiavi API nessuna delle cui chiavi è stata
-utilizzabile per `INTEGRATION_CONVERSATION_RETENTION_DAYS`.
+La quota conta i turni quando partono: la piattaforma registra ogni turno ammesso in `turn_starts`
+prima che il modello sia eseguito, nella transazione del controllo e sotto un lock per persona e
+organizzazione, quindi turni avviati insieme da più schede sono contati uno dopo l'altro. Un turno
+ripreso dopo un'approvazione è lo stesso turno e non viene contato di nuovo. Il budget conta i
+token delle chiamate al modello già registrate, ognuna scritta quando la chiamata termina: un turno
+avviato mentre le chiamate di turni precedenti sono ancora in corso è ammesso sui token registrati
+fino a quel momento, e può superare un budget che quelle chiamate poi esauriscono. Gli avvii dei
+turni sono scritti solo dalla piattaforma, letti dagli owner e dagli admin dell'organizzazione ed
+eliminati con l'uso dei token dopo `USAGE_RETENTION_MONTHS`. Gli avvisi via email a owner e admin
+non sono ancora inviati.
 
 | Impostazione | Predefinito | Significato |
 | --- | --- | --- |
-| `USAGE_RETENTION_MONTHS` | `13` | Mesi di conservazione dell'uso dei token (da 1 a 120) |
 | `USAGE_MONTHLY_BUDGET` | `10000000` | Budget mensile di token di un'organizzazione che non ha impostato il proprio (da 1 a 1000000000000) |
 | `USAGE_DAILY_TURNS_PER_USER` | `200` | Turni con l'agente per persona al giorno in un'organizzazione che non ha impostato la propria quota (da 1 a 100000) |
-| `SESSION_RETENTION_DAYS` | `30` | Giorni di conservazione di una sessione terminata (da 1 a 3650) |
-| `INTEGRATION_CONVERSATION_RETENTION_DAYS` | `30` | Giorni di conservazione delle conversazioni di una discendenza di chiavi API quando nessuna sua chiave è più utilizzabile (da 1 a 3650) |

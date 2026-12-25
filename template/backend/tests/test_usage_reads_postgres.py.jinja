@@ -18,7 +18,13 @@ from sqlalchemy import text
 
 from app.api.deps import get_redis
 from app.core.config import settings
-from app.core.usage_limits import MAX_DAILY_TURNS_PER_USER, MAX_MONTHLY_BUDGET
+from app.core.usage_limits import (
+    MAX_DAILY_TURNS_PER_USER,
+    MAX_MONTHLY_BUDGET,
+    MIN_DAILY_TURNS_PER_USER,
+    MIN_MONTHLY_BUDGET,
+    budget_resets_at,
+)
 from app.core.security import get_password_hash
 from app.db.models.organization import OrganizationMember, OrgRole
 from app.db.models.usage_event import UsageEvent, add_months, default_partition_statement, month_of, partition_statement
@@ -296,6 +302,8 @@ async def test_owners_and_admins_set_the_budget_and_the_quota_and_read_the_warni
     assert limits["daily_turns_in_force"] == settings.USAGE_DAILY_TURNS_PER_USER
     assert limits["warning_thresholds"] == [80, 100] and limits["threshold_reached"] is None
     assert limits["month_start"] == _today().replace(day=1).isoformat()
+    assert (limits["min_monthly_budget"], limits["min_daily_turns_per_user"]) == (MIN_MONTHLY_BUDGET, MIN_DAILY_TURNS_PER_USER)
+    assert limits["budget_resets_at"] == budget_resets_at(datetime.now(UTC)).isoformat()
     used = limits["tokens_used"]
     assert used >= 240, "the tokens of today, read from the daily totals"
 
@@ -319,9 +327,9 @@ async def test_owners_and_admins_set_the_budget_and_the_quota_and_read_the_warni
 @pytest.mark.parametrize(
     "body",
     [
-        {"monthly_budget": 0, "daily_turns_per_user": None},
+        {"monthly_budget": MIN_MONTHLY_BUDGET - 1, "daily_turns_per_user": None},
         {"monthly_budget": MAX_MONTHLY_BUDGET + 1, "daily_turns_per_user": None},
-        {"monthly_budget": None, "daily_turns_per_user": 0},
+        {"monthly_budget": None, "daily_turns_per_user": MIN_DAILY_TURNS_PER_USER - 1},
         {"monthly_budget": None, "daily_turns_per_user": MAX_DAILY_TURNS_PER_USER + 1},
         {"monthly_budget": "1000", "daily_turns_per_user": None},
     ],
@@ -346,9 +354,9 @@ async def test_the_database_refuses_limits_out_of_their_bounds(company: Company,
     from sqlalchemy.exc import IntegrityError
 
     for column, value in (
-        ("monthly_budget", 0),
+        ("monthly_budget", MIN_MONTHLY_BUDGET - 1),
         ("monthly_budget", MAX_MONTHLY_BUDGET + 1),
-        ("daily_turns_per_user", -1),
+        ("daily_turns_per_user", MIN_DAILY_TURNS_PER_USER - 1),
         ("daily_turns_per_user", MAX_DAILY_TURNS_PER_USER + 1),
     ):
         async with database.system() as db:

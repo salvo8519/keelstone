@@ -2,9 +2,10 @@
 """Token usage of an organization (Keelstone, block B).
 
 ``/usage``: the active organization (``X-Organization-Id``), for its owners and admins, under row
-level security, with its budget and quota (``/usage/limits``, block B, #69). ``/admin/usage/{organization_id}``: any organization, for the platform
+level security. ``/admin/usage/{organization_id}``: any organization, for the platform
 administration. Both serve the same reads: the totals of a period, and one page at a time of its
-breakdown per day and model, per person or API key, and per conversation.
+breakdown per day and model, per person or API key, and per conversation. ``/usage/limits`` (block
+B, #69): the budget and quota of the active organization, for its owners and admins.
 """
 
 from collections.abc import Callable

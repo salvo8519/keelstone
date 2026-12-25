@@ -17,6 +17,7 @@ import { StatusLabel, type StatusTone } from "@/components/Common/StatusLabel"
 import { Button } from "@/components/ui/button"
 import useCustomToast from "@/hooks/useCustomToast"
 import { N_, t } from "@/i18n"
+import { formatDateTime } from "@/lib/dates"
 import { formatCount } from "@/lib/numbers"
 import { boundedInteger, CUSTOM, NONE } from "@/lib/periods"
 import { onOrganization, tenantQueryOptions } from "@/lib/session"
@@ -49,10 +50,14 @@ const draftOf = (value: number | null | undefined): Draft =>
     : { choice: NONE, custom: "" }
 
 // The value a draft sends: null for the default, the number, or undefined when it is refused.
-const draftValue = (draft: Draft, max: number): number | null | undefined =>
+const draftValue = (
+  draft: Draft,
+  min: number,
+  max: number,
+): number | null | undefined =>
   draft.choice === NONE
     ? null
-    : (boundedInteger(draft.custom, 1, max) ?? undefined)
+    : (boundedInteger(draft.custom, min, max) ?? undefined)
 
 export const UsageLimits = ({
   organizationId,
@@ -61,7 +66,7 @@ export const UsageLimits = ({
 }) => {
   const queryClient = useQueryClient()
   const { showErrorToast, showSuccessToast } = useCustomToast()
-  const { data: limits } = useQuery(
+  const { data: limits, error } = useQuery(
     tenantQueryOptions(
       usageLimitsQueryKey,
       organizationId,
@@ -79,6 +84,12 @@ export const UsageLimits = ({
     onSettled: () =>
       queryClient.invalidateQueries({ queryKey: usageLimitsQueryKey }),
   })
+  if (error)
+    return (
+      <p className="text-muted-foreground">
+        {t("The usage limits could not be loaded.")}
+      </p>
+    )
   if (!limits) return null
   return (
     <LimitsForm
@@ -102,8 +113,16 @@ const LimitsForm = ({ limits, saving, onSave }: LimitsFormProps) => {
   const [turns, setTurns] = useState<Draft>(
     draftOf(limits.daily_turns_per_user),
   )
-  const budgetValue = draftValue(budget, limits.max_monthly_budget)
-  const turnsValue = draftValue(turns, limits.max_daily_turns_per_user)
+  const budgetValue = draftValue(
+    budget,
+    limits.min_monthly_budget,
+    limits.max_monthly_budget,
+  )
+  const turnsValue = draftValue(
+    turns,
+    limits.min_daily_turns_per_user,
+    limits.max_daily_turns_per_user,
+  )
   const state = STATE[budgetState(limits)]
   return (
     <div className="flex flex-col gap-4">
@@ -125,6 +144,11 @@ const LimitsForm = ({ limits, saving, onSave }: LimitsFormProps) => {
         />
       </div>
       <StatusLabel tone={state.tone} label={t(state.label)} />
+      <p className="text-sm text-muted-foreground">
+        {t("The budget renews on {{date}}.", {
+          date: formatDateTime(limits.budget_resets_at),
+        })}
+      </p>
       <div className="grid max-w-2xl gap-4 sm:grid-cols-2">
         <LimitField
           id="monthly-budget"
@@ -132,6 +156,7 @@ const LimitsForm = ({ limits, saving, onSave }: LimitsFormProps) => {
           draft={budget}
           onChange={setBudget}
           platformDefault={limits.default_monthly_budget}
+          min={limits.min_monthly_budget}
           max={limits.max_monthly_budget}
           customLabel={t("Custom, in tokens")}
           unit={t("tokens")}
@@ -143,6 +168,7 @@ const LimitsForm = ({ limits, saving, onSave }: LimitsFormProps) => {
           draft={turns}
           onChange={setTurns}
           platformDefault={limits.default_daily_turns_per_user}
+          min={limits.min_daily_turns_per_user}
           max={limits.max_daily_turns_per_user}
           customLabel={t("Custom, in turns")}
           unit={t("turns")}
@@ -172,7 +198,7 @@ const LimitsForm = ({ limits, saving, onSave }: LimitsFormProps) => {
       </Button>
       <p className="text-sm text-muted-foreground">
         {t(
-          "Months and days are counted in UTC. A turn already running when the budget is used up finishes.",
+          "Months and days are counted in UTC; times are shown in your time zone. A turn already running when the budget is used up finishes.",
         )}
       </p>
     </div>
@@ -185,17 +211,19 @@ interface LimitFieldProps {
   draft: Draft
   onChange: (draft: Draft) => void
   platformDefault: number
+  min: number
   max: number
   customLabel: string
   unit: string
   disabled: boolean
 }
 
-// One limit: the platform default, or a whole number from 1 to `max`.
+// One limit: the platform default, or a whole number from `min` to `max`.
 const LimitField = ({
   draft,
   onChange,
   platformDefault,
+  min,
   max,
   unit,
   ...field
@@ -214,11 +242,11 @@ const LimitField = ({
     onChange={(choice) => onChange({ ...draft, choice })}
     customValue={draft.custom}
     onCustomChange={(custom) => onChange({ ...draft, custom })}
-    input={{ kind: "number", min: 1, max, unit }}
+    input={{ kind: "number", min, max, unit }}
     error={
-      draftValue(draft, max) === undefined
+      draftValue(draft, min, max) === undefined
         ? t("Enter a whole number from {{min}} to {{max}}.", {
-            min: 1,
+            min: formatCount(min),
             max: formatCount(max),
           })
         : null

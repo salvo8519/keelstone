@@ -848,7 +848,8 @@ class TestMigrations:
         """Keelstone (block B, #69, k0027): the monthly token budget and the turns per person per
         day of an organization are writable by the application login on a migrated database (the
         column grants are applied again) and bounded by the constants of app/core/usage_limits.py.
-        The downgrade drops both columns and their checks."""
+        The table of turn starts is read-only for the application login. The downgrade drops both
+        columns, their checks and the table."""
         from app.core.usage_limits import MAX_DAILY_TURNS_PER_USER, MAX_MONTHLY_BUDGET
         from app.db.tenancy import TENANT_ROLE
 
@@ -866,11 +867,18 @@ class TestMigrations:
                     "  OR pg_get_constraintdef(oid) LIKE '%daily_turns_per_user%')"
                 )
             )
-            return columns, checks
+            turn_starts = self._sql("SELECT to_regclass('turn_starts') IS NOT NULL")[0][0]
+            return columns, checks, turn_starts
 
         self._alembic("upgrade", "head")
-        columns, checks = state()
-        assert columns == 2
+        columns, checks, turn_starts = state()
+        assert columns == 2 and turn_starts
+        # Turn starts are written by the platform only: the application login reads them.
+        assert self._sql(
+            "SELECT has_table_privilege(:r, 'turn_starts', 'SELECT'), has_table_privilege(:r, 'turn_starts', 'INSERT'),"
+            " has_table_privilege(:r, 'turn_starts', 'UPDATE'), has_table_privilege(:r, 'turn_starts', 'DELETE')",
+            r=TENANT_ROLE,
+        ) == [(True, False, False, False)]
         assert str(MAX_MONTHLY_BUDGET) in checks and str(MAX_DAILY_TURNS_PER_USER) in checks, checks
         assert self._sql(
             "SELECT has_column_privilege(:r, 'organizations', 'monthly_budget', 'UPDATE'),"
@@ -879,7 +887,7 @@ class TestMigrations:
         ) == [(True, True)]
         try:
             self._alembic("downgrade", "k0026_api_key_period_bounds")
-            assert state() == (0, "")
+            assert state() == (0, "", False)
         finally:
             self._alembic("upgrade", "head")
         assert state()[0] == 2

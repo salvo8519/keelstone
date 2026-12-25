@@ -275,26 +275,6 @@ sees every title). Members, viewers, suspended
 members, other organizations and API keys read nothing. The platform administration reads any
 organization at `/api/v1/admin/usage/{organization_id}/...`.
 
-### Budgets and quotas {#budgets}
-
-Each organization has a monthly token budget for its agent turns (input and output tokens, cached
-tokens included in the input) and a number of turns each person may start per day in it, so that
-one person cannot spend the budget of everyone. Its owners and admins set both on the Usage
-screen and at `GET` and `PUT /api/v1/usage/limits` (audited as `usage.limits_changed`); an empty
-value is the platform default (`USAGE_MONTHLY_BUDGET`, `USAGE_DAILY_TURNS_PER_USER`). The bounds
-are checked by the API and by the database. Months and days are calendar months and days in UTC.
-
-The answer of `GET /usage/limits` gives the tokens the month has used, the share of the budget
-and the highest warning threshold reached: the Usage screen warns from 80% and at 100%. At 100%,
-a new turn is refused before its prompt is stored or the model runs, with the code
-`budget_exhausted` and the moment the budget renews (`resets_at`, the first day of the next
-month); it starts again as soon as an owner or admin raises the budget. A person who has started
-the turns allowed today gets `turn_quota_exhausted`, with the next midnight as `resets_at`. A turn
-already running when the budget is reached finishes, and its answers to the agent's questions
-are not refused. The counts are those of model calls already recorded: turns that start at the
-same moment may each pass a limit that only one of them would have passed. E-mail warnings to
-owners and admins are not sent yet.
-
 The session registry keeps an ended session (signed out, revoked, expired or idle past its
 lifetime) for `SESSION_RETENTION_DAYS` after its end, then the task deletes it. The same task
 deletes the conversations of an API key lineage none of whose keys could be used for
@@ -303,7 +283,39 @@ deletes the conversations of an API key lineage none of whose keys could be used
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `USAGE_RETENTION_MONTHS` | `13` | Months token usage is kept (1 to 120) |
-| `USAGE_MONTHLY_BUDGET` | `10000000` | Monthly token budget of an organization that has not set its own (1 to 1000000000000) |
-| `USAGE_DAILY_TURNS_PER_USER` | `200` | Agent turns per person per day in an organization that has not set its own quota (1 to 100000) |
 | `SESSION_RETENTION_DAYS` | `30` | Days an ended session is kept (1 to 3650) |
 | `INTEGRATION_CONVERSATION_RETENTION_DAYS` | `30` | Days the conversations of an API key lineage are kept once none of its keys can be used (1 to 3650) |
+
+## Budgets and quotas {#budgets}
+
+Each organization has a monthly token budget for its agent turns (input and output tokens, cached
+tokens included in the input) and a number of turns each person may start per day in it, so that
+one person cannot spend the budget of everyone. Its owners and admins set both on the Usage
+screen and at `GET` and `PUT /api/v1/usage/limits` (audited as `usage.limits_changed`); an empty
+value is the platform default (`USAGE_MONTHLY_BUDGET`, `USAGE_DAILY_TURNS_PER_USER`). The bounds
+are checked by the API and by the database. Months and days are calendar months and days in UTC.
+
+The answer of `GET /usage/limits` gives the tokens the month has used, the share of the budget,
+the highest warning threshold reached and when the budget renews (`budget_resets_at`): the Usage
+screen warns from 80% and at 100%, and shows that moment in the reader's time zone. At 100%, a
+new turn is refused before its prompt is stored or the model runs, with the code
+`budget_exhausted`; it starts again as soon as an owner or admin raises the budget. A person who
+has started the turns allowed today gets `turn_quota_exhausted`. Both refusals carry `resets_at`,
+the moment the limit renews in ISO 8601 (UTC), for the client to show in local time, and their
+message names that moment in UTC. A turn already running when the budget is reached finishes,
+and its answers to the agent's questions and its resumes after an approval are not refused.
+
+The quota counts turns as they start: the platform records each admitted turn in `turn_starts`
+before the model runs, in the transaction of the check and under a lock per person and
+organization, so turns started at once from several tabs are counted one after the other. A turn
+resumed after an approval is the same turn and is not counted again. The budget counts the
+tokens of model calls already recorded, each written when its call ends: a turn started while the
+calls of earlier turns are still running is admitted on the tokens recorded so far, and may pass
+a budget those calls then use up. Turn starts are written by the platform only, read by the owners
+and admins of the organization, and deleted with token usage after `USAGE_RETENTION_MONTHS`.
+E-mail warnings to owners and admins are not sent yet.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `USAGE_MONTHLY_BUDGET` | `10000000` | Monthly token budget of an organization that has not set its own (1 to 1000000000000) |
+| `USAGE_DAILY_TURNS_PER_USER` | `200` | Agent turns per person per day in an organization that has not set its own quota (1 to 100000) |

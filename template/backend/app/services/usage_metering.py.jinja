@@ -371,7 +371,7 @@ async def _step(
 
 async def maintain(engine: AsyncEngine, *, today: date | None = None) -> dict[str, Any]:
     """The daily retention task (decision record 0001): usage partitions created ahead, rows of
-    the default partition moved to their month, partitions and daily totals past
+    the default partition moved to their month, partitions, daily totals and turn starts past
     ``USAGE_RETENTION_MONTHS`` removed{% if enable_session_management and use_jwt %}, sessions ended longer ago than ``SESSION_RETENTION_DAYS``
     deleted{% endif %}, the conversations of API key lineages no key could use for
     ``INTEGRATION_CONVERSATION_RETENTION_DAYS`` deleted{% if enable_email %}, the reminders of API keys about to expire
@@ -391,6 +391,7 @@ async def maintain(engine: AsyncEngine, *, today: date | None = None) -> dict[st
     kept_from = usage_kept_from(today)
     result: dict[str, Any] = {
         "partitions_created": [], "rows_moved": 0, "partitions_dropped": [], "daily_rows_deleted": 0,
+        "turn_starts_deleted": 0,
 {%- if enable_session_management and use_jwt %}
         "sessions_deleted": 0,
 {%- endif %}
@@ -465,6 +466,9 @@ async def _retain(engine: AsyncEngine, today: date, kept_from: date, result: dic
             result["partitions_dropped"].append(name)
     result["daily_rows_deleted"] = await _step(
         engine, "daily totals", failures, lambda c: usage_event_repo.delete_daily(c, before=kept_from)
+    ) or 0
+    result["turn_starts_deleted"] = await _step(
+        engine, "turn starts", failures, lambda c: usage_event_repo.delete_turn_starts(c, before=kept_from)
     ) or 0
 {%- if enable_session_management and use_jwt %}
     ended_before = datetime.now(UTC) - timedelta(days=settings.SESSION_RETENTION_DAYS)
