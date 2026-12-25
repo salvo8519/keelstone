@@ -122,6 +122,21 @@ SHARED = (
     "template/*tenan*",
 )
 
+# What the database rules are built from: the migrations, the rules of row level security, the
+# models (columns, defaults, constraints) and the schema of the security tests. Their
+# equivalence test (tests/test_schema_equivalence_postgres.py) runs on the default project with
+# the backend tests and on the Pydantic Deep project, whose projects add rules, with the answers
+# check. The migrations and the rules are in SHARED too, which runs every check of the default
+# project but not the answers check: these entries add it, so a change to them is compared on
+# both projects.
+RULES = (
+    "template/backend/alembic/versions/*",
+    "template/backend/app/db/tenancy*",
+    "template/backend/app/db/models/*",
+    "template/backend/tests/postgres.py*",
+    "template/backend/tests/test_schema_equivalence_postgres.py*",
+)
+
 # Paths of the template mapped to checks, first match wins. The backend modules are not listed:
 # their tests come from the imports (BackendGraph).
 TEMPLATE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -410,6 +425,8 @@ def plan(changed: Iterable[str], root: Path = ROOT) -> Plan:
     for path in sorted(set(changed)):
         if (reason := answers_reason(path, root)) is not None:
             result.add(["answers"], reason)
+        if any(fnmatch(path, pattern) for pattern in RULES):
+            result.add(["answers"], f"{path} can change the rules of the Pydantic Deep project")
         if any(fnmatch(path, pattern) for pattern in SHARED):
             result.run_everything(f"{path} is shared infrastructure: every check")
             if path.startswith(("copier", "template/_")):
