@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 4c1c29425037 -->
+<!-- i18n source: concepts/api-reference-and-observability.md source_hash: b189c3ed8910 -->
 # Riferimento API e osservabilità
 
 ## Riferimento API
@@ -25,7 +25,16 @@ I log sono righe JSON sullo standard output, pronte per Loki, Elasticsearch o Cl
 (`LOG_FORMAT=text` per il terminale). Ogni record riporta `timestamp`, `level`, `logger`,
 `message`, gli eventuali campi passati con `extra=`, il `request_id` della richiesta HTTP e,
 con il tracing attivo, `trace_id` e `span_id`. Indirizzi email, token e password vengono
-oscurati per ogni logger. Ingestione e sincronizzazione non scrivono mai nei log il nome di un
+oscurati per ogni logger. Una richiesta respinta dalla validazione (422) è un esito previsto e
+non viene registrata come errore. Un errore di validazione che arriva in una riga di log, nel
+messaggio, in un campo o in un traceback, è scritto come posizione e tipo di ogni violazione,
+mai con i valori inviati dal client (una password che non rispetta le regole, un token). Un
+errore del database è scritto come tipo e SQLSTATE, senza il messaggio del driver, che può
+citare il valore di un parametro. I percorsi sono scritti come template della rotta
+(`/api/v1/conversations/shared/{token}`) e in ogni riga, comprese le righe di accesso del server,
+il token di una conversazione condivisa e i parametri `code` e `state` del ritorno da un accesso
+esterno sono sostituiti da `[REDACTED]`.
+Ingestione e sincronizzazione non scrivono mai nei log il nome di un
 file, che spesso è un dato personale (un CV, un contratto): le loro righe indicano il documento
 con il suo id, o un file senza documento con un riferimento al suo percorso (`file-` e 16 cifre
 esadecimali di un HMAC-SHA256 con chiave derivata da `SECRET_KEY`, così chi legge i log non può
@@ -59,7 +68,9 @@ arrivo (esclusi health check e metriche), query SQL, chiamate httpx in uscita, c
 turni dell'agente e chiamate al modello. Ogni span porta come attributi gli identificatori dei
 log: `app.organization.id`, `user.id`, `app.principal.type`, `app.api_key.id`, `session.id`,
 `app.workload.trust`, `gen_ai.conversation.id` e `app.turn.id`. L'indirizzo di un client viene
-conservato come la sua rete (`/24` per IPv4, `/48` per IPv6). Con Pydantic AI ogni chiamata al modello è uno span
+conservato come la sua rete (`/24` per IPv4, `/48` per IPv6), e gli attributi con l'URL di una
+richiesta senza le credenziali che i log nascondono. Un'eccezione registrata su uno span conserva
+tipo e frame: il suo `exception.message` è vuoto, chiunque la registri. Con Pydantic AI ogni chiamata al modello è uno span
 con le convenzioni semantiche OpenTelemetry per l'AI generativa (`gen_ai.*`: operazione,
 modello, uso dei token), senza il prompt né la risposta; gli altri framework non hanno ancora
 span del modello.
@@ -100,7 +111,10 @@ I progetti generati con `logfire` usano invece Logfire per il tracing, anch'esso
 OpenTelemetry. Valgono le stesse regole: identificatori su ogni span (mantenuti dallo scrubbing
 di Logfire solo se hanno la forma di un identificatore), indirizzi dei client come reti,
 contesto di traccia in arrivo solo con `TRUST_INBOUND_TRACE_CONTEXT`, nessun baggage, e span
-delle chiamate al modello senza il prompt né la risposta.
+delle chiamate al modello senza il prompt né la risposta. La strumentazione di FastAPI non
+registra nessun argomento di una richiesta (i corpi contengono password, token e messaggi, e lo
+scrubbing di Logfire ne riconosce alcuni solo dal nome); per una richiesta respinta dalla
+validazione registra posizione e tipo di ogni violazione.
 
 Limiti noti: con ARQ, le due righe che il worker scrive prima del suo hook di avvio (l'elenco
 delle funzioni e la versione di Redis) sono testo semplice, e le righe che ARQ scrive attorno a

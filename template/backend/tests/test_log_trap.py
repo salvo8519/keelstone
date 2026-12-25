@@ -17,8 +17,10 @@ from urllib.parse import quote
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, Field, ValidationError
 
+from app.core.log_privacy import validation_summary
 from app.core.logging import JsonFormatter, _AppHandler, scrub, setup_logging, without_secrets
 
 
@@ -43,6 +45,23 @@ SECRETS = {
     "provider key": PROVIDER_KEY,
     "e-mail": EMAIL,
 }
+
+
+class _PasswordForm(BaseModel):
+    password: str = Field(min_length=64)
+
+
+def _validation_error() -> ValidationError:
+    """A pydantic error whose rejected input is the password (what a 422 carries)."""
+    try:
+        _PasswordForm(password=PASSWORD)
+    except ValidationError as error:
+        return error
+    raise AssertionError("the password was accepted")
+
+
+def _request_validation_error() -> RequestValidationError:
+    return RequestValidationError(_validation_error().errors())
 
 
 @pytest.fixture(params=["json", "text"])
@@ -75,6 +94,12 @@ def _emit_everything() -> None:
         raise RuntimeError(f"request failed for {EMAIL} with {API_KEY} and Bearer {JWT}")
     except RuntimeError:
         log.exception("statement failed for token=%s", JWT)
+    # Keelstone (#108): validation errors carry the rejected input; none of it is written.
+    for error in (_validation_error(), _request_validation_error()):
+        try:
+            raise RuntimeError("request failed") from error
+        except RuntimeError:
+            log.exception("rejected %s", error, extra={"error": error, "errors": [error]})
 
 
 def test_secrets_never_reach_the_logs(captured: io.StringIO) -> None:
@@ -744,3 +769,107 @@ def test_a_sentence_dot_after_a_jwt_stays() -> None:
 )
 def test_dotted_names_are_not_taken_for_jwts(text: str) -> None:
     assert scrub(text) == text
+
+
+# --- Validation errors (#108) ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("make", [_validation_error, _request_validation_error])
+def test_a_validation_error_is_summarised_without_its_input(make: Callable[[], Exception]) -> None:
+    summary = validation_summary(make())
+    assert summary is not None
+    assert "password" in summary and "string_too_short" in summary, summary
+    assert PASSWORD not in summary and "input" not in summary and "64" not in summary
+
+
+def test_a_logged_validation_error_keeps_its_type_and_location(
+    captured: io.StringIO,
+) -> None:
+    try:
+        raise _request_validation_error()
+    except RequestValidationError:
+        logging.getLogger("app.trap").exception("rejected")
+    written = captured.getvalue()
+    assert "RequestValidationError" in written and "string_too_short" in written, written
+    assert PASSWORD not in written and "'input'" not in written, written
+
+
+def test_other_errors_have_no_validation_summary() -> None:
+    assert validation_summary(RuntimeError("x")) is None
+
+
+def _database_error() -> Exception:
+    """A database error as SQLAlchemy raises it from asyncpg: the driver's message quotes the
+    value of a parameter."""
+    import asyncpg
+    from sqlalchemy.exc import DBAPIError
+
+    driver = asyncpg.exceptions.DataError(f"invalid input for query argument $1: '{PASSWORD}'")
+    try:
+        try:
+            raise driver
+        except asyncpg.exceptions.DataError as error:
+            raise DBAPIError(f"SELECT {PASSWORD}", {"p": PASSWORD}, error) from error
+    except DBAPIError as wrapped:
+        return wrapped
+
+
+def test_validation_errors_inside_an_exception_group_are_summarised(
+    captured: io.StringIO,
+) -> None:
+    """Starlette's middleware raises errors of a request inside an exception group, whose
+    members the traceback prints with a "|" prefix."""
+    try:
+        raise ExceptionGroup("request", [_validation_error(), RuntimeError("other")])
+    except ExceptionGroup:
+        logging.getLogger("app.trap").exception("Unhandled exception")
+    written = captured.getvalue()
+    assert "string_too_short" in written and "RuntimeError" in written, written
+    assert PASSWORD not in written and "input_value" not in written, written
+
+
+def test_database_errors_are_written_with_their_type_and_sqlstate_only(
+    captured: io.StringIO,
+) -> None:
+    error = _database_error()
+    try:
+        raise RuntimeError("request failed") from error
+    except RuntimeError:
+        logging.getLogger("app.trap").exception("DB session error, rolling back")
+    logging.getLogger("app.trap").error("failed: %s", error, extra={"error": error})
+    written = captured.getvalue()
+    assert "DBAPIError" in written and "SQLSTATE 22000" in written, written
+    assert PASSWORD not in written and "invalid input" not in written, written
+
+
+def test_the_traceback_message_slot_is_where_the_summary_goes() -> None:
+    """exception_text replaces the message a TracebackException formats (its ``_str``, a
+    private attribute of the standard library): this fails if a Python release renames it."""
+    import traceback
+
+    try:
+        raise ValueError("canary")
+    except ValueError as error:
+        formatted = traceback.TracebackException.from_exception(error)
+    assert formatted._str == "canary"
+    formatted._str = "replaced"
+    assert "".join(formatted.format_exception_only()).strip() == "ValueError: replaced"
+
+
+# The canaries of request URLs (#108): a share token in a path, a sign-in callback's code and
+# state in a query.
+SHARE_TOKEN = "share-" + "canary-token-91fe"
+OAUTH_CODE = "oauth-" + "canary-code-11"
+OAUTH_STATE = "oauth-" + "canary-state-22"
+
+
+def test_access_lines_hide_share_tokens_and_sign_in_codes(captured: io.StringIO) -> None:
+    access = logging.getLogger("uvicorn.access")
+    line = '%s - "%s %s HTTP/%s" %d'
+    access.info(line, "203.0.113.9:5000", "GET", f"/api/v1/conversations/shared/{SHARE_TOKEN}", "1.1", 404)
+    callback = f"/api/v1/oauth/google/callback?state={OAUTH_STATE}&code={OAUTH_CODE}&scope=openid"
+    access.info(line, "203.0.113.9:5000", "GET", callback, "1.1", 307)
+    written = captured.getvalue()
+    assert "/conversations/shared/[REDACTED]" in written, written
+    assert "state=[REDACTED]&code=[REDACTED]&scope=openid" in written, written
+    assert [v for v in (SHARE_TOKEN, OAUTH_CODE, OAUTH_STATE) if v in written] == [], written

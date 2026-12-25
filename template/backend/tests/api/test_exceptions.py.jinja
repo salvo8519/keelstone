@@ -114,6 +114,25 @@ async def test_register_duplicate_email_returns_409(error_client: AsyncClient):
 
 
 @pytest.mark.anyio
+async def test_a_rejected_body_is_not_echoed_in_the_422(error_client: AsyncClient):
+    """Keelstone (#108): a 422 names where and why a body failed, never the values it carried,
+    so a proxy or an access log that records response bodies never holds a password."""
+    password = "Wk7" + "qZx"
+    response = await error_client.post(
+        f"{settings.API_V1_STR}/auth/register",
+        json={"email": "ada@example.com", "password": password},
+    )
+    assert response.status_code == 422
+    (failure,) = response.json()["detail"]
+    assert failure == {
+        "loc": ["body", "password"],
+        "msg": "String should have at least 8 characters",
+        "type": "string_too_short",
+    }
+    assert password not in response.text
+
+
+@pytest.mark.anyio
 async def test_invalid_login_returns_401(error_client: AsyncClient):
     """Test that invalid login credentials return 401."""
     response = await error_client.post(
@@ -152,3 +171,73 @@ async def test_invalid_api_key_returns_403(client: AsyncClient):
         headers={settings.API_KEY_HEADER: "invalid-key"},
     )
 {%- endif %}
+
+
+# Keelstone (#108): a WebSocket refused by validation closes without the values it carried.
+WS_SECRET = "ws-" + "canary-secret-value"
+
+
+def _refused_reason(**query: str) -> tuple[int, str]:
+    """The close code and reason of a WebSocket whose query fails validation."""
+    from fastapi import FastAPI, Query, WebSocket
+    from starlette.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.api.exception_handlers import register_exception_handlers
+
+    probe = FastAPI()
+    register_exception_handlers(probe)
+
+    @probe.websocket("/ws")
+    async def endpoint(
+        websocket: WebSocket,
+        token: str = Query(min_length=64),
+        count: int = Query(default=0),
+        label: str = Query(default="", max_length=2),
+    ) -> None:
+        await websocket.accept()
+
+    with pytest.raises(WebSocketDisconnect) as closed, TestClient(probe).websocket_connect(
+        "/ws?" + "&".join(f"{name}={value}" for name, value in query.items())
+    ) as socket:
+        socket.receive_text()
+    reason = closed.value.reason
+    assert isinstance(reason, str)
+    return closed.value.code, reason
+
+
+def test_a_websocket_refused_by_validation_closes_without_the_value() -> None:
+    import json
+
+    from starlette.status import WS_1008_POLICY_VIOLATION
+
+    code, reason = _refused_reason(token=WS_SECRET)
+    assert code == WS_1008_POLICY_VIOLATION
+    assert json.loads(reason) == [
+        {
+            "loc": ["query", "token"],
+            "msg": "String should have at least 64 characters",
+            "type": "string_too_short",
+        }
+    ]
+    assert WS_SECRET not in reason
+
+
+def test_a_long_validation_reason_still_fits_a_close_frame() -> None:
+    """RFC 6455: a close reason has at most 123 bytes; a longer one fails the close."""
+    from app.api.exception_handlers import WS_CLOSE_REASON_MAX_BYTES
+
+    code, reason = _refused_reason(token=WS_SECRET, count=WS_SECRET, label=WS_SECRET)
+    assert len(reason.encode()) <= WS_CLOSE_REASON_MAX_BYTES == 123
+    assert WS_SECRET not in reason and reason
+
+
+def test_the_application_closes_refused_websockets_with_its_handler() -> None:
+    from fastapi.exceptions import WebSocketRequestValidationError
+
+    from app.api.exception_handlers import websocket_validation_handler
+    from app.main import app as application
+
+    assert application.exception_handlers[WebSocketRequestValidationError] is (
+        websocket_validation_handler
+    )

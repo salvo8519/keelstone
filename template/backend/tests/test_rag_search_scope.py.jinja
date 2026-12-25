@@ -89,4 +89,28 @@ async def test_former_members_lose_the_organization_knowledge_bases(
         kb_ids=[kb_id], user_id=user_id, organization_id=organization_id
     )
     assert get_accessible.await_args.kwargs["organization_id"] == organization_id
+
+
+@pytest.mark.anyio
+async def test_a_failed_search_keeps_the_query_out_of_the_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The error of the agent's search tool is logged and may reach the client: it names the
+    type of the failure, never the user's query (#108)."""
+    import logging
+
+    from app.agents.tools import rag_tool
+    from app.core.exceptions import ExternalServiceError
+
+    query = "salary of " + "canary-person"
+    retrieval = MagicMock()
+    retrieval.retrieve = AsyncMock(side_effect=RuntimeError(f"store refused {query}"))
+    monkeypatch.setattr(rag_tool, "get_retrieval_service", lambda: retrieval)
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(ExternalServiceError) as failed:
+        await rag_tool.search_knowledge_base(query=query, kb_collection_names=["ours"])
+
+    assert failed.value.details == {"error": "RuntimeError"}
+    logged = "\n".join(f"{record.getMessage()} {vars(record)}" for record in caplog.records)
+    assert "Knowledge base search failed" in logged and query not in logged, logged
 {%- endif %}

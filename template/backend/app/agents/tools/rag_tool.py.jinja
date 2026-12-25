@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.core.config import settings
 from app.core.exceptions import ExternalServiceError
+from app.core.log_privacy import error_trace
 from app.services.rag.embeddings import EmbeddingService
 from app.services.rag.retrieval import RetrievalService
 from app.services.rag.tenancy import current_reader
@@ -109,10 +110,14 @@ async def search_knowledge_base(
                 query=query, collection_names=resolved, tenants=current_reader(), limit=top_k
             )
     except Exception as e:
-        logger.error("Knowledge base search failed: %s", e, exc_info=True)
+        # Keelstone (#108): the type and frames of the error, never its message, which a client
+        # or a store may build from the query (app/core/log_privacy.py).
+        logger.error("Knowledge base search failed\n%s", error_trace(e), extra={"error_type": type(e).__name__})
         raise ExternalServiceError(
             message="Knowledge base search failed",
-            details={"query": query, "error": str(e)},
+            # Keelstone (#108): neither the query (the user's words) nor the error's message,
+            # which a client or a store may build from it: the type of the error only.
+            details={"error": type(e).__name__},
         ) from e
 
     return _format_results(results)

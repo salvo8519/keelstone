@@ -6,12 +6,18 @@ handled too — Starlette closes the socket with 403 and we just log the
 incident; we cannot return an HTTP body for a non-HTTP scope.
 """
 
+import json
 import logging
+from collections.abc import Sequence
 from typing import Any
 
 from fastapi import FastAPI
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError, WebSocketRequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.requests import HTTPConnection
+from starlette.status import WS_1008_POLICY_VIOLATION
+from starlette.websockets import WebSocket
 
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -25,6 +31,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.i18n import N_
+from app.core.log_privacy import CLIENT_ERROR_FIELDS, LOGGED_ERROR_FIELDS, error_fields, private_url
 from app.core.problems import problem_response
 from app.db.results import refused_by_database, sqlstate, unstorable_text
 
@@ -38,14 +45,27 @@ FRAMEWORK_MESSAGES = (
 logger = logging.getLogger(__name__)
 
 
+def _route_template(conn: HTTPConnection) -> str:
+    """The path of ``conn`` with each segment that is the value of a path parameter written as
+    the parameter's name. The route object of a nested router knows only its own part of the
+    path, so the template is rebuilt from the path and the parameters matched."""
+    names = {str(value): name for name, value in (conn.scope.get("path_params") or {}).items()}
+    segments = [f"{{{names[segment]}}}" if segment in names else segment for segment in conn.url.path.split("/")]
+    return private_url("/".join(segments))
+
+
 def _connection_meta(conn: HTTPConnection) -> dict[str, Any]:
     """Common log fields shared by HTTP requests and WebSocket connections.
 
     ``method`` exists only on HTTP ``Request`` — for WebSockets we surface the
     scope type so log filters can still distinguish the two.
+
+    Keelstone (#108): the path is written as its route template
+    (``/api/v1/conversations/shared/{token}``), never with the values of its parameters, which
+    may be credentials, and without the credentials ``private_url`` knows.
     """
     return {
-        "path": conn.url.path,
+        "path": _route_template(conn),
         "method": getattr(conn, "method", None) or conn.scope.get("type", "unknown"),
     }
 
@@ -91,6 +111,39 @@ async def app_exception_handler(
         request_id=getattr(request.state, "request_id", None),
         headers=headers,
     )
+
+
+async def request_validation_handler(request: HTTPConnection, exc: RequestValidationError) -> JSONResponse:
+    """Keelstone (#108): FastAPI's 422 without the values the client sent. Each failure keeps
+    ``loc``, ``msg`` and ``type`` and loses ``input`` and ``ctx`` (app/core/log_privacy.py), so a
+    proxy or an access log that records response bodies never holds a password or a token."""
+    return JSONResponse(
+        status_code=422,
+        content={"detail": jsonable_encoder(error_fields(exc.errors(), CLIENT_ERROR_FIELDS))},
+    )
+
+
+# RFC 6455: the reason of a close frame has at most 123 bytes (125 less the code); a longer one
+# fails the close in the server's WebSocket library.
+WS_CLOSE_REASON_MAX_BYTES = 123
+WS_VALIDATION_REASON = "Request validation failed"
+
+
+def _close_reason(errors: Sequence[Any]) -> str:
+    """The failures as compact JSON, with their messages when they fit a close frame, without
+    them otherwise, and a fixed text when even that does not fit: never a cut list."""
+    for fields in (CLIENT_ERROR_FIELDS, LOGGED_ERROR_FIELDS):
+        reason = json.dumps(jsonable_encoder(error_fields(errors, fields)), separators=(",", ":"))
+        if len(reason.encode()) <= WS_CLOSE_REASON_MAX_BYTES:
+            return reason
+    return WS_VALIDATION_REASON
+
+
+async def websocket_validation_handler(websocket: WebSocket, exc: WebSocketRequestValidationError) -> None:
+    """Keelstone (#108): FastAPI's close of a WebSocket refused by validation (policy violation,
+    1008), with a reason that carries no value the client sent (``CLIENT_ERROR_FIELDS``) and fits
+    a close frame. FastAPI's own reason was the list of failures with their input, and not text."""
+    await websocket.close(code=WS_1008_POLICY_VIOLATION, reason=_close_reason(exc.errors()))
 
 
 async def unhandled_exception_handler(
@@ -191,5 +244,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     # which Starlette's HTTP-handler type doesn't model.
     app.add_exception_handler(AppException, app_exception_handler)  # ty: ignore[invalid-argument-type]
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)  # ty: ignore[invalid-argument-type]
+    app.add_exception_handler(RequestValidationError, request_validation_handler)  # ty: ignore[invalid-argument-type]
+    app.add_exception_handler(WebSocketRequestValidationError, websocket_validation_handler)  # ty: ignore[invalid-argument-type]
     app.add_exception_handler(DBAPIError, database_exception_handler)  # ty: ignore[invalid-argument-type]
     app.add_exception_handler(Exception, unhandled_exception_handler)  # ty: ignore[invalid-argument-type]

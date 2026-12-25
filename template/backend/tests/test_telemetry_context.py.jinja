@@ -470,9 +470,15 @@ def restore_propagator() -> Iterator[None]:
 
 
 async def _server_spans(
-    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str]
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str] | None = None,
+    *,
+    send: Callable[[Any], Awaitable[Any]] | None = None,
+    overrides: dict[Any, Any] | None = None,
 ) -> list[ReadableSpan]:
-    """The server spans of one real request through the instrumented application."""
+    """The server spans of real requests through the instrumented application: ``send`` makes
+    them with the client, by default one request for the current user with ``headers``;
+    ``overrides`` replace dependencies of the application."""
     from httpx import ASGITransport, AsyncClient
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -504,11 +510,15 @@ async def _server_spans(
     telemetry_context.configure_propagation(settings.TRUST_INBOUND_TRACE_CONTEXT)
     instrument_app(app, build_provider(SimpleSpanProcessor(exporter)))
 {%- endif %}
+    app.dependency_overrides.update(overrides or {})
     try:
         async with AsyncClient(
             transport=ASGITransport(app=app, client=CLIENT), base_url="http://test"
         ) as client:
-            await client.get(f"{settings.API_V1_STR}/users/me", headers=headers)
+            if send is None:
+                await client.get(f"{settings.API_V1_STR}/users/me", headers=headers or {})
+            else:
+                await send(client)
     finally:
 {%- if enable_logfire %}
         pass
@@ -516,6 +526,156 @@ async def _server_spans(
         FastAPIInstrumentor.uninstrument_app(app)
 {%- endif %}
     return [span for span in exporter.get_finished_spans() if span.kind == SpanKind.SERVER]
+
+
+# Values a client sends that no span may carry (#108): rejected ones (a short password, a short
+# token, a malformed address) and accepted ones (a reset token, which the instrumentation's
+# scrubbing does not recognise by its name).
+SENT_VALUES = {
+    "short password": "Wk7" + "qZx",
+    "short token": "tiny-" + "tok",
+    "malformed address": "not-an-" + "address",
+    "reset token": "reset-" + "canary-token-0123456789",
+}
+
+
+@pytest.mark.anyio
+async def test_no_span_carries_the_values_of_a_request(
+    monkeypatch: pytest.MonkeyPatch, restore_propagator: None
+) -> None:
+    from app.core.config import settings
+    from tests.fakes import MemoryRedis
+
+    redis = MemoryRedis()
+    api = settings.API_V1_STR
+
+    async def send(client: Any) -> None:
+        bodies = {
+            "/auth/register": {"email": "ada@example.com", "password": SENT_VALUES["short password"]},
+            "/auth/magic-link/verify": {"token": SENT_VALUES["short token"]},
+            "/auth/password-reset/request": {"email": SENT_VALUES["malformed address"]},
+            "/auth/password-reset/confirm": {
+                "token": SENT_VALUES["reset token"],
+                "new_password": "long-enough-password-1",
+            },
+        }
+        for path, body in bodies.items():
+            await client.post(f"{api}{path}", json=body)
+
+    spans = await _server_spans(monkeypatch, send=send, overrides={deps.get_redis: lambda: redis})
+    assert len(spans) == 4, "one server span per request"
+    written = json.dumps(
+        [
+            {"attributes": _attributes(span), "events": [dict(e.attributes or {}) for e in span.events]}
+            for span in spans
+        ],
+        default=str,
+    )
+    leaked = [name for name, value in SENT_VALUES.items() if value in written]
+    assert leaked == [], f"values of a request reached the spans: {leaked}\n{written}"
+{%- if enable_logfire %}
+    # Logfire records where and why a body failed, not what it carried (app/core/logfire_setup.py).
+    failures = [
+        json.loads(str(_attributes(span)["fastapi.arguments.errors"]))
+        for span in spans
+        if "fastapi.arguments.errors" in _attributes(span)
+    ]
+    assert {"loc": ["body", "password"], "type": "string_too_short"} in [
+        failure for request in failures for failure in request
+    ]
+{%- endif %}
+
+
+@pytest.mark.anyio
+async def test_no_span_carries_the_credentials_of_a_url(
+    monkeypatch: pytest.MonkeyPatch, restore_propagator: None
+) -> None:
+    """A share token in a path, the code and state of a sign-in callback in a query (#108)."""
+    from app.core.config import settings
+
+    share, code, state = "share-" + "canary-3d9a", "code-" + "canary-4e0b", "state-" + "canary-5f1c"
+
+    async def send(client: Any) -> None:
+        await client.get(f"{settings.API_V1_STR}/conversations/shared/{share}")
+        await client.get(f"{settings.API_V1_STR}/oauth/google/callback?code={code}&state={state}")
+
+    from tests.fakes import MemoryRedis
+
+    redis = MemoryRedis()
+    spans = await _server_spans(monkeypatch, send=send, overrides={deps.get_redis: lambda: redis})
+    assert len(spans) == 2, "one server span per request"
+    written = json.dumps(
+        [{"name": span.name, "attributes": _attributes(span)} for span in spans], default=str
+    )
+    assert [value for value in (share, code, state) if value in written] == [], written
+    assert "[REDACTED]" in written, "the URL attributes are kept, without their credentials"
+
+
+# An exception recorded on a span keeps its type and frames, never its message (#108): a
+# validation error quotes the value it rejected, a driver error the value of a parameter.
+EXCEPTION_CANARY = "exception-" + "canary-value-7c1d"
+
+
+def _canary_errors() -> dict[str, Exception]:
+    import asyncpg
+    from pydantic import BaseModel, Field, ValidationError
+    from sqlalchemy.exc import DBAPIError
+
+    class Stored(BaseModel):
+        password: str = Field(min_length=64)
+
+    errors: dict[str, Exception] = {}
+    try:
+        Stored(password=EXCEPTION_CANARY)
+    except ValidationError as error:
+        errors["validation"] = error
+    driver = asyncpg.exceptions.DataError(f"invalid input for query argument $1: '{EXCEPTION_CANARY}'")
+    errors["database"] = DBAPIError("SELECT 1", {}, driver)
+    errors["database"].__cause__ = driver
+    return errors
+
+
+def _exporting_tracer() -> tuple[Any, trace.Tracer]:
+    """An in-memory exporter and a tracer of the application's tracing path."""
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+{%- if enable_logfire %}
+    from app.core.logfire_setup import setup_logfire
+
+    setup_logfire(extra_span_processors=[SimpleSpanProcessor(exporter)])
+    return exporter, trace.get_tracer(__name__)
+{%- else %}
+    from app.core.telemetry import build_provider
+
+    return exporter, build_provider(SimpleSpanProcessor(exporter)).get_tracer(__name__)
+{%- endif %}
+
+
+@pytest.mark.parametrize("kind", ["validation", "database"])
+def test_exception_events_carry_the_type_and_frames_only(
+    kind: str, restore_propagator: None
+) -> None:
+    error = _canary_errors()[kind]
+    exporter, tracer = _exporting_tracer()
+    with tracer.start_as_current_span("recorded") as span:
+        span.record_exception(error)
+    with pytest.raises(type(error)), tracer.start_as_current_span("escaped"):
+        raise error
+
+    events = [
+        dict(event.attributes or {})
+        for span in exporter.get_finished_spans()
+        if span.name in ("recorded", "escaped")
+        for event in span.events
+        if event.name == "exception"
+    ]
+    assert len(events) == 2, events
+    assert all(event["exception.message"] == "" for event in events), events
+    assert all(type(error).__name__ in str(event["exception.type"]) for event in events)
+    assert all("Traceback" in str(event["exception.stacktrace"]) for event in events), events
+    assert EXCEPTION_CANARY not in json.dumps(events, default=str)
 
 
 @pytest.fixture(params=["default", "http/dup"])

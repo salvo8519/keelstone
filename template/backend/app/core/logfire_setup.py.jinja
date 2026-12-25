@@ -9,12 +9,13 @@ import logfire
 from opentelemetry.sdk.trace import SpanProcessor
 
 from app.core.config import settings
+from app.core.log_privacy import error_fields
 from app.core.telemetry_context import (
     FIELD_OF_ATTRIBUTE,
     ContextSpanProcessor,
     configure_propagation,
+    private_request_attributes,
     trace_sampler,
-    truncate_client_address,
     valid_identifier,
 )
 
@@ -29,6 +30,18 @@ def keep_identifiers(match: logfire.ScrubMatch) -> Any:
         if field is not None:
             return valid_identifier(field, match.value)
     return None
+
+
+def request_attributes(_request: Any, attributes: dict[str, Any]) -> dict[str, Any] | None:
+    """Keelstone (#108): what the FastAPI instrumentation records of a request's arguments.
+
+    Its arguments are the request's values (passwords, reset and sign-in tokens, messages,
+    documents) and its validation failures with their input; Logfire's scrubbing recognises
+    some of them by name only (a reset token is not). The values are never recorded; a failure
+    is recorded by location and type (``error_fields``, app/core/log_privacy.py).
+    """
+    errors = error_fields(attributes.get("errors") or ())
+    return {"errors": errors} if errors else None
 
 
 def setup_logfire(extra_span_processors: Sequence[SpanProcessor] = ()) -> None:
@@ -68,8 +81,11 @@ def setup_logfire(extra_span_processors: Sequence[SpanProcessor] = ()) -> None:
 def instrument_app(app: Any) -> None:
     """Instrument FastAPI app with Logfire."""
 {%- if logfire_fastapi %}
-    # Keelstone: the client address is kept as its network (personal data).
-    logfire.instrument_fastapi(app, server_request_hook=truncate_client_address)
+    # Keelstone: the client address is kept as its network (personal data), the URL without its
+    # credentials (#108).
+    logfire.instrument_fastapi(
+        app, server_request_hook=private_request_attributes, request_attributes_mapper=request_attributes
+    )
 {%- else %}
     pass
 {%- endif %}
