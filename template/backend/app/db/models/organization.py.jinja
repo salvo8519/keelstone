@@ -215,12 +215,29 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, false
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    false,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func, text
 
 from app.core.api_keys import MAX_KEY_LIFETIME_DAYS, MIN_MAX_AGE_DAYS
+from app.core.usage_limits import (
+    MAX_DAILY_TURNS_PER_USER,
+    MAX_MONTHLY_BUDGET,
+    MIN_DAILY_TURNS_PER_USER,
+    MIN_MONTHLY_BUDGET,
+)
 from app.db.base import Base, TimestampMixin
 
 
@@ -257,6 +274,16 @@ KEY_MAX_AGE_CHECK = (
     f"api_key_max_age_days IS NULL OR api_key_max_age_days BETWEEN {MIN_MAX_AGE_DAYS} AND {MAX_KEY_LIFETIME_DAYS}"
 )
 
+# Keelstone (block B, #69, k0028): the budget and the quota an organization sets lie within the
+# bounds of app/core/usage_limits.py (the one source the API applies too); NULL is the platform
+# default.
+BUDGET_CONSTRAINT = "monthly_budget"
+BUDGET_CHECK = f"monthly_budget IS NULL OR monthly_budget BETWEEN {MIN_MONTHLY_BUDGET} AND {MAX_MONTHLY_BUDGET}"
+TURN_QUOTA_CONSTRAINT = "daily_turns_per_user"
+TURN_QUOTA_CHECK = (
+    f"daily_turns_per_user IS NULL OR daily_turns_per_user BETWEEN {MIN_DAILY_TURNS_PER_USER} AND {MAX_DAILY_TURNS_PER_USER}"
+)
+
 
 class Organization(Base, TimestampMixin):
     """Organization — the primary multi-tenant unit. Every user gets a Personal org on signup."""
@@ -271,6 +298,8 @@ class Organization(Base, TimestampMixin):
             postgresql_where=text("is_personal"),
         ),
         CheckConstraint(KEY_MAX_AGE_CHECK, name=KEY_MAX_AGE_CONSTRAINT),
+        CheckConstraint(BUDGET_CHECK, name=BUDGET_CONSTRAINT),
+        CheckConstraint(TURN_QUOTA_CHECK, name=TURN_QUOTA_CONSTRAINT),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -283,6 +312,11 @@ class Organization(Base, TimestampMixin):
     # Keelstone (block C, #70): the maximum age of the organization's API keys, in days; None for
     # no maximum. Set by its owners and administrators (``PUT /api-keys/policy``).
     api_key_max_age_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Keelstone (block B, #69): the monthly token budget of agent turns and the turns each person
+    # may start per day; None for the platform default. Set by its owners and admins
+    # (``PUT /usage/limits``, app/services/usage_limits.py).
+    monthly_budget: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    daily_turns_per_user: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Keelstone: NULL once its creator's account is deleted while the organization is kept for
     # its other members (app/services/account_deletion.py). Upstream refused the deletion.
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(

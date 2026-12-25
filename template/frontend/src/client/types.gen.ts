@@ -3314,6 +3314,118 @@ export type UsageDayRead = {
 };
 
 /**
+ * UsageLimits
+ *
+ * The budget and quota of the organization, the platform defaults and bounds, and how much
+ * of the budget the month has used: the one source the interface reads.
+ */
+export type UsageLimits = {
+    /**
+     * Monthly Budget
+     *
+     * The organization's own budget; null for the default.
+     */
+    monthly_budget: number | null;
+    /**
+     * Daily Turns Per User
+     *
+     * The organization's own quota; null for the default.
+     */
+    daily_turns_per_user: number | null;
+    /**
+     * Default Monthly Budget
+     */
+    default_monthly_budget: number;
+    /**
+     * Default Daily Turns Per User
+     */
+    default_daily_turns_per_user: number;
+    /**
+     * Min Monthly Budget
+     */
+    min_monthly_budget: number;
+    /**
+     * Max Monthly Budget
+     *
+     * The largest budget accepted: the platform cap.
+     */
+    max_monthly_budget: number;
+    /**
+     * Min Daily Turns Per User
+     */
+    min_daily_turns_per_user: number;
+    /**
+     * Max Daily Turns Per User
+     *
+     * The largest quota accepted: the platform cap.
+     */
+    max_daily_turns_per_user: number;
+    /**
+     * Budget In Force
+     */
+    budget_in_force: number;
+    /**
+     * Daily Turns In Force
+     */
+    daily_turns_in_force: number;
+    /**
+     * Month Start
+     *
+     * The first day (UTC) of the month the budget counts.
+     */
+    month_start: string;
+    /**
+     * Budget Resets At
+     *
+     * When the budget of the month renews: the next month, in UTC.
+     */
+    budget_resets_at: string;
+    /**
+     * Tokens Used
+     *
+     * Input and output tokens of the organization since the month started.
+     */
+    tokens_used: number;
+    /**
+     * Percent Used
+     */
+    percent_used: number;
+    /**
+     * Warning Thresholds
+     *
+     * The shares of the budget, in percent, that warn.
+     */
+    warning_thresholds: Array<number>;
+    /**
+     * Threshold Reached
+     *
+     * The highest warning threshold reached this month; at 100 new turns are refused.
+     */
+    threshold_reached: number | null;
+};
+
+/**
+ * UsageLimitsUpdate
+ *
+ * The monthly token budget and the turns per person per day of the active organization;
+ * null for the platform default (Keelstone, block B, #69).
+ */
+export type UsageLimitsUpdate = {
+    /**
+     * Monthly Budget
+     *
+     * Input and output tokens of agent turns per calendar month (UTC), from 1 to the platform cap (at most 1000000000000).
+     */
+    monthly_budget: number | null;
+    /**
+     * Daily Turns Per User
+     *
+     * Agent turns each person may start per day (UTC), from 1 to the platform cap (at most 100000).
+     */
+    daily_turns_per_user: number | null;
+};
+
+/**
  * UsageSummary
  *
  * The totals of the organization over the period (``start`` and ``end`` included, UTC).
@@ -7867,6 +7979,68 @@ export type usageListUsageByConversationResponses = {
 };
 
 export type usageListUsageByConversationResponse = usageListUsageByConversationResponses[keyof usageListUsageByConversationResponses];
+
+export type usageReadUsageLimitsData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/v1/usage/limits';
+};
+
+export type usageReadUsageLimitsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type usageReadUsageLimitsError = usageReadUsageLimitsErrors[keyof usageReadUsageLimitsErrors];
+
+export type usageReadUsageLimitsResponses = {
+    /**
+     * Successful Response
+     */
+    200: UsageLimits;
+};
+
+export type usageReadUsageLimitsResponse = usageReadUsageLimitsResponses[keyof usageReadUsageLimitsResponses];
+
+export type usageUpdateUsageLimitsData = {
+    body: UsageLimitsUpdate;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/v1/usage/limits';
+};
+
+export type usageUpdateUsageLimitsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type usageUpdateUsageLimitsError = usageUpdateUsageLimitsErrors[keyof usageUpdateUsageLimitsErrors];
+
+export type usageUpdateUsageLimitsResponses = {
+    /**
+     * Successful Response
+     */
+    200: UsageLimits;
+};
+
+export type usageUpdateUsageLimitsResponse = usageUpdateUsageLimitsResponses[keyof usageUpdateUsageLimitsResponses];
 
 export type adminUsageReadUsageSummaryData = {
     body?: never;

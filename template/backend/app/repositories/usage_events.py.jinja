@@ -17,12 +17,14 @@ from sqlalchemy import ColumnElement, RowMapping, Subquery, and_, delete, func, 
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
+from app.core.utc_calendar import midnight
 from app.db.models.api_key import ApiKey
 from app.db.models.conversation import Conversation
 from app.db.models.organization import OrganizationMember
 from app.db.models.usage_event import (
     DEFAULT_PARTITION,
     RetentionRun,
+    TurnStart,
     UsageDaily,
     UsageEvent,
     month_bounds,
@@ -150,6 +152,49 @@ async def delete_daily(db: AsyncConnection, *, before: date) -> int:
     return affected_rows(await db.execute(delete(UsageDaily).where(UsageDaily.day < before)))
 
 
+# --- What the budgets and quotas count (Keelstone, block B, #69) -------------------------------
+
+
+async def tokens_since(db: AsyncSession, organization_id: UUID, start: date) -> int:
+    """The input and output tokens of the organization from the day ``start`` (UTC) on, from the
+    daily totals (cached tokens are part of the input)."""
+    used = func.coalesce(func.sum(UsageDaily.input_tokens + UsageDaily.output_tokens), 0)
+    query = select(used).where(UsageDaily.organization_id == organization_id, UsageDaily.day >= start)
+    return int((await db.execute(query)).scalar_one())
+
+
+async def lock_turns(db: AsyncSession, organization_id: UUID, user_id: UUID) -> None:
+    """Hold, until the transaction ends, the lock of the turns ``user_id`` starts in the
+    organization: two turns started at once are counted one after the other."""
+    key = f"turn_starts:{organization_id}:{user_id}"
+    await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
+
+
+async def turns_since(db: AsyncSession, organization_id: UUID, user_id: UUID, start: datetime) -> int:
+    """The agent turns ``user_id`` started in the organization from ``start`` on."""
+    query = select(func.count()).where(
+        TurnStart.organization_id == organization_id, TurnStart.user_id == user_id, TurnStart.started_at >= start
+    )
+    return int((await db.execute(query)).scalar_one())
+
+
+async def record_turn_start(db: AsyncSession, *, organization_id: UUID, user_id: UUID, turn_id: UUID | None) -> UUID:
+    """Record a turn start; its id."""
+    start = TurnStart(organization_id=organization_id, user_id=user_id, turn_id=turn_id)
+    db.add(start)
+    await db.flush()
+    return start.id
+
+
+async def delete_turn_start(db: AsyncSession, start_id: UUID) -> None:
+    await db.execute(delete(TurnStart).where(TurnStart.id == start_id))
+
+
+async def delete_turn_starts(db: AsyncConnection, *, before: date) -> int:
+    """Delete the turn starts of the days before ``before``."""
+    return affected_rows(await db.execute(delete(TurnStart).where(TurnStart.started_at < midnight(before))))
+
+
 # --- Reads of one organization's usage (Keelstone, block B) ------------------------------------
 # Every read names the organization: under row level security (the request's session) only its
 # owners and admins get rows; in a system session (the platform administration) the condition
@@ -175,8 +220,7 @@ def _days(organization_id: UUID, start: date, end: date) -> list[ColumnElement[b
 
 
 def _events(organization_id: UUID, start: date, end: date) -> list[ColumnElement[bool]]:
-    first = datetime(start.year, start.month, start.day, tzinfo=UTC)
-    after = datetime(end.year, end.month, end.day, tzinfo=UTC) + timedelta(days=1)
+    first, after = midnight(start), midnight(end + timedelta(days=1))
     return [UsageEvent.organization_id == organization_id, UsageEvent.occurred_at >= first, UsageEvent.occurred_at < after]
 
 

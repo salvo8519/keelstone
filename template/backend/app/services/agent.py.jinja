@@ -13,6 +13,7 @@ Framework-specific concerns (multimodal input, streaming events) stay in the rou
 import logging
 from collections.abc import Awaitable
 from enum import StrEnum
+from string import Formatter
 from typing import Any, TypeVar
 {%- if use_database %}
 import json
@@ -64,7 +65,7 @@ from app.core.logging import acting_admin_var
 from app.db.session import system_session
 from app.db.tenancy import bound_organization
 from app.repositories import conversation_repo
-from app.services import usage_metering
+from app.services import usage_limits, usage_metering
 {%- if not (use_pydantic_ai or use_pydantic_deep) %}
 # Registers the callback that meters every LangChain model call (app/agents/usage.py).
 import app.agents.usage  # noqa: F401
@@ -123,6 +124,11 @@ class AgentError(StrEnum):
     # Keelstone (#88, maintainer decision): a viewer of the organization reads its conversations
     # and does not chat with the agent, whose cost the organization pays.
     READ_ONLY = "read_only"
+    # Keelstone (block B, #69, maintainer decisions): the organization has used its monthly token
+    # budget, or the user has started the turns allowed per day in it; the event says when the
+    # limit renews (``resets_at``). Codes of app/services/usage_limits.py (``LimitReached``).
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    TURN_QUOTA_EXHAUSTED = "turn_quota_exhausted"
 
 
 # The reason of a turn that ended without an answer, in its terminal ``complete`` event.
@@ -144,6 +150,15 @@ AGENT_ERROR_MESSAGES: dict[AgentError, str] = {
     AgentError.DECISIONS_MISMATCH: N_("The decisions do not match the pending actions."),
     AgentError.MEMBERSHIP_SUSPENDED: N_("Your access to the organization of this conversation is suspended."),
     AgentError.READ_ONLY: N_("Viewers read the organization's conversations and do not chat with the agent."),
+    # Keelstone (#69): ``{resets_at}`` is the moment the limit renews, in UTC (send_error).
+    AgentError.BUDGET_EXHAUSTED: N_(
+        "This organization has used its monthly token budget. New turns start again on {resets_at}, or as"
+        " soon as an owner or administrator raises the budget."
+    ),
+    AgentError.TURN_QUOTA_EXHAUSTED: N_(
+        "You have started the agent turns allowed per day in this organization. New turns start again on"
+        " {resets_at}."
+    ),
 }
 
 
@@ -151,10 +166,12 @@ class TurnRefused(Exception):
     """Keelstone: the turn is refused before the model runs; ``code`` is the error the client gets,
     ``details`` the fields its event adds (identifiers the user may know, never error text)."""
 
-    def __init__(self, code: AgentError, **details: str) -> None:
+    def __init__(self, code: AgentError, *, values: dict[str, str] | None = None, **details: str) -> None:
         super().__init__(code.value)
         self.code = code
         self.details = details
+        # Keelstone (#69): what the message names (``{name}`` in AGENT_ERROR_MESSAGES).
+        self.values = values or {}
 
     @classmethod
     def of(cls, error: Exception) -> "TurnRefused":
@@ -201,17 +218,37 @@ async def send_event(websocket: WebSocket, event_type: str, data: Any) -> bool:
         return False
 
 
-async def send_error(websocket: WebSocket, code: AgentError, **details: str) -> bool:
-    """Keelstone: send an ``error`` event with its stable code, a translated message and the
-    ``details`` of the code (``TurnRefused.details``)."""
-    return await send_event(
-        websocket, "error", {"code": code.value, "message": gettext(AGENT_ERROR_MESSAGES[code]), **details}
-    )
+async def send_error(
+    websocket: WebSocket, code: AgentError, *, values: dict[str, str] | None = None, **details: str
+) -> bool:
+    """Keelstone: send an ``error`` event with its stable code, a translated message (with the
+    ``values`` it names) and the ``details`` of the code (``TurnRefused.details``)."""
+    message = error_message(code, values or {})
+    return await send_event(websocket, "error", {"code": code.value, "message": message, **details})
+
+
+def _placeholders(template: str) -> set[str]:
+    return {name for _, name, _, _ in Formatter().parse(template) if name is not None}
+
+
+def error_message(code: AgentError, values: dict[str, str]) -> str:
+    """Keelstone (#69): the translated message of ``code`` with the ``values`` it names. A
+    translation whose placeholders differ from the English text's (dropped, renamed, malformed)
+    gives way to the English text, so the values are never lost and the event is always sent."""
+    source = AGENT_ERROR_MESSAGES[code]
+    translated = gettext(source)
+    for template in (translated, source):
+        try:
+            if _placeholders(template) == _placeholders(source):
+                return template.format_map(values)
+        except (KeyError, IndexError, ValueError):
+            continue
+    return source
 
 
 async def send_refusal(websocket: WebSocket, refused: "TurnRefused") -> bool:
     """Keelstone: the ``error`` event of a refused turn."""
-    return await send_error(websocket, refused.code, **refused.details)
+    return await send_error(websocket, refused.code, values=refused.values, **refused.details)
 
 
 async def in_turn(turn: Awaitable[T]) -> T:
@@ -338,7 +375,9 @@ async def persist_user_turn(
             conversation is not available to the user (it does not exist, is neither theirs nor
             shared with them, or is shared read-only), belongs to another organization where
             they may continue it (named in ``details``), the user is no longer a member of the
-            turn's organization or is suspended there, or the turn's usage cannot be attributed.
+            turn's organization or is suspended there, the turn's usage cannot be attributed, or
+            (Keelstone, #69) the organization's monthly token budget or the user's turns of the
+            day are used up (``resets_at`` in ``details``).
     """
     try:
         return await _persist_user_turn(
@@ -392,7 +431,7 @@ async def _persist_user_turn(
     if requested_conversation_id is not None and not _is_uuid(requested_conversation_id):
         raise NotFoundError(message="Conversation not found")
     try:
-        async with get_db_context() as db:
+        async with {% if enable_teams and use_postgresql and websocket_auth_jwt %}_TurnStart() as start, {% endif %}get_db_context() as db:
             conv_service = get_conversation_service(db)
 {%- if enable_teams and websocket_auth_jwt %}
             # Keelstone: the connection's organization is checked at every turn (membership_refusal,
@@ -473,6 +512,15 @@ async def _persist_user_turn(
 {%- if enable_teams %}
             if refusal is None:
                 await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
+{%- if use_postgresql and websocket_auth_jwt %}
+            # Keelstone (block B, #69): the last step before the conversation and the prompt are
+            # committed: the budget and the quota admit the turn and record its start, which
+            # ``_TurnStart`` withdraws if the commit fails. A refused turn leaves nothing.
+            if refusal is None and active_organization is not None:
+                refusal = await limit_refusal(active_organization, user.id, start)
+                if refusal is not None:
+                    await db.rollback()
+{%- endif %}
 {%- else %}
             await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
 {%- endif %}
@@ -550,6 +598,57 @@ async def membership_refusal(db: Any, user_id: Any, organization_id: UUID | str)
     if membership.role == OrgRole.VIEWER.value:
         return TurnRefused(AgentError.READ_ONLY)
     return None
+
+
+{%- if use_postgresql %}
+
+
+class _TurnStart:
+    """Keelstone (block B, #69): the start an admitted turn recorded, withdrawn when the request
+    transaction around it fails (the turn does not run). Entered before that transaction, so it
+    sees the failure of its commit."""
+
+    def __init__(self) -> None:
+        self.start_id: UUID | None = None
+
+    async def __aenter__(self) -> "_TurnStart":
+        return self
+
+    async def __aexit__(self, kind: type[BaseException] | None, *_: object) -> None:
+        if kind is not None and self.start_id is not None:
+            await usage_limits.withdraw_turn(self.start_id)
+
+
+async def limit_refusal(organization_id: UUID | str, user_id: Any, start: _TurnStart) -> TurnRefused | None:
+    """Keelstone (block B, #69): admit a new turn by the budget and the quota of the organization
+    and record its start in ``start`` (``usage_limits.admit_turn``), or refuse it with when the
+    limit renews (``resets_at``, ISO 8601 in UTC, for the client to show in local time). Not
+    checked when a paused turn goes on: a turn already running finishes. A check that cannot run
+    (its lock not obtained within ``usage_limits.ADMISSION_LOCK_TIMEOUT``, the database
+    unavailable) refuses the turn with ``turn_failed``."""
+    try:
+        admission = await usage_limits.admit_turn(organization_id, user_id, turn_id=_turn_uuid())
+    except Exception:
+        logger.warning("turn_limit_check_unavailable", exc_info=True)
+        return TurnRefused(AgentError.TURN_FAILED)
+    start.start_id = admission.start_id
+    if admission.budget_resets_at is not None:
+        return _limit_refused(AgentError.BUDGET_EXHAUSTED, admission.budget_resets_at)
+    if admission.quota_resets_at is not None:
+        return _limit_refused(AgentError.TURN_QUOTA_EXHAUSTED, admission.quota_resets_at)
+    return None
+
+
+def _limit_refused(code: AgentError, resets_at: datetime) -> TurnRefused:
+    return TurnRefused(
+        code, values={"resets_at": f"{resets_at:%Y-%m-%d %H:%M} UTC"}, resets_at=resets_at.isoformat()
+    )
+
+
+def _turn_uuid() -> UUID | None:
+    turn_id = telemetry().turn_id
+    return UUID(turn_id) if turn_id and _is_uuid(turn_id) else None
+{%- endif %}
 
 
 async def continuation_refusal(

@@ -229,6 +229,22 @@ async def test_daily_totals_and_ended_sessions_past_their_retention_are_deleted(
 {%- endif %}
 
 
+async def test_turn_starts_past_the_retention_are_deleted(database: SegregatedDatabase) -> None:
+    """Keelstone (#69): the turns the daily quota counts are kept as long as token usage."""
+    user, org = await _people(database)
+    kept_from = usage_metering.usage_kept_from(TODAY)
+    async with database.system() as db:
+        for day in (kept_from - timedelta(days=1), kept_from):
+            started = datetime(day.year, day.month, day.day, 12, tzinfo=UTC)
+            await insert_row(db, "turn_starts", organization_id=org, user_id=user, started_at=started)
+        await db.commit()
+
+    result = await usage_metering.maintain(_engine(database), today=TODAY)
+
+    assert result["turn_starts_deleted"] == 1 and result["failed_steps"] == []
+    assert await _count(database, "turn_starts") == 1
+
+
 async def test_the_conversations_of_a_lineage_no_key_could_use_past_their_retention_are_deleted(
     database: SegregatedDatabase,
 ) -> None:
@@ -298,8 +314,13 @@ async def test_usage_is_read_by_the_admins_of_its_organization_only(database: Se
         await db.commit()
     await _record(database, _events(org_a, member_a, 10, ["m", "m"]))
     await _record(database, _events(org_b, owner_b, 20, ["m", "m"]))
+    # Keelstone (#69): the turns people started, which the daily quota counts.
+    async with database.system() as db:
+        for org, user in ((org_a, member_a), (org_b, owner_b)):
+            await insert_row(db, "turn_starts", organization_id=org, user_id=user)
+        await db.commit()
 
-    for table in ("usage_events", "usage_daily"):
+    for table in ("usage_events", "usage_daily", "turn_starts"):
         assert set(await _visible(database, Principal(user_id=owner_a, organization_id=org_a), table)) == {org_a}
         assert set(await _visible(database, Principal(user_id=owner_b, organization_id=org_b), table)) == {org_b}
         assert await _visible(database, Principal(user_id=member_a, organization_id=org_a), table) == []
@@ -316,12 +337,16 @@ async def test_usage_is_read_by_the_admins_of_its_organization_only(database: Se
         "INSERT INTO usage_events (id, organization_id, provider, model) VALUES (gen_random_uuid(), :o, 'p', 'm')",
         "UPDATE usage_daily SET input_tokens = 0 WHERE organization_id = :o",
         "DELETE FROM usage_events WHERE organization_id = :o",
+        "INSERT INTO turn_starts (id, organization_id) VALUES (gen_random_uuid(), :o)",
+        "UPDATE turn_starts SET started_at = now() - interval '2 days' WHERE organization_id = :o",
+        "DELETE FROM turn_starts WHERE organization_id = :o",
     ):
         with acting_as(Principal(user_id=owner_a, organization_id=org_a)):
             async with database.app() as db:
                 with pytest.raises(DBAPIError, match="permission denied"):
                     await db.execute(text(statement), {"o": org_a})
     assert await _count(database, where=f"organization_id = '{org_a}'") == 2
+    assert await _count(database, "turn_starts", f"organization_id = '{org_a}'") == 1
 
 
 async def test_concurrent_writes_to_the_same_daily_totals_do_not_deadlock(database: SegregatedDatabase) -> None:
@@ -936,6 +961,312 @@ async def test_a_member_demoted_to_viewer_runs_no_more_turns_and_records_no_usag
     assert len(calls) == 1
 
 
+# --- Budgets and quotas (block B, #69, maintainer decisions) ----------------------------------
+
+
+async def _set_limits(database: SegregatedDatabase, organization: uuid.UUID | None, **limits: int | None) -> None:
+    async with database.system() as db:
+        for column, value in limits.items():
+            await db.execute(text(f"UPDATE organizations SET {column} = :v WHERE id = :o"), {"v": value, "o": organization})
+        await db.commit()
+
+
+async def _messages(database: SegregatedDatabase) -> int:
+    return await _count(database, "messages")
+
+
+async def test_new_turns_are_refused_once_the_monthly_budget_is_used_and_run_again_when_it_is_raised(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At 100% of the organization's monthly token budget a new turn is refused, with a message
+    naming when the budget renews in UTC and ``resets_at`` for the client, before its prompt is
+    stored or the model runs; an owner or admin raising the budget lets turns run again."""
+    from app.core.usage_limits import budget_resets_at
+
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await turns.turn({"message": "what time is it?"})
+        used = sum(row["input_tokens"] + row["output_tokens"] for row in await turns.rows())
+        await _set_limits(database, turns.company, monthly_budget=used)
+        stored = await _messages(database)
+        await turns.turn({"message": "and now?"})
+        refused = turns.error_events()
+        assert len(await turns.rows()) == CALLS_PER_TURN[0] and await _messages(database) == stored
+        await _set_limits(database, turns.company, monthly_budget=used + 1)
+        await turns.turn({"message": "and now?"})
+        rows = await turns.rows()
+    resets_at = budget_resets_at(datetime.now(UTC))
+    assert [(event["code"], event["resets_at"]) for event in refused] == [("budget_exhausted", resets_at.isoformat())]
+    assert f"{resets_at:%Y-%m-%d} 00:00 UTC" in refused[0]["message"]
+    assert "tomorrow" not in refused[0]["message"] and "next month" not in refused[0]["message"]
+    assert len(calls) == 2 and len(rows) == sum(CALLS_PER_TURN)
+
+
+async def test_the_platform_default_budget_applies_to_an_organization_without_its_own(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch) as turns:
+        await turns.turn({"message": "and now?"})
+        used = sum(row["input_tokens"] + row["output_tokens"] for row in await turns.rows())
+        monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET", used)
+        await turns.turn({"message": "and now?"})
+        assert turns.errors() == ["budget_exhausted"]
+        # The organization's own budget takes the place of the default.
+        await _set_limits(database, turns.organization.id, monthly_budget=used + 1)
+        await turns.turn({"message": "and now?"})
+    assert turns.errors() == ["budget_exhausted"]
+
+
+async def test_a_budget_stored_above_a_cap_lowered_later_is_held_to_the_cap(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await turns.turn({"message": "and now?"})
+        used = sum(row["input_tokens"] + row["output_tokens"] for row in await turns.rows())
+        await _set_limits(database, turns.company, monthly_budget=used * 10)
+        monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET", used)
+        monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET_CAP", used)
+        await turns.turn({"message": "and now?"})
+    assert turns.errors() == ["budget_exhausted"]
+
+
+async def test_a_quota_stored_above_a_cap_lowered_later_is_held_to_the_cap(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await _set_limits(database, turns.company, daily_turns_per_user=50)
+        monkeypatch.setattr(settings, "USAGE_DAILY_TURNS_PER_USER", 1)
+        monkeypatch.setattr(settings, "USAGE_DAILY_TURNS_PER_USER_CAP", 1)
+        await turns.turn({"message": "and now?"})
+        await turns.turn({"message": "and now?"})
+    assert turns.errors() == ["turn_quota_exhausted"]
+    assert len(calls) == 1
+
+
+async def test_a_turn_running_when_the_budget_is_reached_finishes(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The budget is checked when a turn starts: a turn that passes it makes all its calls."""
+    _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await _set_limits(database, turns.company, monthly_budget=1)
+        await turns.turn({"message": "what time is it?"})
+        rows = await turns.rows()
+    assert turns.errors() == []
+    assert len(rows) == CALLS_PER_TURN[0]
+
+
+async def _turn_starts(database: SegregatedDatabase, user: uuid.UUID) -> int:
+    return await _count(database, "turn_starts", f"user_id = '{user}'")
+
+
+async def test_each_person_runs_at_most_the_daily_turns_of_the_organization(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Turns per user per day: one person cannot spend the budget of everyone. Turns are counted
+    as they start (turn_starts, written by the platform); the turns of other people and of the
+    days before do not count."""
+    from app.core.usage_limits import quota_resets_at
+
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        other, _ = await _people(database)
+        async with database.system() as db:
+            yesterday = datetime.now(UTC) - timedelta(days=1)
+            for user, when in ((other, datetime.now(UTC)), (other, datetime.now(UTC)), (turns.user.id, yesterday)):
+                await insert_row(db, "turn_starts", organization_id=turns.company, user_id=user, started_at=when)
+            await db.commit()
+        await _set_limits(database, turns.company, daily_turns_per_user=1)
+        await turns.turn({"message": "and now?"})
+        await turns.turn({"message": "and now?"})
+        started = await _turn_starts(database, turns.user.id)
+    resets_at = quota_resets_at(datetime.now(UTC))
+    assert [(event["code"], event["resets_at"]) for event in turns.error_events()] == [
+        ("turn_quota_exhausted", resets_at.isoformat())
+    ]
+    assert f"{resets_at:%Y-%m-%d} 00:00 UTC" in turns.error_events()[0]["message"]
+    assert len(calls) == 1
+    assert started == 2, "yesterday's and today's admitted turn: a refused turn is not recorded"
+
+
+async def test_two_turns_started_before_any_model_call_ends_count_two(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A turn counts from its start, not from its first model call: a second tab cannot start a
+    turn past the quota while the first turn is still streaming."""
+    from app.services.agent_session import AgentSession
+
+    _fake_model(monkeypatch, slow=True)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await _set_limits(database, turns.company, daily_turns_per_user=1)
+        await turns.session.handle_frame({"message": "tell me a long story"})
+        first = turns.session._turn_task
+        for _ in range(200):
+            if await _turn_starts(database, turns.user.id):
+                break
+            await asyncio.sleep(0.02)
+        assert await turns.rows() == [], "no model call of the first turn has ended"
+        tab = AgentSession(AsyncMock(), turns.user)
+        await tab.handle_frame({"message": "and now?"})
+        assert tab._turn_task is not None
+        await asyncio.gather(tab._turn_task, return_exceptions=True)
+        await turns.session.handle_frame({"type": "stop"})
+        await asyncio.gather(first, return_exceptions=True)
+        await usage_metering.finish_writes()
+    assert turns.errors() == ["turn_quota_exhausted"]
+    assert await _turn_starts(database, turns.user.id) == 1
+
+
+async def test_a_turn_whose_conversation_is_not_committed_after_its_admission_leaves_no_turn_start(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The admission is the last step before the request transaction commits; a commit that
+    fails after it withdraws the turn start: the turn did not run and does not use the quota."""
+    from app.db.session import _managed_session
+    from app.services import agent as agent_service
+
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+
+        @asynccontextmanager
+        async def commit_fails() -> AsyncIterator[AsyncSession]:
+            async with _managed_session(database.app) as session:
+                yield session
+                raise ConnectionResetError("the connection was lost at the commit")
+
+        monkeypatch.setattr(agent_service, "get_db_context", commit_fails)
+        await turns.turn({"message": "hello"})
+        started = await _turn_starts(database, turns.user.id)
+    assert turns.errors() == ["turn_not_recorded"]
+    assert started == 0 and calls == []
+
+
+async def test_a_prompt_that_cannot_be_stored_leaves_no_turn_start(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await turns.turn({"message": "hello\x00"})
+        started = await _turn_starts(database, turns.user.id)
+    assert turns.errors() == ["turn_not_recorded"]
+    assert started == 0 and calls == []
+
+
+async def test_an_admission_that_waits_too_long_for_its_lock_refuses_the_turn(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The admission waits at most ADMISSION_LOCK_TIMEOUT for the lock of the person's turns."""
+    from app.services import usage_limits as usage_limits_service
+
+    monkeypatch.setattr(usage_limits_service, "ADMISSION_LOCK_TIMEOUT", "200ms")
+    calls = _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        async with database.system() as holder:
+            key = f"turn_starts:{turns.company}:{turns.user.id}"
+            await holder.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": key})
+            await turns.turn({"message": "and now?"})
+            await holder.rollback()
+        started = await _turn_starts(database, turns.user.id)
+    assert turns.errors() == ["turn_failed"]
+    assert started == 0 and calls == []
+
+
+@pytest.mark.parametrize(
+    "translated",
+    ["Budget esaurito.", "Budget esaurito fino al {reset}.", "Budget esaurito fino al {resets_at"],
+    ids=["dropped", "renamed", "malformed"],
+)
+def test_a_translation_that_loses_the_reset_time_gives_way_to_the_english_text(
+    monkeypatch: pytest.MonkeyPatch, translated: str
+) -> None:
+    from app.services import agent as agent_service
+    from app.services.agent import AGENT_ERROR_MESSAGES, AgentError, error_message
+
+    values = {"resets_at": "2027-01-01 00:00 UTC"}
+    monkeypatch.setattr(agent_service, "gettext", lambda _message: translated)
+    assert error_message(AgentError.BUDGET_EXHAUSTED, values) == AGENT_ERROR_MESSAGES[
+        AgentError.BUDGET_EXHAUSTED
+    ].format_map(values)
+    monkeypatch.setattr(agent_service, "gettext", lambda _message: "I nuovi turni ripartono dal {resets_at}.")
+    assert error_message(AgentError.BUDGET_EXHAUSTED, values) == "I nuovi turni ripartono dal 2027-01-01 00:00 UTC."
+
+
+async def test_a_limit_check_that_fails_is_logged_without_the_values_of_its_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The traceback of ``turn_limit_check_unavailable`` goes through the redaction of the logs."""
+    import io
+
+    from app.core.logging import _AppHandler, setup_logging
+    from app.services import agent as agent_service
+
+    async def failing(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("admission failed for someone@example.com")
+
+    monkeypatch.setattr(agent_service.usage_limits, "admit_turn", failing)
+    setup_logging(level="INFO", fmt="json")
+    stream = io.StringIO()
+    next(h for h in logging.getLogger().handlers if isinstance(h, _AppHandler)).setStream(stream)
+    try:
+        refused = await agent_service.limit_refusal(uuid.uuid4(), uuid.uuid4(), agent_service._TurnStart())
+    finally:
+        setup_logging()
+    lines = [line for line in stream.getvalue().splitlines() if "turn_limit_check_unavailable" in line]
+    assert refused is not None and refused.code == "turn_failed"
+    assert lines and "someone@example.com" not in lines[0] and "[EMAIL_REDACTED]" in lines[0]
+{%- if use_pydantic_ai %}
+
+
+async def test_an_answer_to_the_agent_goes_on_when_the_budget_is_used_meanwhile(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A turn already running finishes: the answer to the agent's questions is not refused by a
+    budget used up while the turn waited."""
+    _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await turns.session.handle_frame({"message": "ask me"})
+        task = turns.session._turn_task
+        assert task is not None
+        for _ in range(200):
+            if any(event_type == "ask_user" for event_type, _, _ in turns.events):
+                break
+            await asyncio.sleep(0.02)
+        await _set_limits(database, turns.company, monthly_budget=1)
+        await turns.session.handle_frame({"type": "ask_user_response", "answers": ["the first"]})
+        await asyncio.gather(task, return_exceptions=True)
+        await usage_metering.finish_writes()
+        rows = await turns.rows()
+    assert turns.errors() == []
+    assert len(rows) == 2, "the call that asked and the call after the answer"
+    assert [data.get("stopped") for event_type, data, _ in turns.events if event_type == "complete"] == [None]
+{%- endif %}
+{%- if use_deepagents %}
+
+
+async def test_a_turn_resumed_after_an_approval_counts_once(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resume of an interrupted turn runs with a turn id of its own (its model calls carry it),
+    and is not a new turn: the quota counts the turn once, and lets the next one start."""
+    monkeypatch.setattr(settings, "DEEPAGENTS_INTERRUPT_TOOLS", "current_datetime")
+    _fake_model(monkeypatch)
+    async with _Turns(database, monkeypatch, in_company=True) as turns:
+        await _set_limits(database, turns.company, daily_turns_per_user=2)
+        await turns.turn({"message": "what time is it?"})
+        assert turns.session.pending_interrupt, "the tool call waits for an approval"
+        await turns.turn({"type": "resume", "decisions": [{"type": "approve"}]})
+        await turns.turn({"message": "and now?"})
+        rows = await turns.rows()
+        started = await _turn_starts(database, turns.user.id)
+    assert turns.errors() == []
+    assert len({row["turn_id"] for row in rows}) == 3, "the turn, its resume and the next turn"
+    assert started == 2
+{%- endif %}
+
+
 {%- if use_pydantic_ai %}
 
 
@@ -1166,7 +1497,11 @@ async def _turn_in_personal_organization(
             return await store(*args, **kwargs)
 
         monkeypatch.setattr(conversation_repo, "create_message", deleted_meanwhile)
-    with acting_as(Principal(user_id=user.id, organization_id=personal.id)):
+    from app.main import app
+    from tests.postgres import serving
+
+    # Every system session of the turn (its budget and quota, #69) on the throwaway schema.
+    with serving(app, database), acting_as(Principal(user_id=user.id, organization_id=personal.id)):
         return await persist_user_turn(
             user, message, [], requested_conversation_id=str(chat), current_conversation_id=None
         ), chat
@@ -1443,7 +1778,10 @@ async def test_the_agent_chat_does_not_continue_a_project_conversation(
             yield session
 
     monkeypatch.setattr(agent_service, "get_db_context", application_session)
-    with acting_as(Principal(user_id=user.id, organization_id=personal.id)):
+    from app.main import app
+    from tests.postgres import serving
+
+    with serving(app, database), acting_as(Principal(user_id=user.id, organization_id=personal.id)):
         with pytest.raises(TurnRefused) as refused:
             await persist_user_turn(user, "hello", [], requested_conversation_id=str(chat), current_conversation_id=None)
         assert refused.value.code == "conversation_not_available"

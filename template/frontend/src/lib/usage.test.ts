@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 
-import { usagePrincipal } from "./usage.ts"
+import { budgetState, limitDraft, limitValue, usagePrincipal } from "./usage.ts"
 
 describe("usagePrincipal", () => {
   test("names a member by name and address", () => {
@@ -40,5 +40,61 @@ describe("usagePrincipal", () => {
 
   test("marks usage whose author was deleted", () => {
     assert.deepEqual(usagePrincipal({}), { kind: "deleted" })
+  })
+})
+
+describe("budgetState", () => {
+  const thresholds = [80, 100]
+  test("is within the budget below the first threshold", () => {
+    assert.equal(
+      budgetState({ threshold_reached: null, warning_thresholds: thresholds }),
+      "within",
+    )
+  })
+
+  test("warns from the first threshold and is exhausted at the last", () => {
+    assert.equal(
+      budgetState({ threshold_reached: 80, warning_thresholds: thresholds }),
+      "warning",
+    )
+    assert.equal(
+      budgetState({ threshold_reached: 100, warning_thresholds: thresholds }),
+      "exhausted",
+    )
+  })
+})
+
+describe("limitDraft", () => {
+  test("starts from the platform default or the value stored", () => {
+    assert.deepEqual(limitDraft(null, 100), {
+      draft: { choice: "none", custom: "" },
+      heldToCap: false,
+    })
+    assert.deepEqual(limitDraft(40, 100), {
+      draft: { choice: "custom", custom: "40" },
+      heldToCap: false,
+    })
+  })
+
+  test("holds a value stored above a lowered cap to the cap, which saves", () => {
+    const { draft, heldToCap } = limitDraft(500, 100)
+    assert.equal(heldToCap, true)
+    assert.deepEqual(draft, { choice: "custom", custom: "100" })
+    assert.equal(limitValue(draft, 1, 100), 100)
+  })
+})
+
+describe("limitValue", () => {
+  test("sends null for the default, the number within bounds, undefined otherwise", () => {
+    assert.equal(limitValue({ choice: "none", custom: "" }, 1, 100), null)
+    assert.equal(limitValue({ choice: "custom", custom: "7" }, 1, 100), 7)
+    assert.equal(
+      limitValue({ choice: "custom", custom: "101" }, 1, 100),
+      undefined,
+    )
+    assert.equal(
+      limitValue({ choice: "custom", custom: "0" }, 1, 100),
+      undefined,
+    )
   })
 })

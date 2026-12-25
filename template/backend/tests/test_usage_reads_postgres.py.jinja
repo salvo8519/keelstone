@@ -18,6 +18,13 @@ from sqlalchemy import text
 
 from app.api.deps import get_redis
 from app.core.config import settings
+from app.core.usage_limits import (
+    MAX_DAILY_TURNS_PER_USER,
+    MAX_MONTHLY_BUDGET,
+    MIN_DAILY_TURNS_PER_USER,
+    MIN_MONTHLY_BUDGET,
+    budget_resets_at,
+)
 from app.core.security import get_password_hash
 from app.db.models.organization import OrganizationMember, OrgRole
 from app.db.models.usage_event import UsageEvent, add_months, default_partition_statement, month_of, partition_statement
@@ -277,6 +284,120 @@ async def test_the_platform_administration_reads_any_organization(client: AsyncC
     for read in READS:
         response = await client.get(f"{API}/admin/usage/{company.id}/{read}", headers=company.headers("owner"))
         assert response.status_code == 403, (read, response.text)
+
+
+# --- Budgets and quotas (block B, #69, maintainer decisions) ----------------------------------
+
+
+async def test_owners_and_admins_set_the_budget_and_the_quota_and_read_the_warnings(
+    client: AsyncClient, company: Company, database: SegregatedDatabase
+) -> None:
+    """Owners and admins set the monthly token budget and the turns per person per day; none
+    means the platform default. The answer says how much of the budget the month has used and
+    the highest warning threshold reached (80 and 100 percent). Every change is audited."""
+    url = f"{API}/usage/limits"
+    limits = (await client.get(url, headers=company.headers("admin"))).json()
+    assert (limits["monthly_budget"], limits["daily_turns_per_user"]) == (None, None)
+    assert limits["budget_in_force"] == settings.USAGE_MONTHLY_BUDGET == limits["default_monthly_budget"]
+    assert limits["daily_turns_in_force"] == settings.USAGE_DAILY_TURNS_PER_USER
+    assert limits["warning_thresholds"] == [80, 100] and limits["threshold_reached"] is None
+    assert limits["month_start"] == _today().replace(day=1).isoformat()
+    assert (limits["min_monthly_budget"], limits["min_daily_turns_per_user"]) == (MIN_MONTHLY_BUDGET, MIN_DAILY_TURNS_PER_USER)
+    assert limits["budget_resets_at"] == budget_resets_at(datetime.now(UTC)).isoformat()
+    used = limits["tokens_used"]
+    assert used >= 240, "the tokens of today, read from the daily totals"
+
+    for who, budget, threshold in (("owner", used, 100), ("admin", used * 5 // 4, 80), ("admin", used * 2, None)):
+        response = await client.put(
+            url, json={"monthly_budget": budget, "daily_turns_per_user": 7}, headers=company.headers(who)
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert (body["budget_in_force"], body["daily_turns_in_force"], body["threshold_reached"]) == (budget, 7, threshold)
+    reset = await client.put(url, json={"monthly_budget": None, "daily_turns_per_user": None}, headers=company.headers("owner"))
+    assert reset.json()["budget_in_force"] == settings.USAGE_MONTHLY_BUDGET
+    async with database.system() as db:
+        audited = (await db.execute(
+            text("SELECT count(*) FROM app_admin_audit_logs WHERE action = 'usage.limits_changed' AND organization_id = :o"),
+            {"o": company.id},
+        )).scalar_one()
+    assert audited == 4
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"monthly_budget": MIN_MONTHLY_BUDGET - 1, "daily_turns_per_user": None},
+        {"monthly_budget": MAX_MONTHLY_BUDGET + 1, "daily_turns_per_user": None},
+        {"monthly_budget": None, "daily_turns_per_user": MIN_DAILY_TURNS_PER_USER - 1},
+        {"monthly_budget": None, "daily_turns_per_user": MAX_DAILY_TURNS_PER_USER + 1},
+        {"monthly_budget": "1000", "daily_turns_per_user": None},
+    ],
+)
+async def test_limits_out_of_their_bounds_are_refused(client: AsyncClient, company: Company, body: dict) -> None:
+    response = await client.put(f"{API}/usage/limits", json=body, headers=company.headers("owner"))
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize(("who", "status"), [("member", 403), ("viewer", 403), ("suspended", 403), ("outsider", 404)])
+async def test_members_viewers_suspended_admins_and_other_organizations_neither_read_nor_set_limits(
+    client: AsyncClient, company: Company, who: str, status: int
+) -> None:
+    url = f"{API}/usage/limits"
+    assert (await client.get(url, headers=company.headers(who))).status_code == status
+    body = {"monthly_budget": 1, "daily_turns_per_user": 1}
+    assert (await client.put(url, json=body, headers=company.headers(who))).status_code == status
+
+
+async def test_the_database_refuses_limits_out_of_their_bounds(company: Company, database: SegregatedDatabase) -> None:
+    """The bounds are a rule of the database too (CHECK), not only of the API."""
+    from sqlalchemy.exc import IntegrityError
+
+    for column, value in (
+        ("monthly_budget", MIN_MONTHLY_BUDGET - 1),
+        ("monthly_budget", MAX_MONTHLY_BUDGET + 1),
+        ("daily_turns_per_user", MIN_DAILY_TURNS_PER_USER - 1),
+        ("daily_turns_per_user", MAX_DAILY_TURNS_PER_USER + 1),
+    ):
+        async with database.system() as db:
+            with pytest.raises(IntegrityError):
+                await db.execute(text(f"UPDATE organizations SET {column} = :v WHERE id = :o"), {"v": value, "o": company.id})
+
+
+async def test_the_platform_cap_bounds_what_owners_set_and_what_is_in_force(
+    client: AsyncClient, company: Company, database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Above the cap a value is refused with 422; the answer gives the cap as the largest value
+    accepted; a value stored before the cap was lowered is held to the cap."""
+    url = f"{API}/usage/limits"
+    async with database.system() as db:
+        await db.execute(
+            text("UPDATE organizations SET monthly_budget = 50000, daily_turns_per_user = 40 WHERE id = :o"),
+            {"o": company.id},
+        )
+        await db.commit()
+    monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET", 1_000)
+    monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET_CAP", 20_000)
+    monkeypatch.setattr(settings, "USAGE_DAILY_TURNS_PER_USER", 5)
+    monkeypatch.setattr(settings, "USAGE_DAILY_TURNS_PER_USER_CAP", 30)
+
+    limits = (await client.get(url, headers=company.headers("owner"))).json()
+    assert (limits["max_monthly_budget"], limits["max_daily_turns_per_user"]) == (20_000, 30)
+    assert (limits["monthly_budget"], limits["daily_turns_per_user"]) == (50_000, 40)
+    assert (limits["budget_in_force"], limits["daily_turns_in_force"]) == (20_000, 30)
+
+    for body, field in (
+        ({"monthly_budget": 20_001, "daily_turns_per_user": None}, "monthly_budget"),
+        ({"monthly_budget": None, "daily_turns_per_user": 31}, "daily_turns_per_user"),
+    ):
+        refused = await client.put(url, json=body, headers=company.headers("owner"))
+        assert refused.status_code == 422, refused.text
+        assert refused.json()["details"]["field"] == field
+        assert "above the maximum" in refused.json()["detail"]
+    accepted = await client.put(
+        url, json={"monthly_budget": 20_000, "daily_turns_per_user": 30}, headers=company.headers("owner")
+    )
+    assert accepted.status_code == 200, accepted.text
 
 
 def test_the_default_period_ends_today_and_spans_thirty_days() -> None:

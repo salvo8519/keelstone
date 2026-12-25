@@ -6,9 +6,18 @@ it (decision record 0001, "Usage attribution"). ``estimated_calls`` counts the c
 were estimated because the provider reported none: they are part of every total and shown apart.
 """
 
-from datetime import date
+from datetime import date, datetime
+from typing import Annotated
 from uuid import UUID
 
+from pydantic import Field, StrictInt
+
+from app.core.usage_limits import (
+    MAX_DAILY_TURNS_PER_USER,
+    MAX_MONTHLY_BUDGET,
+    MIN_DAILY_TURNS_PER_USER,
+    MIN_MONTHLY_BUDGET,
+)
 from app.schemas.base import BaseSchema
 
 # The period read when none is given: the last USAGE_DEFAULT_DAYS days, today (UTC) included.
@@ -78,6 +87,42 @@ class UsageUserList(BaseSchema):
 class UsageConversationList(BaseSchema):
     items: list[UsageConversationRead]
     total: int
+
+
+class UsageLimitsUpdate(BaseSchema):
+    """The monthly token budget and the turns per person per day of the active organization;
+    null for the platform default (Keelstone, block B, #69)."""
+
+    monthly_budget: Annotated[StrictInt | None, Field(ge=MIN_MONTHLY_BUDGET, le=MAX_MONTHLY_BUDGET)] = Field(
+        description=f"Input and output tokens of agent turns per calendar month (UTC), from {MIN_MONTHLY_BUDGET} to the platform cap (at most {MAX_MONTHLY_BUDGET})."
+    )
+    daily_turns_per_user: Annotated[StrictInt | None, Field(ge=MIN_DAILY_TURNS_PER_USER, le=MAX_DAILY_TURNS_PER_USER)] = Field(
+        description=f"Agent turns each person may start per day (UTC), from {MIN_DAILY_TURNS_PER_USER} to the platform cap (at most {MAX_DAILY_TURNS_PER_USER})."
+    )
+
+
+class UsageLimits(BaseSchema):
+    """The budget and quota of the organization, the platform defaults and bounds, and how much
+    of the budget the month has used: the one source the interface reads."""
+
+    monthly_budget: int | None = Field(description="The organization's own budget; null for the default.")
+    daily_turns_per_user: int | None = Field(description="The organization's own quota; null for the default.")
+    default_monthly_budget: int
+    default_daily_turns_per_user: int
+    min_monthly_budget: int
+    max_monthly_budget: int = Field(description="The largest budget accepted: the platform cap.")
+    min_daily_turns_per_user: int
+    max_daily_turns_per_user: int = Field(description="The largest quota accepted: the platform cap.")
+    budget_in_force: int
+    daily_turns_in_force: int
+    month_start: date = Field(description="The first day (UTC) of the month the budget counts.")
+    budget_resets_at: datetime = Field(description="When the budget of the month renews: the next month, in UTC.")
+    tokens_used: int = Field(description="Input and output tokens of the organization since the month started.")
+    percent_used: int
+    warning_thresholds: list[int] = Field(description="The shares of the budget, in percent, that warn.")
+    threshold_reached: int | None = Field(
+        description="The highest warning threshold reached this month; at 100 new turns are refused."
+    )
 {%- else %}
 """Usage schemas - not configured."""
 {%- endif %}

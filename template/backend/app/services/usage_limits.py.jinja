@@ -1,0 +1,182 @@
+{%- if enable_teams and use_postgresql %}
+"""Budgets and quotas of agent turns (Keelstone, block B, #69).
+
+Neither upstream source has them: vstorm's credits system (billing, kept off) debits a balance
+after each run and logs a low balance; it refuses nothing before a turn and counts no tokens per
+person. They are new, on Keelstone's usage metering (``usage_daily``, decision record 0001) and
+the turn starts (``turn_starts``), with the bounds and thresholds of app/core/usage_limits.py.
+
+``admit_turn`` is the check a new turn passes (``persist_user_turn`` in app/services/agent.py,
+the last step before the turn's conversation and prompt are committed): the organization's token
+budget of the month, then the turns the person started today; an admitted turn is recorded as
+started in the same transaction, under a lock per person and organization (waited for at most
+``ADMISSION_LOCK_TIMEOUT``), so turns started at once are counted one after the other. A turn
+whose conversation or prompt is then not committed withdraws its start (``withdraw_turn``). The budget counts the
+tokens of model calls already recorded: turns started before the calls of earlier turns end may
+pass a budget those calls use up, and a turn running when the budget is reached finishes
+(maintainer decisions). It runs in a system session: members read no usage, and only the
+platform writes turn starts.
+"""
+
+import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core import usage_limits
+from app.core.audit import record_audit
+from app.core.config import settings
+from app.core.exceptions import NotFoundError, ValidationError
+from app.db.models.organization import Organization
+from app.db.session import system_session
+from app.repositories import organization_repo, usage_event_repo
+{%- if use_jwt %}
+from app.schemas.usage import UsageLimits, UsageLimitsUpdate
+{%- endif %}
+
+
+logger = logging.getLogger(__name__)
+
+# How long an admission waits for the lock of the person's turns (the admission of another of
+# their turns) before it fails, which refuses the turn.
+ADMISSION_LOCK_TIMEOUT = "3s"
+
+
+@dataclass(frozen=True)
+class Admission:
+    """What a new turn found: when the limit it reached renews (the budget or the quota), or
+    neither when it was admitted and recorded as started (``start_id``)."""
+
+    budget_resets_at: datetime | None = None
+    quota_resets_at: datetime | None = None
+    start_id: UUID | None = None
+
+
+def budget_in_force(organization: Organization) -> int:
+    return usage_limits.limit_in_force(
+        organization.monthly_budget, settings.USAGE_MONTHLY_BUDGET, settings.USAGE_MONTHLY_BUDGET_CAP
+    )
+
+
+def daily_turns_in_force(organization: Organization) -> int:
+    return usage_limits.limit_in_force(
+        organization.daily_turns_per_user, settings.USAGE_DAILY_TURNS_PER_USER, settings.USAGE_DAILY_TURNS_PER_USER_CAP
+    )
+
+
+async def admit_turn(
+    organization_id: UUID | str, user_id: UUID, *, turn_id: UUID | None, now: datetime | None = None
+) -> Admission:
+    """Admit a new turn of ``user_id`` in the organization and record its start, or say which
+    limit refuses it."""
+    now = now or datetime.now(UTC)
+    organization_id = UUID(str(organization_id))
+    async with system_session("agent turn: budget and quota") as db:
+        await db.execute(text(f"SET LOCAL lock_timeout = '{ADMISSION_LOCK_TIMEOUT}'"))
+        organization = await organization_repo.get_by_id(db, organization_id)
+        if organization is None:
+            # The turn's organization was checked a moment ago: a failure, which refuses the turn.
+            raise LookupError("the organization of the turn was not found")
+        used = await usage_event_repo.tokens_since(db, organization_id, usage_limits.month_start(now).date())
+        if usage_limits.threshold_reached(used, budget_in_force(organization)) == usage_limits.EXHAUSTED:
+            return Admission(budget_resets_at=usage_limits.budget_resets_at(now))
+        await usage_event_repo.lock_turns(db, organization_id, user_id)
+        turns = await usage_event_repo.turns_since(db, organization_id, user_id, usage_limits.day_start(now))
+        if turns >= daily_turns_in_force(organization):
+            return Admission(quota_resets_at=usage_limits.quota_resets_at(now))
+        start_id = await usage_event_repo.record_turn_start(
+            db, organization_id=organization_id, user_id=user_id, turn_id=turn_id
+        )
+    return Admission(start_id=start_id)
+
+
+async def withdraw_turn(start_id: UUID) -> None:
+    """Delete the start of an admitted turn whose conversation or prompt was not committed: the
+    turn did not run. A failure is logged; the start then counts until the day ends."""
+    try:
+        async with system_session("agent turn: withdraw a turn start") as db:
+            await usage_event_repo.delete_turn_start(db, start_id)
+    except Exception:
+        logger.warning("turn_start_not_withdrawn", exc_info=True)
+{%- if use_jwt %}
+
+
+def _within_cap(field: str, value: int | None, cap: int) -> None:
+    """Refuse a limit above the cap the platform operator set (422)."""
+    if value is not None and value > cap:
+        raise ValidationError(
+            message="The limit is above the maximum the platform allows", details={"field": field, "max": cap}
+        )
+
+
+class UsageLimitsService:
+    """The budget and quota of one organization, as its owners and admins read and set them, in
+    the request's session (row level security: the update rule of organizations admits them)."""
+
+    def __init__(self, db: AsyncSession, organization_id: UUID) -> None:
+        self.db = db
+        self.organization_id = organization_id
+
+    async def _organization(self) -> Organization:
+        organization = await organization_repo.get_by_id(self.db, self.organization_id)
+        if organization is None:
+            raise NotFoundError(message="Organization not found")
+        return organization
+
+    async def read(self, *, now: datetime | None = None) -> UsageLimits:
+        organization = await self._organization()
+        now = now or datetime.now(UTC)
+        start = usage_limits.month_start(now).date()
+        used = await usage_event_repo.tokens_since(self.db, self.organization_id, start)
+        budget = budget_in_force(organization)
+        return UsageLimits(
+            monthly_budget=organization.monthly_budget,
+            daily_turns_per_user=organization.daily_turns_per_user,
+            default_monthly_budget=settings.USAGE_MONTHLY_BUDGET,
+            default_daily_turns_per_user=settings.USAGE_DAILY_TURNS_PER_USER,
+            min_monthly_budget=usage_limits.MIN_MONTHLY_BUDGET,
+            max_monthly_budget=settings.USAGE_MONTHLY_BUDGET_CAP,
+            min_daily_turns_per_user=usage_limits.MIN_DAILY_TURNS_PER_USER,
+            max_daily_turns_per_user=settings.USAGE_DAILY_TURNS_PER_USER_CAP,
+            budget_in_force=budget,
+            daily_turns_in_force=daily_turns_in_force(organization),
+            month_start=start,
+            budget_resets_at=usage_limits.budget_resets_at(now),
+            tokens_used=used,
+            percent_used=usage_limits.percent_used(used, budget),
+            warning_thresholds=list(usage_limits.WARNING_THRESHOLDS),
+            threshold_reached=usage_limits.threshold_reached(used, budget),
+        )
+
+    async def update(self, *, user_id: UUID, data: UsageLimitsUpdate) -> UsageLimits:
+        """Set the budget and the quota (audited as ``usage.limits_changed`` when they change).
+        A raised budget lets new turns start at once."""
+        _within_cap("monthly_budget", data.monthly_budget, settings.USAGE_MONTHLY_BUDGET_CAP)
+        _within_cap("daily_turns_per_user", data.daily_turns_per_user, settings.USAGE_DAILY_TURNS_PER_USER_CAP)
+        organization = await self._organization()
+        previous = {
+            "monthly_budget": organization.monthly_budget,
+            "daily_turns_per_user": organization.daily_turns_per_user,
+        }
+        values = data.model_dump()
+        if values != previous:
+            organization.monthly_budget = data.monthly_budget
+            organization.daily_turns_per_user = data.daily_turns_per_user
+            await self.db.flush()
+            await record_audit(
+                self.db,
+                actor_user_id=user_id,
+                action="usage.limits_changed",
+                organization_id=self.organization_id,
+                target_type="organization",
+                target_id=str(self.organization_id),
+                details={**values, "previous": previous},
+            )
+        return await self.read()
+{%- endif %}
+{%- else %}
+"""Usage limits - not configured."""
+{%- endif %}

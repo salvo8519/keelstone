@@ -1,6 +1,7 @@
 // Keelstone (block B): the token usage of the active organization, for its owners and
 // administrators: the totals of a period and their breakdown per day and model, per person or
 // API key, and per conversation. Usage is counted for the organization (decision record 0001).
+// With its monthly token budget and agent turns per person per day (block B, #69).
 import { useQuery } from "@tanstack/react-query"
 import { createFileRoute } from "@tanstack/react-router"
 import { useState } from "react"
@@ -17,6 +18,7 @@ import {
   dayColumns,
   userColumns,
 } from "@/components/Usage/columns"
+import { UsageLimits } from "@/components/Usage/UsageLimits"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useActiveOrganizationId } from "@/hooks/useOrganizations"
 import { t } from "@/i18n"
@@ -93,6 +95,7 @@ function OrganizationUsage({
         </p>
       ) : (
         <>
+          <UsageLimits organizationId={organizationId} />
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
             <StatCard
               label={t("Calls")}

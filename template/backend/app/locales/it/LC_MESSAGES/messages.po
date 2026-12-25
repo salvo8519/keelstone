@@ -641,6 +641,21 @@ msgstr "Non è stato possibile salvare la conversazione, quindi l'agente non ha 
 msgid "Viewers read the organization's conversations and do not chat with the agent."
 msgstr "I viewer leggono le conversazioni dell'organizzazione e non usano la chat con l'agente."
 
+msgid ""
+"This organization has used its monthly token budget. New turns start again "
+"on {resets_at}, or as soon as an owner or administrator raises the budget."
+msgstr ""
+"Questa organizzazione ha esaurito il budget mensile di token. I nuovi turni "
+"ripartono dal {resets_at}, o appena un owner o un amministratore aumenta il "
+"budget."
+
+msgid ""
+"You have started the agent turns allowed per day in this organization. New "
+"turns start again on {resets_at}."
+msgstr ""
+"Hai avviato i turni con l'agente consentiti al giorno in questa "
+"organizzazione. I nuovi turni ripartono dal {resets_at}."
+
 msgid "There is no pending action to resume."
 msgstr "Non ci sono azioni in sospeso da riprendere."
 
@@ -757,3 +772,6 @@ msgstr "Il periodo è fuori dall'intervallo ammesso"
 
 msgid "The period starts before the oldest usage kept"
 msgstr "Il periodo inizia prima dei consumi più vecchi conservati"
+
+msgid "The limit is above the maximum the platform allows"
+msgstr "Il limite supera il massimo consentito dalla piattaforma"
