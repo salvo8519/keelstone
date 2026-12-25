@@ -18,7 +18,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.db.models  # noqa: F401  (registers every table on the metadata)
-from app.core.api_keys import SCOPES, Scope, effective_scopes
+from app.core.api_keys import MAX_KEY_LIFETIME_DAYS, SCOPES, Scope, effective_scopes
 from app.db.base import Base
 from app.repositories import api_key_repo
 from app.db.tenancy import (
@@ -684,6 +684,60 @@ async def test_a_key_continues_a_lineage_of_its_organization_by_a_rotation_only(
                 await _insert(session, "api_keys", **_key_row(world.org_a, id=hr))
                 await session.commit()
     assert await _system(world, "SELECT lineage_id FROM api_keys WHERE id = :k", k=replacement) == [(hr,)]
+
+
+async def test_a_manager_cannot_delete_and_reinsert_a_key_to_escape_its_expiry(world: World) -> None:
+    """Keelstone (#70, confirmation review M1): the expiry of a key is frozen, and a key cannot be
+    deleted by the application login, so the expiry cannot be dropped by putting the same key
+    back; a new key is issued within the bounds of app/core/api_keys.py and the organization's
+    maximum age, with its creation time set by the database."""
+    owner = _user(world, world.a1, world.org_a)
+    now = datetime.now(UTC)
+    key = await _seed(world, "api_keys", **_key_row(world.org_a, expires_at=now + timedelta(days=5)))
+    await _refused(world, owner, "DELETE FROM api_keys WHERE id = :k", k=key)
+    await _refused(world, owner, "UPDATE api_keys SET expires_at = NULL WHERE id = :k", k=key)
+    await _refused(world, owner, "UPDATE api_keys SET created_at = now() WHERE id = :k", k=key)
+    assert await _system(world, "SELECT count(*) FROM api_keys WHERE id = :k", k=key) == [(1,)]
+
+    async def refused(message: str, **values: object) -> None:
+        with acting_as(owner):
+            async with world.db.app() as session:
+                with pytest.raises(DBAPIError, match=message):
+                    await _insert(session, "api_keys", **_key_row(world.org_a, **values))
+                    await session.commit()
+
+    await refused("in the future", expires_at=now - timedelta(minutes=1))
+    await refused("longest key lifetime", expires_at=now + timedelta(days=MAX_KEY_LIFETIME_DAYS + 1))
+    # A creation time in the past does not make an expired key look young.
+    await refused("in the future", created_at=now - timedelta(days=400), expires_at=now - timedelta(days=1))
+    await _system(world, "UPDATE organizations SET api_key_max_age_days = 30 WHERE id = :o", o=world.org_a)
+    await refused("maximum age", expires_at=None)
+    await refused("maximum age", expires_at=now + timedelta(days=31))
+    issued = await _allowed_insert(
+        world, owner, "api_keys", **_key_row(world.org_a, created_at=now - timedelta(days=400),
+                                            expires_at=now + timedelta(days=29))
+    )
+    (created_at,) = (await _system(world, "SELECT created_at FROM api_keys WHERE id = :k", k=issued))[0]
+    assert abs(created_at - datetime.now(UTC)) < timedelta(minutes=1), "set by the database"
+
+
+async def test_a_revoked_key_stays_revoked(world: World) -> None:
+    """Keelstone (#70, confirmation review L1): once set, the end of a key only stays or moves
+    earlier (a revocation during a rotation's overlap); nobody un-revokes or extends it."""
+    owner = _user(world, world.a1, world.org_a)
+    now = datetime.now(UTC)
+    revoked = await _seed(world, "api_keys", **_key_row(world.org_a, revoked_at=now - timedelta(hours=1)))
+    rotating = await _seed(world, "api_keys", **_key_row(world.org_a, revoked_at=now + timedelta(hours=1)))
+    for change in ("revoked_at = NULL", "revoked_at = now() + interval '1 day'"):
+        with acting_as(owner):
+            async with world.db.app() as session:
+                with pytest.raises(DBAPIError, match="revocation of an API key"):
+                    await session.execute(text(f"UPDATE api_keys SET {change} WHERE id = :k"), {"k": revoked})
+        async with world.db.system() as session:
+            with pytest.raises(DBAPIError, match="revocation of an API key"):
+                await session.execute(text(f"UPDATE api_keys SET {change} WHERE id = :k"), {"k": rotating})
+    await _allowed(world, owner, "UPDATE api_keys SET revoked_at = now() WHERE id = :k", k=rotating)
+    await _allowed(world, owner, "UPDATE api_keys SET revoked_at = revoked_at WHERE id = :k", k=revoked)
 
 
 async def test_concurrent_deletions_of_the_last_keys_of_a_lineage_delete_its_conversations(world: World) -> None:

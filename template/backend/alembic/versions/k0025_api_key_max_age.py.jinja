@@ -29,7 +29,7 @@ import sqlalchemy as sa
 from alembic import op
 
 from app.db import tenancy
-from app.db.models.organization import KEY_MAX_AGE_CHECK, KEY_MAX_AGE_CONSTRAINT
+from app.db.models.organization import KEY_MAX_AGE_CONSTRAINT
 from app.db.tenancy import Policy, security_schema, segregation_statements
 
 revision = "k0025_api_key_max_age"
@@ -42,6 +42,8 @@ API_KEYS = "api_keys"
 COLUMN = tenancy.KEY_MAX_AGE_COLUMN
 REMINDER_COLUMN = "expiry_reminder_days"
 SEGREGATED = {ORGANIZATIONS, API_KEYS}
+# The check of the maximum as k0025 wrote it (k0026 bounds it from above), written here as it was.
+KEY_MAX_AGE_CHECK = f"{tenancy.KEY_MAX_AGE_COLUMN} IS NULL OR {tenancy.KEY_MAX_AGE_COLUMN} > 0"
 # The update rule of organizations from k0004 to k0024, without the active organization.
 PREVIOUS_UPDATE = f"{tenancy.S}.has_org_role(id, ARRAY['owner', 'admin'])"
 

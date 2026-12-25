@@ -2,32 +2,64 @@
 """API key schemas (Keelstone). The secret appears only in ``ApiKeyCreated``, once."""
 
 from datetime import UTC, datetime
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import Field, field_validator
+from pydantic import AfterValidator, Field, StrictInt, field_validator
 
 from app.core.api_keys import (
     DEFAULT_ROTATION_GRACE,
     GRACE_MINUTES_CHOICES,
     MAX_AGE_CHOICES_DAYS,
+    MAX_GRACE_MINUTES,
+    MAX_KEY_LIFETIME_DAYS,
+    MIN_MAX_AGE_DAYS,
     SCOPES,
+    expiry_problem,
     minutes,
+    out_of_bounds,
     unknown_scopes,
 )
 from app.schemas.base import BaseSchema, StoredText
 
 
-def _one_of(value: int, choices: tuple[int, ...]) -> int:
-    if value not in choices:
-        raise ValueError(f"must be one of: {', '.join(str(choice) for choice in choices)}")
-    return value
+def _within(low: int, high: int):
+    """A validator refusing a custom period outside ``low`` to ``high`` (Keelstone, #70)."""
+
+    def check(value: int | None) -> int | None:
+        problem = None if value is None else out_of_bounds(value, low, high)
+        if problem:
+            raise ValueError(problem)
+        return value
+
+    return check
+
+
+def _requested_expiry(expires_at: datetime | None) -> datetime | None:
+    """A time without zone is UTC; the one rule of a requested expiry is ``expiry_problem``."""
+    if expires_at is None:
+        return None
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    problem = expiry_problem(expires_at, datetime.now(UTC))
+    if problem:
+        raise ValueError(problem)
+    return expires_at
+
+
+# Keelstone (#70): the expiry an owner or administrator asks for, at creation or rotation.
+RequestedExpiry = Annotated[datetime | None, AfterValidator(_requested_expiry)]
 
 
 class ApiKeyCreate(BaseSchema):
     name: StoredText = Field(min_length=1, max_length=100)
     scopes: list[str] = Field(min_length=1, description=f"Any of: {', '.join(SCOPES)}")
-    expires_at: datetime | None = Field(
-        default=None, description="When the key stops working; none for no expiry."
+    expires_at: RequestedExpiry = Field(
+        default=None,
+        description=(
+            f"When the key stops working, in the future and within {MAX_KEY_LIFETIME_DAYS} days; none for no "
+            "expiry. Under the organization's maximum key age, a later expiry or none is capped to the maximum."
+        ),
     )
 
     @field_validator("scopes")
@@ -38,51 +70,60 @@ class ApiKeyCreate(BaseSchema):
             raise ValueError(f"unknown scopes: {', '.join(unknown)}")
         return sorted(set(scopes))
 
-    @field_validator("expires_at")
-    @classmethod
-    def future_and_aware(cls, expires_at: datetime | None) -> datetime | None:
-        """A time without zone is UTC; a time already past would create a dead key."""
-        if expires_at is None:
-            return None
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=UTC)
-        if expires_at <= datetime.now(UTC):
-            raise ValueError("must be in the future")
-        return expires_at
-
 
 class ApiKeyRotate(BaseSchema):
-    grace_minutes: int = Field(
+    grace_minutes: Annotated[StrictInt, AfterValidator(_within(0, MAX_GRACE_MINUTES))] = Field(
         default=minutes(DEFAULT_ROTATION_GRACE),
-        description=f"How long the old key keeps working after rotation; one of: {', '.join(map(str, GRACE_MINUTES_CHOICES))}.",
+        description=(
+            "How long the old key keeps working after rotation, in minutes: one of the presets "
+            f"({', '.join(map(str, GRACE_MINUTES_CHOICES))}) or any value from 0 to {MAX_GRACE_MINUTES}."
+        ),
+    )
+    # Keelstone (#70): omitted, the replacement keeps the duration of the key it replaces
+    # (``replacement_expiry``); given, it is the expiry asked for, null for none.
+    expires_at: RequestedExpiry = Field(
+        default=None,
+        description=(
+            "Omitted: the new key keeps the duration of the old one, from now. Given: when the new key stops "
+            f"working, in the future and within {MAX_KEY_LIFETIME_DAYS} days, or null for no expiry. Under the "
+            "organization's maximum key age, a later expiry or none is capped to the maximum."
+        ),
     )
 
-    @field_validator("grace_minutes")
-    @classmethod
-    def allowed_grace(cls, grace_minutes: int) -> int:
-        """Keelstone (block C, #70): one of the overlaps the policy offers (``GET /api-keys/policy``)."""
-        return _one_of(grace_minutes, GRACE_MINUTES_CHOICES)
+    @property
+    def renews(self) -> bool:
+        """Whether the replacement keeps the duration of the key it replaces (no expiry asked)."""
+        return "expires_at" not in self.model_fields_set
 
 
 class ApiKeyPolicyUpdate(BaseSchema):
     """The maximum age of the organization's keys, in days; none for no maximum (Keelstone, #70)."""
 
-    max_age_days: int | None = Field(description=f"None or one of: {', '.join(map(str, MAX_AGE_CHOICES_DAYS))}.")
-
-    @field_validator("max_age_days")
-    @classmethod
-    def allowed_age(cls, max_age_days: int | None) -> int | None:
-        return None if max_age_days is None else _one_of(max_age_days, MAX_AGE_CHOICES_DAYS)
+    max_age_days: Annotated[
+        StrictInt | None, AfterValidator(_within(MIN_MAX_AGE_DAYS, MAX_KEY_LIFETIME_DAYS))
+    ] = Field(
+        description=(
+            f"None, one of the presets ({', '.join(map(str, MAX_AGE_CHOICES_DAYS))}) or any number of days from "
+            f"{MIN_MAX_AGE_DAYS} to {MAX_KEY_LIFETIME_DAYS}."
+        )
+    )
 
 
 class ApiKeyPolicy(BaseSchema):
-    """The key policy of the active organization and the choices it allows: the one source the
-    interface reads (Keelstone, #70)."""
+    """The key policy of the active organization, the presets and the bounds of its custom values:
+    the one source the interface reads (Keelstone, #70)."""
 
     max_age_days: int | None = None
     grace_minutes_choices: list[int]
     default_grace_minutes: int
+    max_grace_minutes: int = Field(description="The longest overlap of a rotation, in minutes.")
     max_age_days_choices: list[int]
+    min_max_age_days: int = Field(description="The shortest maximum key age, in days.")
+    max_key_lifetime_days: int = Field(
+        description="The longest a key may be issued for, in days: the bound of a custom expiry and of a maximum age."
+    )
+    expiry_days_choices: list[int] = Field(description="The expiries offered at creation and rotation, in days.")
+    default_expiry_days: int = Field(description="The first expiry offered for a new key, in days.")
     expiry_warning_days: int = Field(description="A key expiring within this many days is labelled as expiring soon.")
 
 
@@ -112,6 +153,12 @@ class ApiKeyCreated(ApiKeyRead):
     """Returned once, at creation or rotation: store ``token`` now, it is not shown again."""
 
     token: str
+    # Keelstone (#70): the expiry asked for (at a rotation that keeps the duration, the renewed
+    # one) and whether the organization's maximum age capped it to ``expires_at``.
+    requested_expires_at: datetime | None = None
+    expires_at_capped: bool = Field(
+        default=False, description="Whether the maximum key age capped the expiry asked for to expires_at."
+    )
 
 
 class ApiKeyScope(BaseSchema):

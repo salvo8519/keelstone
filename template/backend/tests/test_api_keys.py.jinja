@@ -14,6 +14,7 @@ from app.core import api_keys, i18n
 from app.core.config import settings
 from app.main import app
 from app.schemas.api_key import ApiKeyCreate, ApiKeyPolicy, ApiKeyPolicyUpdate, ApiKeyRotate
+from app.services.api_key import IssuedKey
 
 
 def test_token_round_trip() -> None:
@@ -124,7 +125,7 @@ async def admin_client():
     user = MagicMock(id=uuid4())
     service = MagicMock()
     service.list_for_organization = AsyncMock(return_value=[_key()])
-    service.create = AsyncMock(return_value=(_key(), "key_abcdefghijkl.the-secret"))
+    service.create = AsyncMock(return_value=IssuedKey(_key(), "key_abcdefghijkl.the-secret", None))
     service.revoke = AsyncMock(return_value=_key(revoked_at=datetime.now(UTC)))
     require_admin = deps.RequireAdminPlus.__metadata__[0].dependency
     app.dependency_overrides[require_admin] = lambda: org
@@ -172,26 +173,139 @@ async def test_revoke(admin_client) -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("grace", [-1, 30, 61, int(api_keys.MAX_ROTATION_GRACE / timedelta(minutes=1)) + 1])
-async def test_a_rotation_grace_outside_the_choices_is_refused(admin_client, grace: int) -> None:
-    """Keelstone (block C, #70): the overlap is one of the policy's choices, nothing in between."""
+@pytest.mark.parametrize("grace", [-1, api_keys.MAX_GRACE_MINUTES + 1])
+async def test_a_rotation_grace_outside_the_bounds_is_refused(admin_client, grace: int) -> None:
+    """Keelstone (#70): a custom overlap lies from none to the longest overlap."""
     client, service, *_ = admin_client
     service.rotate = AsyncMock()
     response = await client.post(f"{settings.API_V1_STR}/api-keys/{uuid4()}/rotate", json={"grace_minutes": grace})
     assert response.status_code == 422
+    assert f"must be from 0 to {api_keys.MAX_GRACE_MINUTES}" in response.text
     service.rotate.assert_not_awaited()
 
 
-def test_the_rotation_choices_hold_the_default_and_the_schemas_accept_only_them() -> None:
+@pytest.mark.anyio
+async def test_a_rotation_renews_unless_it_names_an_expiry(admin_client) -> None:
+    """Keelstone (#70): without ``expires_at`` the replacement keeps the duration of the old key; an
+    expiry given, or null for none, is passed on; a custom overlap in hours is accepted."""
+    from app.services.api_key import RENEW
+
+    client, service, org, user = admin_client
+    key_id = uuid4()
+    url = f"{settings.API_V1_STR}/api-keys/{key_id}/rotate"
+    service.rotate = AsyncMock(return_value=IssuedKey(_key(), "key_abcdefghijkl.the-secret", None))
+    later = datetime.now(UTC) + timedelta(days=45)
+    for body, expiry in (
+        ({"grace_minutes": 180}, RENEW),
+        ({"grace_minutes": 0, "expires_at": None}, None),
+        ({"grace_minutes": 0, "expires_at": later.isoformat()}, later),
+    ):
+        service.rotate.reset_mock()
+        assert (await client.post(url, json=body)).status_code == 201
+        service.rotate.assert_awaited_once_with(
+            organization_id=org.id, key_id=key_id, user_id=user.id,
+            grace=timedelta(minutes=body["grace_minutes"]), expires_at=expiry,
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("offset", "message"),
+    [
+        (timedelta(days=-1), "must be in the future"),
+        (timedelta(days=api_keys.MAX_KEY_LIFETIME_DAYS + 1), f"must be within {api_keys.MAX_KEY_LIFETIME_DAYS} days"),
+    ],
+)
+async def test_an_expiry_in_the_past_or_beyond_the_longest_lifetime_is_refused(
+    admin_client, offset: timedelta, message: str
+) -> None:
+    """Keelstone (#70): one rule for creation and rotation (``api_keys.expiry_problem``)."""
+    client, service, *_ = admin_client
+    service.create = AsyncMock()
+    service.rotate = AsyncMock()
+    expires_at = (datetime.now(UTC) + offset).isoformat()
+    created = await client.post(
+        f"{settings.API_V1_STR}/api-keys", json={"name": "erp", "scopes": ["agent:run"], "expires_at": expires_at}
+    )
+    rotated = await client.post(f"{settings.API_V1_STR}/api-keys/{uuid4()}/rotate", json={"expires_at": expires_at})
+    for answer in (created, rotated):
+        assert answer.status_code == 422 and message in answer.text, answer.text
+    service.create.assert_not_awaited()
+    service.rotate.assert_not_awaited()
+
+
+def test_the_presets_lie_within_the_bounds_and_the_schemas_accept_custom_values_within_them() -> None:
     assert api_keys.DEFAULT_ROTATION_GRACE in api_keys.ROTATION_GRACE_CHOICES
     assert ApiKeyRotate().grace_minutes == api_keys.minutes(api_keys.DEFAULT_ROTATION_GRACE)
+    assert ApiKeyRotate().renews and not ApiKeyRotate(expires_at=None).renews
     assert [ApiKeyRotate(grace_minutes=g).grace_minutes for g in api_keys.GRACE_MINUTES_CHOICES] == [0, 60, 1440, 10080]
+    assert api_keys.MAX_GRACE_MINUTES == max(api_keys.GRACE_MINUTES_CHOICES)
+    assert ApiKeyRotate(grace_minutes=180).grace_minutes == 180
+    assert api_keys.DEFAULT_EXPIRY_DAYS in api_keys.EXPIRY_CHOICES_DAYS
+    assert all(0 < days <= api_keys.MAX_KEY_LIFETIME_DAYS for days in api_keys.EXPIRY_CHOICES_DAYS)
+    assert all(
+        api_keys.MIN_MAX_AGE_DAYS <= days <= api_keys.MAX_KEY_LIFETIME_DAYS for days in api_keys.MAX_AGE_CHOICES_DAYS
+    )
     assert ApiKeyPolicyUpdate(max_age_days=None).max_age_days is None
-    for days in api_keys.MAX_AGE_CHOICES_DAYS:
+    for days in (*api_keys.MAX_AGE_CHOICES_DAYS, 45, api_keys.MIN_MAX_AGE_DAYS, api_keys.MAX_KEY_LIFETIME_DAYS):
         assert ApiKeyPolicyUpdate(max_age_days=days).max_age_days == days
-    for days in (0, 30, 91, -90):
-        with pytest.raises(ValidationError):
+    for days in (0, -90, api_keys.MAX_KEY_LIFETIME_DAYS + 1):
+        with pytest.raises(ValidationError, match="must be from"):
             ApiKeyPolicyUpdate(max_age_days=days)
+
+
+def test_an_expiry_is_refused_in_the_past_or_beyond_the_longest_lifetime() -> None:
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    longest = now + timedelta(days=api_keys.MAX_KEY_LIFETIME_DAYS)
+    assert api_keys.expiry_problem(now, now) == "must be in the future"
+    assert api_keys.expiry_problem(now + timedelta(seconds=1), now) is None
+    assert api_keys.expiry_problem(longest, now) is None
+    assert api_keys.expiry_problem(longest + timedelta(seconds=1), now) is not None
+    assert api_keys.out_of_bounds(5, 1, 10) is None
+    assert api_keys.out_of_bounds(11, 1, 10) == "must be from 1 to 10"
+
+
+def test_a_maximum_age_out_of_the_bounds_caps_at_the_longest_lifetime() -> None:
+    """Keelstone (#70, security review M1): a maximum stored out of the bounds (written before
+    k0026, or by hand) does not overflow the expiry of a key; it counts as the longest lifetime."""
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    longest = now + timedelta(days=api_keys.MAX_KEY_LIFETIME_DAYS)
+    assert api_keys.capped_expiry(None, now, 2_147_483_647) == longest
+    assert api_keys.replacement_expiry(now - timedelta(days=1), None, now, 2_147_483_647) == longest
+
+
+def test_the_periods_are_whole_numbers_and_nothing_else() -> None:
+    """Keelstone (#70, security review L2): no string, float or boolean passes for a number."""
+    for value in ("60", 60.0, True):
+        with pytest.raises(ValidationError):
+            ApiKeyRotate.model_validate({"grace_minutes": value})
+    for value in ("90", 90.0, True):
+        with pytest.raises(ValidationError):
+            ApiKeyPolicyUpdate.model_validate({"max_age_days": value})
+
+
+@pytest.mark.anyio
+async def test_the_answer_of_a_creation_says_whether_the_expiry_asked_was_capped(admin_client) -> None:
+    """Keelstone (#70, security review L1)."""
+    client, service, *_ = admin_client
+    asked = datetime.now(UTC) + timedelta(days=400)
+    given = datetime.now(UTC) + timedelta(days=90)
+    service.create = AsyncMock(return_value=IssuedKey(_key(expires_at=given), "key_abcdefghijkl.s", asked))
+    body = (await client.post(f"{settings.API_V1_STR}/api-keys", json={"name": "ci", "scopes": ["agent:run"]})).json()
+    assert body["expires_at_capped"] is True
+    assert datetime.fromisoformat(body["requested_expires_at"]) == asked
+    service.create = AsyncMock(return_value=IssuedKey(_key(expires_at=given), "key_abcdefghijkl.s", given))
+    body = (await client.post(f"{settings.API_V1_STR}/api-keys", json={"name": "ci", "scopes": ["agent:run"]})).json()
+    assert body["expires_at_capped"] is False
+
+
+def test_a_renewal_never_runs_past_the_longest_lifetime() -> None:
+    """Keelstone (#70), found on the way: a key stored with a far expiry (year 9999) made
+    ``replacement_expiry`` overflow, which failed the list of keys of its organization."""
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    created = now - timedelta(days=30)
+    far = datetime(9999, 12, 31, tzinfo=UTC)
+    assert api_keys.replacement_expiry(created, far, now, None) == now + timedelta(days=api_keys.MAX_KEY_LIFETIME_DAYS)
 
 
 def test_the_maximum_age_caps_a_new_key_and_a_rotation_renews_the_lifetime_within_it() -> None:
@@ -225,14 +339,16 @@ def test_a_maximum_age_is_loosened_when_raised_or_removed() -> None:
 async def test_the_policy_states_its_choices_and_validates_the_maximum_age(admin_client) -> None:
     client, service, org, user = admin_client
     policy = ApiKeyPolicy(
-        max_age_days=90, grace_minutes_choices=[0, 60], default_grace_minutes=60, max_age_days_choices=[90],
-        expiry_warning_days=7,
+        max_age_days=90, grace_minutes_choices=[0, 60], default_grace_minutes=60, max_grace_minutes=60,
+        max_age_days_choices=[90], min_max_age_days=1, max_key_lifetime_days=3650, expiry_days_choices=[30],
+        default_expiry_days=30, expiry_warning_days=7,
     )
     service.policy = AsyncMock(return_value=policy)
     service.set_max_age = AsyncMock(return_value=policy)
     url = f"{settings.API_V1_STR}/api-keys/policy"
     assert (await client.get(url)).json()["max_age_days"] == 90
-    assert (await client.put(url, json={"max_age_days": 30})).status_code == 422
+    assert (await client.put(url, json={"max_age_days": 0})).status_code == 422
+    assert (await client.put(url, json={"max_age_days": api_keys.MAX_KEY_LIFETIME_DAYS + 1})).status_code == 422
     assert (await client.put(url, json={"max_age_days": None})).status_code == 200
     service.set_max_age.assert_awaited_once_with(organization_id=org.id, user_id=user.id, max_age_days=None)
 
