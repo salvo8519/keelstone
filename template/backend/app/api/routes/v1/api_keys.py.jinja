@@ -1,7 +1,8 @@
 {%- if enable_teams and use_api_key and use_postgresql %}
 """API keys of the active organization (Keelstone).
 
-Management (list, create, rotate, revoke) needs an owner or admin of the active organization.
+Management (list, create, rotate, revoke, the key policy) needs an owner or admin of the active
+organization.
 ``/introspect`` is called with an API key and says what that key may do.
 """
 
@@ -18,6 +19,8 @@ from app.schemas.api_key import (
     ApiKeyCreate,
     ApiKeyCreated,
     ApiKeyIntrospection,
+    ApiKeyPolicy,
+    ApiKeyPolicyUpdate,
     ApiKeyRead,
     ApiKeyRotate,
     ApiKeyScope,
@@ -30,6 +33,23 @@ router = APIRouter()
 async def list_scopes(_: CurrentUser) -> Any:
     """The scopes a key can be granted, described in the language of the request."""
     return [ApiKeyScope(name=name, description=gettext(text)) for name, text in SCOPES.items()]
+
+
+@router.get("/policy", response_model=ApiKeyPolicy)
+async def get_api_key_policy(org: RequireAdminPlus, service: ApiKeySvc) -> Any:
+    """The key policy of the active organization: its maximum key age, the grace periods a
+    rotation may choose and when a key is labelled as expiring soon."""
+    return await service.policy(org.id)
+
+
+@router.put("/policy", response_model=ApiKeyPolicy)
+async def update_api_key_policy(
+    data: ApiKeyPolicyUpdate, org: RequireAdminPlus, user: CurrentUser, service: ApiKeySvc
+) -> Any:
+    """Set the maximum age of the organization's keys (audited). Keys created or rotated from now
+    on expire no later than their creation plus the maximum; existing keys keep their expiry
+    until their next rotation."""
+    return await service.set_max_age(organization_id=org.id, user_id=user.id, max_age_days=data.max_age_days)
 
 
 @router.get("", response_model=list[ApiKeyRead])
@@ -55,7 +75,8 @@ async def rotate_api_key(
     user: CurrentUser,
     service: ApiKeySvc,
 ) -> Any:
-    """Replace a key; the old one keeps working for ``grace_minutes``."""
+    """Replace a key; the old one keeps working for ``grace_minutes``, one of the policy's choices.
+    The replacement has the lifetime of the old key from now, within the maximum key age."""
     key, token = await service.rotate(
         organization_id=org.id,
         key_id=key_id,

@@ -1,0 +1,76 @@
+{%- if enable_teams and use_postgresql %}
+"""maximum age of the API keys of an organization (Keelstone, block C, #70)
+
+Revision ID: k0025_api_key_max_age
+Revises: k0024_api_key_scopes
+Create Date: 2026-12-24T00:00:00+00:00
+
+Adds organizations.api_key_max_age_days: when an owner or administrator sets it, a key created or
+rotated in the organization expires no later than its creation plus that many days
+(app/services/api_key.py). Keys issued before keep their expiry until their next rotation. A
+check refuses a maximum that is not a positive number of days; an administrator may tighten it,
+only an owner raises or removes it (KEY_MAX_AGE_TRIGGER in app/db/tenancy.py).
+
+Adds api_keys.expiry_reminder_days, the smallest reminder threshold the managers of a key were
+told of (frozen for the application login): a key is reminded once per threshold whatever the
+outbox keeps of the e-mails sent.
+
+The update rule of organizations binds the row to the active organization (ORGANIZATION_UPDATE),
+like every other organization's data. The rules of organizations and API keys are applied again,
+so the application login also gets the column grant of the new maximum.
+
+The downgrade drops the trigger and the columns, writes the update rule of k0024 back (written
+here as it was then) and drops the trigger's function: the keys keep the expiry they were given.
+"""
+
+from unittest.mock import patch
+
+import sqlalchemy as sa
+from alembic import op
+
+from app.db import tenancy
+from app.db.models.organization import KEY_MAX_AGE_CHECK, KEY_MAX_AGE_CONSTRAINT
+from app.db.tenancy import Policy, security_schema, segregation_statements
+
+revision = "k0025_api_key_max_age"
+down_revision = "k0024_api_key_scopes"
+branch_labels = None
+depends_on = None
+
+ORGANIZATIONS = "organizations"
+API_KEYS = "api_keys"
+COLUMN = tenancy.KEY_MAX_AGE_COLUMN
+REMINDER_COLUMN = "expiry_reminder_days"
+SEGREGATED = {ORGANIZATIONS, API_KEYS}
+# The update rule of organizations from k0004 to k0024, without the active organization.
+PREVIOUS_UPDATE = f"{tenancy.S}.has_org_role(id, ARRAY['owner', 'admin'])"
+
+
+def _apply() -> None:
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements(SEGREGATED):
+        op.execute(statement)
+
+
+def upgrade() -> None:
+    op.add_column(ORGANIZATIONS, sa.Column(COLUMN, sa.Integer(), nullable=True))
+    op.create_check_constraint(
+        op.f(f"{ORGANIZATIONS}_{KEY_MAX_AGE_CONSTRAINT}_check"), ORGANIZATIONS, KEY_MAX_AGE_CHECK
+    )
+    op.add_column(API_KEYS, sa.Column(REMINDER_COLUMN, sa.Integer(), nullable=True))
+    _apply()
+
+
+def downgrade() -> None:
+    op.execute(f'DROP TRIGGER IF EXISTS {tenancy.KEY_MAX_AGE_TRIGGER} ON "{ORGANIZATIONS}"')
+    op.drop_column(API_KEYS, REMINDER_COLUMN)
+    op.drop_constraint(op.f(f"{ORGANIZATIONS}_{KEY_MAX_AGE_CONSTRAINT}_check"), ORGANIZATIONS, type_="check")
+    op.drop_column(ORGANIZATIONS, COLUMN)
+    previous = [
+        Policy("UPDATE", using=PREVIOUS_UPDATE, check=PREVIOUS_UPDATE) if policy.command == "UPDATE" else policy
+        for policy in tenancy.POLICIES[ORGANIZATIONS]
+    ]
+    with patch.dict(tenancy.POLICIES, {ORGANIZATIONS: previous}):
+        _apply()
+    op.execute(f'DROP FUNCTION IF EXISTS "{security_schema("public")}".{tenancy.KEY_MAX_AGE_FUNCTION}')
+{%- endif %}

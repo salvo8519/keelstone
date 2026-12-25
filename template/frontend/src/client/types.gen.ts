@@ -286,6 +286,10 @@ export type ApiKeyCreated = {
      */
     creator_in_force?: boolean | null;
     /**
+     * Renewed Expires At
+     */
+    renewed_expires_at?: string | null;
+    /**
      * Token
      */
     token: string;
@@ -321,6 +325,51 @@ export type ApiKeyIntrospection = {
      * Expires At
      */
     expires_at?: string | null;
+};
+
+/**
+ * ApiKeyPolicy
+ *
+ * The key policy of the active organization and the choices it allows: the one source the
+ * interface reads (Keelstone, #70).
+ */
+export type ApiKeyPolicy = {
+    /**
+     * Max Age Days
+     */
+    max_age_days?: number | null;
+    /**
+     * Grace Minutes Choices
+     */
+    grace_minutes_choices: Array<number>;
+    /**
+     * Default Grace Minutes
+     */
+    default_grace_minutes: number;
+    /**
+     * Max Age Days Choices
+     */
+    max_age_days_choices: Array<number>;
+    /**
+     * Expiry Warning Days
+     *
+     * A key expiring within this many days is labelled as expiring soon.
+     */
+    expiry_warning_days: number;
+};
+
+/**
+ * ApiKeyPolicyUpdate
+ *
+ * The maximum age of the organization's keys, in days; none for no maximum (Keelstone, #70).
+ */
+export type ApiKeyPolicyUpdate = {
+    /**
+     * Max Age Days
+     *
+     * None or one of: 90, 180, 365.
+     */
+    max_age_days: number | null;
 };
 
 /**
@@ -371,6 +420,10 @@ export type ApiKeyRead = {
      * Creator In Force
      */
     creator_in_force?: boolean | null;
+    /**
+     * Renewed Expires At
+     */
+    renewed_expires_at?: string | null;
 };
 
 /**
@@ -380,7 +433,7 @@ export type ApiKeyRotate = {
     /**
      * Grace Minutes
      *
-     * How long the old key keeps working after rotation.
+     * How long the old key keeps working after rotation; one of: 0, 60, 1440, 10080.
      */
     grace_minutes?: number;
 };
@@ -7272,6 +7325,68 @@ export type apiKeysListScopesResponses = {
 };
 
 export type apiKeysListScopesResponse = apiKeysListScopesResponses[keyof apiKeysListScopesResponses];
+
+export type apiKeysGetApiKeyPolicyData = {
+    body?: never;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/v1/api-keys/policy';
+};
+
+export type apiKeysGetApiKeyPolicyErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type apiKeysGetApiKeyPolicyError = apiKeysGetApiKeyPolicyErrors[keyof apiKeysGetApiKeyPolicyErrors];
+
+export type apiKeysGetApiKeyPolicyResponses = {
+    /**
+     * Successful Response
+     */
+    200: ApiKeyPolicy;
+};
+
+export type apiKeysGetApiKeyPolicyResponse = apiKeysGetApiKeyPolicyResponses[keyof apiKeysGetApiKeyPolicyResponses];
+
+export type apiKeysUpdateApiKeyPolicyData = {
+    body: ApiKeyPolicyUpdate;
+    headers?: {
+        /**
+         * X-Organization-Id
+         */
+        'x-organization-id'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/v1/api-keys/policy';
+};
+
+export type apiKeysUpdateApiKeyPolicyErrors = {
+    /**
+     * Validation Error
+     */
+    422: HTTPValidationError;
+};
+
+export type apiKeysUpdateApiKeyPolicyError = apiKeysUpdateApiKeyPolicyErrors[keyof apiKeysUpdateApiKeyPolicyErrors];
+
+export type apiKeysUpdateApiKeyPolicyResponses = {
+    /**
+     * Successful Response
+     */
+    200: ApiKeyPolicy;
+};
+
+export type apiKeysUpdateApiKeyPolicyResponse = apiKeysUpdateApiKeyPolicyResponses[keyof apiKeysUpdateApiKeyPolicyResponses];
 
 export type apiKeysListApiKeysData = {
     body?: never;

@@ -140,6 +140,13 @@ DEMOTION_TRIGGER = f"{POLICY_PREFIX}demotion_notifies_owners"
 KEY_LINEAGE_TRIGGER = f"{POLICY_PREFIX}key_lineage_of_organization"
 KEY_LINEAGE_END_TRIGGER = f"{POLICY_PREFIX}lineage_end_drops_conversations"
 KEY_LINEAGE_LOCK_TRIGGER = f"{POLICY_PREFIX}key_deletion_locks_lineage"
+# Keelstone (block C, #70, k0025): the trigger that lets only an owner loosen the maximum age of
+# an organization's API keys (raise or remove it; app/core/api_keys.py, ``loosens``); an
+# administrator may tighten it. The system (no acting user) is not limited. Its function, dropped
+# by the downgrade of k0025.
+KEY_MAX_AGE_COLUMN = "api_key_max_age_days"
+KEY_MAX_AGE_TRIGGER = f"{POLICY_PREFIX}key_max_age_loosened_by_owner"
+KEY_MAX_AGE_FUNCTION = "key_max_age_loosened_by_owner()"
 # Keelstone (block C): the functions only the triggers of the lineage use, dropped by the
 # downgrade of k0024.
 KEY_LINEAGE_FUNCTIONS = (
@@ -515,6 +522,11 @@ def without_projects(policy: Policy) -> Policy:
     return policy
 {%- endif %}
 
+# Keelstone (block C, #70): who updates an organization's row, an owner or administrator in force,
+# acting in it. The rule of k0004 to k0024 lacked the active organization (k0025 keeps it for its
+# downgrade, as written then).
+ORGANIZATION_UPDATE = f"{S}.has_org_role(id, ARRAY['owner', 'admin']) AND {ACTIVE_ORGANIZATION.format(column='id')}"
+
 # table -> policies for TENANT_ROLE. Tables in UNISOLATED_TABLES carry the reason they have
 # none (closed to the application login). Tables a project does not have are skipped.
 POLICIES: dict[str, list[Policy]] = {
@@ -541,11 +553,10 @@ POLICIES: dict[str, list[Policy]] = {
             check=f"created_by_user_id = {ME} AND {_never_populated()} AND NOT is_personal",
             requires=("populated",),
         ),
-        Policy(
-            "UPDATE",
-            using=f"{S}.has_org_role(id, ARRAY['owner', 'admin'])",
-            check=f"{S}.has_org_role(id, ARRAY['owner', 'admin'])",
-        ),
+        # Keelstone (block C, #70, k0025): in the active organization only, like every other
+        # organization's data (ACTIVE_ORGANIZATION). Only an owner loosens the maximum age of its
+        # API keys (KEY_MAX_AGE_TRIGGER).
+        Policy("UPDATE", using=ORGANIZATION_UPDATE, check=ORGANIZATION_UPDATE),
         Policy("DELETE", using=f"{S}.has_org_role(id, ARRAY['owner'])"),
     ],
     "organization_members": [
@@ -799,7 +810,9 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     ),
     # Keelstone (block C): a key stays in its organization and its lineage (set by
     # KEY_LINEAGE_TRIGGER at its creation).
-    "api_keys": ("organization_id", "lineage_id"),
+    # Keelstone (block C, #70): and the threshold its managers were reminded of, written by the
+    # daily retention task (app/repositories/api_key.py, ``queue_expiry_reminders``).
+    "api_keys": ("organization_id", "lineage_id", "expiry_reminder_days"),
     "conversation_shares": ("shared_by",),
     # Keelstone (#88): where a chat file lives is set at its upload.
     "chat_files": ("user_id", "organization_id", "stored_object_id"),
@@ -1365,6 +1378,19 @@ def _functions(schema: str) -> list[str]:
             $$ SELECT EXISTS (SELECT 1 FROM (SELECT m.id FROM organization_members m
                 WHERE m.organization_id = org AND m.user_id = {S}.current_user_id()
                 FOR SHARE OF m) locked) $$""",
+        # Keelstone (block C, #70): trigger of KEY_MAX_AGE_TRIGGER. Loosening is raising or removing
+        # a maximum (``loosens`` in app/core/api_keys.py); a person who is not an owner in force
+        # is refused. The system, which acts for no user, is not.
+        f"""CREATE OR REPLACE FUNCTION {S}.{KEY_MAX_AGE_FUNCTION} RETURNS trigger LANGUAGE plpgsql AS
+            $$ BEGIN
+                IF OLD.{KEY_MAX_AGE_COLUMN} IS NOT NULL
+                   AND (NEW.{KEY_MAX_AGE_COLUMN} IS NULL OR NEW.{KEY_MAX_AGE_COLUMN} > OLD.{KEY_MAX_AGE_COLUMN})
+                   AND {ME} IS NOT NULL AND NOT {S}.has_org_role(NEW.id, ARRAY['owner']) THEN
+                    RAISE EXCEPTION 'only an owner raises or removes the maximum age of API keys'
+                        USING ERRCODE = 'insufficient_privilege';
+                END IF;
+                RETURN NEW;
+            END $$""",
         # Trigger of NON_DECREASING_COLUMNS; the column is the trigger's argument.
         f"""CREATE OR REPLACE FUNCTION {S}.refuse_decrease() RETURNS trigger LANGUAGE plpgsql AS
             $$ BEGIN
@@ -1582,6 +1608,8 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
         statements.append(_project_member_trigger_statement(schema))
     if table == "api_keys":
         statements.append(_key_lineage_triggers_statement(schema))
+    if table == "organizations":
+        statements.append(_key_max_age_trigger_statement(schema))
     return statements
 
 
@@ -1636,6 +1664,24 @@ def _key_lineage_triggers_statement(schema: str) -> str:
                 CREATE TRIGGER {KEY_LINEAGE_END_TRIGGER} AFTER DELETE ON "api_keys"
                     REFERENCING OLD TABLE AS gone
                     FOR EACH STATEMENT EXECUTE FUNCTION {S}.drop_conversations_of_ended_lineages();
+            END IF;
+        END $$
+        """,
+        schema,
+    )
+
+
+def _key_max_age_trigger_statement(schema: str) -> str:
+    """The trigger of ``KEY_MAX_AGE_TRIGGER`` (Keelstone, block C, #70), once the column exists
+    (k0025; earlier migrations apply the policies of organizations too)."""
+    return _resolve(
+        f"""
+        DO $$ BEGIN
+            DROP TRIGGER IF EXISTS {KEY_MAX_AGE_TRIGGER} ON "organizations";
+            IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = '{schema}'
+                       AND table_name = 'organizations' AND column_name = '{KEY_MAX_AGE_COLUMN}') THEN
+                CREATE TRIGGER {KEY_MAX_AGE_TRIGGER} BEFORE UPDATE OF "{KEY_MAX_AGE_COLUMN}" ON "organizations"
+                    FOR EACH ROW EXECUTE FUNCTION {S}.{KEY_MAX_AGE_FUNCTION};
             END IF;
         END $$
         """,

@@ -32,6 +32,7 @@ class EmailKey(enum.StrEnum):
 {%- if enable_teams and use_postgresql %}
     KEY_CREATOR_LEFT = "key_creator_left"
     KEY_CREATOR_DEMOTED = "key_creator_demoted"
+    API_KEY_EXPIRING = "api_key_expiring"
 {%- endif %}
 {%- if enable_billing %}
     PAYMENT_SUCCEEDED = "payment_succeeded"
@@ -67,6 +68,7 @@ _CATEGORIES: dict[EmailKey, EmailCategory] = {
 {%- if enable_teams and use_postgresql %}
     EmailKey.KEY_CREATOR_LEFT: EmailCategory.TRANSACTIONAL,
     EmailKey.KEY_CREATOR_DEMOTED: EmailCategory.TRANSACTIONAL,
+    EmailKey.API_KEY_EXPIRING: EmailCategory.TRANSACTIONAL,
 {%- endif %}
 {%- if enable_billing %}
     EmailKey.PAYMENT_SUCCEEDED: EmailCategory.TRANSACTIONAL,
@@ -285,6 +287,21 @@ class EmailService:
                 "name": name, "member_name": member_name, "org_name": org_name, "keys": keys,
                 "keys_url": keys_url, "app_name": "{{ project_name }}",
             },
+            language=language,
+            delivery_id=delivery_id,
+        )
+
+    async def send_api_key_expiring(
+        self, *, to: str, name: str, keys: str, keys_url: str, language: str | None = None,
+        delivery_id: str | None = None,
+    ) -> SendResult:
+        """Keelstone (block C, #70): the daily reminder to an owner or administrator of the API
+        keys that stop working soon unless they are rotated, one per line in ``keys`` (name,
+        prefix, organization and expiry)."""
+        return await self.send(
+            key=EmailKey.API_KEY_EXPIRING,
+            to=to,
+            context={"name": name, "keys": keys, "keys_url": keys_url, "app_name": "{{ project_name }}"},
             language=language,
             delivery_id=delivery_id,
         )

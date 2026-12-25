@@ -9,6 +9,9 @@ from app.core.config import settings
 from app.core.exceptions import AlreadyExistsError, AuthorizationError, BadRequestError, NotFoundError
 from app.db.models.organization import OrgRole, Organization, OrganizationMember
 from app.repositories import invitation_repo, member_repo, organization_repo
+{%- if use_postgresql %}
+from app.db.tenancy import bind_organization
+{%- endif %}
 from app.schemas.organization import OrganizationCreate, OrganizationRead, OrganizationUpdate
 from app.services.file_storage import AVATAR_MAX_BYTES, AVATAR_TYPES, avatar_folder, avatar_path, replace_avatar
 {%- if enable_billing and enable_credits_system %}
@@ -41,6 +44,13 @@ class OrganizationService:
         if not org:
             raise NotFoundError(message="Organization not found", details={"org_id": str(org_id)})
         return org, membership
+
+    async def _act_in(self, org_id: UUID) -> None:
+        """Keelstone (block C, #70): the request acts in ``org_id`` (membership already checked), so
+        the update rule of organizations, bound to the active organization, admits the change."""
+{%- if use_postgresql %}
+        await bind_organization(self.db, org_id)
+{%- endif %}
 
     async def get_member_count(self, org_id: UUID) -> int:
         return await organization_repo.count_members(self.db, org_id)
@@ -140,6 +150,7 @@ class OrganizationService:
         org, membership = await self.get_for_user(org_id, requester_id)
         if membership.role not in (OrgRole.OWNER.value, OrgRole.ADMIN.value):
             raise AuthorizationError(message="Only Owner or Admin can update the organization")
+        await self._act_in(org_id)
 
         return await organization_repo.update(
             self.db,
@@ -170,6 +181,7 @@ class OrganizationService:
         org, membership = await self.get_for_user(org_id, requester_id)
         if membership.role not in (OrgRole.OWNER.value, OrgRole.ADMIN.value):
             raise AuthorizationError(message="Only Owner or Admin can update the org")
+        await self._act_in(org_id)
 
         folder = avatar_folder("organization", org_id)
         path = await replace_avatar(folder, org.avatar_url, filename, file_data)

@@ -1,0 +1,14 @@
+Subject: API keys expiring soon on [[app_name]]
+
+Hi [[name]],
+
+These API keys stop working on the date shown:
+
+[[keys]]
+
+Rotate each one before then, so the systems that use it switch to its replacement and keep their history. A rotation issues a replacement with the same scopes; the old key keeps working for the overlap you choose.
+
+If a key is no longer needed, let it expire or revoke it:
+[[keys_url]]
+
+— The [[app_name]] Team

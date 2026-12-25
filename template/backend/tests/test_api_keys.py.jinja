@@ -13,7 +13,7 @@ from app.api import deps
 from app.core import api_keys, i18n
 from app.core.config import settings
 from app.main import app
-from app.schemas.api_key import ApiKeyCreate
+from app.schemas.api_key import ApiKeyCreate, ApiKeyPolicy, ApiKeyPolicyUpdate, ApiKeyRotate
 
 
 def test_token_round_trip() -> None:
@@ -172,13 +172,69 @@ async def test_revoke(admin_client) -> None:
 
 
 @pytest.mark.anyio
-async def test_rotation_grace_is_bounded(admin_client) -> None:
-    client, *_ = admin_client
-    too_long = int(api_keys.MAX_ROTATION_GRACE / timedelta(minutes=1)) + 1
-    response = await client.post(
-        f"{settings.API_V1_STR}/api-keys/{uuid4()}/rotate", json={"grace_minutes": too_long}
-    )
+@pytest.mark.parametrize("grace", [-1, 30, 61, int(api_keys.MAX_ROTATION_GRACE / timedelta(minutes=1)) + 1])
+async def test_a_rotation_grace_outside_the_choices_is_refused(admin_client, grace: int) -> None:
+    """Keelstone (block C, #70): the overlap is one of the policy's choices, nothing in between."""
+    client, service, *_ = admin_client
+    service.rotate = AsyncMock()
+    response = await client.post(f"{settings.API_V1_STR}/api-keys/{uuid4()}/rotate", json={"grace_minutes": grace})
     assert response.status_code == 422
+    service.rotate.assert_not_awaited()
+
+
+def test_the_rotation_choices_hold_the_default_and_the_schemas_accept_only_them() -> None:
+    assert api_keys.DEFAULT_ROTATION_GRACE in api_keys.ROTATION_GRACE_CHOICES
+    assert ApiKeyRotate().grace_minutes == api_keys.minutes(api_keys.DEFAULT_ROTATION_GRACE)
+    assert [ApiKeyRotate(grace_minutes=g).grace_minutes for g in api_keys.GRACE_MINUTES_CHOICES] == [0, 60, 1440, 10080]
+    assert ApiKeyPolicyUpdate(max_age_days=None).max_age_days is None
+    for days in api_keys.MAX_AGE_CHOICES_DAYS:
+        assert ApiKeyPolicyUpdate(max_age_days=days).max_age_days == days
+    for days in (0, 30, 91, -90):
+        with pytest.raises(ValidationError):
+            ApiKeyPolicyUpdate(max_age_days=days)
+
+
+def test_the_maximum_age_caps_a_new_key_and_a_rotation_renews_the_lifetime_within_it() -> None:
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    later = now + timedelta(days=400)
+    assert api_keys.capped_expiry(None, now, None) is None
+    assert api_keys.capped_expiry(later, now, None) == later
+    assert api_keys.capped_expiry(None, now, 90) == now + timedelta(days=90)
+    assert api_keys.capped_expiry(later, now, 90) == now + timedelta(days=90)
+    assert api_keys.capped_expiry(now + timedelta(days=10), now, 90) == now + timedelta(days=10)
+    created = now - timedelta(days=28)
+    # A 30-day key rotated two days before its expiry is a new 30-day key; one without expiry
+    # stays without, unless the organization sets a maximum.
+    assert api_keys.replacement_expiry(created, created + timedelta(days=30), now, None) == now + timedelta(days=30)
+    assert api_keys.replacement_expiry(created, None, now, None) is None
+    assert api_keys.replacement_expiry(created, None, now, 180) == now + timedelta(days=180)
+    assert api_keys.replacement_expiry(created, created + timedelta(days=365), now, 90) == now + timedelta(days=90)
+
+
+def test_a_maximum_age_is_loosened_when_raised_or_removed() -> None:
+    """Keelstone (block C, #70): what only an owner may do; an administrator may tighten."""
+    assert not api_keys.loosens(None, None)
+    assert not api_keys.loosens(None, 365)
+    assert not api_keys.loosens(365, 90)
+    assert not api_keys.loosens(90, 90)
+    assert api_keys.loosens(90, 180)
+    assert api_keys.loosens(90, None)
+
+
+@pytest.mark.anyio
+async def test_the_policy_states_its_choices_and_validates_the_maximum_age(admin_client) -> None:
+    client, service, org, user = admin_client
+    policy = ApiKeyPolicy(
+        max_age_days=90, grace_minutes_choices=[0, 60], default_grace_minutes=60, max_age_days_choices=[90],
+        expiry_warning_days=7,
+    )
+    service.policy = AsyncMock(return_value=policy)
+    service.set_max_age = AsyncMock(return_value=policy)
+    url = f"{settings.API_V1_STR}/api-keys/policy"
+    assert (await client.get(url)).json()["max_age_days"] == 90
+    assert (await client.put(url, json={"max_age_days": 30})).status_code == 422
+    assert (await client.put(url, json={"max_age_days": None})).status_code == 200
+    service.set_max_age.assert_awaited_once_with(organization_id=org.id, user_id=user.id, max_age_days=None)
 
 
 @pytest.mark.anyio

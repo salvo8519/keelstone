@@ -374,7 +374,8 @@ async def maintain(engine: AsyncEngine, *, today: date | None = None) -> dict[st
     the default partition moved to their month, partitions and daily totals past
     ``USAGE_RETENTION_MONTHS`` removed{% if enable_session_management and use_jwt %}, sessions ended longer ago than ``SESSION_RETENTION_DAYS``
     deleted{% endif %}, the conversations of API key lineages no key could use for
-    ``INTEGRATION_CONVERSATION_RETENTION_DAYS`` deleted. A run while another holds the lease does
+    ``INTEGRATION_CONVERSATION_RETENTION_DAYS`` deleted{% if enable_email %}, the reminders of API keys about to expire
+    queued (``api_key_repo.queue_expiry_reminders``){% endif %}. A run while another holds the lease does
     nothing.
 
     The lease is a row of ``retention_runs``, taken and released in transactions of their own:
@@ -394,6 +395,9 @@ async def maintain(engine: AsyncEngine, *, today: date | None = None) -> dict[st
         "sessions_deleted": 0,
 {%- endif %}
         "key_conversations_deleted": 0,
+{%- if enable_email %}
+        "key_expiry_reminders": 0,
+{%- endif %}
         "failed_steps": [],
     }
     async with engine.begin() as connection:
@@ -477,6 +481,12 @@ async def _retain(engine: AsyncEngine, today: date, kept_from: date, result: dic
         failures,
         lambda c: api_key_repo.delete_conversations_unheld_since(c, before=unheld_before),
     ) or 0
+{%- if enable_email %}
+    # Keelstone (block C, #70): the reminders of the API keys that expire soon, sent by the outbox.
+    result["key_expiry_reminders"] = await _step(
+        engine, "key expiry reminders", failures, lambda c: api_key_repo.queue_expiry_reminders(c, now=datetime.now(UTC))
+    ) or 0
+{%- endif %}
 
 
 async def _done(work: Awaitable[None]) -> bool:

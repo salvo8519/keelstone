@@ -15,7 +15,7 @@ import hmac
 import secrets
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 
 from app.core.exceptions import AuthorizationError
@@ -26,13 +26,64 @@ PREFIX_RANDOM_LENGTH = 12
 SECRET_BYTES = 32
 SEPARATOR = "."
 
-# Rotation keeps the previous key valid for a grace period, so clients can switch over.
+# Rotation keeps the previous key valid for a grace period, so clients can switch over. Keelstone
+# (block C, #70): an owner or administrator chooses one of these overlaps (none, for a key that
+# leaked); the interface reads them from ``GET /api-keys/policy``.
+ROTATION_GRACE_CHOICES: tuple[timedelta, ...] = (
+    timedelta(0), timedelta(hours=1), timedelta(hours=24), timedelta(days=7)
+)
 DEFAULT_ROTATION_GRACE = timedelta(hours=1)
-MAX_ROTATION_GRACE = timedelta(days=7)
+MAX_ROTATION_GRACE = max(ROTATION_GRACE_CHOICES)
+
+# Keelstone (block C, #70): the maximum ages, in days, an organization may set for its keys
+# (``organizations.api_key_max_age_days``; none means no maximum). A key created or rotated under
+# a maximum expires no later than its creation plus the maximum.
+MAX_AGE_CHOICES_DAYS: tuple[int, ...] = (90, 180, 365)
+# Days before its expiry when the managers of an organization are reminded of a key, once per key
+# and threshold (``api_keys.expiry_reminder_days`` records the last), in one e-mail a day per
+# recipient listing every key that reached one (the daily retention task,
+# ``api_key_repo.queue_expiry_reminders``). The largest is also when the interface labels a key as
+# expiring soon.
+EXPIRY_REMINDER_DAYS: tuple[int, ...] = (7, 1)
+# The outbox kind of a reminder (sent by app/services/account_emails.py).
+EXPIRY_REMINDER_KIND = "api_key.expiry_reminder"
 
 # last_used_at is written at most once per interval per key, to keep authentication cheap.
 LAST_USED_RESOLUTION = timedelta(minutes=1)
 
+
+def minutes(duration: timedelta) -> int:
+    """``duration`` in whole minutes, as the API states a grace period."""
+    return int(duration.total_seconds() // 60)
+
+
+GRACE_MINUTES_CHOICES: tuple[int, ...] = tuple(minutes(grace) for grace in ROTATION_GRACE_CHOICES)
+
+
+def replacement_expiry(
+    created_at: datetime, expires_at: datetime | None, now: datetime, max_age_days: int | None
+) -> datetime | None:
+    """Keelstone (block C, #70): when the replacement of a key expires. A rotation renews a key:
+    the replacement has the lifetime of the key it replaces, counted from ``now`` (none for a key
+    without expiry), within the organization's maximum age."""
+    renewed = None if expires_at is None else now + (expires_at - created_at)
+    return capped_expiry(renewed, now, max_age_days)
+
+
+def loosens(current_days: int | None, new_days: int | None) -> bool:
+    """Keelstone (block C, #70): whether setting the maximum age ``new_days`` over ``current_days``
+    loosens it (raises or removes a maximum), which only an owner may do; an administrator may
+    set one where there is none or lower it. The database applies the same rule
+    (``KEY_MAX_AGE_TRIGGER`` in app/db/tenancy.py)."""
+    return current_days is not None and (new_days is None or new_days > current_days)
+
+
+def capped_expiry(expires_at: datetime | None, now: datetime, max_age_days: int | None) -> datetime | None:
+    """``expires_at`` of a key issued at ``now``, no later than ``now`` plus the maximum age."""
+    if max_age_days is None:
+        return expires_at
+    limit = now + timedelta(days=max_age_days)
+    return limit if expires_at is None else min(expires_at, limit)
 
 
 class Scope(StrEnum):

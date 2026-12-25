@@ -1,5 +1,5 @@
 // Keelstone: API keys of the active organization (owners and administrators).
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useQuery } from "@tanstack/react-query"
 import { createFileRoute } from "@tanstack/react-router"
 import { useEffect, useState, useSyncExternalStore } from "react"
 
@@ -7,10 +7,13 @@ import { ApiKeysService } from "@/client"
 import CreateApiKey, {
   apiKeysQueryKey,
 } from "@/components/ApiKeys/CreateApiKey"
+import MaxKeyAge from "@/components/ApiKeys/MaxKeyAge"
+import { useApiKeyPolicy } from "@/components/ApiKeys/policy"
 import RevokeApiKey from "@/components/ApiKeys/RevokeApiKey"
+import RotateApiKey from "@/components/ApiKeys/RotateApiKey"
 import ShowToken from "@/components/ApiKeys/ShowToken"
+import { StatusLabel } from "@/components/Common/StatusLabel"
 import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
 import {
   Table,
   TableBody,
@@ -19,16 +22,19 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import useCustomToast from "@/hooks/useCustomToast"
 import useOrganizations, {
   useActiveOrganizationId,
 } from "@/hooks/useOrganizations"
 import { N_, t } from "@/i18n"
-import { type ApiKeyState, apiKeyState } from "@/lib/apiKeys"
-import { formatDateTime } from "@/lib/dates"
+import {
+  type ApiKeyState,
+  ageInDays,
+  apiKeyState,
+  expiresSoon,
+} from "@/lib/apiKeys"
+import { formatDateTime, formatDays } from "@/lib/dates"
 import { organizationName } from "@/lib/organizations"
-import { onOrganization, session, tenantQueryOptions } from "@/lib/session"
-import { handleError } from "@/utils"
+import { session, tenantQueryOptions } from "@/lib/session"
 
 export const Route = createFileRoute("/_layout/api-keys")({
   component: ApiKeys,
@@ -86,8 +92,6 @@ function OrganizationApiKeys({
   organizationId: string | null
   onToken: (token: string) => void
 }) {
-  const queryClient = useQueryClient()
-  const { showErrorToast } = useCustomToast()
   const { data: keys, error } = useQuery(
     tenantQueryOptions(
       apiKeysQueryKey,
@@ -95,20 +99,7 @@ function OrganizationApiKeys({
       async (options) => (await ApiKeysService.listApiKeys(options)).data,
     ),
   )
-  const refresh = () =>
-    queryClient.invalidateQueries({ queryKey: apiKeysQueryKey })
-
-  const rotate = useMutation({
-    mutationFn: (keyId: string) =>
-      ApiKeysService.rotateApiKey({
-        ...onOrganization(organizationId),
-        path: { key_id: keyId },
-        body: { grace_minutes: 60 },
-      }),
-    onSuccess: (response) => onToken(response.data.token),
-    onError: handleError.bind(showErrorToast),
-    onSettled: refresh,
-  })
+  const { data: policy } = useApiKeyPolicy(organizationId)
   return (
     <div className="flex flex-col gap-6">
       <div className="flex items-center justify-between">
@@ -127,60 +118,77 @@ function OrganizationApiKeys({
           )}
         </p>
       ) : (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>{t("Name")}</TableHead>
-              <TableHead>{t("Key")}</TableHead>
-              <TableHead>{t("Scopes")}</TableHead>
-              <TableHead>{t("Last used")}</TableHead>
-              <TableHead>{t("Expires")}</TableHead>
-              <TableHead>{t("Status")}</TableHead>
-              <TableHead />
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {(keys ?? []).map((key) => {
-              const state = apiKeyState(key)
-              return (
-                <TableRow key={key.id}>
-                  <TableCell className="font-medium">{key.name}</TableCell>
-                  <TableCell className="font-mono">{key.prefix}</TableCell>
-                  {/* Keelstone: the scopes wrap, so the actions stay in view on a laptop screen. */}
-                  <TableCell wrap>{key.scopes.join(", ")}</TableCell>
-                  <TableCell>{formatDateTime(key.last_used_at)}</TableCell>
-                  <TableCell>{formatDateTime(key.expires_at)}</TableCell>
-                  <TableCell>
-                    <Badge
-                      variant={state === "active" ? "default" : "secondary"}
-                    >
-                      {t(STATE_LABELS[state])}
-                    </Badge>
-                  </TableCell>
-                  <TableCell>
-                    {/* Keelstone: the flex box is inside the cell; a flex cell lost its
+        <>
+          <MaxKeyAge organizationId={organizationId} />
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t("Name")}</TableHead>
+                <TableHead>{t("Key")}</TableHead>
+                <TableHead>{t("Scopes")}</TableHead>
+                <TableHead>{t("Age")}</TableHead>
+                <TableHead>{t("Last used")}</TableHead>
+                <TableHead>{t("Expires")}</TableHead>
+                <TableHead>{t("Status")}</TableHead>
+                <TableHead />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {(keys ?? []).map((key) => {
+                const state = apiKeyState(key)
+                return (
+                  <TableRow key={key.id}>
+                    <TableCell className="font-medium">{key.name}</TableCell>
+                    <TableCell className="font-mono">{key.prefix}</TableCell>
+                    {/* Keelstone: the scopes wrap, so the actions stay in view on a laptop screen. */}
+                    <TableCell wrap>{key.scopes.join(", ")}</TableCell>
+                    <TableCell>
+                      {formatDays(ageInDays(key.created_at))}
+                    </TableCell>
+                    <TableCell>{formatDateTime(key.last_used_at)}</TableCell>
+                    <TableCell>
+                      {formatDateTime(key.expires_at)}
+                      {policy &&
+                        expiresSoon(key, policy.expiry_warning_days) && (
+                          <StatusLabel
+                            tone="warning"
+                            label={t("Expires soon")}
+                            title={t("Rotate it before it expires.")}
+                          />
+                        )}
+                    </TableCell>
+                    <TableCell>
+                      <Badge
+                        variant={state === "active" ? "default" : "secondary"}
+                      >
+                        {t(STATE_LABELS[state])}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      {/* Keelstone: the flex box is inside the cell; a flex cell lost its
                         vertical alignment with the rest of the row. */}
-                    {state === "active" && (
-                      <div className="flex gap-2">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => rotate.mutate(key.id)}
-                        >
-                          {t("Rotate")}
-                        </Button>
-                        <RevokeApiKey
-                          organizationId={organizationId}
-                          keyId={key.id}
-                        />
-                      </div>
-                    )}
-                  </TableCell>
-                </TableRow>
-              )
-            })}
-          </TableBody>
-        </Table>
+                      {state === "active" && (
+                        <div className="flex gap-2">
+                          <RotateApiKey
+                            organizationId={organizationId}
+                            keyId={key.id}
+                            keyName={key.name}
+                            renewedExpiresAt={key.renewed_expires_at}
+                            onRotated={onToken}
+                          />
+                          <RevokeApiKey
+                            organizationId={organizationId}
+                            keyId={key.id}
+                          />
+                        </div>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                )
+              })}
+            </TableBody>
+          </Table>
+        </>
       )}
     </div>
   )

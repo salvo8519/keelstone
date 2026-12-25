@@ -24,7 +24,7 @@ on every change, not written once.
 | Session protection | A.8.5, A.8.26 | CC6.1, CC6.7 | Browser tokens in HttpOnly, SameSite cookies, out of reach of page scripts; cookie-authenticated writes and WebSockets accepted only from trusted origins (CSRF) | `app/core/session_cookies.py`, `tests/test_session_cookies.py` |
 | Session lifetime and revocation | A.8.5, A.5.15 | CC6.1, CC6.3 | Every session a row in PostgreSQL under row level security; absolute and idle lifetimes; per-device sign-out; an ending survives a Redis restart and stops the session's access tokens at once; a member's access to one organization can be suspended | `app/services/session.py`, `app/services/member.py`, `tests/test_session_registry_postgres.py`, `tests/test_access_revocation_postgres.py`, `tests/test_member_suspension_postgres.py` |
 | Machine identities | A.5.16, A.8.5 | CC6.2 | CI jobs authenticate with their platform's OpenID Connect token against a configured trust (issuer, audience, repository, branch); credentials expire within the hour and stop when their trust is removed, moved or changed | `app/core/workload_identity.py`, `tests/test_workload_identity.py` |
-| API key lifecycle | A.5.18 | CC6.2 | Per organization, with scopes, expiry, rotation with a grace period, revocation and rate limits | `app/services/api_key.py`, `tests/test_api_keys.py` |
+| API key lifecycle | A.5.18 | CC6.2 | Per organization, with scopes, expiry, an optional maximum age, rotation with a chosen overlap, expiry reminders to the managers, revocation and rate limits | `app/services/api_key.py`, `tests/test_api_keys.py`, `tests/test_api_key_routes_postgres.py` |
 
 ## Cryptography and data protection
 
