@@ -812,7 +812,9 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     # KEY_LINEAGE_TRIGGER at its creation).
     # Keelstone (block C, #70): and the threshold its managers were reminded of, written by the
     # daily retention task (app/repositories/api_key.py, ``queue_expiry_reminders``).
-    "api_keys": ("organization_id", "lineage_id", "expiry_reminder_days"),
+    # Keelstone (#70, k0026): and its expiry, set at its issue: no one extends or removes the
+    # expiry of a key; a rotation issues a new one.
+    "api_keys": ("organization_id", "lineage_id", "expiry_reminder_days", "expires_at"),
     "conversation_shares": ("shared_by",),
     # Keelstone (#88): where a chat file lives is set at its upload.
     "chat_files": ("user_id", "organization_id", "stored_object_id"),

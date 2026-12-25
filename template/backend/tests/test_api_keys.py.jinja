@@ -14,6 +14,7 @@ from app.core import api_keys, i18n
 from app.core.config import settings
 from app.main import app
 from app.schemas.api_key import ApiKeyCreate, ApiKeyPolicy, ApiKeyPolicyUpdate, ApiKeyRotate
+from app.services.api_key import IssuedKey
 
 
 def test_token_round_trip() -> None:
@@ -124,7 +125,7 @@ async def admin_client():
     user = MagicMock(id=uuid4())
     service = MagicMock()
     service.list_for_organization = AsyncMock(return_value=[_key()])
-    service.create = AsyncMock(return_value=(_key(), "key_abcdefghijkl.the-secret"))
+    service.create = AsyncMock(return_value=IssuedKey(_key(), "key_abcdefghijkl.the-secret", None))
     service.revoke = AsyncMock(return_value=_key(revoked_at=datetime.now(UTC)))
     require_admin = deps.RequireAdminPlus.__metadata__[0].dependency
     app.dependency_overrides[require_admin] = lambda: org
@@ -192,7 +193,7 @@ async def test_a_rotation_renews_unless_it_names_an_expiry(admin_client) -> None
     client, service, org, user = admin_client
     key_id = uuid4()
     url = f"{settings.API_V1_STR}/api-keys/{key_id}/rotate"
-    service.rotate = AsyncMock(return_value=(_key(), "key_abcdefghijkl.the-secret"))
+    service.rotate = AsyncMock(return_value=IssuedKey(_key(), "key_abcdefghijkl.the-secret", None))
     later = datetime.now(UTC) + timedelta(days=45)
     for body, expiry in (
         ({"grace_minutes": 180}, RENEW),
@@ -262,6 +263,40 @@ def test_an_expiry_is_refused_in_the_past_or_beyond_the_longest_lifetime() -> No
     assert api_keys.expiry_problem(longest + timedelta(seconds=1), now) is not None
     assert api_keys.out_of_bounds(5, 1, 10) is None
     assert api_keys.out_of_bounds(11, 1, 10) == "must be from 1 to 10"
+
+
+def test_a_maximum_age_out_of_the_bounds_caps_at_the_longest_lifetime() -> None:
+    """Keelstone (#70, security review M1): a maximum stored out of the bounds (written before
+    k0026, or by hand) does not overflow the expiry of a key; it counts as the longest lifetime."""
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    longest = now + timedelta(days=api_keys.MAX_KEY_LIFETIME_DAYS)
+    assert api_keys.capped_expiry(None, now, 2_147_483_647) == longest
+    assert api_keys.replacement_expiry(now - timedelta(days=1), None, now, 2_147_483_647) == longest
+
+
+def test_the_periods_are_whole_numbers_and_nothing_else() -> None:
+    """Keelstone (#70, security review L2): no string, float or boolean passes for a number."""
+    for value in ("60", 60.0, True):
+        with pytest.raises(ValidationError):
+            ApiKeyRotate.model_validate({"grace_minutes": value})
+    for value in ("90", 90.0, True):
+        with pytest.raises(ValidationError):
+            ApiKeyPolicyUpdate.model_validate({"max_age_days": value})
+
+
+@pytest.mark.anyio
+async def test_the_answer_of_a_creation_says_whether_the_expiry_asked_was_capped(admin_client) -> None:
+    """Keelstone (#70, security review L1)."""
+    client, service, *_ = admin_client
+    asked = datetime.now(UTC) + timedelta(days=400)
+    given = datetime.now(UTC) + timedelta(days=90)
+    service.create = AsyncMock(return_value=IssuedKey(_key(expires_at=given), "key_abcdefghijkl.s", asked))
+    body = (await client.post(f"{settings.API_V1_STR}/api-keys", json={"name": "ci", "scopes": ["agent:run"]})).json()
+    assert body["expires_at_capped"] is True
+    assert datetime.fromisoformat(body["requested_expires_at"]) == asked
+    service.create = AsyncMock(return_value=IssuedKey(_key(expires_at=given), "key_abcdefghijkl.s", given))
+    body = (await client.post(f"{settings.API_V1_STR}/api-keys", json={"name": "ci", "scopes": ["agent:run"]})).json()
+    assert body["expires_at_capped"] is False
 
 
 def test_a_renewal_never_runs_past_the_longest_lifetime() -> None:

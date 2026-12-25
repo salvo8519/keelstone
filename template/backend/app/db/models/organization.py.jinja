@@ -220,6 +220,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func, text
 
+from app.core.api_keys import MAX_KEY_LIFETIME_DAYS, MIN_MAX_AGE_DAYS
 from app.db.base import Base, TimestampMixin
 
 
@@ -248,11 +249,13 @@ class InvitationStatus(enum.StrEnum):
 
 # Keelstone (#88): the unique index of personal organizations (k0023).
 PERSONAL_ORGANIZATION_INDEX = "organizations_personal_creator_key"
-# Keelstone (block C, #70, k0025): a maximum age of API keys is a positive number of days. The API
-# accepts MIN_MAX_AGE_DAYS to MAX_KEY_LIFETIME_DAYS (app/core/api_keys.py); the database only
-# refuses a value that would make every key expire at once.
+# Keelstone (block C, #70, k0025, k0026): a maximum age of API keys lies from MIN_MAX_AGE_DAYS to
+# MAX_KEY_LIFETIME_DAYS (app/core/api_keys.py, the one source of the bounds the API applies too):
+# a larger value overflowed the expiry of every key of the organization.
 KEY_MAX_AGE_CONSTRAINT = "api_key_max_age_days"
-KEY_MAX_AGE_CHECK = "api_key_max_age_days IS NULL OR api_key_max_age_days > 0"
+KEY_MAX_AGE_CHECK = (
+    f"api_key_max_age_days IS NULL OR api_key_max_age_days BETWEEN {MIN_MAX_AGE_DAYS} AND {MAX_KEY_LIFETIME_DAYS}"
+)
 
 
 class Organization(Base, TimestampMixin):

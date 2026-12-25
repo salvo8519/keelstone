@@ -9,7 +9,9 @@ import {
   CUSTOM,
   dateInputValue,
   defaultExpiryChoice,
+  endOfDay,
   expiryPresets,
+  lastCustomDay,
   latestExpiry,
   maxAgeChoice,
   maxGraceHours,
@@ -72,6 +74,20 @@ describe("the expiry of a key", () => {
   test("is at most the maximum age, else the longest lifetime", () => {
     assert.equal(latestExpiry(capped, now).getTime(), now + 45 * DAY_MS)
     assert.equal(latestExpiry(policy, now).getTime(), now + 3650 * DAY_MS)
+    // A maximum out of the bounds counts as the longest lifetime (no RangeError).
+    const far = { ...policy, max_age_days: 2_147_483_647 }
+    assert.equal(latestExpiry(far, now).getTime(), now + 3650 * DAY_MS)
+    assert.equal(dateInputValue(lastCustomDay(far, now)).length, 10)
+  })
+
+  test("offers custom days whose end lies within the latest expiry", () => {
+    // At noon the latest expiry falls at noon too: its day ends after it, the day before does not.
+    const last = lastCustomDay(capped, now)
+    assert.equal(
+      dateInputValue(last),
+      dateInputValue(new Date(now + 44 * DAY_MS)),
+    )
+    assert.ok(endOfDay(last).getTime() <= latestExpiry(capped, now).getTime())
   })
 
   test("resolves a preset, none, a renewal and a custom date", () => {
@@ -81,19 +97,31 @@ describe("the expiry of a key", () => {
     assert.deepEqual(resolveExpiry(NONE, "", policy, now), { expiresAt: null })
     assert.deepEqual(resolveExpiry(RENEW, "", policy, now), { renew: true })
     const tomorrow = dateInputValue(new Date(now + DAY_MS))
+    const day = parseDateInput(tomorrow)
+    assert.ok(day)
     assert.deepEqual(resolveExpiry(CUSTOM, tomorrow, capped, now), {
-      expiresAt: parseDateInput(tomorrow),
+      expiresAt: endOfDay(day),
     })
   })
 
-  test("refuses a custom date that is malformed, not after today or beyond the maximum", () => {
+  test("a custom date means valid through that day, today included", () => {
     const today = dateInputValue(new Date(now))
-    const beyond = dateInputValue(new Date(now + 46 * DAY_MS))
-    const last = dateInputValue(new Date(now + 45 * DAY_MS))
+    const resolved = resolveExpiry(CUSTOM, today, capped, now)
+    assert.ok("expiresAt" in resolved && resolved.expiresAt)
+    assert.equal(resolved.expiresAt.getHours(), 23)
+    assert.equal(resolved.expiresAt.getMinutes(), 59)
+    assert.equal(dateInputValue(resolved.expiresAt), today)
+  })
+
+  test("refuses a custom date that is malformed, before today or beyond the maximum", () => {
+    const yesterday = dateInputValue(new Date(now - DAY_MS))
+    // Valid through the day of the latest expiry would end after it, at noon.
+    const beyond = dateInputValue(new Date(now + 45 * DAY_MS))
+    const last = dateInputValue(new Date(now + 44 * DAY_MS))
     assert.deepEqual(resolveExpiry(CUSTOM, "", capped, now), {
       problem: "invalid",
     })
-    assert.deepEqual(resolveExpiry(CUSTOM, today, capped, now), {
+    assert.deepEqual(resolveExpiry(CUSTOM, yesterday, capped, now), {
       problem: "past",
     })
     assert.deepEqual(resolveExpiry(CUSTOM, beyond, capped, now), {

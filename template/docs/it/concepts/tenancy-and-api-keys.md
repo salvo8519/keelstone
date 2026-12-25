@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: d480742919ff -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 8c80b3b6c433 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -335,8 +335,22 @@ limite sono definiti una sola volta in `app/core/api_keys.py` e restituiti da
 creazione o alla rotazione, deve essere nel futuro ed entro `MAX_KEY_LIFETIME_DAYS` (3650 giorni);
 altrimenti l'API risponde `422` (`400` dal servizio per un altro chiamante). Una scadenza
 successiva alla durata massima dell'organizzazione non viene rifiutata: viene limitata alla durata
-massima, l'unica regola di creazione e rotazione, e la risposta indica la scadenza assegnata.
-L'interfaccia non propone una data successiva. La voce di audit
+massima, l'unica regola di creazione e rotazione. La risposta di una creazione o di una
+rotazione indica la scadenza assegnata (`expires_at`), quella richiesta (`requested_expires_at`;
+per una rotazione che mantiene la durata, quella rinnovata) e se la durata massima l'ha limitata
+(`expires_at_capped`), così un client sa che la sua richiesta è stata accorciata; le voci di audit
+`api_key.created` e `api_key.rotated` registrano gli stessi tre valori (`expires_at`,
+`requested_expires_at`, `capped`). L'interfaccia non propone una data successiva. Una data
+personalizzata significa valida fino a quel giorno compreso: la chiave scade alla fine del giorno
+locale scelto, e il campo lo dice ("valida fino al"). La sovrapposizione e la durata massima sono
+numeri interi: una stringa, un decimale o un booleano vengono rifiutati (`422`).
+
+Anche il database applica i limiti, per una scrittura che non passa dall'API. Il vincolo di
+`organizations.api_key_max_age_days` accetta da `MIN_MAX_AGE_DAYS` a `MAX_KEY_LIFETIME_DAYS`,
+ricavati dalle costanti (migrazione `k0026`); una chiave non scade mai all'infinito; e la scadenza
+di una chiave, una volta emessa, è bloccata per il login applicativo (`FROZEN_COLUMNS` in
+`app/db/tenancy.py`): un amministratore non può estenderla né toglierla, nemmeno in SQL. Una
+rotazione emette invece una chiave nuova. La voce di audit
 `api_key.rotated` registra la scadenza della sostitutiva (`expires_at`) e quella della chiave che
 sostituisce (`previous_expires_at`).
 

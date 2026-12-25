@@ -25,9 +25,19 @@ from app.schemas.api_key import (
     ApiKeyRotate,
     ApiKeyScope,
 )
-from app.services.api_key import RENEW
+from app.services.api_key import RENEW, IssuedKey
 
 router = APIRouter()
+
+
+def _created(issued: IssuedKey) -> ApiKeyCreated:
+    """The answer of a creation or rotation: the key, its token and whether its expiry was capped."""
+    return ApiKeyCreated(
+        **ApiKeyRead.model_validate(issued.key).model_dump(),
+        token=issued.token,
+        requested_expires_at=issued.requested_expires_at,
+        expires_at_capped=issued.capped,
+    )
 
 
 @router.get("/scopes", response_model=list[ApiKeyScope])
@@ -64,8 +74,7 @@ async def create_api_key(
     data: ApiKeyCreate, org: RequireAdminPlus, user: CurrentUser, service: ApiKeySvc
 ) -> Any:
     """Create a key. The token is in this response only: store it now."""
-    key, token = await service.create(organization_id=org.id, user_id=user.id, data=data)
-    return ApiKeyCreated(**ApiKeyRead.model_validate(key).model_dump(), token=token)
+    return _created(await service.create(organization_id=org.id, user_id=user.id, data=data))
 
 
 @router.post("/{key_id}/rotate", response_model=ApiKeyCreated, status_code=status.HTTP_201_CREATED)
@@ -79,14 +88,14 @@ async def rotate_api_key(
     """Replace a key; the old one keeps working for ``grace_minutes``. The replacement has the
     lifetime of the old key from now, or the ``expires_at`` given (null: no expiry), within the
     maximum key age."""
-    key, token = await service.rotate(
+    issued = await service.rotate(
         organization_id=org.id,
         key_id=key_id,
         user_id=user.id,
         grace=timedelta(minutes=data.grace_minutes),
         expires_at=RENEW if data.renews else data.expires_at,
     )
-    return ApiKeyCreated(**ApiKeyRead.model_validate(key).model_dump(), token=token)
+    return _created(issued)
 
 
 @router.delete("/{key_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)

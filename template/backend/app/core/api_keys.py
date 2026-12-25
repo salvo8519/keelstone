@@ -119,10 +119,12 @@ def loosens(current_days: int | None, new_days: int | None) -> bool:
 
 
 def capped_expiry(expires_at: datetime | None, now: datetime, max_age_days: int | None) -> datetime | None:
-    """``expires_at`` of a key issued at ``now``, no later than ``now`` plus the maximum age."""
+    """``expires_at`` of a key issued at ``now``, no later than ``now`` plus the maximum age. A
+    maximum out of the bounds (stored before k0026 bounded the column) counts as the nearest
+    bound, so no stored value overflows the expiry."""
     if max_age_days is None:
         return expires_at
-    limit = now + timedelta(days=max_age_days)
+    limit = now + timedelta(days=min(max(max_age_days, MIN_MAX_AGE_DAYS), MAX_KEY_LIFETIME_DAYS))
     return limit if expires_at is None else min(expires_at, limit)
 
 

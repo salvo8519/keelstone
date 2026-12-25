@@ -7,7 +7,7 @@ known key (wrong secret, revoked, expired, missing scope).
 
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -47,11 +47,33 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+class IssuedKey(NamedTuple):
+    """Keelstone (#70): a key just issued, its token (shown once) and the expiry asked for, which
+    the organization's maximum age may have capped (``capped``)."""
+
+    key: ApiKey
+    token: str
+    requested_expires_at: datetime | None
+
+    @property
+    def capped(self) -> bool:
+        return self.key.expires_at != self.requested_expires_at
+
+
 class Renew:
     """Keelstone (#70): a rotation that keeps the duration of the key it replaces."""
 
 
 RENEW = Renew()
+
+
+def _expiry_details(issued: IssuedKey) -> dict[str, object]:
+    """The audit of an issued key's expiry: the one given, the one asked for, whether it was capped."""
+    return {
+        "expires_at": _iso(issued.key.expires_at),
+        "requested_expires_at": _iso(issued.requested_expires_at),
+        "capped": issued.capped,
+    }
 
 
 def _issued_expiry(requested: datetime | None, now: datetime, max_age_days: int | None) -> datetime | None:
@@ -198,7 +220,7 @@ class ApiKeyService:
 
     async def create(
         self, *, organization_id: UUID, user_id: UUID, data: ApiKeyCreate
-    ) -> tuple[ApiKey, str]:
+    ) -> IssuedKey:
         now = _now()
         key, token = await self._issue(
             organization_id=organization_id,
@@ -207,8 +229,9 @@ class ApiKeyService:
             scopes=data.scopes,
             expires_at=_issued_expiry(data.expires_at, now, await self._max_age_days(organization_id)),
         )
-        await self._audit(key, "created", user_id, scopes=key.scopes)
-        return key, token
+        issued = IssuedKey(key, token, data.expires_at)
+        await self._audit(key, "created", user_id, scopes=key.scopes, **_expiry_details(issued))
+        return issued
 
     async def list_for_organization(self, organization_id: UUID) -> list[ApiKeyRead]:
         """The keys of the organization, each saying whether its creator is still a member in force."""
@@ -257,7 +280,7 @@ class ApiKeyService:
         user_id: UUID,
         grace: timedelta,
         expires_at: datetime | Renew | None = RENEW,
-    ) -> tuple[ApiKey, str]:
+    ) -> IssuedKey:
         """Issue a replacement with the same name and scopes; the old key ends after ``grace``, from
         none to ``MAX_ROTATION_GRACE``. By default (``RENEW``) the replacement has the lifetime of
         the old key from now (``api_keys.replacement_expiry``); otherwise it expires at
@@ -278,9 +301,10 @@ class ApiKeyService:
             )
         max_age_days = await self._max_age_days(organization_id)
         if isinstance(expires_at, Renew):
-            new_expiry = api_keys.replacement_expiry(old.created_at, old.expires_at, now, max_age_days)
+            requested = api_keys.replacement_expiry(old.created_at, old.expires_at, now, None)
+            new_expiry = api_keys.capped_expiry(requested, now, max_age_days)
         else:
-            new_expiry = _issued_expiry(expires_at, now, max_age_days)
+            requested, new_expiry = expires_at, _issued_expiry(expires_at, now, max_age_days)
         await api_key_repo.continue_lineage(self.db, old.lineage_id)
         new, token = await self._issue(
             organization_id=organization_id,
@@ -291,6 +315,7 @@ class ApiKeyService:
             lineage_id=old.lineage_id,
         )
         await api_key_repo.continue_lineage(self.db, None)
+        issued = IssuedKey(new, token, requested)
         await api_key_repo.update(self.db, old, revoked_at=now + grace, replaced_by_id=new.id)
         await self._audit(
             new,
@@ -298,10 +323,10 @@ class ApiKeyService:
             user_id,
             previous=old.prefix,
             grace_seconds=int(grace.total_seconds()),
-            expires_at=_iso(new.expires_at),
             previous_expires_at=_iso(old.expires_at),
+            **_expiry_details(issued),
         )
-        return new, token
+        return issued
 
     async def authenticate(self, token: str) -> ApiKey:
         """The key a token stands for, if it may be used now; AuthenticationError otherwise."""

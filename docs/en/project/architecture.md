@@ -84,7 +84,7 @@ Every rule below is declared in `app/db/tenancy.py` and applied by
 `segregation_statements(tables)`. A migration that changes a rule calls
 `segregation_statements` again, so the migration in the "Installed by" column is the first one
 that applies the rule; each later rules migration (`k0006`, `k0008`, `k0010`, `k0012`, `k0013`,
-`k0015`, `k0020` to `k0025`) applies it again. Counts on the Pydantic Deep render, the largest:
+`k0015`, `k0020` to `k0026`) applies it again. Counts on the Pydantic Deep render, the largest:
 23 tables with policies, 63 policy declarations, 45 security functions, 10 triggers.
 
 ### Roles, grants and column privileges
@@ -99,7 +99,7 @@ that applies the rule; each later rules migration (`k0006`, `k0008`, `k0010`, `k
 | `READ_ONLY_TABLES`: `SELECT` only | Usage cannot be forged | `usage_events`, `usage_daily` | `k0022` | `test_usage_is_read_by_the_admins_of_its_organization_only`, `test_a_partition_created_by_the_task_is_not_readable_by_the_application_login` |
 | `UNISOLATED_TABLES` | Billing tables closed (upstream, billing is off in every answer set) | `subscription`, `credit_transaction`, `usage_event` | Not rendered | `test_every_table_has_policies_or_a_reason_to_be_closed` |
 | `HIDDEN_COLUMNS` | Password hashes are read in system sessions only | `users.hashed_password` | `k0004` | `test_password_hashes_are_hidden_from_the_application` |
-| `FROZEN_COLUMNS`: `UPDATE` granted on every other column | Owner, tenant, location and grants of a row are set at creation or by the system | 14 tables, 61 columns | `k0004` and the migration that adds each column | 44 columns attacked by a test; **17 without a test**: `users.oauth_provider`, `users.external_user_id`, `users.purge_started_at`, `chat_files.user_id`, `chat_files.organization_id`, `chat_files.stored_object_id`, `stored_objects.user_id`, `stored_objects.previous_backend`, `stored_objects.previous_key`, `rag_documents.knowledge_base_id`, `rag_documents.collection_name`, `projects.container_name`, `projects.volume_name`, `user_sessions.created_at`, `user_sessions.last_seen_at`, `user_sessions.user_agent`, `user_sessions.ip_prefix` |
+| `FROZEN_COLUMNS`: `UPDATE` granted on every other column | Owner, tenant, location and grants of a row are set at creation or by the system | 14 tables, 62 columns | `k0004` and the migration that adds each column | 45 columns attacked by a test; **17 without a test**: `users.oauth_provider`, `users.external_user_id`, `users.purge_started_at`, `chat_files.user_id`, `chat_files.organization_id`, `chat_files.stored_object_id`, `stored_objects.user_id`, `stored_objects.previous_backend`, `stored_objects.previous_key`, `rag_documents.knowledge_base_id`, `rag_documents.collection_name`, `projects.container_name`, `projects.volume_name`, `user_sessions.created_at`, `user_sessions.last_seen_at`, `user_sessions.user_agent`, `user_sessions.ip_prefix` |
 | `NON_DECREASING_COLUMNS` (`refuse_decrease` trigger) | Ended sessions and voided links do not come back | `users.token_epoch`, `users.magic_link_epoch` | `k0009` | `test_a_user_cannot_revive_ended_sessions_or_change_the_address` |
 
 The frozen-column count is a lower bound of what is missing: a column counts as tested when a

@@ -8,6 +8,7 @@ These tests ensure that:
 
 import subprocess
 import sys
+import uuid
 
 import pytest
 
@@ -775,3 +776,56 @@ class TestMigrations:
         finally:
             self._alembic("upgrade", "head")
         assert state() == (True, 1, 1, True, 1)
+
+    def test_key_period_bounds_migration_and_its_downgrade(self):
+        """Keelstone (#70, k0026): the database bounds the maximum key age with the constants of
+        app/core/api_keys.py, refuses an infinite key expiry and freezes the expiry of a key for
+        the application login; out-of-bounds values already stored are brought within the bounds.
+        The downgrade writes the check of k0025 back, drops the new one and unfreezes the expiry."""
+        from app.core.api_keys import MAX_KEY_LIFETIME_DAYS
+        from app.db.tenancy import TENANT_ROLE
+
+        def state() -> tuple:
+            (frozen,) = self._sql(
+                "SELECT NOT has_column_privilege(:r, 'api_keys', 'expires_at', 'UPDATE')", r=TENANT_ROLE
+            )[0]
+            checks = sorted(
+                row[0]
+                for row in self._sql(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'c'"
+                    " AND conrelid IN ('organizations'::regclass, 'api_keys'::regclass)"
+                    " AND (pg_get_constraintdef(oid) LIKE '%api_key_max_age_days%'"
+                    "  OR pg_get_constraintdef(oid) LIKE '%isfinite%')"
+                )
+            )
+            return frozen, " ".join(checks)
+
+        self._alembic("upgrade", "head")
+        frozen, checks = state()
+        assert frozen and str(MAX_KEY_LIFETIME_DAYS) in checks and "isfinite" in checks, checks
+        try:
+            self._alembic("downgrade", "k0025_api_key_max_age")
+            frozen, checks = state()
+            assert not frozen and str(MAX_KEY_LIFETIME_DAYS) not in checks and "isfinite" not in checks, checks
+            assert "> 0" in checks
+            # Values the bounds refuse, stored before k0026, are brought within them by its upgrade.
+            org = self._sql(
+                "INSERT INTO organizations (id, name, slug, is_personal, populated, api_key_max_age_days)"
+                " VALUES (gen_random_uuid(), 'Far', :s, false, false, 2147483647) RETURNING id",
+                s=f"far-{uuid.uuid4().hex[:8]}",
+            )[0][0]
+            self._sql(
+                "INSERT INTO api_keys (id, organization_id, name, prefix, secret_hash, scopes, expires_at)"
+                " VALUES (gen_random_uuid(), :o, 'far', :p, 'x', '{}', 'infinity')",
+                o=org, p=f"key_{uuid.uuid4().hex[:12]}",
+            )
+            self._alembic("upgrade", "head")
+            assert self._sql(
+                "SELECT o.api_key_max_age_days, k.expires_at FROM organizations o JOIN api_keys k"
+                " ON k.organization_id = o.id WHERE o.id = :o",
+                o=org,
+            ) == [(MAX_KEY_LIFETIME_DAYS, None)]
+            self._sql("DELETE FROM organizations WHERE id = :o", o=org)
+        finally:
+            self._alembic("upgrade", "head")
+        assert state()[0]

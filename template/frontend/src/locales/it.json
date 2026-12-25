@@ -249,7 +249,6 @@
   "Keys created or rotated from now on have no maximum age. Existing keys keep their expiry.": "Le chiavi create o ruotate da ora in poi non hanno una durata massima. Le chiavi esistenti mantengono la loro scadenza.",
   "Without an overlap the old key stops at once: the systems that use it fail until they switch to the new key.": "Senza sovrapposizione la vecchia chiave smette subito di funzionare: i sistemi che la usano falliscono finché non passano alla nuova chiave.",
   "Apply": "Applica",
-  "Choose a day after today.": "Scegli un giorno successivo a oggi.",
   "Choose a day no later than {{date}}.": "Scegli un giorno non successivo al {{date}}.",
   "Custom date": "Data personalizzata",
   "Custom, in days": "Personalizzata, in giorni",
@@ -264,5 +263,7 @@
   "The key expires on {{date}}.": "La chiave scade il {{date}}.",
   "The maximum key age of this organization is {{age}}: a key expires by {{date}} at the latest.": "L'età massima delle chiavi di questa organizzazione è {{age}}: una chiave scade al più tardi il {{date}}.",
   "days": "giorni",
-  "hours": "ore"
+  "hours": "ore",
+  "Choose today or a later day.": "Scegli oggi o un giorno successivo.",
+  "The key is valid through {{date}}.": "La chiave è valida fino al {{date}} compreso."
 }

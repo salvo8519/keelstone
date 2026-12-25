@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: ce3d6e451031
+source_hash: 31772836a0ee
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -89,7 +89,7 @@ Ogni regola che segue è dichiarata in `app/db/tenancy.py` e applicata da
 `segregation_statements(tables)`. Una migrazione che cambia una regola chiama di nuovo
 `segregation_statements`, quindi la migrazione nella colonna "Installata da" è la prima che
 applica la regola; ogni migrazione di regole successiva (`k0006`, `k0008`, `k0010`, `k0012`,
-`k0013`, `k0015`, da `k0020` a `k0025`) la applica di nuovo. Conteggi sul render Pydantic
+`k0013`, `k0015`, da `k0020` a `k0026`) la applica di nuovo. Conteggi sul render Pydantic
 Deep, il più grande: 23 tabelle con policy, 63 dichiarazioni di policy, 45 funzioni di
 sicurezza, 10 trigger.
 
@@ -105,7 +105,7 @@ sicurezza, 10 trigger.
 | `READ_ONLY_TABLES`: solo `SELECT` | I consumi non si falsificano | `usage_events`, `usage_daily` | `k0022` | `test_usage_is_read_by_the_admins_of_its_organization_only`, `test_a_partition_created_by_the_task_is_not_readable_by_the_application_login` |
 | `UNISOLATED_TABLES` | Tabelle di fatturazione chiuse (upstream, la fatturazione è spenta in ogni insieme di risposte) | `subscription`, `credit_transaction`, `usage_event` | Non generata | `test_every_table_has_policies_or_a_reason_to_be_closed` |
 | `HIDDEN_COLUMNS` | Gli hash delle password si leggono solo in sessioni di sistema | `users.hashed_password` | `k0004` | `test_password_hashes_are_hidden_from_the_application` |
-| `FROZEN_COLUMNS`: `UPDATE` concesso su ogni altra colonna | Proprietario, tenant, posizione e permessi di una riga si fissano alla creazione o dal sistema | 14 tabelle, 61 colonne | `k0004` e la migrazione che aggiunge ciascuna colonna | 44 colonne attaccate da un test; **17 senza test**: `users.oauth_provider`, `users.external_user_id`, `users.purge_started_at`, `chat_files.user_id`, `chat_files.organization_id`, `chat_files.stored_object_id`, `stored_objects.user_id`, `stored_objects.previous_backend`, `stored_objects.previous_key`, `rag_documents.knowledge_base_id`, `rag_documents.collection_name`, `projects.container_name`, `projects.volume_name`, `user_sessions.created_at`, `user_sessions.last_seen_at`, `user_sessions.user_agent`, `user_sessions.ip_prefix` |
+| `FROZEN_COLUMNS`: `UPDATE` concesso su ogni altra colonna | Proprietario, tenant, posizione e permessi di una riga si fissano alla creazione o dal sistema | 14 tabelle, 62 colonne | `k0004` e la migrazione che aggiunge ciascuna colonna | 45 colonne attaccate da un test; **17 senza test**: `users.oauth_provider`, `users.external_user_id`, `users.purge_started_at`, `chat_files.user_id`, `chat_files.organization_id`, `chat_files.stored_object_id`, `stored_objects.user_id`, `stored_objects.previous_backend`, `stored_objects.previous_key`, `rag_documents.knowledge_base_id`, `rag_documents.collection_name`, `projects.container_name`, `projects.volume_name`, `user_sessions.created_at`, `user_sessions.last_seen_at`, `user_sessions.user_agent`, `user_sessions.ip_prefix` |
 | `NON_DECREASING_COLUMNS` (trigger `refuse_decrease`) | Sessioni concluse e link annullati non tornano | `users.token_epoch`, `users.magic_link_epoch` | `k0009` | `test_a_user_cannot_revive_ended_sessions_or_change_the_address` |
 
 Il conteggio delle colonne congelate è un limite inferiore di ciò che manca: una colonna conta

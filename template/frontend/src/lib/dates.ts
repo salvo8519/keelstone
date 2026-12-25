@@ -5,6 +5,10 @@ import { type DurationUnit, durationParts, MINUTES } from "@/lib/durations"
 export const formatDateTime = (value?: string | null): string =>
   value ? new Date(value).toLocaleString(currentLanguage()) : "-"
 
+/** A day of the calendar, without the time. */
+export const formatDate = (value: Date): string =>
+  value.toLocaleDateString(currentLanguage())
+
 const ONE: Record<DurationUnit, string> = {
   minute: N_("1 minute"),
   hour: N_("1 hour"),

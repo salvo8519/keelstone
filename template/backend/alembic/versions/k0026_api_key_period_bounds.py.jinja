@@ -1,0 +1,86 @@
+{%- if enable_teams and use_postgresql %}
+"""bounds of the API key periods in the database (Keelstone, #70)
+
+Revision ID: k0026_api_key_period_bounds
+Revises: k0025_api_key_max_age
+Create Date: 2026-12-25T00:00:00+00:00
+
+The maximum age of an organization's keys lies from MIN_MAX_AGE_DAYS to MAX_KEY_LIFETIME_DAYS
+(app/core/api_keys.py, rendered into KEY_MAX_AGE_CHECK): k0025 only refused a value below one day,
+and a larger value written past the API overflowed the expiry of every key of the organization. A
+stored value above the bound is lowered to it, which tightens the policy.
+
+A key expires at a moment or never (NULL), never at infinity (KEY_EXPIRY_CHECK): a stored
+'infinity' becomes NULL (it never expired) and '-infinity' the time of the migration (it had
+expired). Its expiry is set when it is issued and frozen for the application login
+(FROZEN_COLUMNS of app/db/tenancy.py): an administrator cannot extend or remove it, a rotation
+issues a new key. The rules of API keys are applied again for the new column privileges.
+
+The downgrade writes the check of k0025 back, drops the check of the expiry and applies the rules
+of API keys without the frozen expiry: the stored values stay as the upgrade left them.
+"""
+
+from unittest.mock import patch
+
+import sqlalchemy as sa
+
+from alembic import op
+from app.core.api_keys import MAX_KEY_LIFETIME_DAYS
+from app.db import tenancy
+from app.db.models.api_key import KEY_EXPIRY_CHECK, KEY_EXPIRY_CONSTRAINT
+from app.db.models.organization import KEY_MAX_AGE_CHECK, KEY_MAX_AGE_CONSTRAINT
+from app.db.tenancy import segregation_statements
+
+revision = "k0026_api_key_period_bounds"
+down_revision = "k0025_api_key_max_age"
+branch_labels = None
+depends_on = None
+
+ORGANIZATIONS = "organizations"
+API_KEYS = "api_keys"
+MAX_AGE = tenancy.KEY_MAX_AGE_COLUMN
+EXPIRY = "expires_at"
+# The check of the maximum as k0025 wrote it, written here as it was then.
+PREVIOUS_MAX_AGE_CHECK = f"{MAX_AGE} IS NULL OR {MAX_AGE} > 0"
+
+
+def _apply() -> None:
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({API_KEYS}):
+        op.execute(statement)
+
+
+def _max_age_check(check: str) -> None:
+    name = op.f(f"{ORGANIZATIONS}_{KEY_MAX_AGE_CONSTRAINT}_check")
+    op.drop_constraint(name, ORGANIZATIONS, type_="check")
+    op.create_check_constraint(name, ORGANIZATIONS, check)
+
+
+def upgrade() -> None:
+    organizations = sa.table(ORGANIZATIONS, sa.column(MAX_AGE, sa.Integer()))
+    op.execute(
+        sa.update(organizations)
+        .where(organizations.c[MAX_AGE] > MAX_KEY_LIFETIME_DAYS)
+        .values({MAX_AGE: MAX_KEY_LIFETIME_DAYS})
+    )
+    _max_age_check(KEY_MAX_AGE_CHECK)
+    keys = sa.table(API_KEYS, sa.column(EXPIRY, sa.DateTime(timezone=True)))
+    expiry = keys.c[EXPIRY]
+    op.execute(
+        sa.update(keys)
+        .where(sa.not_(sa.func.isfinite(expiry)))
+        .values({EXPIRY: sa.case((expiry > sa.func.now(), sa.null()), else_=sa.func.now())})
+    )
+    op.create_check_constraint(
+        op.f(f"{API_KEYS}_{KEY_EXPIRY_CONSTRAINT}_check"), API_KEYS, KEY_EXPIRY_CHECK
+    )
+    _apply()
+
+
+def downgrade() -> None:
+    op.drop_constraint(op.f(f"{API_KEYS}_{KEY_EXPIRY_CONSTRAINT}_check"), API_KEYS, type_="check")
+    _max_age_check(PREVIOUS_MAX_AGE_CHECK)
+    frozen = tuple(column for column in tenancy.FROZEN_COLUMNS[API_KEYS] if column != EXPIRY)
+    with patch.dict(tenancy.FROZEN_COLUMNS, {API_KEYS: frozen}):
+        _apply()
+{%- endif %}

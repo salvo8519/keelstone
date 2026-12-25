@@ -317,8 +317,21 @@ resulting date and the limit in force under the field. Every preset and bound is
 duration. A requested expiry, at creation or rotation, must lie in the future and within
 `MAX_KEY_LIFETIME_DAYS` (3650 days); otherwise the API answers `422` (`400` from the service for
 another caller). An expiry later than the organization's maximum age is not refused: it is
-capped to the maximum, the one rule of creation and rotation, and the answer states the expiry
-given. The interface does not offer a later date. The audit entry `api_key.rotated`
+capped to the maximum, the one rule of creation and rotation. The answer of a creation or a
+rotation states the expiry given (`expires_at`), the one asked for (`requested_expires_at`; for a
+rotation that keeps the duration, the renewed one) and whether the maximum capped it
+(`expires_at_capped`), so a client knows its request was shortened; the audit entries
+`api_key.created` and `api_key.rotated` record the same three values (`expires_at`,
+`requested_expires_at`, `capped`). The interface does not offer a later date. A custom date
+means valid through that day: the key expires at the end of the local day chosen, and the field
+says so ("valid through"). The overlap and the maximum age are whole numbers: a string, a decimal
+or a boolean is refused (`422`).
+
+The database applies the bounds too, for a write that does not go through the API. The check of
+`organizations.api_key_max_age_days` accepts `MIN_MAX_AGE_DAYS` to `MAX_KEY_LIFETIME_DAYS`, rendered
+from the constants (migration `k0026`); a key never expires at infinity; and the expiry of a key
+is frozen for the application login once it is issued (`FROZEN_COLUMNS` in `app/db/tenancy.py`):
+an administrator cannot extend or remove it, even in SQL. A rotation issues a new key instead. The audit entry `api_key.rotated`
 records the expiry of the replacement (`expires_at`) and of the key it replaces
 (`previous_expires_at`).
 

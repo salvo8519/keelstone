@@ -1290,10 +1290,10 @@ async def test_the_api_keys_of_a_scheduled_account_are_suspended_until_the_cance
     bob = await _user(database, "bob@example.com")
     team = await _team(database, "Team", owner=ada.id, members={bob.id: "owner"})
     async with database.system() as db:
-        _, token = await ApiKeyService(db).create(
+        _, token, _ = await ApiKeyService(db).create(
             organization_id=team, user_id=ada.id, data=ApiKeyCreate(name="ci", scopes=["agent:run"])
         )
-        _, bobs_token = await ApiKeyService(db).create(
+        _, bobs_token, _ = await ApiKeyService(db).create(
             organization_id=team, user_id=bob.id, data=ApiKeyCreate(name="bob", scopes=["agent:run"])
         )
         await db.commit()

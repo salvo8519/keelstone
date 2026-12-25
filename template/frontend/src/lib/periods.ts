@@ -33,6 +33,18 @@ export const parseDateInput = (value: string): Date | null => {
 export const addDays = (now: number, days: number): Date =>
   new Date(now + days * DAY_MS)
 
+/** The last moment of the local day of `moment`: a key valid through a day expires then. */
+export const endOfDay = (moment: Date): Date =>
+  new Date(
+    moment.getFullYear(),
+    moment.getMonth(),
+    moment.getDate(),
+    23,
+    59,
+    59,
+    999,
+  )
+
 /** A whole number written in a custom field, within `min` and `max`; otherwise null. */
 export const boundedInteger = (
   value: string,
@@ -52,9 +64,26 @@ export interface ExpiryPolicy {
   max_key_lifetime_days: number
 }
 
-/** The latest expiry a key issued at `now` may have: the maximum age, else the longest lifetime. */
+/**
+ * The latest expiry a key issued at `now` may have: the maximum age, else the longest lifetime. A
+ * maximum out of the bounds counts as the longest lifetime, as in the API (`capped_expiry`).
+ */
 export const latestExpiry = (policy: ExpiryPolicy, now: number): Date =>
-  addDays(now, policy.max_age_days ?? policy.max_key_lifetime_days)
+  addDays(
+    now,
+    Math.min(
+      policy.max_age_days ?? policy.max_key_lifetime_days,
+      policy.max_key_lifetime_days,
+    ),
+  )
+
+/** The last day a custom expiry may name: the key stays valid through it, within `latestExpiry`. */
+export const lastCustomDay = (policy: ExpiryPolicy, now: number): Date => {
+  const latest = latestExpiry(policy, now)
+  return endOfDay(latest).getTime() <= latest.getTime()
+    ? latest
+    : addDays(latest.getTime(), -1)
+}
 
 /** The expiry presets the organization allows: those within its maximum age. */
 export const expiryPresets = (policy: ExpiryPolicy): number[] =>
@@ -83,7 +112,8 @@ export type ResolvedExpiry =
 
 /**
  * The expiry of a choice made at `now`: a preset in days, a custom date, none, or a renewal. A
- * custom date must lie after today and no later than `latestExpiry`, the rule the API applies.
+ * custom date means valid through that day: the key expires at the end of the local day, which
+ * must lie in the future and no later than `latestExpiry`, the rule the API applies.
  */
 export const resolveExpiry = (
   choice: string,
@@ -94,12 +124,13 @@ export const resolveExpiry = (
   if (choice === RENEW) return { renew: true }
   if (choice === NONE) return { expiresAt: null }
   if (choice !== CUSTOM) return { expiresAt: addDays(now, Number(choice)) }
-  const date = parseDateInput(customDate)
-  if (!date) return { problem: "invalid" }
-  if (date.getTime() <= now) return { problem: "past" }
-  if (date.getTime() > latestExpiry(policy, now).getTime())
+  const day = parseDateInput(customDate)
+  if (!day) return { problem: "invalid" }
+  const expiresAt = endOfDay(day)
+  if (expiresAt.getTime() <= now) return { problem: "past" }
+  if (expiresAt.getTime() > latestExpiry(policy, now).getTime())
     return { problem: "beyond" }
-  return { expiresAt: date }
+  return { expiresAt }
 }
 
 /** What the API needs to state an overlap: its presets and its longest value. */

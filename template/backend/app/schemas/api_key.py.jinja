@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import AfterValidator, Field, field_validator
+from pydantic import AfterValidator, Field, StrictInt, field_validator
 
 from app.core.api_keys import (
     DEFAULT_ROTATION_GRACE,
@@ -72,7 +72,7 @@ class ApiKeyCreate(BaseSchema):
 
 
 class ApiKeyRotate(BaseSchema):
-    grace_minutes: Annotated[int, AfterValidator(_within(0, MAX_GRACE_MINUTES))] = Field(
+    grace_minutes: Annotated[StrictInt, AfterValidator(_within(0, MAX_GRACE_MINUTES))] = Field(
         default=minutes(DEFAULT_ROTATION_GRACE),
         description=(
             "How long the old key keeps working after rotation, in minutes: one of the presets "
@@ -99,7 +99,9 @@ class ApiKeyRotate(BaseSchema):
 class ApiKeyPolicyUpdate(BaseSchema):
     """The maximum age of the organization's keys, in days; none for no maximum (Keelstone, #70)."""
 
-    max_age_days: Annotated[int | None, AfterValidator(_within(MIN_MAX_AGE_DAYS, MAX_KEY_LIFETIME_DAYS))] = Field(
+    max_age_days: Annotated[
+        StrictInt | None, AfterValidator(_within(MIN_MAX_AGE_DAYS, MAX_KEY_LIFETIME_DAYS))
+    ] = Field(
         description=(
             f"None, one of the presets ({', '.join(map(str, MAX_AGE_CHOICES_DAYS))}) or any number of days from "
             f"{MIN_MAX_AGE_DAYS} to {MAX_KEY_LIFETIME_DAYS}."
@@ -151,6 +153,12 @@ class ApiKeyCreated(ApiKeyRead):
     """Returned once, at creation or rotation: store ``token`` now, it is not shown again."""
 
     token: str
+    # Keelstone (#70): the expiry asked for (at a rotation that keeps the duration, the renewed
+    # one) and whether the organization's maximum age capped it to ``expires_at``.
+    requested_expires_at: datetime | None = None
+    expires_at_capped: bool = Field(
+        default=False, description="Whether the maximum key age capped the expiry asked for to expires_at."
+    )
 
 
 class ApiKeyScope(BaseSchema):

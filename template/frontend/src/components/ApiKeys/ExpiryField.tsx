@@ -5,13 +5,14 @@
 import type { ApiKeyPolicy } from "@/client"
 import PresetOrCustom from "@/components/Common/PresetOrCustom"
 import { t } from "@/i18n"
-import { formatDateTime, formatDays } from "@/lib/dates"
+import { formatDate, formatDateTime, formatDays } from "@/lib/dates"
 import {
-  addDays,
   allowsNoExpiry,
+  CUSTOM,
   dateInputValue,
   type ExpiryProblem,
   expiryPresets,
+  lastCustomDay,
   latestExpiry,
   NONE,
   RENEW,
@@ -32,11 +33,11 @@ interface ExpiryFieldProps {
   disabled?: boolean
 }
 
-const problemText = (problem: ExpiryProblem, latest: Date): string => {
-  if (problem === "past") return t("Choose a day after today.")
+const problemText = (problem: ExpiryProblem, lastDay: Date): string => {
+  if (problem === "past") return t("Choose today or a later day.")
   if (problem === "beyond")
     return t("Choose a day no later than {{date}}.", {
-      date: formatDateTime(latest.toISOString()),
+      date: formatDate(lastDay),
     })
   return t("Enter a date.")
 }
@@ -58,6 +59,7 @@ const ExpiryField = ({
   disabled,
 }: ExpiryFieldProps) => {
   const latest = latestExpiry(policy, now)
+  const lastDay = lastCustomDay(policy, now)
   const resolved = resolveExpiry(choice, customDate, policy, now)
   const options = [
     ...(renewal ? [{ value: RENEW, label: t("Same duration as before") }] : []),
@@ -70,6 +72,11 @@ const ExpiryField = ({
   let result: string | null = null
   if ("renew" in resolved && resolved.renew)
     result = resultText(renewal?.expiresAt ?? null)
+  else if ("expiresAt" in resolved && resolved.expiresAt && choice === CUSTOM)
+    // A custom date means valid through that day: the key expires at its end.
+    result = t("The key is valid through {{date}}.", {
+      date: formatDate(resolved.expiresAt),
+    })
   else if ("expiresAt" in resolved)
     result = resultText(resolved.expiresAt?.toISOString() ?? null)
   return (
@@ -84,11 +91,11 @@ const ExpiryField = ({
       onCustomChange={onCustomDate}
       input={{
         kind: "date",
-        min: dateInputValue(addDays(now, 1)),
-        max: dateInputValue(latest),
+        min: dateInputValue(new Date(now)),
+        max: dateInputValue(lastDay),
       }}
       error={
-        "problem" in resolved ? problemText(resolved.problem, latest) : null
+        "problem" in resolved ? problemText(resolved.problem, lastDay) : null
       }
       hint={
         <>

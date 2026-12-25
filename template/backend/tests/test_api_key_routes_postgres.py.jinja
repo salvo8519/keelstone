@@ -109,7 +109,7 @@ async def _key(database: SegregatedDatabase, company: Company, *scopes: Scope, o
         creator = company.admin if org is None else (await db.execute(
             text("SELECT user_id FROM organization_members WHERE organization_id = :o"), {"o": org}
         )).scalar_one()
-        _, token = await ApiKeyService(db).create(
+        _, token, _ = await ApiKeyService(db).create(
             organization_id=org or company.id, user_id=creator, data=ApiKeyCreate(name="erp", scopes=list(scopes))
         )
         await db.commit()
@@ -283,7 +283,7 @@ async def _rotate(database: SegregatedDatabase, company: Company, header: dict[s
     """The replacement of the key of ``header``, rotated by the manager ``by``."""
     key_id = await _key_id(database, header)
     async with database.system() as db:
-        _, token = await ApiKeyService(db).rotate(
+        _, token, _ = await ApiKeyService(db).rotate(
             organization_id=company.id, key_id=key_id, user_id=by, grace=api_keys.DEFAULT_ROTATION_GRACE
         )
         await db.commit()
@@ -599,6 +599,72 @@ async def test_custom_periods_lie_within_the_bounds_and_the_maximum_key_age(
         with pytest.raises(BadRequestError, match="Grace period"):
             await service.rotate(organization_id=company.id, key_id=uuid.UUID(never.json()["id"]), user_id=company.owner,
                                  grace=api_keys.MAX_ROTATION_GRACE + timedelta(minutes=1))
+
+
+async def test_the_database_bounds_the_maximum_age_and_freezes_the_expiry_of_a_key(
+    client: AsyncClient, database: SegregatedDatabase, company: Company
+) -> None:
+    """Keelstone (#70, security review M1 and M2): past the API, an owner cannot store a maximum
+    age out of the bounds of app/core/api_keys.py (it overflowed every expiry of the
+    organization), an administrator cannot extend or remove the expiry of a key, and no key
+    expires at infinity."""
+    header = await _key(database, company, Scope.CONVERSATIONS_READ)
+    key_id = await _key_id(database, header)
+    with acting_as(Principal(user_id=company.owner, organization_id=company.id)):
+        for days in (0, api_keys.MAX_KEY_LIFETIME_DAYS + 1, 2_147_483_647):
+            async with database.app() as db:
+                with pytest.raises(DBAPIError, match="check"):
+                    await db.execute(
+                        text("UPDATE organizations SET api_key_max_age_days = :d WHERE id = :o"), {"d": days, "o": company.id}
+                    )
+        async with database.app() as db:
+            within = await db.execute(
+                text("UPDATE organizations SET api_key_max_age_days = :d WHERE id = :o"),
+                {"d": api_keys.MAX_KEY_LIFETIME_DAYS, "o": company.id},
+            )
+            assert within.rowcount == 1
+            await db.rollback()
+    with acting_as(Principal(user_id=company.admin, organization_id=company.id)):
+        for change in ("expires_at = now() + interval '9000 days'", "expires_at = NULL"):
+            async with database.app() as db:
+                with pytest.raises(DBAPIError, match="permission denied"):
+                    await db.execute(text(f"UPDATE api_keys SET {change} WHERE id = :k"), {"k": key_id})
+    async with database.system() as db:
+        with pytest.raises(DBAPIError, match="check"):
+            await db.execute(text("UPDATE api_keys SET expires_at = 'infinity' WHERE id = :k"), {"k": key_id})
+
+
+async def test_the_audit_and_the_answer_record_the_expiry_asked_and_whether_it_was_capped(
+    client: AsyncClient, database: SegregatedDatabase, company: Company
+) -> None:
+    """Keelstone (#70, security review M3 and L1): creation and rotation audit the expiry given,
+    the one asked for and whether the maximum age capped it; the answer says it too."""
+    owner = {**await _signed_in(database, company.owner), "X-Organization-Id": str(company.id)}
+    assert (await client.put(f"{API}/api-keys/policy", json={"max_age_days": 30}, headers=owner)).status_code == 200
+    now = datetime.now(UTC)
+    body = {"name": "erp", "scopes": ["conversations:read"]}
+    asked = now + timedelta(days=200)
+    capped = await client.post(f"{API}/api-keys", json={**body, "expires_at": asked.isoformat()}, headers=owner)
+    kept = await client.post(f"{API}/api-keys", json={**body, "expires_at": (now + timedelta(days=5)).isoformat()},
+                             headers=owner)
+    assert capped.json()["expires_at_capped"] is True and kept.json()["expires_at_capped"] is False
+    assert _close(capped.json()["requested_expires_at"], asked)
+    rotated = await client.post(f"{API}/api-keys/{kept.json()['id']}/rotate", json={"grace_minutes": 0}, headers=owner)
+    assert rotated.json()["expires_at_capped"] is False, rotated.text
+    async with database.system() as db:
+        audited = {
+            (action, details["prefix"]): details
+            for action, details in (await db.execute(text(
+                "SELECT action, details FROM app_admin_audit_logs WHERE action IN ('api_key.created', 'api_key.rotated')"
+            ))).all()
+        }
+    created = audited[("api_key.created", capped.json()["prefix"])]
+    assert created["expires_at"] == capped.json()["expires_at"].replace("Z", "+00:00")
+    assert created["requested_expires_at"] == capped.json()["requested_expires_at"].replace("Z", "+00:00")
+    assert created["capped"] is True
+    assert audited[("api_key.created", kept.json()["prefix"])]["capped"] is False
+    renewal = audited[("api_key.rotated", rotated.json()["prefix"])]
+    assert renewal["capped"] is False and renewal["requested_expires_at"] == renewal["expires_at"]
 
 
 async def test_an_organization_is_updated_only_in_the_organization_the_request_acts_in(

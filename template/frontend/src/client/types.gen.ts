@@ -293,6 +293,16 @@ export type ApiKeyCreated = {
      * Token
      */
     token: string;
+    /**
+     * Requested Expires At
+     */
+    requested_expires_at?: string | null;
+    /**
+     * Expires At Capped
+     *
+     * Whether the maximum key age capped the expiry asked for to expires_at.
+     */
+    expires_at_capped?: boolean;
 };
 
 /**
