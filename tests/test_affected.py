@@ -12,6 +12,7 @@ from affected import (
     CHECKS,
     DEFAULT_PROJECT,
     RELEASE_ONLY,
+    RULES,
     SHARED,
     TEMPLATE_RULES,
     TYPE_CHECKED_ANSWERS,
@@ -57,6 +58,33 @@ def test_shared_infrastructure_runs_everything(path: str) -> None:
     result = plan([path])
     assert set(DEFAULT_PROJECT) <= result.checks
     assert result.backend_tests is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "template/backend/alembic/versions/k0025_api_key_max_age.py.jinja",
+        "template/backend/alembic/versions/0016_user_onboarding_at.py",  # no Jinja block
+        "template/backend/app/db/tenancy.py.jinja",
+        "template/backend/app/db/models/mcp_connection.py",  # no Jinja block
+        "template/backend/tests/postgres.py.jinja",
+        "template/backend/tests/test_schema_equivalence_postgres.py.jinja",
+    ],
+)
+def test_a_change_to_the_rules_runs_the_schema_equivalence_on_both_projects(path: str) -> None:
+    """The equivalence of the migrated and the test schemas (#108): in the backend tests of the
+    default project and in the Pydantic Deep tests of the answers check."""
+    result = plan([path])
+    assert {"backend", "answers"} <= result.checks
+    tests = result.backend_tests
+    assert tests is None or "tests/test_schema_equivalence_postgres.py" in tests
+    tree = ast.parse((ROOT / "tests" / "test_generated.py").read_text(encoding="utf-8"))
+    deep_tests = next(
+        ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "PYDANTIC_DEEP_TESTS"
+    )
+    assert "tests/test_schema_equivalence_postgres.py" in deep_tests
 
 
 def test_a_backend_test_runs_itself() -> None:
@@ -114,7 +142,7 @@ def test_every_generated_test_belongs_to_a_check() -> None:
 def test_every_rule_matches_a_tracked_path() -> None:
     """A rule left behind by a rename would protect nothing."""
     tracked = _git.ls_files(others=True, cwd=ROOT)
-    patterns = [*SHARED, *(pattern for pattern, _ in TEMPLATE_RULES)]
+    patterns = [*SHARED, *RULES, *(pattern for pattern, _ in TEMPLATE_RULES)]
     stale = [p for p in patterns if not any(fnmatch(path, p) for path in tracked)]
     assert stale == []
 
