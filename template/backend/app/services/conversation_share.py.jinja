@@ -90,8 +90,6 @@ class ConversationShareService:
                 raise read_only_refusal(organization_id)
 {%- endif %}
 
-        share_token = None
-
         if generate_link:
 {%- if enable_teams and use_postgresql %}
             # Keelstone: the creator's membership is held until the link is committed, so that
@@ -119,7 +117,8 @@ class ConversationShareService:
                 ip_address=ip_address,
             )
 {%- endif %}
-            return {"share": share, "share_url": f"/shared/{share_token}"}
+            # Keelstone (#114): the token is in this answer only; the database keeps its hash.
+            return {"share": share, "share_token": share_token}
 
         if shared_with is None:
             raise NotFoundError(message="Must provide shared_with user ID or generate_link=true")
@@ -188,7 +187,7 @@ class ConversationShareService:
             raise AuthorizationError(message="Not authorized to revoke this share")
 
 {%- if enable_teams %}
-        if share.share_token is not None:
+        if share.share_token_hash is not None:
             conv = await conversation_repo.get_conversation_by_id(self.db, share.conversation_id)
             await _audit_link_revoked(
                 self.db, share, user_id, conv.organization_id if conv else None, ip_address
@@ -260,7 +259,6 @@ class ConversationShareService:
             "share": {
                 "id": str(share.id),
                 "permission": share.permission,
-                "share_token": share.share_token,
             },
         }
 

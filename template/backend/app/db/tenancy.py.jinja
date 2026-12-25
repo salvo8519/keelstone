@@ -839,7 +839,8 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     # Keelstone (#70, k0026): and its expiry, set at its issue: no one extends or removes the
     # expiry of a key; a rotation issues a new one.
     "api_keys": ("organization_id", "lineage_id", "expiry_reminder_days", "expires_at", "created_at"),
-    "conversation_shares": ("shared_by",),
+    # Keelstone (#114): and the hash of a public link's token, set at its creation.
+    "conversation_shares": ("shared_by", "share_token_hash"),
     # Keelstone (#88): where a chat file lives is set at its upload.
     "chat_files": ("user_id", "organization_id", "stored_object_id"),
     # Keelstone (block B): set by a trigger at the first membership, never by a request.
