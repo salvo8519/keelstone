@@ -1,11 +1,16 @@
 {%- if use_jwt %}
 """File upload service."""
 
+import asyncio
+import contextvars
+import functools
 import io
 import logging
+import os
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 {%- if use_all_pdf_parsers or use_llamaparse %}
-import os
 import tempfile
 {%- endif %}
 
@@ -26,11 +31,35 @@ from app.services.stored_object import ObjectOwner, StoredObjectService
 {%- if enable_teams and use_postgresql %}
 from app.services.member import require_writer
 {%- endif %}
-{%- if use_all_pdf_parsers or use_llamaparse %}
 from app.core.config import settings
-{%- endif %}
 
 logger = logging.getLogger(__name__)
+
+
+@functools.cache
+def parse_executor() -> ThreadPoolExecutor:
+    """Keelstone (#108): the threads that parse chat attachments, created once per process.
+
+    A pool of their own, of ``UPLOAD_PARSE_CONCURRENCY`` threads: parses never take the threads
+    of the default pool, which storage reads and writes use, and an upload that finds every
+    thread busy waits in the queue of the pool without holding the event loop.
+    """
+    return ThreadPoolExecutor(max_workers=settings.UPLOAD_PARSE_CONCURRENCY, thread_name_prefix="upload-parse")
+
+
+# A process forked after the pool was created (a server that forks its workers after importing
+# the application) inherits the pool but not its threads: its parses would wait forever. The
+# child starts with no pool and creates its own at its first parse.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=parse_executor.cache_clear)
+
+
+async def run_parser(parser: Callable[..., str | None], *args: Any) -> str | None:
+    """Run a synchronous parser in ``parse_executor``, with the context of the caller (as
+    ``asyncio.to_thread``), so its log lines keep the request they belong to."""
+    context = contextvars.copy_context()
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(parse_executor(), functools.partial(context.run, parser, *args))
 
 
 class FileUploadService:
@@ -75,19 +104,25 @@ class FileUploadService:
         """Parse file content based on file type.
 
         Returns extracted text content or None if parsing fails.
+
+        Keelstone (#108): the synchronous parsers (text, python-docx, PyMuPDF) run in the threads
+        of ``parse_executor``. Upstream ran them on the event loop of the request, so one large
+        PDF blocked every request and chat stream of the API process until it was parsed. Each
+        parse is bounded by ``MAX_UPLOAD_SIZE``, checked before the content is read and before it
+        is parsed, and the parses at once by ``UPLOAD_PARSE_CONCURRENCY``.
         """
         if file_type == "text":
-            return self._parse_text_content(data, mime_type)
+            return await run_parser(self._parse_text_content, data, mime_type)
 {%- if use_all_pdf_parsers %}
         elif file_type == "pdf":
             return await self._parse_pdf_content(data)
         elif file_type == "docx":
-            return self._parse_docx_content(data)
+            return await run_parser(self._parse_docx_content, data)
 {%- elif not use_llamaparse %}
         elif file_type == "pdf":
-            return self._parse_pdf_content(data)
+            return await run_parser(self._parse_pdf_content, data)
         elif file_type == "docx":
-            return self._parse_docx_content(data)
+            return await run_parser(self._parse_docx_content, data)
 {%- endif %}
         return None
 
@@ -126,7 +161,7 @@ class FileUploadService:
 
             if not settings.LLAMAPARSE_API_KEY:
                 logger.warning("LLAMAPARSE_API_KEY not set, falling back to PyMuPDF")
-                return self._parse_pdf_pymupdf(data)
+                return await run_parser(self._parse_pdf_pymupdf, data)
             with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
                 f.write(data)
                 temp_path = f.name
@@ -142,7 +177,7 @@ class FileUploadService:
                 os.unlink(temp_path)
         except Exception as e:
             logger.warning("LlamaParse PDF parsing failed: %s", e)
-            return self._parse_pdf_pymupdf(data)
+            return await run_parser(self._parse_pdf_pymupdf, data)
 
     async def _parse_pdf_liteparse(self, data: bytes) -> str | None:
         """Extract text from PDF using LiteParse.
@@ -175,7 +210,7 @@ class FileUploadService:
                 os.unlink(temp_path)
         except Exception as e:
             logger.warning("LiteParse PDF parsing failed: %s", e)
-            return self._parse_pdf_pymupdf(data)
+            return await run_parser(self._parse_pdf_pymupdf, data)
 
     async def _parse_pdf_content(self, data: bytes) -> str | None:
         """Parse PDF using the parser selected by CHAT_PDF_PARSER env var."""
@@ -185,7 +220,7 @@ class FileUploadService:
             return await self._parse_pdf_llamaparse(data)
         elif parser == "liteparse":
             return await self._parse_pdf_liteparse(data)
-        return self._parse_pdf_pymupdf(data)
+        return await run_parser(self._parse_pdf_pymupdf, data)
 
     @staticmethod
     def _parse_docx_content(data: bytes) -> str | None:
