@@ -205,6 +205,34 @@ async def test_the_turn_rate_limit_counts_each_person_in_each_organization(monke
     assert await agent_route.turn_rate_problem(websocket, user, first) is None
     assert await agent_route.turn_rate_problem(websocket, user, first) == AgentError.RATE_LIMITED
     assert await agent_route.turn_rate_problem(websocket, user, second) is None
+
+
+@pytest.mark.anyio
+async def test_organizations_do_not_multiply_the_turns_of_a_person(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keelstone (#88): a person's turns in every organization also count in one bucket of their
+    own (``AGENT_INVOCATION_PERSON``), so five organizations do not give five times the turns."""
+    from types import SimpleNamespace
+
+    from app.services.rate_limit.rules import DEFAULT_RATE_LIMITS, RateLimitCategory, RateLimitRule
+
+    default = DEFAULT_RATE_LIMITS[RateLimitCategory.AGENT_INVOCATION_PERSON]
+    assert (default.per_user, default.period_seconds) == (400, 86400)
+    monkeypatch.setitem(
+        DEFAULT_RATE_LIMITS, RateLimitCategory.AGENT_INVOCATION, RateLimitRule(per_user=2, period_seconds=60)
+    )
+    monkeypatch.setitem(
+        DEFAULT_RATE_LIMITS, RateLimitCategory.AGENT_INVOCATION_PERSON, RateLimitRule(per_user=3, period_seconds=60)
+    )
+    user = User(id=uuid.uuid4(), email="u@example.com", role="user", is_active=True)
+    websocket: Any = SimpleNamespace(client=None)
+
+    results = [
+        await agent_route.turn_rate_problem(websocket, user, organization)
+        for organization in [uuid.uuid4() for _ in range(5)]
+        for _ in range(2)
+    ]
+
+    assert results.count(None) == 3
 {%- endif %}
 {%- endif %}
 {%- endif %}

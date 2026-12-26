@@ -635,8 +635,10 @@ others), each counted per user, per organization or per client address in Redis.
 They are defined in code, in `DEFAULT_RATE_LIMITS` (`backend/app/services/rate_limit/rules.py`):
 change a limit there. No environment variable sets them.
 The agent turns of every chat{% if use_pydantic_deep %}, the agent chat and the project chats,{% endif %} count in one
-limit per person in each organization (`AGENT_INVOCATION`); a turn over it gets the
-`rate_limited` error before its prompt is stored.
+limit per person in each organization (`AGENT_INVOCATION`) and in one limit per person across
+organizations (`AGENT_INVOCATION_PERSON`, 400 a day), so that creating organizations does not
+multiply a person's turns; a turn over either gets the `rate_limited` error before its prompt is
+stored. A person creates at most 10 organizations a day (`ORGANIZATION_CREATE`).
 {%- if enable_rag %} The knowledge searches of a person (`/rag/search`) have
 their own limit per person in each organization (`RAG_SEARCH`); an API key counts in
 `API_KEY`.{% endif %}

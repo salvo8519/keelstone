@@ -34,7 +34,7 @@ from app.core.audit import record_audit
 from app.core.config import settings
 from app.core.exceptions import BudgetExhaustedError, NotFoundError, ValidationError
 from app.db.models.organization import Organization
-from app.db.session import SessionFactory, system_session
+from app.db.session import system_session
 from app.repositories import organization_repo, usage_event_repo
 {%- if enable_email %}
 from app.services import outbox
@@ -111,16 +111,22 @@ async def _budget_used_up(db: AsyncSession, organization: Organization, now: dat
 
 
 async def budget_renewal(organization_id: UUID | str, *, now: datetime | None = None) -> datetime | None:
-    """When the monthly budget of the organization renews, if it is used up; else None. The owners
-    are told as on a refused turn (``recheck_budget``)."""
+    """When the monthly budget of the organization renews, if it is used up; else None. One
+    statement (``usage_event_repo.budget_state``). The owners are told as on a refused turn
+    (``recheck_budget``) unless the 100 percent warning of this budget is already recorded: a
+    refusal repeated by every search or scheduler tick then reads nothing more."""
     now = now or datetime.now(UTC)
     organization_id = UUID(str(organization_id))
     async with system_session("usage: budget of new work") as db:
-        organization = await organization_repo.get_by_id(db, organization_id)
-        resets_at = None if organization is None else await _budget_used_up(db, organization, now)
-    if resets_at is not None:
+        state = await usage_event_repo.budget_state(db, organization_id, usage_limits.month_start(now).date())
+    if state is None:
+        return None
+    budget = budget_in_force_of(state["monthly_budget"])
+    if usage_limits.threshold_reached(state["used"], budget) != usage_limits.EXHAUSTED:
+        return None
+    if not (state["threshold"] == usage_limits.EXHAUSTED and state["budget"] == budget):
         await recheck_budget(organization_id)
-    return resets_at
+    return usage_limits.budget_resets_at(now)
 
 
 async def require_budget(organization_id: UUID | str, *, now: datetime | None = None) -> None:
@@ -139,9 +145,7 @@ async def require_budget(organization_id: UUID | str, *, now: datetime | None = 
     )
 
 
-async def warn_on_budget(
-    organization_id: UUID | str, *, now: datetime | None = None, sessions: SessionFactory | None = None
-) -> int | None:
+async def warn_on_budget(organization_id: UUID | str, *, now: datetime | None = None) -> int | None:
     """Warn the owners and admins of the organization when the tokens of the month cross a
     threshold of ``WARNING_THRESHOLDS`` of the budget in force upward (maintainer decision: 80%
     and 100%); the threshold told, or None.
@@ -164,8 +168,7 @@ async def warn_on_budget(
 {%- if enable_email %}
     events: list[UUID] = []
 {%- endif %}
-    # ``sessions``: a worker's owner sessions (usage_metering.TurnUsage.sessions).
-    async with sessions() if sessions else system_session("usage: budget warnings") as db:
+    async with system_session("usage: budget warnings") as db:
         state = await usage_event_repo.budget_state(db, organization_id, month)
         if state is None:
             return None
@@ -192,12 +195,12 @@ async def warn_on_budget(
     return reached
 
 
-async def recheck_budget(organization_id: UUID | str, *, sessions: SessionFactory | None = None) -> None:
+async def recheck_budget(organization_id: UUID | str) -> None:
     """``warn_on_budget`` where it must not fail its caller (a model call, a turn, a request
     already answered): a failure is logged as ``budget_warning_failed``, and the next check
     tries again."""
     try:
-        await warn_on_budget(organization_id, sessions=sessions)
+        await warn_on_budget(organization_id)
     except Exception:
         logger.warning("budget_warning_failed", exc_info=True)
 

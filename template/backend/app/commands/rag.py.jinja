@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
+from uuid import UUID
 
 import click
 
@@ -40,7 +41,7 @@ from app.services.rag.evaluation import (
 )
 from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import IngestionFailure, ingestion_failure_message
-from app.services import usage_metering
+from app.services import usage_limits, usage_metering
 from app.services.knowledge_base import collection_payer, collection_tenant
 from app.services.rag.retrieval import RetrievalService
 from app.services.rag.tenancy import TenantFilter
@@ -175,6 +176,7 @@ async def ingest_path_async(
     error_count = 0
     replaced_count = 0
     skipped_count = 0
+    out_of_budget = False
 
     async with system_session("command line: rag") as db:
         tenant = await collection_tenant(db, collection)
@@ -188,6 +190,10 @@ async def ingest_path_async(
     with tqdm(files, unit="file", desc="Syncing", ncols=80) as pbar:
         for filepath in pbar:
             pbar.set_postfix_str(filepath.name[:30], refresh=True)
+            # Keelstone (#88): an organization that used its monthly budget gets no more files.
+            if isinstance(payer, UUID) and await usage_limits.budget_renewal(payer) is not None:
+                out_of_budget = True
+                break
 
             # Sync mode checks
             source_path = str(filepath.resolve())
@@ -263,12 +269,13 @@ async def ingest_path_async(
     async with system_session("command line: rag") as db:
         await RAGSyncService(db).complete_sync(
             sync_log_id,
-            status="done" if error_count == 0 else "error",
+            status="done" if error_count == 0 and not out_of_budget else "error",
             total_files=len(files),
             ingested=success_count - replaced_count,
             updated=replaced_count,
             skipped=skipped_count,
             failed=error_count,
+            error_message=IngestionFailure.SYNC_BUDGET_EXHAUSTED if out_of_budget else None,
         )
 
     click.echo()
@@ -280,6 +287,9 @@ async def ingest_path_async(
     success(msg)
     if error_count > 0:
         error(f"Failed: {error_count} files")
+    if out_of_budget:
+        error(ingestion_failure_message(IngestionFailure.SYNC_BUDGET_EXHAUSTED) or "")
+        return error_count + 1
     return error_count
 
 

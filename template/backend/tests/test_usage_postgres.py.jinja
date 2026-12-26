@@ -816,6 +816,31 @@ async def test_a_search_request_is_refused_once_the_budget_is_used_up(database: 
     assert provider.sent == [["where?"]]
 
 
+async def test_a_refusal_tells_the_owners_only_when_the_budget_was_not_told_yet(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): a refusal after the 100 percent warning is recorded reads the budget and
+    nothing else; without the warning recorded it tells the owners (``recheck_budget``)."""
+    from app.services import usage_limits
+
+    _, org = await _people(database)
+    await _budget_used_up(database, org)
+    rechecked: list[Any] = []
+
+    async def recheck(organization_id: Any, **_: Any) -> None:
+        rechecked.append(organization_id)
+
+    monkeypatch.setattr(usage_limits, "recheck_budget", recheck)
+    with _system_sessions(database):
+        assert await usage_limits.budget_renewal(org) is not None
+        assert rechecked == []
+        async with database.system() as db:
+            await db.execute(text("DELETE FROM budget_warnings WHERE organization_id = :o"), {"o": org})
+            await db.commit()
+        assert await usage_limits.budget_renewal(org) is not None
+    assert rechecked == [org]
+
+
 async def test_new_ingestions_and_syncs_are_refused_once_the_budget_is_used_up(
     database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -855,6 +880,59 @@ async def test_new_ingestions_and_syncs_are_refused_once_the_budget_is_used_up(
 
     assert await _count(database, "rag_documents") == 0
     assert await _count(database, "sync_logs") == 0
+
+
+async def test_a_running_sync_stops_between_files_once_the_budget_is_used_up(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): a sync checks the budget before each file; once the organization has used
+    it, the sync stops as interrupted for budget (``sync_budget_exhausted`` on its sync log), and
+    the next sync, once the budget renews or is raised, takes the files it did not reach."""
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    from app.db.session import _managed_session
+    from app.services.rag.models import IngestionFailure, IngestionResult, IngestionStatus
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    async with database.system() as db:
+        await db.execute(text("UPDATE organizations SET monthly_budget = :b WHERE id = :o"), {"b": EMBEDDING_TOKENS, "o": org})
+        source = await insert_row(
+            db, "sync_sources", organization_id=org, name="drive", connector_type="budget_test",
+            collection_name=collection, config={},
+        )
+        await db.commit()
+    embedder = _embedder(_EmbeddingProvider())
+
+    class _Connector:
+        async def list_files(self, config: Any) -> list[Any]:
+            return [MagicMock(source_path=f"remote/{name}.txt") for name in ("a", "b", "c")]
+
+        async def download_file(self, remote: Any, directory: Path, *, config: Any) -> Path:
+            path = directory / Path(remote.source_path).name
+            path.write_text("text")
+            return path
+
+    async def ingest(**_: Any) -> IngestionResult:
+        embedder.embed_query("chunk")
+        return IngestionResult(status=IngestionStatus.DONE, document_id=str(uuid.uuid4()))
+
+    ingestion = MagicMock(ingest_file=AsyncMock(side_effect=ingest), store=MagicMock(aclose=AsyncMock()))
+    monkeypatch.setitem(rag_tasks.CONNECTOR_REGISTRY, "budget_test", _Connector)
+    monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: ingestion)
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    with _system_sessions(database):
+        result = await rag_tasks._run_source_sync(str(source))
+
+    assert ingestion.ingest_file.await_count == 1
+    assert result["status"] == "error"
+    async with database.system() as db:
+        log = (await db.execute(
+            text("SELECT status, error_message, ingested FROM sync_logs WHERE sync_source_id = :s"), {"s": source}
+        )).one()
+    assert tuple(log) == ("error", IngestionFailure.SYNC_BUDGET_EXHAUSTED.value, 1)
 
 
 async def test_an_ingestion_queued_before_the_budget_ran_out_finishes(

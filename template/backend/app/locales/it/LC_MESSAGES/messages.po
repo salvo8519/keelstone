@@ -695,6 +695,15 @@ msgstr "L'elaborazione del documento ha superato il suo limite di tempo. Riprova
 msgid "The sync took longer than its time limit. Start it again, or sync fewer files at a time."
 msgstr "La sincronizzazione ha superato il suo limite di tempo. Avviala di nuovo, oppure sincronizza meno file alla volta."
 
+msgid ""
+"The sync stopped because the organization has used its monthly token "
+"budget. The next sync takes the remaining files once the budget renews or "
+"is raised."
+msgstr ""
+"La sincronizzazione si è fermata perché l'organizzazione ha esaurito il "
+"budget mensile di token. La prossima sincronizzazione elabora i file "
+"rimanenti appena il budget si rinnova o viene aumentato."
+
 msgid "A sync of this source is already running"
 msgstr "Una sincronizzazione di questa sorgente è già in corso"
 

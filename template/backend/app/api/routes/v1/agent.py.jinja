@@ -94,16 +94,25 @@ async def verify_api_key(api_key: str) -> bool:
 
 async def turn_rate_problem(websocket: WebSocket, user: User, organization_id: UUID | None) -> AgentError | None:
     """Keelstone: ``RATE_LIMITED`` when the agent rate limit refuses a new turn of ``user`` in
-    ``organization_id``, else None. One bucket per person in each organization
-    (``AGENT_INVOCATION``, ``member_key``: a person in two organizations is a separate user in
-    each) for every chat that starts turns, the agent chat and the project chats, checked before
-    the turn's prompt is stored (#88)."""
+    ``organization_id``, else None. Two buckets for every chat that starts turns, the agent chat
+    and the project chats, checked before the turn's prompt is stored (#88): one per person in
+    each organization (``AGENT_INVOCATION``, ``member_key``: a person in two organizations is a
+    separate user in each), and one per person across organizations
+    (``AGENT_INVOCATION_PERSON``), so that creating organizations does not multiply the turns."""
+    client_ip = websocket.client.host if websocket.client else "unknown"
+    is_admin = user.has_role(UserRole.ADMIN)
     try:
         await check_rate_limit(
             category=RateLimitCategory.AGENT_INVOCATION,
-            client_ip=websocket.client.host if websocket.client else "unknown",
+            client_ip=client_ip,
             user_id=member_key(organization_id, user.id) if organization_id is not None else str(user.id),
-            is_admin=user.has_role(UserRole.ADMIN),
+            is_admin=is_admin,
+        )
+        await check_rate_limit(
+            category=RateLimitCategory.AGENT_INVOCATION_PERSON,
+            client_ip=client_ip,
+            user_id=str(user.id),
+            is_admin=is_admin,
         )
     except RateLimitError:
         return AgentError.RATE_LIMITED

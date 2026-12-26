@@ -52,7 +52,7 @@ from app.db.models.usage_event import (
     month_of,
     partition_name,
 )
-from app.db.session import SessionFactory, system_session
+from app.db.session import system_session
 from app.repositories import api_key_repo, usage_event_repo
 from app.services import usage_limits
 {%- if enable_session_management and use_jwt %}
@@ -174,10 +174,6 @@ class TurnUsage:
     writes: set[asyncio.Task[None]] = field(default_factory=set)
     # The application's own work (``APPLICATION``): its calls run and are not written.
     application: bool = False
-    # The owner sessions the calls are written with; None: ``system_session``. A worker passes
-    # its own (``get_worker_db_context``): a Celery task runs in an event loop of its own, which
-    # the connections of the application's engine do not belong to.
-    sessions: SessionFactory | None = None
 
     def event(self, call: ModelCall) -> UsageEvent:
         if self.organization_id is None:
@@ -345,13 +341,14 @@ async def _write(turn: TurnUsage, calls: list[ModelCall]) -> None:
     ``usage_limits.recheck_budget``); a check that fails is logged, and the next call checks
     again."""
     try:
-        async with turn.sessions() if turn.sessions else system_session("usage metering") as db:
+        # A system session works in any event loop, a Celery task's included (app/db/session.py).
+        async with system_session("usage metering") as db:
             await usage_event_repo.record(db, [turn.event(call) for call in calls])
     except Exception:
         logger.exception("usage_record_failed", extra={"calls": len(calls)})
         return
     if turn.organization_id is not None:  # always: an event names its organization
-        await usage_limits.recheck_budget(turn.organization_id, sessions=turn.sessions)
+        await usage_limits.recheck_budget(turn.organization_id)
 
 
 async def _finish(turn: TurnUsage) -> None:
@@ -385,13 +382,11 @@ async def metered_work(
     *,
     user_id: UUID | str | None = None,
     api_key_id: UUID | str | None = None,
-    sessions: SessionFactory | None = None,
 ) -> AsyncGenerator[TurnUsage]:
     """Meter the model calls of the block, outside a turn, to the organization ``payer`` (the
     identifiers verified by the caller), or name it the application's own work
     (``APPLICATION``). Inside a turn the calls stay the turn's. A ``payer`` of None is a job that
-    names no organization: refused (``UnattributedUsageError``) before any call, and logged.
-    ``sessions``: the owner sessions of a worker (``TurnUsage.sessions``)."""
+    names no organization: refused (``UnattributedUsageError``) before any call, and logged."""
     current = _turn.get()
     if current is not None:
         yield current
@@ -407,7 +402,6 @@ async def metered_work(
         user_id=_uuid(user_id),
         api_key_id=_uuid(api_key_id),
         application=application,
-        sessions=sessions,
     )
     token = _turn.set(scope)
     try:

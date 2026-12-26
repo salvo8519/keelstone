@@ -30,7 +30,7 @@ from app.services.rag.documents import DocumentProcessor
 from app.services.rag.file_logs import FileTaskError, file_ref, log_file_error
 from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import IngestionFailure
-from app.services import usage_metering
+from app.services import usage_limits, usage_metering
 from app.services.knowledge_base import collection_payer, collection_tenant, source_tenant
 from app.services.sync_source import SyncSourceService
 from app.services.rag.vectorstore import build_vector_store
@@ -362,6 +362,12 @@ async def _claim_and_queue(send: Callable[[str, str], object]) -> None:
                 await RAGSyncService(db).abandon(sync_log_id)
 
 
+async def _budget_used_up(payer: UUID | str | None) -> bool:
+    """Keelstone (#88): whether the organization paying for a running sync has used its monthly
+    budget (the application's own work has none)."""
+    return isinstance(payer, UUID) and await usage_limits.budget_renewal(payer) is not None
+
+
 async def _run_ingestion(rag_document_id: str, collection_name: str, stored_object_id: str, replace: bool) -> dict[str, Any]:
     return await _with_ingestion_service(
         _ingest, rag_document_id, collection_name, stored_object_id, replace
@@ -400,7 +406,7 @@ async def _ingest(ingestion_service: IngestionService, rag_document_id: str, col
         file_path = Path(tmp_dir) / f"{rag_document_id}{Path(source_path).suffix.lower()}"
         async with get_worker_db_context() as db:
             await StoredObjectService(db).copy_to_file(UUID(stored_object_id), file_path)
-        async with usage_metering.metered_work(payer, sessions=get_worker_db_context):
+        async with usage_metering.metered_work(payer):
             result = await ingestion_service.ingest_file(filepath=file_path, collection_name=collection_name, tenant=tenant, replace=replace, source_path=source_path, ref=rag_document_id)
     async with get_worker_db_context() as db:
         documents = RAGDocumentService(db)
@@ -483,7 +489,7 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
                     skipped += 1
                     continue
         try:
-            async with usage_metering.metered_work(payer, sessions=get_worker_db_context):
+            async with usage_metering.metered_work(payer):
                 result = await ingestion_service.ingest_file(filepath=filepath, collection_name=collection_name, tenant=tenant, replace=True, ref=ref)
             # Keelstone: the rule of RAGDocumentService.finish_ingestion: done with the id written.
             if (indexed_id := result.indexed_id) is not None:
@@ -608,6 +614,9 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
     ingestion_svc = _build_ingestion_service()
 
     ingested = skipped = failed = total = 0
+    # Keelstone (#88): the budget is read before each file; a sync whose organization used it up
+    # stops there, and the next sync, once the budget renews or is raised, takes the rest.
+    out_of_budget = False
 
     try:
         files = await connector.list_files(config)
@@ -615,10 +624,14 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             for remote_file in files:
+                if await _budget_used_up(payer):
+                    out_of_budget = True
+                    logger.info("Source sync %s stopped: the organization has used its budget", source_id)
+                    break
                 ref = file_ref(remote_file.source_path)
                 try:
                     local_path = await connector.download_file(remote_file, Path(tmp_dir), config=config)
-                    async with usage_metering.metered_work(payer, sessions=get_worker_db_context):
+                    async with usage_metering.metered_work(payer):
                         result = await ingestion_svc.ingest_file(
                             filepath=local_path,
                             collection_name=collection_name,
@@ -648,23 +661,32 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
         except Exception:
             log_file_error(logger, "vector_store_close_failed", level=logging.WARNING)
 
+    status = "error" if failed or out_of_budget else "done"
+    reason: IngestionFailure | None = None
+    error: str | None = None
+    if out_of_budget:
+        reason = IngestionFailure.SYNC_BUDGET_EXHAUSTED
+        error = reason.value
+    elif failed:
+        reason = IngestionFailure.SYNC
+        error = f"{failed} files failed"
     async with get_worker_db_context() as db:
         sync_svc = RAGSyncService(db)
         source_svc = SyncSourceService(db)
         try:
             await sync_svc.complete_sync(
                 log_id,
-                status="done" if not failed else "error",
+                status=status,
                 total_files=total,
                 ingested=ingested,
                 skipped=skipped,
                 failed=failed,
-                error_message=IngestionFailure.SYNC if failed else None,
+                error_message=reason,
             )
             await source_svc.update_after_sync(
                 source_id,
-                status="done" if not failed else "error",
-                error=f"{failed} files failed" if failed else None,
+                status=status,
+                error=error,
             )
         except Exception:
             log_file_error(logger, "Failed to update sync status for source %s", source_id)
@@ -674,7 +696,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
         source_id, total, ingested, skipped, failed,
     )
     return {
-        "status": "done" if not failed else "error",
+        "status": status,
         "total": total,
         "ingested": ingested,
         "skipped": skipped,

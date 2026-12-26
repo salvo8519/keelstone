@@ -17,7 +17,8 @@ from app.db.models.sync_log import SyncLog
 from app.db.models.sync_source import SyncSource
 from app.services.knowledge_base import ORGANIZATION_INTEGRATIONS
 {%- if enable_teams and use_jwt and use_postgresql %}
-from app.services.knowledge_base import collection_budget_used_up, require_collection_budget
+# Keelstone (#88): the module, not its functions, so that a test double replaces them here too.
+from app.services import knowledge_base as knowledge_bases
 {%- endif %}
 from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.repositories import sync_log as sync_log_repo
@@ -404,7 +405,7 @@ class SyncSourceService:
             )
 {%- if enable_teams and use_jwt and use_postgresql %}
         # Keelstone (#88): no new sync for an organization that used its budget.
-        await require_collection_budget(self.db, source.collection_name)
+        await knowledge_bases.require_collection_budget(self.db, source.collection_name)
 {%- endif %}
         await sync_source_repo.lock_for_sync(self.db, source.id, wait=True)
         if await sync_log_repo.has_unfinished(self.db, source.id):
@@ -473,7 +474,7 @@ class SyncSourceService:
 {%- if enable_teams and use_jwt and use_postgresql %}
             # Keelstone (#88): the scheduler starts no sync for an organization that used its
             # budget; the source is due again once the budget renews or is raised.
-            if source.collection_name and await collection_budget_used_up(self.db, source.collection_name):
+            if source.collection_name and await knowledge_bases.collection_budget_used_up(self.db, source.collection_name):
                 logger.info("sync_skipped_budget_used_up", extra={"source_id": str(source.id)})
                 continue
 {%- endif %}

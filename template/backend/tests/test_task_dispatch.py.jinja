@@ -88,4 +88,29 @@ async def test_retry_refuses_a_document_without_its_original(monkeypatch: pytest
     monkeypatch.setattr(service, "get_document", AsyncMock(return_value=synced))
     with pytest.raises(BadRequestError):
         await service.retry_ingestion(str(synced.id))
+{%- if enable_teams and use_jwt and use_postgresql %}
+
+
+@pytest.mark.anyio
+async def test_a_sync_trigger_reads_the_budget_of_its_knowledge_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keelstone (#88): the check is reached through the knowledge base module, which the
+    ``budget_left`` fixture (and any test double) replaces."""
+    from app.services import knowledge_base
+    from app.services import sync_source as sync_module
+    from app.services.sync_source import SyncSourceService
+
+    task = MagicMock()
+    task.kiq = AsyncMock()
+    monkeypatch.setattr(rag_tasks, "sync_single_source_task", task)
+    service = SyncSourceService(MagicMock(commit=AsyncMock()))
+    source = MagicMock(id=uuid4(), collection_name="kb")
+    monkeypatch.setattr(service, "_get", AsyncMock(return_value=source))
+    monkeypatch.setattr(service, "_open_log", AsyncMock(return_value=MagicMock(id=uuid4())))
+    monkeypatch.setattr(sync_module.sync_source_repo, "lock_for_sync", AsyncMock())
+    monkeypatch.setattr(sync_module.sync_log_repo, "has_unfinished", AsyncMock(return_value=False))
+
+    await service.trigger_sync(str(source.id))
+
+    knowledge_base.require_collection_budget.assert_awaited_once_with(service.db, "kb")  # type: ignore[attr-defined]
+{%- endif %}
 {%- endif %}

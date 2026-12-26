@@ -1,0 +1,55 @@
+{%- if enable_teams and enable_rate_limiting and use_jwt %}
+"""A person creates a bounded number of organizations a day (Keelstone, #88).
+
+Limits of agent turns are kept per person in each organization; without a bound on new
+organizations, a person could multiply them by creating organizations.
+"""
+
+from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from app.api import deps
+from app.core.config import settings
+from app.main import app
+from app.services.rate_limit.rules import DEFAULT_RATE_LIMITS, RateLimitCategory
+
+ORGANIZATIONS = f"{settings.API_V1_STR}/orgs"
+
+
+@pytest.fixture
+async def creating() -> AsyncGenerator[tuple[AsyncClient, MagicMock], None]:
+    def organization(*_: Any, **__: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=uuid4(), name="Acme", slug=f"acme-{uuid4().hex[:6]}", is_personal=False, avatar_url=None,
+            default_locale=None, created_at=datetime.now(UTC), updated_at=None,
+        )
+
+    service = MagicMock(create=AsyncMock(side_effect=organization))
+    person = MagicMock(id=uuid4())
+    app.dependency_overrides[deps.get_current_user] = lambda: person
+    app.dependency_overrides[deps.get_organization_service] = lambda: service
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client, service
+    app.dependency_overrides.clear()
+
+
+@pytest.mark.anyio
+async def test_the_organizations_beyond_the_daily_limit_are_refused(creating: tuple[AsyncClient, MagicMock]) -> None:
+    client, service = creating
+    allowed = DEFAULT_RATE_LIMITS[RateLimitCategory.ORGANIZATION_CREATE].per_user
+    assert allowed == 10
+
+    statuses = [(await client.post(ORGANIZATIONS, json={"name": f"Acme {n}"})).status_code for n in range(allowed + 1)]
+
+    assert statuses == [201] * allowed + [429]
+    assert service.create.await_count == allowed
+{%- else %}
+"""Organization creation limit - not configured."""
+{%- endif %}
