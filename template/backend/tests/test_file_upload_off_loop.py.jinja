@@ -9,9 +9,14 @@ parser would wait for its whole timeout.
 
 import asyncio
 import threading
+from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
+from app.core.config import settings
+from app.services import file_upload
+from app.services.file_storage import LocalFileStorage, iter_bytes
 from app.services.file_upload import FileUploadService
 
 pytestmark = pytest.mark.anyio
@@ -30,6 +35,16 @@ BLOCKING_PARSERS = [
     ("docx", "_parse_docx_content"),
 {%- endif %}
 ]
+
+
+@pytest.fixture
+def one_parse_at_a_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The parse pool rebuilt with ``UPLOAD_PARSE_CONCURRENCY`` at 1, and dropped afterwards."""
+    monkeypatch.setattr(settings, "UPLOAD_PARSE_CONCURRENCY", 1)
+    file_upload.parse_executor.cache_clear()
+    yield
+    file_upload.parse_executor().shutdown(wait=False, cancel_futures=True)
+    file_upload.parse_executor.cache_clear()
 
 
 @pytest.mark.parametrize(("file_type", "parser"), BLOCKING_PARSERS)
@@ -51,6 +66,40 @@ async def test_the_event_loop_runs_other_work_while_an_attachment_is_parsed(
     parsed, _ = await asyncio.gather(service.parse_content(b"%PDF", file_type), other_request())
 
     assert parsed == "released"
+
+
+@pytest.mark.usefixtures("one_parse_at_a_time")
+async def test_parses_beyond_the_bound_wait_while_storage_io_goes_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    started: list[bytes] = []
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def blocking_parser(data: bytes, _mime_type: str) -> str:
+        started.append(data)
+        if data == b"first":
+            first_started.set()
+            release_first.wait(RELEASE_TIMEOUT_SECONDS)
+        return data.decode()
+
+    monkeypatch.setattr(FileUploadService, "_parse_text_content", staticmethod(blocking_parser))
+    service = FileUploadService(db=None)  # type: ignore[arg-type]
+
+    first = asyncio.ensure_future(service.parse_content(b"first", "text"))
+    assert await asyncio.to_thread(first_started.wait, RELEASE_TIMEOUT_SECONDS)
+    second = asyncio.ensure_future(service.parse_content(b"second", "text"))
+    await asyncio.sleep(0.2)
+
+    # The second upload waits for the only parse thread; storage I/O still runs meanwhile.
+    assert started == [b"first"]
+    storage = LocalFileStorage(tmp_path)
+    await storage.write("probe/object", iter_bytes(b"stored"))
+    assert await storage.load("probe/object") == b"stored"
+    assert started == [b"first"]
+
+    release_first.set()
+    assert await asyncio.gather(first, second) == ["first", "second"]
 
 
 async def test_a_parser_failure_still_yields_no_content() -> None:
