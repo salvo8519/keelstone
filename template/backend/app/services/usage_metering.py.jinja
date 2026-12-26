@@ -296,7 +296,7 @@ def _schedule(turn: TurnUsage, calls: list[ModelCall]) -> None:
 async def _write(turn: TurnUsage, calls: list[ModelCall]) -> None:
     """Write calls of a turn. The point where the turn's usage is known as it grows: once the
     calls are committed, the budget of the organization is checked for its warnings (#69,
-    ``usage_limits.warn_on_budget``); a check that fails is logged, and the next call checks
+    ``usage_limits.recheck_budget``); a check that fails is logged, and the next call checks
     again."""
     try:
         async with system_session("usage metering") as db:
@@ -304,12 +304,8 @@ async def _write(turn: TurnUsage, calls: list[ModelCall]) -> None:
     except Exception:
         logger.exception("usage_record_failed", extra={"calls": len(calls)})
         return
-    if turn.organization_id is None:  # not reached: an event names its organization
-        return
-    try:
-        await usage_limits.warn_on_budget(turn.organization_id)
-    except Exception:
-        logger.warning("budget_warning_failed", exc_info=True)
+    if turn.organization_id is not None:  # always: an event names its organization
+        await usage_limits.recheck_budget(turn.organization_id)
 
 
 async def _finish(turn: TurnUsage) -> None:

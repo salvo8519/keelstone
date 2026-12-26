@@ -7,9 +7,9 @@ Create Date: 2026-12-26T12:00:00+00:00
 
 Creates budget_warnings, the highest threshold of its monthly token budget (80 or 100 percent,
 WARNING_THRESHOLDS in app/core/usage_limits.py) an organization's owners and admins were warned
-of in a month: one row per organization and month, written by the platform only, in the
-statement that queues the e-mails, and read by the owners and admins of the organization
-(READ_ONLY_TABLES in app/db/tenancy.py).
+of in a month, with the budget in force it was a share of: one row per organization and month,
+written by the platform only, in the transaction that queues the e-mails, and read by the owners
+and admins of the organization (READ_ONLY_TABLES in app/db/tenancy.py).
 
 The downgrade drops the table; e-mails already queued are still sent.
 """
@@ -40,6 +40,7 @@ def upgrade() -> None:
         ),
         sa.Column("month", sa.Date(), primary_key=True),
         sa.Column("threshold", sa.SmallInteger(), nullable=False),
+        sa.Column("budget", sa.BigInteger(), nullable=False),
         sa.Column("warned_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.CheckConstraint(BUDGET_WARNING_CHECK, name=op.f(f"{BUDGET_WARNINGS}_{BUDGET_WARNING_CONSTRAINT}_check")),
     )

@@ -171,12 +171,14 @@ BUDGET_WARNING_CHECK = f"threshold IN ({', '.join(str(threshold) for threshold i
 
 class BudgetWarning(Base):
     """The highest share of its monthly token budget an organization's owners and admins were
-    warned of in one month (Keelstone, #69).
+    warned of in one month, and the budget in force it was a share of (Keelstone, #69).
 
-    One row per organization and month (UTC), written by the platform when a model call takes the
-    month's usage to a threshold of ``WARNING_THRESHOLDS``, in the statement that queues the
-    e-mails, and raised only to a higher threshold: each threshold is told once per organization
-    and month, whatever the outbox keeps and however many calls end at once
+    One row per organization and month (UTC), written by the platform when the month's usage
+    reaches a threshold of ``WARNING_THRESHOLDS``, in the transaction that queues the e-mails. For
+    the same budget it is raised only to a higher threshold, so each threshold is told once per
+    budget, organization and month, whatever the outbox keeps and however many calls end at once;
+    once the budget in force differs, the thresholds are evaluated afresh for it (maintainer
+    decision: a budget raised and used up again is told again)
     (``usage_event_repo.record_budget_warning``). Read by the owners and admins of the
     organization; kept as long as token usage (``USAGE_RETENTION_MONTHS``).
     """
@@ -193,6 +195,8 @@ class BudgetWarning(Base):
     # The first day of the month (UTC) whose budget the warning is about.
     month: Mapped[date] = mapped_column(Date, primary_key=True)
     threshold: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    # The budget in force, in tokens, that the threshold was a share of.
+    budget: Mapped[int] = mapped_column(BigInteger, nullable=False)
     warned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     def __repr__(self) -> str:

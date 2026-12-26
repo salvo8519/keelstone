@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: f0e7ce76b6fd
+source_hash: 08012ec6e4db
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -353,25 +353,35 @@ eliminati con l'uso dei token dopo `USAGE_RETENTION_MONTHS`.
 ### Avvisi sul budget
 
 Quando i token del mese raggiungono l'80% e il 100% del budget in vigore, gli owner e gli admin
-attivi e non sospesi dell'organizzazione ricevono un'email, ogni soglia una volta per
-organizzazione e mese. Dopo la scrittura di ogni chiamata al modello, la piattaforma confronta i
-token del mese con il budget e registra la soglia più alta raggiunta in `budget_warnings` (una riga
-per organizzazione e mese) nella transazione che accoda le email nella outbox. La registrazione
-sale solo verso una soglia più alta, quindi chiamate che terminano insieme in più worker accodano
-ogni avviso una volta sola, e un avviso non viene accodato di nuovo quando la outbox lo ha già
-eliminato. Una chiamata che porta il mese da sotto l'80% al 100% invia solo l'avviso del 100%.
-Aumentare il budget non invia di nuovo una soglia nello stesso mese. Un controllo che fallisce è
-registrato nei log come `budget_warning_failed` e non fa fallire la chiamata; la chiamata
-successiva controlla di nuovo.
+attivi e non sospesi dell'organizzazione ricevono un'email. Dopo la scrittura di ogni chiamata al
+modello, la piattaforma confronta i token del mese con il budget in vigore e registra la soglia più
+alta raggiunta, con quel budget, in `budget_warnings` (una riga per organizzazione e mese) nella
+transazione che accoda le email nella outbox. A parità di budget la registrazione sale solo verso
+una soglia più alta, quindi ogni soglia è comunicata una volta per organizzazione e mese: chiamate
+che terminano insieme in più worker accodano ogni avviso una volta sola, e un avviso non viene
+accodato di nuovo quando la outbox lo ha già eliminato. Una chiamata che porta il mese da sotto
+l'80% al 100% invia solo l'avviso del 100%.
+
+Quando il budget in vigore è diverso da quello dell'ultimo avviso (lo ha cambiato un owner o un
+admin, oppure l'operatore della piattaforma ha cambiato il predefinito o il tetto), le soglie
+vengono valutate da capo per il nuovo budget: un budget aumentato ed esaurito di nuovo nello stesso
+mese invia un nuovo avviso del 100%, preceduto da un nuovo avviso dell'80% quando il consumo lo
+supera. Una modifica fatta nella schermata Consumi o su `PUT /usage/limits` viene verificata appena
+la richiesta è conclusa, quindi un budget abbassato sotto il consumo del mese comunica subito la
+soglia ora raggiunta; una modifica delle impostazioni della piattaforma è comunicata alla chiamata
+al modello successiva, o al primo turno che il budget rifiuta. Un controllo che fallisce è
+registrato nei log come `budget_warning_failed` e non fa fallire la chiamata, il turno o la
+richiesta; il controllo successivo riprova.
 
 Ogni email viene verificata di nuovo al momento dell'invio: parte solo verso un owner o un admin
 ancora in carica con un account attivo (non sospeso, rimosso o declassato), solo entro il mese a
-cui si riferisce e solo se la soglia è ancora raggiunta con il budget in vigore, quindi un budget
-aumentato nel frattempo la scarta. Indica l'organizzazione, la soglia, il budget in vigore e il
-momento del rinnovo in UTC, con un link alla schermata Consumi, e nessun altro dato di consumo. È
-scritta nella lingua del destinatario o, se il destinatario non ne ha scelta una, nella lingua
-predefinita dell'organizzazione. Gli avvisi sono scritti solo dalla piattaforma, letti dagli owner
-e dagli admin dell'organizzazione ed eliminati con l'uso dei token dopo `USAGE_RETENTION_MONTHS`.
+cui si riferisce e solo se il budget in vigore è ancora quello che indica e la soglia è ancora
+raggiunta; altrimenti viene scartata, e un budget cambiato viene valutato da capo come sopra.
+Indica l'organizzazione, la soglia, il budget e il momento del rinnovo in UTC, con un link alla
+schermata Consumi, e nessun altro dato di consumo. È scritta nella lingua del destinatario o, se
+il destinatario non ne ha scelta una, nella lingua predefinita dell'organizzazione. Gli avvisi sono
+scritti solo dalla piattaforma, letti dagli owner e dagli admin dell'organizzazione ed eliminati
+con l'uso dei token dopo `USAGE_RETENTION_MONTHS`.
 
 Membri, viewer e chiavi API non ricevono avvisi prima che il budget si esaurisca: non leggono i
 consumi, e il frontend generato non ha ancora una schermata di chat in cui mostrarli. Vengono a

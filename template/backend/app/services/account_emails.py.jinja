@@ -424,8 +424,9 @@ async def _prepare_budget_warning(db: AsyncSession, delivery: Delivery) -> Send:
     """Keelstone (#69): the warning that the organization's tokens of the month reached a
     threshold of its budget (``usage_limits.warn_on_budget``). Sent only to an owner or
     administrator in force with an active account (``_manager_in_force``), only within the month
-    it is about, and only while the threshold is still reached with the budget in force (a budget
-    raised meanwhile discards it). States the budget in force and when it renews, in UTC, and no
+    it is about, only while the budget in force is the one of the warning (a budget changed
+    meanwhile is evaluated afresh, ``usage_limits.warn_on_budget``) and the threshold is still
+    reached. States the budget in force and when it renews, in UTC, and no
     usage beyond the threshold. Written in the recipient's language, or the organization's."""
     event = delivery.payload
     organization_id, threshold = UUID(event["organization_id"]), int(event["threshold"])
@@ -438,6 +439,9 @@ async def _prepare_budget_warning(db: AsyncSession, delivery: Delivery) -> Send:
     if event["month"] != month.isoformat():
         raise Discard("the budget of that month has renewed")
     budget = budget_in_force(organization)
+    if budget != int(event["budget"]):
+        # The thresholds are evaluated afresh for the budget in force (warn_on_budget).
+        raise Discard("the budget in force is no longer the one of the warning")
     reached = usage_limits.threshold_reached(await usage_event_repo.tokens_since(db, organization_id, month), budget)
     if reached is None or reached < threshold:
         raise Discard("the threshold is no longer reached with the budget in force")

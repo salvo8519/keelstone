@@ -1469,10 +1469,13 @@ OrganizationUsage = Annotated[UsageReport, Depends(get_usage_report)]
 AnyOrganizationUsage = Annotated[UsageReport, Depends(get_any_usage_report)]
 
 
-def get_usage_limits_service(org: RequireAdminPlus, db: DBSession) -> UsageLimitsService:
+def get_usage_limits_service(
+    org: RequireAdminPlus, db: DBSession, background: BackgroundTasks
+) -> UsageLimitsService:
     """Keelstone (block B, #69): the budget and quota of the active organization, read and set by
-    its owners and admins in the request's session (row level security)."""
-    return UsageLimitsService(db, org.id)
+    its owners and admins in the request's session (row level security); a change is checked for
+    the budget warnings once the request is over."""
+    return UsageLimitsService(db, org.id, background)
 
 
 UsageLimitsSvc = Annotated[UsageLimitsService, Depends(get_usage_limits_service)]

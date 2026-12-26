@@ -22,7 +22,9 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
-
+{% if use_jwt %}
+from fastapi import BackgroundTasks
+{%- endif %}
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -99,13 +101,17 @@ async def admit_turn(
 async def warn_on_budget(organization_id: UUID | str, *, now: datetime | None = None) -> int | None:
     """Warn the owners and admins of the organization when the tokens of the month reach a
     threshold of ``WARNING_THRESHOLDS`` of the budget in force (maintainer decision: 80% and
-    100%); the threshold warned of, or None. Called by metering once the calls it wrote are
-    committed (``usage_metering._write``), so of calls ending at once the last to commit sees them
-    all. The threshold is recorded in ``budget_warnings``, raised only to a higher one
-    (``usage_event_repo.record_budget_warning``){% if enable_email %}, and the e-mails are queued in the same
-    transaction, so each threshold is told once per organization and month, by however many
-    workers{% endif %}. A threshold passed over (a call taking the month from below 80% to 100%) is not
-    told. Raising the budget does not tell a threshold again in the same month."""
+    100%); the threshold warned of, or None.
+
+    Run by metering once the calls it wrote are committed (``usage_metering._write``), so of calls
+    ending at once the last to commit sees them all; once a change of the limits is committed
+    (``UsageLimitsService.update``); and when the budget refuses a turn. The threshold is recorded
+    with the budget in ``budget_warnings`` (``usage_event_repo.record_budget_warning``){% if enable_email %}, and
+    the e-mails are queued in the same transaction{% endif %}: for the same budget each threshold is
+    told once per organization and month, by however many workers; when the budget in force
+    differs from the one recorded (raised, lowered, a platform default or cap changed), the
+    thresholds are evaluated afresh for it (maintainer decision). Only the highest threshold
+    reached is told."""
     now = now or datetime.now(UTC)
     organization_id = UUID(str(organization_id))
     month = usage_limits.month_start(now).date()
@@ -116,20 +122,20 @@ async def warn_on_budget(organization_id: UUID | str, *, now: datetime | None = 
         organization = await organization_repo.get_by_id(db, organization_id)
         if organization is None:
             return None
-        used = await usage_event_repo.tokens_since(db, organization_id, month)
-        threshold = usage_limits.threshold_reached(used, budget_in_force(organization))
+        budget = budget_in_force(organization)
+        threshold = usage_limits.threshold_reached(await usage_event_repo.tokens_since(db, organization_id, month), budget)
         if threshold is None:
             return None
-        warned = await usage_event_repo.warned_threshold(db, organization_id, month)
-        if warned is not None and warned >= threshold:
+        recorded = await usage_event_repo.warned(db, organization_id, month)
+        if recorded is not None and recorded[1] == budget and recorded[0] >= threshold:
             return None
         if not await usage_event_repo.record_budget_warning(
-            db, organization_id=organization_id, month=month, threshold=threshold
+            db, organization_id=organization_id, month=month, threshold=threshold, budget=budget
         ):
             return None
 {%- if enable_email %}
         events = await usage_event_repo.queue_budget_warnings(
-            db, organization_id=organization_id, month=month, threshold=threshold
+            db, organization_id=organization_id, month=month, threshold=threshold, budget=budget
         )
 {%- endif %}
     logger.info("budget_warning_recorded", extra={"organization_id": str(organization_id), "threshold": threshold})
@@ -137,6 +143,16 @@ async def warn_on_budget(organization_id: UUID | str, *, now: datetime | None = 
     await outbox.request_delivery(events)
 {%- endif %}
     return threshold
+
+
+async def recheck_budget(organization_id: UUID | str) -> None:
+    """``warn_on_budget`` where it must not fail its caller (a model call, a turn, a request
+    already answered): a failure is logged as ``budget_warning_failed``, and the next check
+    tries again."""
+    try:
+        await warn_on_budget(organization_id)
+    except Exception:
+        logger.warning("budget_warning_failed", exc_info=True)
 
 
 async def withdraw_turn(start_id: UUID) -> None:
@@ -162,9 +178,11 @@ class UsageLimitsService:
     """The budget and quota of one organization, as its owners and admins read and set them, in
     the request's session (row level security: the update rule of organizations admits them)."""
 
-    def __init__(self, db: AsyncSession, organization_id: UUID) -> None:
+    def __init__(self, db: AsyncSession, organization_id: UUID, background: BackgroundTasks | None = None) -> None:
         self.db = db
         self.organization_id = organization_id
+        # Keelstone (#69): runs once the request is over and its transaction committed.
+        self.background = background
 
     async def _organization(self) -> Organization:
         organization = await organization_repo.get_by_id(self.db, self.organization_id)
@@ -221,6 +239,10 @@ class UsageLimitsService:
                 target_id=str(self.organization_id),
                 details={**values, "previous": previous},
             )
+            # The thresholds are evaluated afresh for the new budget once it is committed: a
+            # budget lowered below the month's usage tells what is now reached.
+            if self.background is not None:
+                self.background.add_task(recheck_budget, self.organization_id)
         return await self.read()
 {%- endif %}
 {%- else %}

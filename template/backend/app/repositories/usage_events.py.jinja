@@ -14,6 +14,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     ColumnElement,
     Integer,
     RowMapping,
@@ -25,6 +26,7 @@ from sqlalchemy import (
     func,
     literal,
     literal_column,
+    or_,
     select,
     text,
     update,
@@ -223,39 +225,53 @@ async def delete_turn_starts(db: AsyncConnection, *, before: date) -> int:
 # --- Budget warnings (Keelstone, #69) ----------------------------------------------------------
 
 
-async def warned_threshold(db: AsyncSession, organization_id: UUID, month: date) -> int | None:
-    """The highest threshold the organization's managers were warned of in ``month``, or None."""
-    query = select(BudgetWarning.threshold).where(
+async def warned(db: AsyncSession, organization_id: UUID, month: date) -> tuple[int, int] | None:
+    """The threshold the organization's managers were last warned of in ``month`` and the budget
+    it was a share of, or None."""
+    query = select(BudgetWarning.threshold, BudgetWarning.budget).where(
         BudgetWarning.organization_id == organization_id, BudgetWarning.month == month
     )
-    return (await db.execute(query)).scalar_one_or_none()
+    row = (await db.execute(query)).one_or_none()
+    return (row.threshold, row.budget) if row is not None else None
 
 
-async def record_budget_warning(db: AsyncSession, *, organization_id: UUID, month: date, threshold: int) -> bool:
-    """Record that the organization's managers are warned of ``threshold`` in ``month``; whether
-    it is new. One statement, an insert that raises an existing row to a higher threshold only:
-    of two transactions recording one threshold at once, the second waits for the first and then
-    finds it recorded, so each threshold is recorded, and told, once per organization and month."""
-    statement = insert(BudgetWarning).values(organization_id=organization_id, month=month, threshold=threshold)
+async def record_budget_warning(
+    db: AsyncSession, *, organization_id: UUID, month: date, threshold: int, budget: int
+) -> bool:
+    """Record that the organization's managers are warned of ``threshold`` of ``budget`` in
+    ``month``; whether it is new. One statement, an insert that changes an existing row only for
+    a higher threshold of the same budget, or for another budget (the thresholds evaluated afresh
+    for it): of two transactions recording one warning at once, the second waits for the first
+    and then finds it recorded, so each threshold is told once per budget, organization and
+    month."""
+    statement = insert(BudgetWarning).values(
+        organization_id=organization_id, month=month, threshold=threshold, budget=budget
+    )
     statement = statement.on_conflict_do_update(
         index_elements=[BudgetWarning.organization_id, BudgetWarning.month],
-        set_={"threshold": statement.excluded.threshold, "warned_at": func.now()},
-        where=BudgetWarning.threshold < statement.excluded.threshold,
+        set_={"threshold": statement.excluded.threshold, "budget": statement.excluded.budget, "warned_at": func.now()},
+        where=or_(
+            BudgetWarning.budget != statement.excluded.budget,
+            BudgetWarning.threshold < statement.excluded.threshold,
+        ),
     ).returning(BudgetWarning.threshold)
     return (await db.execute(statement)).scalar_one_or_none() is not None
 {%- if enable_email %}
 
 
-async def queue_budget_warnings(db: AsyncSession, *, organization_id: UUID, month: date, threshold: int) -> list[UUID]:
+async def queue_budget_warnings(
+    db: AsyncSession, *, organization_id: UUID, month: date, threshold: int, budget: int
+) -> list[UUID]:
     """One e-mail per active owner or administrator in force of the organization, about
-    ``threshold`` of the budget of ``month``; the ids of the events queued. Idempotent by its key
-    (kind, organization, month, threshold, recipient). The payload names the recipient, the
-    organization, the month and the threshold only: the e-mail reads the rest when it is sent and
-    checks the recipient again (app/services/account_emails.py)."""
+    ``threshold`` of ``budget`` in ``month``; the ids of the events queued. Idempotent by its key
+    (kind, organization, month, budget, threshold, recipient). The payload names the recipient,
+    the organization, the month, the budget and the threshold only: the e-mail checks the
+    recipient and the budget in force again when it is sent (app/services/account_emails.py)."""
     # Typed parameters: PostgreSQL infers no type for an argument of these variadic functions.
     kind = cast(literal(BUDGET_WARNING_KIND), Text)
     month_text = cast(literal(month.isoformat()), Text)
     threshold_text = cast(literal(str(threshold)), Text)
+    budget_text = cast(literal(str(budget)), Text)
     recipients = (
         select(
             func.gen_random_uuid(),
@@ -265,10 +281,11 @@ async def queue_budget_warnings(db: AsyncSession, *, organization_id: UUID, mont
                 literal_column("'organization_id'"), OrganizationMember.organization_id,
                 literal_column("'month'"), month_text,
                 literal_column("'threshold'"), cast(literal(threshold), Integer),
+                literal_column("'budget'"), cast(literal(budget), BigInteger),
             ),
             func.concat_ws(
-                literal_column("':'"), kind, OrganizationMember.organization_id, month_text, threshold_text,
-                OrganizationMember.user_id,
+                literal_column("':'"), kind, OrganizationMember.organization_id, month_text, budget_text,
+                threshold_text, OrganizationMember.user_id,
             ),
         )
         .select_from(OrganizationMember)
