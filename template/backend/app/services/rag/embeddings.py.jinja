@@ -29,8 +29,15 @@ from google.genai import types as genai_types
 from app.core.config import settings as app_settings
 {%- endif %}
 
+{%- if enable_teams and use_postgresql %}
+from app.services import usage_metering
+{%- endif %}
 from app.services.rag.config import RAGSettings
 from app.services.rag.models import Document
+
+# Keelstone (#88): the vectors of a call and the input tokens the provider reported for it (None:
+# the provider reports none, and metering estimates them from the characters sent).
+Embedded = tuple[list[list[float]], int | None]
 
 
 def _chunk_texts(document: Document) -> list[str]:
@@ -38,13 +45,23 @@ def _chunk_texts(document: Document) -> list[str]:
 
 
 class BaseEmbeddingProvider(ABC):
-    @abstractmethod
-    def embed_queries(self, texts: list[str]) -> list[list[float]]:
-        pass
+    """Keelstone (#88): a provider implements ``embed_texts``, which also returns the tokens the
+    provider reported, so that every call is metered (``EmbeddingService``); ``system`` and
+    ``model`` name it on the usage rows."""
+
+    system: str
+    model: str
 
     @abstractmethod
+    def embed_texts(self, texts: list[str], *, document: bool = False) -> Embedded:
+        """The vectors of ``texts`` (chunks of a document with ``document``, else queries) and
+        the input tokens reported."""
+
+    def embed_queries(self, texts: list[str]) -> list[list[float]]:
+        return self.embed_texts(texts)[0]
+
     def embed_document(self, document: Document) -> list[list[float]]:
-        pass
+        return self.embed_texts(_chunk_texts(document), document=True)[0]
 
     @abstractmethod
     def warmup(self) -> None:
@@ -58,7 +75,7 @@ class OpenAIEmbeddingProvider(BaseEmbeddingProvider):
     Uses OpenAI's embedding models to generate text embeddings.
     """
 
-    def __init__(self, model: str, api_key: str = "", base_url: str | None = None) -> None:
+    def __init__(self, model: str, api_key: str = "", base_url: str | None = None, system: str = "openai") -> None:
         """Initialize the OpenAI embedding provider.
 
         Args:
@@ -66,6 +83,7 @@ class OpenAIEmbeddingProvider(BaseEmbeddingProvider):
             api_key: API key; falls back to OPENAI_API_KEY env var when empty,
                 for OpenAI itself only.
             base_url: Override base URL (e.g. OpenRouter-compatible endpoint).
+            system: The provider named on the usage rows (Keelstone: "openrouter", "openai_compatible").
 
         Raises:
             ValueError: Another base URL and no key (Keelstone: the OpenAI key of
@@ -74,14 +92,14 @@ class OpenAIEmbeddingProvider(BaseEmbeddingProvider):
         if base_url is not None and not api_key:
             raise ValueError(f"No API key for the embeddings at {base_url}")
         self.model = model
+        self.system = system
         self.client = OpenAI(api_key=api_key or None, base_url=base_url)
 
-    def embed_queries(self, texts: list[str]) -> list[list[float]]:
+    def embed_texts(self, texts: list[str], *, document: bool = False) -> Embedded:
         response = self.client.embeddings.create(model=self.model, input=texts)
-        return [data.embedding for data in response.data]
-
-    def embed_document(self, document: Document) -> list[list[float]]:
-        return self.embed_queries(_chunk_texts(document))
+        # Keelstone: the input tokens of the response; a compatible server may send no usage.
+        usage = getattr(response, "usage", None)
+        return [data.embedding for data in response.data], getattr(usage, "prompt_tokens", None)
 
     def warmup(self) -> None:
         pass
@@ -107,6 +125,7 @@ def _openrouter_embeddings(model: str) -> OpenAIEmbeddingProvider:
         model=model if "/" in model else f"openai/{model}",
         api_key=app_settings.OPENROUTER_API_KEY,
         base_url=OPENROUTER_BASE_URL,
+        system="openrouter",
     )
 {%- endif %}
 {%- endif %}
@@ -119,19 +138,18 @@ def _float_vectors(vectors: list[list[float]] | list[list[int]]) -> list[list[fl
 class VoyageEmbeddingProvider(BaseEmbeddingProvider):
     # Keelstone: the key comes from the settings, as for the other providers. Upstream let the SDK
     # read VOYAGE_API_KEY from the process environment, which a .env file does not reach.
+    system = "voyage"
+
     def __init__(self, model: str, api_key: str | None = None) -> None:
         self.model = model
         self.client = Client(api_key=api_key or None)
 
     # Keelstone: the SDK types the vectors as floats or integers (integers for the quantized
-    # output types, which this provider does not request); the store takes floats.
-    def embed_queries(self, texts: list[str]) -> list[list[float]]:
-        return _float_vectors(self.client.embed(texts, model=self.model, input_type="query").embeddings)
-
-    def embed_document(self, document: Document) -> list[list[float]]:
-        return _float_vectors(
-            self.client.embed(_chunk_texts(document), model=self.model, input_type="document").embeddings
-        )
+    # output types, which this provider does not request); the store takes floats. The
+    # response counts the tokens of the call (``total_tokens``).
+    def embed_texts(self, texts: list[str], *, document: bool = False) -> Embedded:
+        result = self.client.embed(texts, model=self.model, input_type="document" if document else "query")
+        return _float_vectors(result.embeddings), result.total_tokens
 
     def warmup(self) -> None:
         pass
@@ -152,24 +170,19 @@ def _gemini_vectors(result: genai_types.EmbedContentResponse, inputs: int) -> li
 class GeminiEmbeddingProvider(BaseEmbeddingProvider):
     """Multimodal: text, images, and documents share the same embedding space."""
 
+    system = "google"
+
     def __init__(self, model: str, api_key: str = "") -> None:
         self.model = model
         self.client = genai.Client(api_key=api_key) if api_key else genai.Client()
 
-    def embed_queries(self, texts: list[str]) -> list[list[float]]:
-        result = self.client.models.embed_content(
-            model=self.model,
-            contents=texts,
-        )
-        return _gemini_vectors(result, len(texts))
-
-    def embed_document(self, document: Document) -> list[list[float]]:
-        contents = [chunk.chunk_content or "" for chunk in (document.chunked_pages or [])]
-        result = self.client.models.embed_content(
-            model=self.model,
-            contents=contents,
-        )
-        return _gemini_vectors(result, len(contents))
+    def embed_texts(self, texts: list[str], *, document: bool = False) -> Embedded:
+        """Keelstone: the Gemini API reports no tokens for embeddings (only Vertex AI reports
+        billable characters): metering estimates them from the characters sent."""
+        # A list of the SDK's content type: a list of strings is one, but lists are invariant.
+        contents: list[genai_types.ContentUnion] = [*texts]
+        result = self.client.models.embed_content(model=self.model, contents=contents)
+        return _gemini_vectors(result, len(texts)), None
 
     def embed_image(self, image_bytes: bytes, mime_type: str = "image/png") -> list[float]:
         """Returns a vector in the same embedding space as text — enables cross-modal search."""
@@ -188,41 +201,50 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
 {%- if use_sentence_transformers %}
 class SentenceTransformerEmbeddingProvider(BaseEmbeddingProvider):
     _model: SentenceTransformer | None
+    system = "sentence_transformers"
 
     def __init__(self, model: str) -> None:
-        self.model_name = model
+        # Keelstone: ``model`` names the model on the usage rows, as for the other providers.
+        self.model = model
         self._model = None
 
     @property
-    def model(self) -> SentenceTransformer:
+    def encoder(self) -> SentenceTransformer:
         """Lazy load — avoids loading at import time."""
         if self._model is None:
             app_settings.MODELS_CACHE_DIR.mkdir(exist_ok=True, parents=True)
             self._model = SentenceTransformer(
-                self.model_name,
+                self.model,
                 cache_folder=str(app_settings.MODELS_CACHE_DIR)
             )
         return self._model
 
-    def embed_queries(self, texts: list[str]) -> list[list[float]]:
-        return self.model.encode(
+    def embed_texts(self, texts: list[str], *, document: bool = False) -> Embedded:
+        # A local model: no provider count, estimated by metering.
+        return self.encoder.encode(
             texts,
             convert_to_numpy=True,
             normalize_embeddings=True
-            ).tolist()
-
-    def embed_document(self, document: Document) -> list[list[float]]:
-        return self.embed_queries(_chunk_texts(document))
+            ).tolist(), None
 
     def warmup(self) -> None:
         """Trigger model download and load into memory."""
-        _ = self.model
+        _ = self.encoder
 {%- endif %}
 
 class EmbeddingService:
-    def __init__(self, settings: RAGSettings):
+    """The embeddings of the project. Keelstone (#88): every call is metered (app/services/
+    usage_metering.py) to the turn or the organization it is made for, and refused before it
+    runs when there is none."""
+
+    provider: BaseEmbeddingProvider
+
+    def __init__(self, settings: RAGSettings, provider: BaseEmbeddingProvider | None = None):
         config = settings.embeddings_config
         self.expected_dim = config.dim
+        if provider is not None:
+            self.provider = provider
+            return
         {%- if use_openai_embeddings %}
         {%- if use_all_providers %}
         # Keelstone: OpenAI's embedding models go to OpenAI when its key is set, else
@@ -238,6 +260,7 @@ class EmbeddingService:
             model=config.model,
             api_key=app_settings.OPENAI_COMPATIBLE_API_KEY or "not-needed",
             base_url=app_settings.OPENAI_COMPATIBLE_BASE_URL,
+            system="openai_compatible",
         )
         {%- else %}
         self.provider = OpenAIEmbeddingProvider(
@@ -253,8 +276,24 @@ class EmbeddingService:
         self.provider = SentenceTransformerEmbeddingProvider(model=config.model)
         {%- endif %}
 
+    def _embed(self, texts: list[str], *, document: bool) -> list[list[float]]:
+        """The vectors of ``texts``, the call metered (Keelstone, #88)."""
+{%- if enable_teams and use_postgresql %}
+        usage_metering.require_payer()
+{%- endif %}
+        vectors, tokens = self.provider.embed_texts(texts, document=document)
+{%- if enable_teams and use_postgresql %}
+        usage_metering.record_call(
+            provider=self.provider.system,
+            model=self.provider.model,
+            input_tokens=tokens,
+            input_characters=sum(len(text) for text in texts),
+        )
+{%- endif %}
+        return vectors
+
     def embed_query(self, query: str) -> list[float]:
-        result = self.provider.embed_queries([query])[0]
+        result = self._embed([query], document=False)[0]
         if len(result) != self.expected_dim:
             raise ValueError(
                 f"Embedding dimension mismatch: expected {self.expected_dim}, "
@@ -263,7 +302,7 @@ class EmbeddingService:
         return result
 
     def embed_document(self, document: Document) -> list[list[float]]:
-        results = self.provider.embed_document(document)
+        results = self._embed(_chunk_texts(document), document=True)
         if results and len(results[0]) != self.expected_dim:
             raise ValueError(
                 f"Embedding dimension mismatch: expected {self.expected_dim}, "

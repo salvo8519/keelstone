@@ -38,8 +38,11 @@ from app.api.deps import STREAM_ACCESS_RECHECK_SECONDS, access_still_current
 from app.core.config import settings
 from app.core.exceptions import NotFoundError
 from app.services.rag.config import get_supported_formats
+from app.services.rag.models import SearchResult
+from app.services.rag.retrieval import RetrievalService
 from app.services.rag.tenancy import TenantFilter
 {%- if enable_teams and use_jwt %}
+from app.services import usage_metering
 from app.services.knowledge_base import ORGANIZATION_INTEGRATIONS
 {%- endif %}
 from app.schemas.rag import (
@@ -230,8 +233,30 @@ async def search_documents(
     if not set(requested) <= accessible:
         raise NotFoundError(message="Collection not found")
 {%- endif %}
+{%- if enable_teams and use_jwt %}
+    # Keelstone (#88): the query's embedding is the usage of the organization the request acts in.
+    async with usage_metering.metered_work(
+        caller.organization_id, user_id=caller.user_id, api_key_id=caller.api_key_id
+    ):
+        results = await _search(request, retrieval_service, tenants{% if enable_reranker %}, use_reranker{% endif %})
+{%- else %}
+    results = await _search(request, retrieval_service, tenants{% if enable_reranker %}, use_reranker{% endif %})
+{%- endif %}
+    api_results = [RAGSearchResult(**hit.model_dump()) for hit in results]
+    return RAGSearchResponse(results=api_results)
+
+
+async def _search(
+    request: RAGSearchRequest,
+    retrieval_service: RetrievalService,
+    tenants: TenantFilter,
+{%- if enable_reranker %}
+    use_reranker: bool,
+{%- endif %}
+) -> list[SearchResult]:
+    """The retrieval of /rag/search: across the collections named, or in one."""
     if request.collection_names and len(request.collection_names) > 1:
-        results = await retrieval_service.retrieve_multi(
+        return await retrieval_service.retrieve_multi(
             query=request.query,
             collection_names=request.collection_names,
             tenants=tenants,
@@ -241,23 +266,18 @@ async def search_documents(
             use_reranker=use_reranker,
 {%- endif %}
         )
-    else:
-        collection = (
-            request.collection_names[0] if request.collection_names else request.collection_name
-        )
-        results = await retrieval_service.retrieve(
-            query=request.query,
-            collection_name=collection,
-            tenants=tenants,
-            limit=request.limit,
-            min_score=request.min_score,
-            filter=request.filter or "",
+    collection = request.collection_names[0] if request.collection_names else request.collection_name
+    return await retrieval_service.retrieve(
+        query=request.query,
+        collection_name=collection,
+        tenants=tenants,
+        limit=request.limit,
+        min_score=request.min_score,
+        filter=request.filter or "",
 {%- if enable_reranker %}
-            use_reranker=use_reranker,
+        use_reranker=use_reranker,
 {%- endif %}
-        )
-    api_results = [RAGSearchResult(**hit.model_dump()) for hit in results]
-    return RAGSearchResponse(results=api_results)
+    )
 
 
 @router.delete(

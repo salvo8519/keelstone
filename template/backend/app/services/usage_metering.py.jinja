@@ -11,9 +11,13 @@ A call is written as soon as it ends, so a long turn is visible while it runs an
 at most the calls in flight. A call that never ended (the user stopped the stream, the turn
 failed) is written when the turn ends, with tokens estimated from the characters sent and
 received (``estimated``), as is a call whose provider reported no counts. Independent of
-billing: no credits are computed. Measured: the model calls of the agent's WebSocket turns.
-Not measured yet: model calls outside a turn (embeddings, the description of images during
-ingestion, jobs).
+billing: no credits are computed. Measured: the model calls of the agent's WebSocket turns,
+and the embedding calls (app/services/rag/embeddings.py), in a turn as the turn's usage, outside
+one in the metering of the organization the work is done for (``metered_work``: the ingestion
+and sync of its knowledge bases, its search requests), with no turn. An embedding call with no
+organization to meter it to is refused before it runs (``require_payer``); the application's own
+work (its knowledge bases, the command line) is named as such (``APPLICATION``) and is no
+organization's usage.
 
 The framework may report a call from another thread (a LangChain model invoked synchronously
 in a worker thread): the write is scheduled on the turn's event loop.
@@ -48,7 +52,7 @@ from app.db.models.usage_event import (
     month_of,
     partition_name,
 )
-from app.db.session import system_session
+from app.db.session import SessionFactory, system_session
 from app.repositories import api_key_repo, usage_event_repo
 from app.services import usage_limits
 {%- if enable_session_management and use_jwt %}
@@ -58,6 +62,16 @@ from app.repositories import session_repo
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+# The payer of the application's own work: the knowledge bases of the application and the
+# collections without one, fed and searched by the platform for every user (the command line,
+# the local sync of the server's files). Its calls run and are no organization's usage.
+APPLICATION = "application"
+
+
+class UnattributedUsageError(RuntimeError):
+    """A model call outside a turn and outside the metering of an organization, or a job that
+    names no organization: refused before the call (fail closed)."""
 
 # The name of a provider or model a framework does not report.
 UNKNOWN = "unknown"
@@ -143,9 +157,10 @@ def _call(
 
 @dataclass
 class TurnUsage:
-    """The model calls of one turn and who the turn belongs to."""
+    """The model calls of one turn, or of a piece of work outside a turn (``turn_id`` None:
+    ``metered_work``), and who they belong to."""
 
-    turn_id: UUID
+    turn_id: UUID | None
     # The event loop of the turn: writes reported from another thread are scheduled on it.
     loop: asyncio.AbstractEventLoop
     organization_id: UUID | None = None
@@ -157,6 +172,12 @@ class TurnUsage:
     # Calls ended before the turn was attributed (none in practice: persist_user_turn comes first).
     unwritten: list[ModelCall] = field(default_factory=list)
     writes: set[asyncio.Task[None]] = field(default_factory=set)
+    # The application's own work (``APPLICATION``): its calls run and are not written.
+    application: bool = False
+    # The owner sessions the calls are written with; None: ``system_session``. A worker passes
+    # its own (``get_worker_db_context``): a Celery task runs in an event loop of its own, which
+    # the connections of the application's engine do not belong to.
+    sessions: SessionFactory | None = None
 
     def event(self, call: ModelCall) -> UsageEvent:
         if self.organization_id is None:
@@ -230,6 +251,30 @@ def end_call(
     _write_soon(turn, [call])
 
 
+def require_payer() -> None:
+    """Refuse a model call with no organization to meter it to: outside a turn and outside
+    ``metered_work``, or in a turn not yet attributed. Logged as ``usage_unattributed_call``."""
+    scope = _turn.get()
+    if scope is not None and (scope.organization_id is not None or scope.application):
+        return
+    logger.error("usage_unattributed_call", extra={"in_turn": scope is not None})
+    raise UnattributedUsageError("a model call with no organization to meter it to")
+
+
+def record_call(*, provider: str | None, model: str | None, input_tokens: int | None, input_characters: int) -> None:
+    """A model call that streams nothing and returns no text (an embedding) ended: written at
+    once with the input tokens the provider reported, or estimated from ``input_characters``
+    when it reported none. Nothing is written for the application's own work."""
+    scope = _turn.get()
+    if scope is None or scope.application:
+        return
+    if input_tokens is None:
+        call = _call(provider, model, estimate_tokens(input_characters), 0, 0, estimated=True)
+    else:
+        call = _call(provider, model, input_tokens, 0, 0)
+    _write_soon(scope, [call])
+
+
 def fail_call(key: Hashable) -> None:
     """The call ``key`` failed: what it streamed before failing is recorded, estimated; a call
     refused before any output (most provider errors) is not."""
@@ -299,13 +344,13 @@ async def _write(turn: TurnUsage, calls: list[ModelCall]) -> None:
     ``usage_limits.recheck_budget``); a check that fails is logged, and the next call checks
     again."""
     try:
-        async with system_session("usage metering") as db:
+        async with turn.sessions() if turn.sessions else system_session("usage metering") as db:
             await usage_event_repo.record(db, [turn.event(call) for call in calls])
     except Exception:
         logger.exception("usage_record_failed", extra={"calls": len(calls)})
         return
     if turn.organization_id is not None:  # always: an event names its organization
-        await usage_limits.recheck_budget(turn.organization_id)
+        await usage_limits.recheck_budget(turn.organization_id, sessions=turn.sessions)
 
 
 async def _finish(turn: TurnUsage) -> None:
@@ -331,6 +376,44 @@ async def metered_turn(turn_id: str | UUID) -> AsyncGenerator[TurnUsage]:
         _turn.reset(token)
         # A stopped turn is cancelled: its writes still complete, held by ``_writes``.
         await asyncio.shield(_track(asyncio.get_running_loop().create_task(_finish(turn))))
+
+
+@asynccontextmanager
+async def metered_work(
+    payer: UUID | str | None,
+    *,
+    user_id: UUID | str | None = None,
+    api_key_id: UUID | str | None = None,
+    sessions: SessionFactory | None = None,
+) -> AsyncGenerator[TurnUsage]:
+    """Meter the model calls of the block, outside a turn, to the organization ``payer`` (the
+    identifiers verified by the caller), or name it the application's own work
+    (``APPLICATION``). Inside a turn the calls stay the turn's. A ``payer`` of None is a job that
+    names no organization: refused (``UnattributedUsageError``) before any call, and logged.
+    ``sessions``: the owner sessions of a worker (``TurnUsage.sessions``)."""
+    current = _turn.get()
+    if current is not None:
+        yield current
+        return
+    if payer is None:
+        logger.error("usage_unattributed_work")
+        raise UnattributedUsageError("work with no organization to meter it to")
+    application = payer == APPLICATION
+    scope = TurnUsage(
+        turn_id=None,
+        loop=asyncio.get_running_loop(),
+        organization_id=None if application else _uuid(payer),
+        user_id=_uuid(user_id),
+        api_key_id=_uuid(api_key_id),
+        application=application,
+        sessions=sessions,
+    )
+    token = _turn.set(scope)
+    try:
+        yield scope
+    finally:
+        _turn.reset(token)
+        await asyncio.shield(_track(asyncio.get_running_loop().create_task(_finish(scope))))
 
 
 async def finish_writes(timeout: float = SHUTDOWN_WAIT_SECONDS) -> None:

@@ -40,7 +40,8 @@ from app.services.rag.evaluation import (
 )
 from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import IngestionFailure, ingestion_failure_message
-from app.services.knowledge_base import collection_tenant
+from app.services import usage_metering
+from app.services.knowledge_base import collection_payer, collection_tenant
 from app.services.rag.retrieval import RetrievalService
 from app.services.rag.tenancy import TenantFilter
 from app.services.rag.vectorstore import BaseVectorStore, build_vector_store
@@ -177,6 +178,8 @@ async def ingest_path_async(
 
     async with system_session("command line: rag") as db:
         tenant = await collection_tenant(db, collection)
+        # Keelstone (#88): a knowledge base of an organization pays for its embeddings.
+        payer = await collection_payer(db, collection)
         sync_log = await RAGSyncService(db).create_sync_log(
             source="local", collection_name=collection, mode=sync_mode
         )
@@ -225,9 +228,10 @@ async def ingest_path_async(
 
             try:
                 # Keelstone: the logs name the document by its id; the terminal keeps the name.
-                result = await ingestion.ingest_file(
-                    filepath=filepath, collection_name=collection, tenant=tenant, replace=replace, ref=doc_id
-                )
+                async with usage_metering.metered_work(payer):
+                    result = await ingestion.ingest_file(
+                        filepath=filepath, collection_name=collection, tenant=tenant, replace=replace, ref=doc_id
+                    )
                 async with system_session("command line: rag") as db:
                     # Keelstone: a failure is recorded with its reason; a document deleted
                     # meanwhile takes the vectors just written.
@@ -348,13 +352,15 @@ async def search_async(
     info(f"Searching collection '{collection}' for: \"{query}\"")
     click.echo()
 
-    # Administration: the CLI sees every tenant of the collection.
-    results = await retrieval.retrieve(
-        query=query,
-        collection_name=collection,
-        tenants=TenantFilter.everything(),
-        limit=top_k,
-    )
+    # Administration: the CLI sees every tenant of the collection, and its queries are the
+    # application's own work (#88).
+    async with usage_metering.metered_work(usage_metering.APPLICATION):
+        results = await retrieval.retrieve(
+            query=query,
+            collection_name=collection,
+            tenants=TenantFilter.everything(),
+            limit=top_k,
+        )
 
     if not results:
         warning("No results found.")
@@ -420,14 +426,15 @@ async def evaluate_async(
     cases = load_cases(dataset)
     reference = load_baseline(baseline) if baseline is not None else None
     # Administration: the evaluation sees every tenant of the collection, as rag-search does.
-    report = await evaluate(
-        retrieval,
-        cases,
-        collection=collection,
-        tenants=TenantFilter.everything(),
-        embedding_model=embedding_model,
-        top_k=top_k,
-    )
+    async with usage_metering.metered_work(usage_metering.APPLICATION):
+        report = await evaluate(
+            retrieval,
+            cases,
+            collection=collection,
+            tenants=TenantFilter.everything(),
+            embedding_model=embedding_model,
+            top_k=top_k,
+        )
     info(f"Evaluated {report.cases} questions on '{collection}' (top {top_k}, {embedding_model})")
     click.echo(f"  hit rate:             {report.hit_rate:.4f}")
     click.echo(f"  recall:               {report.recall:.4f}")

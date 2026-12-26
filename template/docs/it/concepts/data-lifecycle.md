@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 691ee117515d
+source_hash: bbd2fccf4c35
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -269,9 +269,19 @@ ciò che è stato inviato e ricevuto (quattro caratteri per token, una costante 
 il tipo, le istruzioni e le definizioni degli strumenti) e marcata `estimated`; `usage_daily`
 conta queste chiamate in `estimated_calls`. Un turno la cui conversazione non è stata salvata non
 esegue il modello, quindi nessun uso resta non registrato. Sono misurate le chiamate al modello
-dei turni di chat dell'agente, con i loro subagenti e i riassunti della loro cronologia; le
-chiamate fuori da un turno (embedding, descrizione delle immagini durante l'ingestion, job in
-background) non sono ancora misurate. Una partizione predefinita conserva le righe di un mese la
+dei turni di chat dell'agente, con i loro subagenti e i riassunti della loro cronologia, e ogni
+chiamata di embedding. Un embedding dentro un turno (una ricerca dell'agente) è uso del turno.
+Fuori da un turno è uso dell'organizzazione per cui si lavora, senza turno: l'ingestion e la
+sincronizzazione di una knowledge base le paga l'organizzazione della knowledge base (una
+personale l'organizzazione personale), una richiesta di ricerca l'organizzazione in cui la
+richiesta agisce. I token degli embedding contano nel budget mensile e nei suoi avvisi; non
+avviano turni, quindi i turni giornalieri non cambiano. OpenAI, OpenRouter e Voyage AI riportano i
+token di ogni chiamata; la Gemini API e un server compatibile che non invia l'uso non ne riportano,
+e la chiamata è stimata dai caratteri inviati e marcata `estimated`. Un embedding senza
+un'organizzazione a cui addebitarlo è rifiutato prima di chiamare il provider e registrato nei log
+(`usage_unattributed_call`, `usage_unattributed_work`). Le knowledge base dell'applicazione e la
+riga di comando sono lavoro della piattaforma: i loro embedding vengono eseguiti e non sono uso di
+alcuna organizzazione. Una partizione predefinita conserva le righe di un mese la
 cui partizione manca (lo scheduler era fermo); il task le sposta nel loro mese e registra
 `usage_default_partition_rows`, e la readiness probe riporta i mesi di partizioni pronte in
 anticipo (`usage_partitions`). Ogni istruzione del task attende un lock al massimo due secondi e

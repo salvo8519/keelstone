@@ -15,6 +15,7 @@ from app.db.tenancy import acting_as_service
 from app.repositories import conversation_repo, knowledge_base_repo, member_repo, organization_repo
 from app.repositories import sync_source as sync_source_repo
 from app.schemas.knowledge_base import KnowledgeBaseCreate, KnowledgeBaseUpdate
+from app.services import usage_metering
 from app.services.rag.tenancy import APP_TENANT, TenantFilter, knowledge_base_tenant
 from app.services.rag.vectorstore import BaseVectorStore, require_valid_collection_name
 from app.services.rag_document import RAGDocumentService
@@ -58,6 +59,18 @@ async def collection_tenant(db: AsyncSession, collection_name: str) -> str:
         logger.warning("Collection %s has no knowledge base: vectors stored as app", collection_name)
         return APP_TENANT
     return knowledge_base_tenant(kb.scope, kb.organization_id, kb.owner_user_id)
+
+
+async def collection_payer(db: AsyncSession, collection_name: str) -> UUID | str | None:
+    """Who pays for the embeddings written to ``collection_name`` (Keelstone, #88): the
+    organization of its knowledge base (a personal one belongs to the personal organization); the
+    application (``usage_metering.APPLICATION``) for one of its own knowledge bases and for a
+    collection without one, which only administration feeds; None, refused by metering, for a
+    knowledge base of an organization that has none."""
+    kb = await knowledge_base_repo.get_by_collection_name(db, collection_name)
+    if kb is None or kb.scope == KBScope.APP.value:
+        return usage_metering.APPLICATION
+    return kb.organization_id
 
 
 async def source_tenant(db: AsyncSession, collection_name: str, organization_id: UUID | None) -> str | None:

@@ -518,6 +518,253 @@ async def test_the_shutdown_waits_for_the_usage_being_written(database: Segregat
 async def _usage_rows(database: SegregatedDatabase) -> list[Any]:
     async with database.system() as db:
         return list((await db.execute(text("SELECT * FROM usage_events ORDER BY occurred_at"))).mappings())
+{%- if enable_rag and use_jwt and (use_celery or use_taskiq or use_arq) %}
+
+
+# --- Embeddings (#88): metered to the organization they are made for ---------------------------
+
+
+EMBEDDING_TOKENS = 7
+
+
+class _EmbeddingProvider:
+    """An embedding provider that reports ``tokens`` for every call (None: no count), and the
+    texts it was sent."""
+
+    system = "openai"
+    model = "text-embedding-test"
+
+    def __init__(self, tokens: int | None = EMBEDDING_TOKENS) -> None:
+        self.tokens = tokens
+        self.sent: list[list[str]] = []
+
+    def embed_texts(self, texts: list[str], *, document: bool = False) -> tuple[list[list[float]], int | None]:
+        self.sent.append(list(texts))
+        return [[0.0] * settings.rag.embeddings_config.dim for _ in texts], self.tokens
+
+    def warmup(self) -> None:
+        return None
+
+
+def _embedder(provider: _EmbeddingProvider) -> Any:
+    from app.services.rag.embeddings import EmbeddingService
+
+    return EmbeddingService(settings.rag, provider=provider)  # type: ignore[arg-type]
+
+
+def _chunks(*texts: str) -> Any:
+    from unittest.mock import MagicMock
+
+    document = MagicMock()
+    document.chunked_pages = [MagicMock(chunk_content=chunk) for chunk in texts]
+    return document
+
+
+async def _knowledge_base(database: SegregatedDatabase, organization: uuid.UUID, user: uuid.UUID) -> str:
+    """A knowledge base of ``organization``: its collection name."""
+    collection = f"kb_{uuid.uuid4().hex[:12]}"
+    async with database.system() as db:
+        await insert_row(
+            db, "knowledge_bases", name="KB", scope="org", collection_name=collection,
+            organization_id=organization, owner_user_id=user,
+        )
+        await db.commit()
+    return collection
+
+
+async def _queued_document(database: SegregatedDatabase, collection: str, organization: uuid.UUID, user: uuid.UUID) -> uuid.UUID:
+    from app.db.models.rag_document import RAGDocument
+    from app.db.models.stored_object import StoredObject
+
+    async with database.system() as db:
+        original = StoredObject(user_id=user, content_type="text/plain", backend="local", storage_key="rag/a.txt")
+        db.add(original)
+        await db.flush()
+        document = RAGDocument(
+            collection_name=collection, filename="a.txt", filesize=1, filetype="txt",
+            stored_object_id=original.id, status="processing", organization_id=organization,
+        )
+        db.add(document)
+        await db.commit()
+        return document.id
+
+
+async def test_the_ingestion_of_a_document_is_metered_to_the_organization_of_its_knowledge_base(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker opens the metering of the knowledge base's organization before it embeds: the
+    embedding call is a usage row of that organization, of no turn; another organization's usage
+    is untouched."""
+    from unittest.mock import MagicMock
+
+    from app.db.session import _managed_session
+    from app.services.stored_object import StoredObjectService
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    _, other = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    document = await _queued_document(database, collection, org, user)
+    provider = _EmbeddingProvider()
+    embedder = _embedder(provider)
+
+    async def ingest(**_: Any) -> Any:
+        embedder.embed_document(_chunks("first chunk", "second chunk"))
+        raise RuntimeError("stop after the embedding")
+
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    monkeypatch.setattr(StoredObjectService, "copy_to_file", AsyncMock())
+    ingestion = MagicMock(ingest_file=AsyncMock(side_effect=ingest), store=MagicMock())
+    with _system_sessions(database), pytest.raises(RuntimeError, match="after the embedding"):
+        await rag_tasks._ingest(ingestion, str(document), collection, str(uuid.uuid4()), False)
+
+    rows = await _usage_rows(database)
+    assert provider.sent == [["first chunk", "second chunk"]]
+    assert [
+        (row["organization_id"], row["turn_id"], row["provider"], row["model"], row["input_tokens"],
+         row["output_tokens"], row["estimated"])
+        for row in rows
+    ] == [(org, None, "openai", "text-embedding-test", EMBEDDING_TOKENS, 0, False)]
+    async with database.system() as db:
+        assert await usage_event_repo.tokens_since(db, other, date(2000, 1, 1)) == 0
+
+
+async def test_a_search_inside_a_turn_is_the_turns_usage(database: SegregatedDatabase) -> None:
+    user, org = await _people(database)
+    turn = uuid.uuid4()
+    provider = _EmbeddingProvider()
+    with _system_sessions(database):
+        async with usage_metering.metered_turn(turn):
+            usage_metering.attribute(organization_id=org, user_id=user)
+            _embedder(provider).embed_query("what changed?")
+
+    rows = await _usage_rows(database)
+    assert [(row["organization_id"], row["user_id"], row["turn_id"], row["input_tokens"]) for row in rows] == [
+        (org, user, turn, EMBEDDING_TOKENS)
+    ]
+
+
+async def test_a_search_request_is_metered_to_the_callers_organization_only(
+    database: SegregatedDatabase,
+) -> None:
+    """/rag/search embeds the query for the organization the request acts in."""
+    from unittest.mock import MagicMock
+
+    from app.api.deps import Caller
+    from app.api.routes.v1 import rag as rag_route
+    from app.db.models.user import User
+    from app.schemas.rag import RAGSearchRequest
+
+    user, org = await _people(database)
+    _, other = await _people(database)
+    provider = _EmbeddingProvider()
+    embedder = _embedder(provider)
+
+    async def retrieve(*, query: str, **_: Any) -> list[Any]:
+        embedder.embed_query(query)
+        return []
+
+    caller = Caller(organization_id=org, user=User(id=user, email="u@example.com", role="user", is_active=True))
+    knowledge = MagicMock(list_accessible_collection_names=AsyncMock(return_value=["kb"]))
+    with _system_sessions(database):
+        await rag_route.search_documents(
+            RAGSearchRequest(query="where?", collection_name="kb"),
+            caller=caller,
+            retrieval_service=MagicMock(retrieve=AsyncMock(side_effect=retrieve)),
+            kb_svc=knowledge,
+        )
+
+    rows = await _usage_rows(database)
+    assert [(row["organization_id"], row["user_id"], row["turn_id"]) for row in rows] == [(org, user, None)]
+    async with database.system() as db:
+        assert await usage_event_repo.tokens_since(db, other, date(2000, 1, 1)) == 0
+
+
+async def test_embeddings_count_toward_the_monthly_budget(database: SegregatedDatabase) -> None:
+    """Embedding tokens are part of the month's tokens: at the budget, new turns are refused and
+    the owners are warned; they start no turn themselves."""
+    from app.services import usage_limits
+
+    user, org = await _people(database)
+    other_user, other = await _people(database)
+    async with database.system() as db:
+        await db.execute(text("UPDATE organizations SET monthly_budget = :b WHERE id = :o"), {"b": EMBEDDING_TOKENS, "o": org})
+        await db.commit()
+    with _system_sessions(database):
+        async with usage_metering.metered_work(org):
+            _embedder(_EmbeddingProvider()).embed_document(_chunks("a chunk"))
+        refused = await usage_limits.admit_turn(org, user, turn_id=None)
+        admitted = await usage_limits.admit_turn(other, other_user, turn_id=None)
+
+    async with database.system() as db:
+        assert await usage_event_repo.tokens_since(db, org, date(2000, 1, 1)) == EMBEDDING_TOKENS
+        warned = (await db.execute(
+            text("SELECT threshold FROM budget_warnings WHERE organization_id = :o"), {"o": org}
+        )).scalars().all()
+    assert refused.budget_resets_at is not None
+    assert admitted.start_id is not None
+    assert warned == [100]
+    assert await _count(database, "turn_starts", f"organization_id = '{org}'") == 0
+
+
+async def test_an_embedding_with_no_organization_is_refused_before_the_call(
+    database: SegregatedDatabase, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fail closed: outside a turn and outside the metering of an organization, the provider is
+    not called; a job that names no organization is refused when it starts."""
+    provider = _EmbeddingProvider()
+    with _system_sessions(database), caplog.at_level(logging.ERROR):
+        with pytest.raises(usage_metering.UnattributedUsageError):
+            _embedder(provider).embed_query("anyone?")
+        with pytest.raises(usage_metering.UnattributedUsageError):
+            async with usage_metering.metered_work(None):
+                _embedder(provider).embed_query("anyone?")
+        async with usage_metering.metered_turn(uuid.uuid4()):
+            # A turn not yet attributed to its organization.
+            with pytest.raises(usage_metering.UnattributedUsageError):
+                _embedder(provider).embed_query("anyone?")
+
+    assert provider.sent == []
+    assert await _usage_rows(database) == []
+    messages = [record.message for record in caplog.records]
+    assert (messages.count("usage_unattributed_call"), messages.count("usage_unattributed_work")) == (2, 1)
+
+
+async def test_the_applications_own_work_is_not_an_organizations_usage(database: SegregatedDatabase) -> None:
+    """The knowledge bases of the application (and the command line) are fed for every user, by
+    the platform: their embeddings run and are no organization's usage."""
+    from app.services.knowledge_base import collection_payer
+
+    user, org = await _people(database)
+    collection = f"kb_{uuid.uuid4().hex[:12]}"
+    async with database.system() as db:
+        await insert_row(db, "knowledge_bases", name="App", scope="app", collection_name=collection)
+        await db.commit()
+        assert await collection_payer(db, collection) == usage_metering.APPLICATION
+        assert await collection_payer(db, "no_knowledge_base") == usage_metering.APPLICATION
+        assert await collection_payer(db, await _knowledge_base(database, org, user)) == org
+    provider = _EmbeddingProvider(tokens=None)
+    with _system_sessions(database):
+        async with usage_metering.metered_work(usage_metering.APPLICATION):
+            _embedder(provider).embed_document(_chunks("platform text"))
+
+    assert provider.sent == [["platform text"]]
+    assert await _usage_rows(database) == []
+
+
+async def test_an_embedding_without_a_count_is_estimated_from_its_characters(database: SegregatedDatabase) -> None:
+    """Gemini's API reports no tokens for embeddings: the call is estimated from the characters
+    sent (usage_metering.CHARACTERS_PER_TOKEN) and marked as such."""
+    _, org = await _people(database)
+    with _system_sessions(database):
+        async with usage_metering.metered_work(org):
+            _embedder(_EmbeddingProvider(tokens=None)).embed_document(_chunks("x" * 10, "y" * 7))
+
+    rows = await _usage_rows(database)
+    assert [(row["input_tokens"], row["output_tokens"], row["estimated"]) for row in rows] == [
+        (usage_metering.estimate_tokens(17), 0, True)
+    ]
+{%- endif %}
 {%- if use_pydantic_ai or use_pydantic_deep %}
 
 

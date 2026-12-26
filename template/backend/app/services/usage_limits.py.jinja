@@ -33,7 +33,7 @@ from app.core.audit import record_audit
 from app.core.config import settings
 from app.core.exceptions import NotFoundError, ValidationError
 from app.db.models.organization import Organization
-from app.db.session import system_session
+from app.db.session import SessionFactory, system_session
 from app.repositories import organization_repo, usage_event_repo
 {%- if enable_email %}
 from app.services import outbox
@@ -102,7 +102,9 @@ async def admit_turn(
     return Admission(start_id=start_id)
 
 
-async def warn_on_budget(organization_id: UUID | str, *, now: datetime | None = None) -> int | None:
+async def warn_on_budget(
+    organization_id: UUID | str, *, now: datetime | None = None, sessions: SessionFactory | None = None
+) -> int | None:
     """Warn the owners and admins of the organization when the tokens of the month cross a
     threshold of ``WARNING_THRESHOLDS`` of the budget in force upward (maintainer decision: 80%
     and 100%); the threshold told, or None.
@@ -125,7 +127,8 @@ async def warn_on_budget(organization_id: UUID | str, *, now: datetime | None = 
 {%- if enable_email %}
     events: list[UUID] = []
 {%- endif %}
-    async with system_session("usage: budget warnings") as db:
+    # ``sessions``: a worker's owner sessions (usage_metering.TurnUsage.sessions).
+    async with sessions() if sessions else system_session("usage: budget warnings") as db:
         state = await usage_event_repo.budget_state(db, organization_id, month)
         if state is None:
             return None
@@ -152,12 +155,12 @@ async def warn_on_budget(organization_id: UUID | str, *, now: datetime | None = 
     return reached
 
 
-async def recheck_budget(organization_id: UUID | str) -> None:
+async def recheck_budget(organization_id: UUID | str, *, sessions: SessionFactory | None = None) -> None:
     """``warn_on_budget`` where it must not fail its caller (a model call, a turn, a request
     already answered): a failure is logged as ``budget_warning_failed``, and the next check
     tries again."""
     try:
-        await warn_on_budget(organization_id)
+        await warn_on_budget(organization_id, sessions=sessions)
     except Exception:
         logger.warning("budget_warning_failed", exc_info=True)
 

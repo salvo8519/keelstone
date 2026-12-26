@@ -30,7 +30,8 @@ from app.services.rag.documents import DocumentProcessor
 from app.services.rag.file_logs import FileTaskError, file_ref, log_file_error
 from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import IngestionFailure
-from app.services.knowledge_base import collection_tenant, source_tenant
+from app.services import usage_metering
+from app.services.knowledge_base import collection_payer, collection_tenant, source_tenant
 from app.services.sync_source import SyncSourceService
 from app.services.rag.vectorstore import build_vector_store
 from app.services.rag_status import StatusEvent, publish_statuses
@@ -376,6 +377,8 @@ async def _ingest(ingestion_service: IngestionService, rag_document_id: str, col
     # retry is left (Celery retries; the other backends fail at once).
     async with get_worker_db_context() as db:
         tenant = await collection_tenant(db, collection_name)
+        # Keelstone (#88): the embeddings are metered to the knowledge base's organization.
+        payer = await collection_payer(db, collection_name)
         # Keelstone: the file name is read from the document, not passed with the task: task
         # backends log the arguments of a task (Celery writes them with a failure).
         try:
@@ -397,7 +400,8 @@ async def _ingest(ingestion_service: IngestionService, rag_document_id: str, col
         file_path = Path(tmp_dir) / f"{rag_document_id}{Path(source_path).suffix.lower()}"
         async with get_worker_db_context() as db:
             await StoredObjectService(db).copy_to_file(UUID(stored_object_id), file_path)
-        result = await ingestion_service.ingest_file(filepath=file_path, collection_name=collection_name, tenant=tenant, replace=replace, source_path=source_path, ref=rag_document_id)
+        async with usage_metering.metered_work(payer, sessions=get_worker_db_context):
+            result = await ingestion_service.ingest_file(filepath=file_path, collection_name=collection_name, tenant=tenant, replace=replace, source_path=source_path, ref=rag_document_id)
     async with get_worker_db_context() as db:
         documents = RAGDocumentService(db)
         status = await documents.finish_ingestion(
@@ -445,6 +449,7 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
     ingested = updated = skipped = failed = 0
     async with get_worker_db_context() as db:
         tenant = await collection_tenant(db, collection_name)
+        payer = await collection_payer(db, collection_name)
 
     for filepath in files:
         async with get_worker_db_context() as db:
@@ -478,7 +483,8 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
                     skipped += 1
                     continue
         try:
-            result = await ingestion_service.ingest_file(filepath=filepath, collection_name=collection_name, tenant=tenant, replace=True, ref=ref)
+            async with usage_metering.metered_work(payer, sessions=get_worker_db_context):
+                result = await ingestion_service.ingest_file(filepath=filepath, collection_name=collection_name, tenant=tenant, replace=True, ref=ref)
             # Keelstone: the rule of RAGDocumentService.finish_ingestion: done with the id written.
             if (indexed_id := result.indexed_id) is not None:
                 if result.replaced_id is not None:
@@ -585,6 +591,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                 await _update_sync_log(sync_log_id, "error", IngestionFailure.SOURCE_MISCONFIGURED)
             return {"status": "error", "message": message}
         tenant = found
+        payer = await collection_payer(db, collection_name)
 
         # Keelstone: the trigger and the scheduler open the sync log when they queue the run
         # (SyncSourceService.trigger_sync, claim_due_syncs). Upstream's scheduler queued none,
@@ -611,14 +618,15 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                 ref = file_ref(remote_file.source_path)
                 try:
                     local_path = await connector.download_file(remote_file, Path(tmp_dir), config=config)
-                    result = await ingestion_svc.ingest_file(
-                        filepath=local_path,
-                        collection_name=collection_name,
-                        tenant=tenant,
-                        replace=(sync_mode == "full"),
-                        source_path=remote_file.source_path,
-                        ref=ref,
-                    )
+                    async with usage_metering.metered_work(payer, sessions=get_worker_db_context):
+                        result = await ingestion_svc.ingest_file(
+                            filepath=local_path,
+                            collection_name=collection_name,
+                            tenant=tenant,
+                            replace=(sync_mode == "full"),
+                            source_path=remote_file.source_path,
+                            ref=ref,
+                        )
                     # Keelstone: upstream counted a failed file as ingested.
                     if result.indexed_id is not None:
                         ingested += 1
