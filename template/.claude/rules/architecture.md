@@ -80,23 +80,22 @@ Services come in two shapes — choose based on whether the domain owns infrastr
 
 **Thin domain → flat module (`app/services/<domain>.py`).** Default. Just a class with `db`, repo calls, and domain exceptions. Examples: `user.py`, `conversation.py`, `invitation.py`.
 
-**Thick domain → subpackage (`app/services/<domain>/`).** When the domain has its own infra. The subpackage contains both the service classes AND the infra (clients, adapters, pipeline modules, domain-specific exceptions). External callers only import from the package root — sub-modules are package-internal.
+**Thick domain → subpackage (`app/services/<domain>/`).** When the domain has its own infra. The subpackage holds both the service classes AND the infra (clients, adapters, pipeline modules, domain-specific models). Callers import the module they need (`from app.services.rag.retrieval import RetrievalService`).
 
 ```
-app/services/billing/
-├── __init__.py            # re-exports BillingService (the public facade)
-├── facade.py              # BillingService — the only thing routes see
-├── checkout_service.py    # internal sub-service
-├── credit_service.py
-├── subscription_service.py
-├── webhook_handler.py
-├── stripe_client.py       # external API client (infra)
-├── pricing.py             # pure data
-├── exceptions.py          # domain-specific, inherits from core/exceptions
-└── handlers/              # event handler modules (infra)
+app/services/rag/
+├── config.py              # settings of ingestion and retrieval
+├── documents.py           # DocumentProcessor: parsing and chunking
+├── embeddings.py          # EmbeddingService: provider clients (infra)
+├── ingestion.py           # IngestionService: the pipeline
+├── retrieval.py           # RetrievalService: search
+├── vectorstore.py         # vector store adapters (infra)
+├── tenancy.py             # the tenant of every vector, checked at every search
+├── models.py              # domain data and failure codes
+└── connectors/            # sources of documents (infra)
 ```
 
-Other thick domains using the same shape: `services/rag/` (ingestion + vectorstore + embeddings + connectors), `services/channels/` (Slack + Telegram adapters + router), `services/email/` (providers + templates).
+Another thick domain using the same shape: `services/email/` (providers + templates).
 
 Rules for thick subpackages:
 - Public API: only the top-level facade exported from `__init__.py`. Routes/workers never import sub-modules directly.

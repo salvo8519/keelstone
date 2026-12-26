@@ -1,6 +1,6 @@
 """Admin overview / observability service.
 
-Reads aggregate counts across users / conversations / billing and exposes
+Reads aggregate counts across users and conversations and exposes
 them to the dashboard. All reads — no mutation. Should remain cheap (single
 COUNT(*) per metric); if usage grows we'd promote to materialized views.
 """
@@ -31,9 +31,9 @@ class AdminService:
         self.db = db
 
     async def workspace_stats(self) -> dict[str, Any]:
-        """Aggregate workspace metrics. Billing fields stay at 0 when the
-        feature isn't enabled — the schema doesn't change shape between
-        configurations.
+        """Aggregate workspace metrics. The billing fields are always 0: the
+        project has no billing, and the schema keeps them until the
+        administration contract is revised.
         """
         total_users = (await self.db.execute(select(func.count(User.id)))).scalar_one()
 
@@ -69,7 +69,7 @@ class AdminService:
         total_messages = 0
 {%- endif %}
 
-        # Billing — best-effort, only if tables exist + billing on
+        # No billing in the project: the fields of the contract stay at 0.
         credits_30d = 0
         mrr_cents = 0
 

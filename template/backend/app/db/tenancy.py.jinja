@@ -800,12 +800,9 @@ POLICIES: dict[str, list[Policy]] = {
 READ_ONLY_TABLES = frozenset({"usage_events", "usage_daily", "turn_starts"})
 
 # Tables closed to the application login (no policy), with the reason. A test fails when a
-# table of the project is in neither POLICIES nor here, so a new table cannot be forgotten.
-UNISOLATED_TABLES: dict[str, str] = {
-    "subscription": "billing, updated by payment webhooks through the system session",
-    "credit_transaction": "billing, updated by payment webhooks through the system session",
-    "usage_event": "billing, written by metering through the system session",
-}
+# table of the project is in neither POLICIES nor here, so a new table cannot be forgotten, and
+# when an entry names no table of the project.
+UNISOLATED_TABLES: dict[str, str] = {}
 
 # Columns the application login cannot read. Password hashes are read by sign-in, reset and
 # linking, which run in system sessions; a password change reads the user's own hash through a

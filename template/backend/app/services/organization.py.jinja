@@ -108,11 +108,7 @@ class OrganizationService:
         return org
 
     async def create_personal_org(self, user_id: UUID, email: str) -> Organization:
-        """Create the Personal Organization for a newly registered user.
-
-        Also grants the configured free-tier credit bonus so AI usage works on
-        the free plan up to the granted amount.
-        """
+        """Create the Personal Organization for a newly registered user."""
         org = await self._insert(
             name="Personal",
             slug=await organization_repo.generate_unique_slug(self.db, email.split("@")[0]),

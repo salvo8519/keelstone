@@ -17,9 +17,6 @@ from app.api.deps import ActiveOrg, CurrentUser
 from app.api.deps import CurrentUser
 {%- endif %}
 from app.services.rate_limit import RateLimitCategory, check_rate_limit, client_ip
-{%- if enable_teams %}
-from app.services.rate_limit.service import organization_plan_features
-{%- endif %}
 
 
 def make_rate_limit_dep(category: str):
@@ -46,7 +43,6 @@ def make_rate_limit_dep(category: str):
             user_id=str(user.id),
             org_id=str(active_org.id),
             is_admin=getattr(user, "is_app_admin", False),
-            plan_features=organization_plan_features(active_org),
         )
 {%- else %}
 

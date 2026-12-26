@@ -136,9 +136,8 @@ EMAIL_DELIVERY_PROVIDERS = frozenset({"smtp"{% if email_provider == "resend" %},
 {%- endif %}
 # Credentials that may be left empty (S3 from the instance role, for example) but, when set,
 # must be real: the Kubernetes secret ships the S3 keys as "CHANGE_ME", garage/development.env
-# publishes development keys, .env.example ships the Stripe keys as "..._xxx", and the shared
-# secret of delegated sign-in, the Slack signing secret and the Stripe webhook secret verify
-# what other systems send. Settings of features a project lacks are skipped.
+# publishes development keys, and the shared secret of delegated sign-in and the Slack signing
+# secret verify what other systems send. Settings of features a project lacks are skipped.
 OPTIONAL_SECRETS_WHEN_DEPLOYED = (
     "S3_ACCESS_KEY",
     "S3_SECRET_KEY",
@@ -146,8 +145,6 @@ OPTIONAL_SECRETS_WHEN_DEPLOYED = (
     "S3_RAG_SECRET_KEY",
     "IDP_SHARED_SECRET",
     "SLACK_SIGNING_SECRET",
-    "STRIPE_SECRET_KEY",
-    "STRIPE_WEBHOOK_SECRET",
     "RESEND_API_KEY",
 )
 # Settings named like secrets that the rule does not check, each with the reason;
@@ -174,8 +171,6 @@ SECRETS_NOT_CHECKED_WHEN_DEPLOYED = {
     "VOYAGE_API_KEY": "issued by the provider",
     # The mail server sets its password; the application only presents it.
     "SMTP_PASSWORD": "set by the mail server",
-    # Public by design: Stripe publishes it in the browser.
-    "STRIPE_PUBLISHABLE_KEY": "public by design",
     # The Milvus axis is not reachable; its default becomes optional when it is (follow-up issue).
     "MILVUS_TOKEN": "axis not reachable",
 }
@@ -383,9 +378,7 @@ class Settings(BaseSettings):
     ALGORITHM: Literal["HS256", "HS384", "HS512"] = "HS256"
 {%- endif %}
 
-    # Public URL of the frontend; used to build OAuth redirect targets and
-    # Stripe checkout/portal return URLs. Always declared (not gated) because
-    # the billing model_validator references it unconditionally.
+    # Public URL of the frontend: the target of the OAuth redirects and of the links in emails.
     FRONTEND_URL: str = "http://localhost:{{ frontend_port }}"
 
 {%- if enable_oauth %}

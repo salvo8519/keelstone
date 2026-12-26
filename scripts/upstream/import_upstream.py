@@ -34,7 +34,7 @@ from typing import Any
 
 # The pruner sits next to this script; scripts/ is the root of the tooling's imports.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from upstream.prune import fixed_values, prune_text
+from upstream.prune import JINJA_MARKERS, PruneError, fixed_values, prune_text
 
 VSTORM_PROJECT_DIR = Path("template") / "{{cookiecutter.project_slug}}"
 VSTORM_HOOK = Path("template") / "hooks" / "post_gen_project.py"
@@ -51,14 +51,16 @@ VSTORM_RELOCATED_TOP_LEVEL = {
     "emails": Path("backend") / "emails",
 }
 
-# Upstream files (relative to the generated project root, without ``.jinja``) that every
-# Keelstone project removes, because the options they serve are fixed off. Grouped by the areas
-# of prune.PRUNED_VARIABLES.
+# Upstream files (relative to the generated project root, without ``.jinja``) that no Keelstone
+# project contains, because the options they serve are fixed off: removed by the hook or rendered
+# empty, or never read. Grouped by the areas of prune.PRUNED_VARIABLES.
 VSTORM_PRUNED_PATHS: dict[str, tuple[str, ...]] = {
     # Credit billing: the upstream hook removes these whenever billing or credits are off.
     "billing": (
         ".claude/skills/billing-stripe",
         "backend/app/api/routes/v1/billing.py",
+        # Deletes nothing without credits: it asked for confirmation and deleted no row.
+        "backend/app/commands/cleanup.py",
         "backend/app/commands/sync_stripe_plans.py",
         "backend/app/db/models/credit_transaction.py",
         "backend/app/db/models/plan.py",
@@ -93,8 +95,6 @@ VSTORM_PRUNED_PATHS: dict[str, tuple[str, ...]] = {
         ),
     ),
 }
-
-JINJA_MARKERS = ("{{", "{%", "{#")
 
 # House style: no emoji or pictographic icons in any file (same rule and range as
 # scripts/check_style.py). Known symbols get a plain-text equivalent; any other
@@ -137,6 +137,13 @@ def _convert_text(text: str) -> str:
     return text.replace("cookiecutter.", "")
 
 
+def _pruned(text: str, fixed: Mapping[str, Any], source: Path) -> str:
+    try:
+        return prune_text(text, fixed)
+    except PruneError as error:
+        raise PruneError(source, str(error)) from None
+
+
 def _pruned_path(rel: Path) -> bool:
     return any(
         rel == Path(pruned) or Path(pruned) in rel.parents
@@ -165,7 +172,7 @@ def import_vstorm(vstorm_root: Path, dest: Path, fixed: Mapping[str, Any]) -> in
         target.parent.mkdir(parents=True, exist_ok=True)
         if _is_text(src):
             text = src.read_text(encoding="utf-8")
-            converted = prune_text(_house_style(_convert_text(text)), fixed)
+            converted = _pruned(_house_style(_convert_text(text)), fixed, src)
             if any(marker in converted for marker in JINJA_MARKERS):
                 target = target.with_name(target.name + ".jinja")
             target.write_text(converted, encoding="utf-8")
@@ -174,7 +181,7 @@ def import_vstorm(vstorm_root: Path, dest: Path, fixed: Mapping[str, Any]) -> in
         shutil.copymode(src, target)
         count += 1
     hook = vstorm_root / VSTORM_HOOK
-    hook_text = prune_text(_house_style(_convert_text(hook.read_text(encoding="utf-8"))), fixed)
+    hook_text = _pruned(_house_style(_convert_text(hook.read_text(encoding="utf-8"))), fixed, hook)
     (dest / POST_GEN_NAME).write_text(hook_text, encoding="utf-8")
     return count
 

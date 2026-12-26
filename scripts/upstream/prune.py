@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from jinja2 import Environment, nodes
+from jinja2 import Environment, TemplateSyntaxError, nodes
 
 # Upstream variables whose branches are pruned, by area. Their values come from
 # copier/vstorm.yml, where each must be a constant (the same for every answer).
@@ -194,15 +194,13 @@ _COMPARISONS: dict[str, Callable[[Any, Any], bool]] = {
 
 
 def _value(node: nodes.Node, values: Mapping[str, Any]) -> Any:
+    """Value of an operand. ``not``, ``and`` and ``or`` are not evaluated here: Jinja's ``and``
+    and ``or`` return one of their operands, not a truth value, so inside a comparison or a list
+    they stay UNKNOWN (``_truth`` evaluates them where only their truth matters)."""
     if isinstance(node, nodes.Const):
         return node.value
     if isinstance(node, nodes.Name):
         return values.get(node.name, UNKNOWN)
-    if isinstance(node, nodes.Not):
-        operand = _truth(node.node, values)
-        return UNKNOWN if operand is UNKNOWN else not operand
-    if isinstance(node, (nodes.And, nodes.Or)):
-        return _truth(node, values)
     if isinstance(node, nodes.Compare):
         left = _value(node.expr, values)
         for operand in node.ops:
@@ -232,12 +230,18 @@ def _truth(node: nodes.Node, values: Mapping[str, Any]) -> Any:
         if left is True or right is True:
             return True
         return UNKNOWN if UNKNOWN in (left, right) else False
+    if isinstance(node, nodes.Not):
+        operand = _truth(node.node, values)
+        return UNKNOWN if operand is UNKNOWN else not operand
     value = _value(node, values)
     return value if value is UNKNOWN else bool(value)
 
 
 def condition(expression: str, values: Mapping[str, Any]) -> Any:
-    template = _ENV.parse("{% if " + expression + " %}{% endif %}")
+    try:
+        template = _ENV.parse("{% if " + expression + " %}{% endif %}")
+    except TemplateSyntaxError as error:
+        raise PruneError(repr(expression), f"not a Jinja condition ({error.message})") from None
     test = template.body[0]
     assert isinstance(test, nodes.If)
     return _truth(test.test, values)

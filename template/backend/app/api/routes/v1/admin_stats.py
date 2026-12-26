@@ -15,6 +15,6 @@ async def get_admin_stats(
     service: AdminSvc,
     _user: CurrentAdmin,
 ) -> Any:
-    """Aggregate workspace metrics. Billing fields are 0 when billing is
-    disabled in the deployment."""
+    """Aggregate workspace metrics. The billing fields are always 0: the
+    project has no billing."""
     return await service.workspace_stats()

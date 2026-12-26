@@ -15,9 +15,12 @@ from jinja2 import Environment
 from upstream.import_upstream import VSTORM_PRUNED_PATHS, import_vstorm
 from upstream.prune import (
     JINJA_MARKERS,
+    UNKNOWN,
     PruneError,
+    condition,
     fixed_values,
     prune_text,
+    prune_tree,
     pruned_names,
     references,
 )
@@ -64,6 +67,26 @@ def test_decided_conditions_leave_no_tag() -> None:
     assert prune_text("{% if off %}x{% endif %}{% if on %}y{% endif %}", FIXED) == "y"
     assert prune_text("{%- if a and on %}x{% endif %}", FIXED) == "{%- if a %}x{% endif %}"
     assert prune_text("{% if a and b %}x{% endif %}", FIXED) == "{% if a and b %}x{% endif %}"
+
+
+def test_and_or_and_not_inside_a_comparison_stay_undecided() -> None:
+    # Jinja's ``and`` and ``or`` return an operand, not a truth value: ``(on and model)`` is
+    # "subscription", so comparing their truth would decide these wrongly.
+    for expression in (
+        "(on and model) == 'subscription'",
+        "(off or model) != True",
+        "(not off) in [1]",
+    ):
+        assert condition(expression, FIXED) is UNKNOWN, expression
+        source = "{% if " + expression + " %}x{% endif %}"
+        assert prune_text(source, FIXED) == source
+
+
+def test_a_condition_that_is_not_jinja_names_its_file(tmp_path: Path) -> None:
+    broken = tmp_path / "broken.py.jinja"
+    broken.write_text("{% if off and %}x{% endif %}\n", encoding="utf-8")
+    with pytest.raises(PruneError, match=r"broken\.py\.jinja.*not a Jinja condition"):
+        prune_tree(tmp_path, FIXED)
 
 
 def test_a_removal_the_neighbouring_tags_would_change_is_refused() -> None:

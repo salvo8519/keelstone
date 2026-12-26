@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: ea02df222920
+source_hash: 5c70ac226500
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -103,7 +103,7 @@ sicurezza, 12 trigger.
 | `GRANT EXECUTE` su `audit_detail_strings(jsonb)` | L'indice di audit si usa senza il diritto di `PUBLIC` | `app_admin_audit_logs` | `k0015` | `test_the_application_login_writes_entries_without_the_right_of_public` |
 | `CLOSED_TABLES`: row level security senza policy, ogni privilegio revocato | Nessuna richiesta legge o falsifica migrazioni, eventi di outbox o lease della conservazione | `alembic_version`, `outbox_events`, `retention_runs` | `k0004`, `k0011`, `k0022` | `test_every_closed_table_is_closed_after_an_upgrade`, `test_the_application_login_cannot_read_or_write_the_outbox`, `test_a_grant_by_mistake_still_shows_the_application_login_no_event` |
 | `READ_ONLY_TABLES`: solo `SELECT` | Consumi e avvii dei turni non si falsificano | `usage_events`, `usage_daily`, `turn_starts` | `k0022`, `k0028` | `test_usage_is_read_by_the_admins_of_its_organization_only`, `test_a_partition_created_by_the_task_is_not_readable_by_the_application_login`, `test_usage_limits_migration_and_its_downgrade` |
-| `UNISOLATED_TABLES` | Tabelle di fatturazione chiuse (upstream, la fatturazione è spenta in ogni insieme di risposte) | `subscription`, `credit_transaction`, `usage_event` | Non generata | `test_every_table_has_policies_or_a_reason_to_be_closed` |
+| `UNISOLATED_TABLES` | Una tabella chiusa con il suo motivo, fuori da `CLOSED_TABLES` | Nessuna (le tabelle di fatturazione sono uscite con la fatturazione a crediti, #108) | Nessuna | `test_every_table_has_policies_or_a_reason_to_be_closed` (nei due sensi: nessuna tabella senza regola, nessuna voce senza tabella) |
 | `HIDDEN_COLUMNS` | Gli hash delle password si leggono solo in sessioni di sistema | `users.hashed_password` | `k0004` | `test_password_hashes_are_hidden_from_the_application` |
 | `FROZEN_COLUMNS`: `UPDATE` concesso su ogni altra colonna | Proprietario, tenant, posizione e permessi di una riga si fissano alla creazione o dal sistema | 14 tabelle, 63 colonne | `k0004` e la migrazione che aggiunge ciascuna colonna | 47 colonne attaccate da un test; **17 senza test**: `users.oauth_provider`, `users.external_user_id`, `users.purge_started_at`, `chat_files.user_id`, `chat_files.organization_id`, `chat_files.stored_object_id`, `stored_objects.user_id`, `stored_objects.previous_backend`, `stored_objects.previous_key`, `rag_documents.knowledge_base_id`, `rag_documents.collection_name`, `projects.container_name`, `projects.volume_name`, `user_sessions.created_at`, `user_sessions.last_seen_at`, `user_sessions.user_agent`, `user_sessions.ip_prefix` |
 | `NON_DECREASING_COLUMNS` (trigger `refuse_decrease`) | Sessioni concluse e link annullati non tornano | `users.token_epoch`, `users.magic_link_epoch` | `k0009` | `test_a_user_cannot_revive_ended_sessions_or_change_the_address` |

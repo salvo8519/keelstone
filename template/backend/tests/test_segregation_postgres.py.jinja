@@ -51,6 +51,10 @@ def test_every_table_has_policies_or_a_reason_to_be_closed() -> None:
     tables = set(Base.metadata.tables)
     unaccounted = tables - set(POLICIES) - set(UNISOLATED_TABLES) - set(CLOSED_TABLES)
     assert not unaccounted, f"tables without segregation rules: {sorted(unaccounted)}"
+    # And no closed table is a leftover: each names a table of the project (Alembic's own table
+    # is created by the migrations, outside the models).
+    dead = (set(UNISOLATED_TABLES) | set(CLOSED_TABLES)) - tables - {"alembic_version"}
+    assert not dead, f"closed tables the project does not have: {sorted(dead)}"
 
 
 @dataclass
