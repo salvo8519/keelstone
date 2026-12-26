@@ -47,10 +47,10 @@ jobs:
         run: uv sync --locked --directory backend --dev
 
       - name: Run ruff check
-        run: uv run --directory backend ruff check app tests cli
+        run: uv run --directory backend ruff check
 
       - name: Run ruff format check
-        run: uv run --directory backend ruff format app tests cli --check
+        run: uv run --directory backend ruff format --check
 
       - name: Run ty
         run: uv run --directory backend ty check

@@ -25,7 +25,7 @@ docker compose up
 
 ## Code style
 
-- **Python:** ruff (`uv run ruff check . --fix && uv run ruff format .`). Line length 120.
+- **Python:** ruff (`uv run ruff check . --fix && uv run ruff format .`). Line length 100 (`[tool.ruff]` in `backend/pyproject.toml`).
 - **Type hints:** modern syntax (`str | None`, `list[X]`, `dict[str, Any]`). Use `Annotated[T, Depends(...)]` for DI in route signatures.
 {%- if use_frontend %}
 - **TypeScript:** strict mode, no `any` unless typed external API. ESLint + Prettier (run `bun run lint`).

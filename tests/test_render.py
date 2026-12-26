@@ -379,6 +379,39 @@ def test_pipelines_call_existing_make_targets(render: Render, case: str) -> None
         assert {"prod-local", "prod-local-check", "prod-local-clean"} <= called, called
 
 
+@pytest.mark.parametrize("case", list(CASES))
+def test_lint_covers_the_whole_backend(render: Render, case: str) -> None:
+    """Every ruff command of the Makefile and the pipelines lints the whole backend.
+
+    No command names directories: the scope is the backend directory, with the exclusions of
+    `[tool.ruff]` in backend/pyproject.toml, so the migrations, and any directory added later,
+    are linted by every gate (k0030 once shipped two S608 findings past a list of paths).
+    """
+    project = render(answers(case))
+    sources = [
+        project / "Makefile",
+        project / ".gitlab-ci.yml",
+        *(project / ".github" / "workflows").glob("*.yml"),
+    ]
+    # A command, not a step name: `uv run [--directory backend] ruff ...`.
+    ruff = re.compile(r"\buv run (?:--directory backend )?ruff (check|format)\b(.*)$")
+    commands = [
+        (path.name, match.group(1), match.group(2).split())
+        for path in sources
+        if path.is_file()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if (match := ruff.search(line))
+    ]
+    kinds = {kind for _, kind, _ in commands}
+    assert kinds == {"check", "format"}, commands
+    with_paths = [
+        (name, kind, args)
+        for name, kind, args in commands
+        if any(not a.startswith("-") for a in args)
+    ]
+    assert not with_paths, with_paths
+
+
 def test_repository_ci_uses_the_tool_versions_of_the_template() -> None:
     expected = {
         "UV_VERSION": _template_default("uv_version"),

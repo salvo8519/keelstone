@@ -275,13 +275,13 @@ test-cov: ## Run the backend tests with a coverage report (htmlcov/)
 
 lint: ## Lint, format check and type check of the backend; versions in step with VERSION
 	python3 scripts/version.py check
-	uv run --directory backend ruff check app tests cli
-	uv run --directory backend ruff format app tests cli --check
+	uv run --directory backend ruff check
+	uv run --directory backend ruff format --check
 	uv run --directory backend ty check
 
 format: ## Format the backend and apply safe lint fixes
-	uv run --directory backend ruff format app tests cli
-	uv run --directory backend ruff check app tests cli --fix
+	uv run --directory backend ruff format
+	uv run --directory backend ruff check --fix
 
 ##@ API contract (openapi/openapi.json)
 
