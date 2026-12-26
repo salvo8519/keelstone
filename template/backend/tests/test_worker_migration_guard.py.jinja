@@ -1,0 +1,81 @@
+{%- if use_postgresql and (use_taskiq or use_celery or use_arq) %}
+"""Workers and schedulers do not start on a database behind their code (Keelstone, #108).
+
+The API refuses to start until the database is at the head of its migrations
+(app/db/migration_state.py); task processes run the same code on the same rules, so their
+start-up refuses too. In a deployment they exit and are restarted until the migrations ran.
+"""
+
+import pytest
+
+from app.core.config import settings
+from app.db import migration_state
+from app.db.migration_state import DatabaseNotMigrated
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+def behind(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deployed environment whose database has no revision yet."""
+
+    async def no_revision() -> frozenset[str]:
+        return frozenset()
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(migration_state, "read_revisions", no_revision)
+{%- if use_taskiq %}
+
+
+async def test_a_taskiq_worker_does_not_start_on_a_database_behind_it(behind: None) -> None:
+    from taskiq import TaskiqEvents, TaskiqState
+
+    from app.worker import taskiq_worker
+
+    assert taskiq_worker.refuse_unmigrated in taskiq_worker.broker.event_handlers[TaskiqEvents.WORKER_STARTUP]
+    with pytest.raises(DatabaseNotMigrated):
+        await taskiq_worker.refuse_unmigrated(TaskiqState())
+
+
+async def test_the_taskiq_scheduler_does_not_start_on_a_database_behind_it(behind: None) -> None:
+    from app.worker.taskiq_worker import scheduler
+
+    with pytest.raises(DatabaseNotMigrated):
+        await scheduler.startup()
+{%- endif %}
+{%- if use_celery %}
+
+
+@pytest.mark.parametrize("signal", ["worker_init", "beat_init"])
+def test_a_celery_worker_and_beat_do_not_start_on_a_database_behind_it(behind: None, signal: str) -> None:
+    # A receiver's exception is logged and swallowed by Celery; SystemExit stops the process.
+    from celery import signals
+
+    import app.worker.celery_app  # noqa: F401  (connects the receivers)
+
+    with pytest.raises(SystemExit, match="db upgrade"):
+        getattr(signals, signal).send(sender=None)
+
+
+def test_a_local_celery_worker_does_not_read_the_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+    from celery import signals
+
+    import app.worker.celery_app  # noqa: F401
+
+    async def unreachable() -> frozenset[str]:
+        raise AssertionError("the revision is read outside a deployed environment")
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "local")
+    monkeypatch.setattr(migration_state, "read_revisions", unreachable)
+    signals.worker_init.send(sender=None)
+{%- endif %}
+{%- if use_arq %}
+
+
+async def test_an_arq_worker_does_not_start_on_a_database_behind_it(behind: None) -> None:
+    from app.worker.arq_app import WorkerSettings
+
+    with pytest.raises(DatabaseNotMigrated):
+        await WorkerSettings.on_startup({})
+{%- endif %}
+{%- endif %}

@@ -195,9 +195,15 @@ These are used to sign JWTs and the secrets of organization API keys. Rotate at 
 
 ---
 
+## Every deploy
+
+- [ ] Run the database migrations before the new API starts: `make prod` does (Compose), the
+  init container of the backend does (Kubernetes); elsewhere run `alembic upgrade head` as a
+  pre-deploy step. In staging and production the API refuses to start on a database behind
+  its code.
+
 ## After every deploy
 
-- [ ] Run database migrations: `alembic upgrade head` (CI step or post-deploy job).
 - [ ] Smoke test `/api/v1/health` returns `{"status": "ok"}`.
 {% if use_frontend %}- [ ] Frontend loads, login → dashboard flow works.
 {% endif %}- [ ] Logs flowing to your aggregator.

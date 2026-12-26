@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.api.deps import RequireOrgRole, _require_app_admin
+from app.api.deps import RequireOrgRole
 from app.core.exceptions import AuthorizationError
 
 
@@ -30,7 +30,6 @@ class TestRequireOrgRole:
     def mock_user(self):
         user = MagicMock()
         user.id = uuid.uuid4()
-        user.is_app_admin = False
         return user
 
     @pytest.mark.anyio
@@ -95,26 +94,6 @@ class TestRequireOrgRole:
         with patch("app.api.deps._member_repo.get", new=AsyncMock(return_value=mock_membership)):
             result = await checker(org=mock_org, user=mock_user, db=mock_db)
         assert result is mock_org
-
-
-class TestCurrentAppAdmin:
-    """Tests for CurrentAppAdmin dependency."""
-
-    @pytest.mark.anyio
-    async def test_app_admin_passes(self):
-        mock_user = MagicMock()
-        mock_user.is_app_admin = True
-
-        result = await _require_app_admin(user=mock_user)
-        assert result is mock_user
-
-    @pytest.mark.anyio
-    async def test_non_app_admin_fails(self):
-        mock_user = MagicMock()
-        mock_user.is_app_admin = False
-
-        with pytest.raises(AuthorizationError):
-            await _require_app_admin(user=mock_user)
 
 
 class TestOrgRolePermissionMatrix:

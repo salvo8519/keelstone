@@ -442,21 +442,7 @@ class RoleChecker:
         return user
 
 
-async def get_current_active_superuser(
-    current_user: Annotated[User, Depends(get_current_user)],
-) -> User:
-    """Get current user and verify they are a superuser.
-
-    Raises:
-        AuthorizationError: If user is not a superuser.
-    """
-    if not current_user.has_role(UserRole.ADMIN):
-        raise AuthorizationError(message="Admin privileges required")
-    return current_user
-
-
 CurrentUser = Annotated[User, Depends(get_current_user)]
-CurrentSuperuser = Annotated[User, Depends(get_current_active_superuser)]
 CurrentAdmin = Annotated[User, Depends(RoleChecker(UserRole.ADMIN))]
 
 {%- if enable_teams %}
@@ -589,7 +575,7 @@ from app.db.models.knowledge_base import KBScope, KnowledgeBase
 
 
 def is_platform_admin(user: User) -> bool:
-    """The platform administration: the admin role and the is_app_admin flag (Keelstone)."""
+    """The platform administration: the admin role (Keelstone, ``User.has_role``)."""
     return user.has_role(UserRole.ADMIN)
 
 
@@ -668,19 +654,6 @@ async def knowledge_base_write(
 KnowledgeBaseWriter = Annotated[KnowledgeBaseWrite, Depends(get_knowledge_base_write, scope="function")]
 {%- endif %}
 {%- endif %}
-
-
-# is_app_admin is a global flag on the User model — independent of team
-# membership. Routes guarded by this dep (e.g. /admin/users) stay reachable
-# even when teams are disabled, so the dep itself must not be gated.
-async def _require_app_admin(user: CurrentUser) -> User:
-    """Raises 403 unless the user has the is_app_admin flag set."""
-    if not getattr(user, "is_app_admin", False):
-        raise AuthorizationError(message="App admin privileges required")
-    return user
-
-
-CurrentAppAdmin = Annotated[User, Depends(_require_app_admin)]
 
 
 _WS_TOKEN_PROTOCOL_PREFIX = "access_token."  # noqa: S105 - a protocol prefix, not a secret
@@ -952,8 +925,8 @@ async def turn_refusal(user: User, version: int, claims: SessionClaims | None = 
 async def actor_still_current(claims: SessionClaims) -> bool:
     """Keelstone: whether the administrator named by an impersonation token may still act.
 
-    The administrator must exist, be active, still be a platform administrator (the admin role
-    and the is_app_admin flag, ``User.has_role``), be in the session version the token was
+    The administrator must exist, be active, still be a platform administrator (the admin role,
+    ``User.has_role``), be in the session version the token was
     issued in and still be signed in to the session it names (``act.sid``): a demotion, a
     deactivation, a sign-out from every device, or the end of that session (a sign-out, the
     device signed out, a reused refresh token) ends the impersonations they started. A token

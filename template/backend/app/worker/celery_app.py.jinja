@@ -5,6 +5,7 @@ from celery import Celery, signals
 from celery.schedules import crontab
 
 from app.core.config import settings
+from app.db.migration_state import exit_unless_migrated
 from app.worker import telemetry
 from app.worker.limits import {% if enable_rag %}STALE_SWEEP_EVERY_MINUTES, {% endif %}VISIBILITY_TIMEOUT
 {%- if enable_logfire and logfire_celery %}
@@ -49,6 +50,10 @@ signals.task_postrun.connect(telemetry.after_run, weak=False)
 signals.setup_logging.connect(lambda **_: telemetry.setup_worker_logging(), weak=False)
 signals.worker_process_init.connect(lambda **_: telemetry.setup_worker(), weak=False)
 signals.worker_process_shutdown.connect(lambda **_: telemetry.shutdown_worker(), weak=False)
+# Keelstone (#108): the worker and beat do not start on a database behind the code
+# (app/db/migration_state.py); a receiver's exception would only be logged, so they exit.
+signals.worker_init.connect(lambda **_: exit_unless_migrated("celery worker"), weak=False)
+signals.beat_init.connect(lambda **_: exit_unless_migrated("celery beat"), weak=False)
 
 celery_app.conf.beat_schedule = {
 {%- if enable_teams and use_postgresql %}

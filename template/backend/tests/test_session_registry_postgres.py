@@ -376,7 +376,7 @@ async def test_sign_ins_and_ends_are_audited(client, database) -> None:
 
 async def test_an_administrator_acting_as_the_user_cannot_sign_devices_out(client, database) -> None:
     target = await _user(database, "ada@example.com")
-    await _user(database, "root@example.com", role="admin", is_app_admin=True)
+    await _user(database, "root@example.com", role="admin")
     device = await _sign_in(client, "ada@example.com")
     admin = await _sign_in(client, "root@example.com")
     issued = await client.post(

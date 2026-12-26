@@ -1,0 +1,37 @@
+{%- if enable_teams and use_postgresql %}
+"""Keelstone (#108): security functions the rules no longer create, frozen as k0029 had them.
+
+``is_member`` and ``has_members`` were read by no rule at k0029, and k0030 drops them. The
+migrations write them from this text, not from the rules of the head, so that each revision keeps
+the catalogue it had: k0021 creates them (a fresh k0029 has them, as before), its downgrade writes
+``has_members`` again (the rule of an organization without members reads it), and the downgrade
+of k0030 recreates both with their privileges. Nothing else may use them.
+"""
+
+IS_MEMBER = (
+    'CREATE OR REPLACE FUNCTION "{security}".is_member(org uuid) RETURNS boolean'
+    ' LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, "public", pg_temp AS'
+    " $$ SELECT EXISTS (SELECT 1 FROM organization_members m WHERE m.organization_id = org"
+    ' AND m.user_id = "{security}".current_user_id() AND m.suspended_at IS NULL) $$'
+)
+HAS_MEMBERS = (
+    'CREATE OR REPLACE FUNCTION "{security}".has_members(org uuid) RETURNS boolean'
+    ' LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, "public", pg_temp AS'
+    " $$ SELECT EXISTS (SELECT 1 FROM organization_members m WHERE m.organization_id = org) $$"
+)
+# By signature, in the order they are created.
+FUNCTIONS = {"is_member(uuid)": IS_MEMBER, "has_members(uuid)": HAS_MEMBERS}
+
+
+def statements(security: str, tenant: str, signatures: tuple[str, ...] = tuple(FUNCTIONS)) -> list[str]:
+    """The functions of ``signatures`` in the schema ``security``, executable by the role ``tenant``
+    only, as ``segregation_statements`` grants every function of the schema."""
+    created: list[str] = []
+    for signature in signatures:
+        created += [
+            FUNCTIONS[signature].format(security=security),
+            f'REVOKE EXECUTE ON FUNCTION "{security}".{signature} FROM PUBLIC',
+            f'GRANT EXECUTE ON FUNCTION "{security}".{signature} TO "{tenant}"',
+        ]
+    return created
+{%- endif %}

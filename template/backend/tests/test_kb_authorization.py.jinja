@@ -46,7 +46,6 @@ class Scene:
 
     def act_as(self, *, role: str = "member", admin: bool = False) -> None:
         self.membership.role = role
-        self.user.is_app_admin = admin
         self.user.has_role = MagicMock(return_value=admin)
 
     def kb_is(self, scope: str, *, owner: UUID | None = None, is_default: bool = False) -> None:

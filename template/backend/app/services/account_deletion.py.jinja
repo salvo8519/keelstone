@@ -156,7 +156,7 @@ async def request_deletion(
             raise NotFoundError(message="User not found", details={"user_id": str(user_id)})
         # A platform administrator's account is deleted once the role is removed: the deletion
         # of an administrator, by itself or by another, is never a side effect.
-        if user.is_app_admin or user.role == UserRole.ADMIN.value:
+        if user.has_role(UserRole.ADMIN):
             raise ConflictError(
                 message="Remove the administrator role before deleting this account",
                 details={"reason": ADMINISTRATOR},
@@ -279,7 +279,7 @@ async def purge_due(
             if user is None:
                 break
             user_id = user.id
-            if getattr(user, "is_app_admin", False):
+            if user.has_role(UserRole.ADMIN):
                 # Keelstone: a second defence; a promotion refuses a scheduled account
                 # (ensure_can_be_promoted), and an administrator is never purged.
                 logger.warning("account_purge_skipped_administrator", extra={"user_id": str(user_id)})

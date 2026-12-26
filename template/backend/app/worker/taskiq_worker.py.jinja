@@ -12,10 +12,18 @@ from taskiq import TaskiqEvents, TaskiqState
 
 import app.worker.tasks  # noqa: F401  (registers the tasks)
 import app.worker.tasks.schedules  # noqa: F401  (registers the schedule labels)
+from app.db.migration_state import ensure_migrated
 from app.worker.taskiq_app import broker, scheduler
 from app.worker.telemetry import setup_worker, shutdown_worker
 
 __all__ = ["broker", "scheduler"]
+
+
+@broker.on_event(TaskiqEvents.WORKER_STARTUP)
+async def refuse_unmigrated(state: TaskiqState) -> None:
+    """Keelstone (#108): in a deployed environment the worker process does not start on a database
+    behind its code (app/db/migration_state.py); it exits and Taskiq starts it again."""
+    await ensure_migrated()
 
 
 @broker.on_event(TaskiqEvents.WORKER_STARTUP)

@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import app.db.models  # noqa: F401  (registers every table on the metadata)
 from app.core.api_keys import MAX_KEY_LIFETIME_DAYS, SCOPES, Scope, effective_scopes
 from app.db.base import Base
+from app.db.models.user import UserRole
 from app.repositories import api_key_repo
 from app.db.tenancy import (
     CLOSED_TABLES,
@@ -912,13 +913,26 @@ async def test_password_hashes_are_hidden_from_the_application(world: World) -> 
 
 async def test_a_user_cannot_grant_itself_privileges(world: World) -> None:
     acting = _user(world, world.a2, world.org_a)
-    changes = ["is_app_admin = true", "role = 'admin'", "is_active = true"]
+    changes = ["role = 'admin'", "is_active = true"]
 {%- if enable_oauth %}
     changes.append("oauth_id = 'x'")  # the column exists only with OAuth sign-in
 {%- endif %}
     for change in changes:
         await _refused(world, acting, f"UPDATE users SET {change} WHERE id = :u", u=world.a2)
     await _allowed(world, acting, "UPDATE users SET full_name = 'A two' WHERE id = :u", u=world.a2)
+
+
+async def test_a_person_makes_neither_itself_nor_a_new_account_a_platform_administrator(world: World) -> None:
+    """Keelstone (#108): the admin role is the only source of platform administration. With the
+    application login and itself as the acting user, a person does not give itself the role and
+    does not create an account that has it; its own name it changes."""
+    acting = _user(world, world.a2, world.org_a)
+    admin = UserRole.ADMIN.value
+    await _refused(world, acting, f"UPDATE users SET role = '{admin}' WHERE id = :u", u=world.a2)
+    await _refused_insert(world, acting, "users", email="eve@example.com", hashed_password="x", role=admin)
+    await _allowed(world, acting, "UPDATE users SET full_name = 'A two' WHERE id = :u", u=world.a2)
+    assert await _system(world, "SELECT role FROM users WHERE id = :u", u=world.a2) == [(UserRole.USER.value,)]
+    assert await _system(world, "SELECT count(*) FROM users WHERE email = 'eve@example.com'") == [(0,)]
 
 
 async def test_a_user_cannot_revive_ended_sessions_or_change_the_address(world: World) -> None:

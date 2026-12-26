@@ -115,7 +115,7 @@ async def _user(database: SegregatedDatabase, email: str, **fields: Any) -> User
 
 
 async def _admin(database: SegregatedDatabase, email: str = "root@example.com") -> User:
-    return await _user(database, email, role="admin", is_app_admin=True)
+    return await _user(database, email, role="admin")
 
 
 async def _reload(database: SegregatedDatabase, user_id: uuid.UUID) -> User | None:
@@ -330,7 +330,7 @@ async def test_a_scheduled_account_cannot_be_made_an_administrator(client, datab
         assert refused.status_code == 409, refused.text
         assert refused.json()["details"]["reason"] == "deletion_scheduled"
     stored = await _reload(database, ada.id)
-    assert stored is not None and not stored.is_app_admin and stored.role == "user"
+    assert stored is not None and stored.role == "user"
 
 
 async def _promote_through_the_service(database: SegregatedDatabase, user_id: uuid.UUID) -> None:
@@ -371,7 +371,7 @@ async def test_a_promotion_waits_for_a_deletion_request_in_progress(client, data
     with pytest.raises(ConflictError):
         await promotion
     stored = await _reload(database, ada.id)
-    assert stored is not None and not stored.is_app_admin and stored.role == "user"
+    assert stored is not None and stored.role == "user"
 
 
 async def test_the_purge_leaves_an_administrator_alone(client, database, caplog) -> None:
@@ -381,7 +381,7 @@ async def test_the_purge_leaves_an_administrator_alone(client, database, caplog)
     ada = await _user(database, "ada@example.com")
     await account_deletion.request_deletion(ada.id, actor_id=ada.id)
     await _make_due(database, ada.id)
-    await _execute(database, "UPDATE users SET role = 'admin', is_app_admin = true WHERE id = :id", id=ada.id)
+    await _execute(database, "UPDATE users SET role = 'admin' WHERE id = :id", id=ada.id)
 
     with caplog.at_level(logging.WARNING, logger=account_deletion.logger.name):
         report = await _purge(database)
@@ -520,7 +520,7 @@ async def test_an_administrator_without_a_password_needs_a_recent_sign_in(client
     from app.services.user import REAUTHENTICATION_WINDOW
     from tests.postgres import registered_session_id
 
-    root = await _user(database, "root@example.com", role="admin", is_app_admin=True, hashed_password=None)
+    root = await _user(database, "root@example.com", role="admin", hashed_password=None)
     ada = await _user(database, "ada@example.com")
     stale = int(datetime.now(UTC).timestamp() - REAUTHENTICATION_WINDOW.total_seconds() - 5)
     token = create_access_token(
@@ -1447,7 +1447,7 @@ async def test_clearing_the_users_hands_their_projects_over_too(client, database
     being refused by the projects that name them (projects.owner_id is RESTRICT)."""
     from app.services.user import UserService
 
-    root = await _user(database, "root@example.com", role="admin", is_app_admin=True)
+    root = await _user(database, "root@example.com", role="admin")
     ada, carol = await _user(database, "ada@example.com"), await _user(database, "carol@example.com")
     team = await _team(database, "Team", owner=root.id, members={ada.id: "member", carol.id: "member"})
     shared, alone = await _project_in(database, team, ada.id), await _project_in(database, team, carol.id)

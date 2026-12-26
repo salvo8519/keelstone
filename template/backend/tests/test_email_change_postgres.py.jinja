@@ -691,7 +691,7 @@ async def test_account_emails_are_sent_after_the_response(client, database, mail
 async def test_the_welcome_of_an_account_created_by_an_administrator_follows_the_response(
     client, database, mailbox
 ) -> None:
-    admin = await _user(database, "admin@example.com", role="admin", is_app_admin=True)
+    admin = await _user(database, "admin@example.com", role="admin")
     events: list[str] = []
     mailbox.send_welcome.side_effect = lambda *args, **kwargs: events.append("send_welcome")
 

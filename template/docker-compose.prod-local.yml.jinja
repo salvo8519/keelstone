@@ -1,7 +1,7 @@
 {%- if enable_docker %}
 # Keelstone: the production stack on this machine, as a rehearsal before a deployment.
 #
-#   make prod-local        build, start, migrate; secrets generated in .env.prod-local
+#   make prod-local        build, migrate, start; secrets generated in .env.prod-local
 #   make prod-local-down   stop (data volumes are kept)
 #
 # Same images, same settings and the same validations as production (ENVIRONMENT=production),
