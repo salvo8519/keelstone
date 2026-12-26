@@ -361,6 +361,15 @@ async def _claim_and_queue(send: Callable[[str, str], object]) -> None:
                 await RAGSyncService(db).abandon(sync_log_id)
 
 
+def synced_path(source_id: str, remote_path: str) -> str:
+    """Keelstone (#88): the path a file of a sync source is indexed under: the remote path (an
+    ``s3://bucket/key``, a ``gdrive://`` id) named by its source, so that two sources of one
+    knowledge base with the same remote path (two endpoints with the same bucket and key) keep
+    their own files instead of replacing each other's. It ends with the remote path, so its file
+    name is the file's."""
+    return f"source/{source_id}/{remote_path}"
+
+
 async def _budget_used_up(payer: UUID | str | None) -> bool:
     """Keelstone (#88): whether the organization paying for a running sync has used its monthly
     budget (the application's own work has none)."""
@@ -560,6 +569,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
     Fetches files from a remote connector (e.g. Google Drive, S3), downloads them
     to a temporary directory, and ingests each into the vector store.
     """
+    from app.services.rag_document import RAGDocumentService
     from app.services.rag_sync import RAGSyncService
     async with get_worker_db_context() as db:
         source_svc = SyncSourceService(db)
@@ -622,13 +632,12 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                     logger.info("Source sync %s stopped: the organization has used its budget", source_id)
                     break
                 ref = file_ref(remote_file.source_path)
+                indexed_path = synced_path(source_id, remote_file.source_path)
                 try:
                     local_path = await connector.download_file(remote_file, Path(tmp_dir), config=config)
                     # Keelstone (#88): a file already indexed with the same content is not paid
                     # for again, so a sync stopped for budget resumes where it stopped.
-                    if await ingestion_svc.skipped_by_mode(
-                        collection_name, remote_file.source_path, local_path, sync_mode
-                    ):
+                    if await ingestion_svc.skipped_by_mode(collection_name, indexed_path, local_path, sync_mode):
                         skipped += 1
                         continue
                     async with usage_metering.metered_work(payer):
@@ -639,12 +648,16 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                             # Keelstone (#88): a file indexed before is replaced, in every mode:
                             # upstream added a second copy of its vectors outside ``full``.
                             replace=True,
-                            source_path=remote_file.source_path,
+                            source_path=indexed_path,
                             ref=ref,
                         )
                     # Keelstone: upstream counted a failed file as ingested.
                     if result.indexed_id is not None:
                         ingested += 1
+                        # Keelstone (#88): the row of a replaced version goes with its vectors.
+                        if result.replaced_id is not None:
+                            async with get_worker_db_context() as db:
+                                await RAGDocumentService(db).forget_replaced(collection_name, result)
                     else:
                         failed += 1
                 except Exception:

@@ -1254,11 +1254,23 @@ async def test_tables_created_later_stay_closed_to_the_application(world: World)
 
 async def test_an_organization_name_used_by_another_tenant_is_not_an_error(world: World) -> None:
     """Row level security hides other tenants' slugs; the unique index decides (was a 500)."""
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+    from unittest.mock import patch
+
     from app.core.exceptions import AlreadyExistsError
+    from app.db.session import _managed_session
     from app.schemas.organization import OrganizationCreate
+    from app.services import organization as organization_module
     from app.services.organization import OrganizationService
 
-    with acting_as(_user(world, world.c)):
+    @asynccontextmanager
+    async def system(reason: str) -> AsyncIterator[AsyncSession]:
+        async with _managed_session(world.db.system) as session:
+            yield session
+
+    # A request counts the person's new organizations in a system session (#88): on this schema.
+    with acting_as(_user(world, world.c)), patch.object(organization_module, "system_session", system):
         async with world.db.app() as session:
             org = await OrganizationService(session).create(OrganizationCreate(name="org a"), world.c)
             await session.commit()

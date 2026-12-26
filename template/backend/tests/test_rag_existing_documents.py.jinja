@@ -7,6 +7,7 @@ one embedded again. A file is now matched by its exact source path first; its fi
 fallback only for documents indexed without a path.
 """
 
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -52,6 +53,47 @@ async def test_the_name_matches_only_a_document_indexed_without_a_path() -> None
 
     assert await service.find_existing("kb", "drive://hr/report.pdf") == "old"
     assert await service.get_existing_hash("kb", "drive://hr/report.pdf") == "hash-old"
+
+
+def _parsed(source_path: str, content_hash: str) -> MagicMock:
+    """The document the processor returns for a file: one chunk, its content hash."""
+    document = MagicMock(id="new", chunked_pages=[MagicMock()])
+    document.metadata = MagicMock(source_path=source_path, filename="x.pdf", content_hash=content_hash)
+    return document
+
+
+def _ingestion(parsed: MagicMock, *documents: DocumentInfo) -> IngestionService:
+    service = _service(*documents)
+    service.processor = MagicMock(process_file=AsyncMock(return_value=parsed))
+    service.store.insert_document = AsyncMock()
+    service.store.delete_document = AsyncMock()
+    return service
+
+
+async def test_a_synced_file_does_not_replace_another_document_with_the_same_content(tmp_path: Path) -> None:
+    """Keelstone (#88): an upload (or a file of another sync) with the same content keeps its
+    vectors; only the document of the same path is replaced."""
+    upload = _document("upload", "report.pdf", "report.pdf", "same-content")
+    service = _ingestion(_parsed("drive://sales/report.pdf", "same-content"), upload)
+
+    result = await service.ingest_file(
+        tmp_path / "report.pdf", "kb", tenant="org:x", replace=True, source_path="drive://sales/report.pdf"
+    )
+
+    service.store.delete_document.assert_not_awaited()
+    assert result.replaced_id is None
+
+
+async def test_a_synced_file_with_new_content_replaces_its_previous_version(tmp_path: Path) -> None:
+    previous = _document("previous", "report.pdf", "drive://sales/report.pdf", "old-content")
+    service = _ingestion(_parsed("drive://sales/report.pdf", "new-content"), previous)
+
+    result = await service.ingest_file(
+        tmp_path / "report.pdf", "kb", tenant="org:x", replace=True, source_path="drive://sales/report.pdf"
+    )
+
+    service.store.delete_document.assert_awaited_once_with("kb", "previous")
+    assert result.replaced_id == "previous"
 {%- else %}
 """Existing documents - not configured (no vector database)."""
 {%- endif %}

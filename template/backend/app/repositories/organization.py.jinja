@@ -84,10 +84,15 @@ async def list_for_user(db: AsyncSession, user_id: UUID) -> list[Organization]:
 
 
 {%- if use_postgresql %}
+# Keelstone (#88): the advisory lock of a person's new organizations, named as the platform's
+# other locks (``keelstone.``).
+CREATIONS_LOCK = "keelstone.organization_creations:"
+
+
 async def lock_creations(db: AsyncSession, user_id: UUID) -> None:
     """Keelstone (#88): hold, until the transaction ends, the lock of the organizations
     ``user_id`` creates, so that creations sent at once are counted one after the other."""
-    key = f"organization_creations:{user_id}"
+    key = f"{CREATIONS_LOCK}{user_id}"
     await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
 
 

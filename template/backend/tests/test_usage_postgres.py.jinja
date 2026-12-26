@@ -897,6 +897,8 @@ class _SyncIngestion:
         # (file name, replace) of every ingestion; a name in ``failing`` fails.
         self.calls: list[tuple[str, bool]] = []
         self.failing: set[str] = set()
+        # The id of the document indexed for each source path, which a replacement removes.
+        self.ids: dict[str, str] = {}
         self.store = MagicMock(aclose=AsyncMock())
         self._hash = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -910,7 +912,10 @@ class _SyncIngestion:
         self.embedder.embed_query("chunk")
         self.indexed[key] = self._hash(filepath)
         self.ingested.append(Path(key).name)
-        return IngestionResult(status=IngestionStatus.DONE, document_id=str(uuid.uuid4()))
+        document_id = str(uuid.uuid4())
+        replaced = self.ids.get(key) if replace else None
+        self.ids[key] = document_id
+        return IngestionResult(status=IngestionStatus.DONE, document_id=document_id, replaced_id=replaced)
 
     async def find_existing(self, collection_name: str, source_path: str) -> str | None:
         return "indexed" if source_path in self.indexed else None
@@ -1023,12 +1028,65 @@ async def test_a_connector_sync_replaces_a_changed_file_and_skips_an_unchanged_o
     monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
     with _system_sessions(database):
         await rag_tasks._run_source_sync(str(source))
+        # A row of the replaced version (an earlier upload of it, say) goes with its vectors.
+        legal = next(key for key in ingestion.ids if key.endswith("legal/report.pdf"))
+        async with database.system() as db:
+            await insert_row(
+                db, "rag_documents", collection_name=collection, filename="report.pdf", filesize=1, filetype="pdf",
+                status="done", vector_document_id=ingestion.ids[legal], organization_id=org,
+            )
+            await db.commit()
         contents["legal/report.pdf"] = "legal v2"
         second = await rag_tasks._run_source_sync(str(source))
 
     assert ingestion.calls[2:] == [("report.pdf", True)]
-    assert sorted(ingestion.indexed) == ["drive://legal/report.pdf", "drive://sales/report.pdf"]
+    assert len(ingestion.indexed) == 2
     assert (second["ingested"], second["skipped"]) == (1, 1)
+    assert await _count(database, "rag_documents") == 0
+
+
+async def test_two_sources_with_the_same_remote_path_do_not_replace_each_other(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): the path a synced file is indexed under names its source, so two sources
+    of one knowledge base (two buckets with the same key, two drives) keep their own files."""
+    from unittest.mock import MagicMock
+
+    from app.db.session import _managed_session
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    async with database.system() as db:
+        sources = [
+            await insert_row(
+                db, "sync_sources", organization_id=org, name=name, connector_type="shared_test",
+                collection_name=collection, config={"text": name},
+            )
+            for name in ("first", "second")
+        ]
+        await db.commit()
+
+    class _Connector:
+        async def list_files(self, config: Any) -> list[Any]:
+            return [MagicMock(source_path="s3://reports/q1.pdf")]
+
+        async def download_file(self, remote: Any, directory: Path, *, config: Any) -> Path:
+            path = directory / "q1.pdf"
+            path.write_text(config["text"])
+            return path
+
+    ingestion = _SyncIngestion()
+    monkeypatch.setitem(rag_tasks.CONNECTOR_REGISTRY, "shared_test", _Connector)
+    monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: ingestion)
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    with _system_sessions(database):
+        for source in sources:
+            await rag_tasks._run_source_sync(str(source))
+
+    assert len(ingestion.indexed) == 2
+    assert all(str(source) in key for source, key in zip(sources, ingestion.indexed, strict=True))
+    assert [replace for _, replace in ingestion.calls] == [True, True]
 
 
 async def test_a_local_sync_with_failed_files_records_its_reason(
@@ -1789,7 +1847,7 @@ async def test_an_admission_that_waits_too_long_for_its_lock_refuses_the_turn(
     calls = _fake_model(monkeypatch)
     async with _Turns(database, monkeypatch, in_company=True) as turns:
         async with database.system() as holder:
-            key = f"turn_starts:{turns.company}:{turns.user.id}"
+            key = usage_event_repo.turns_lock_key(turns.company, turns.user.id)
             await holder.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": key})
             await turns.turn({"message": "and now?"})
             await holder.rollback()

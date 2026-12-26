@@ -68,6 +68,12 @@ async def _organizations(database: SegregatedDatabase) -> int:
         return int((await db.execute(text("SELECT count(*) FROM organizations WHERE NOT is_personal"))).scalar_one())
 
 
+def test_the_lock_is_named_as_the_other_locks_of_the_platform() -> None:
+    from app.repositories.organization import CREATIONS_LOCK
+
+    assert CREATIONS_LOCK.startswith("keelstone.")
+
+
 async def test_creations_sent_at_once_stop_at_the_limit(client: AsyncClient, database: SegregatedDatabase) -> None:
     assert ORGANIZATIONS_PER_DAY == 10
     headers = await _person(database)

@@ -87,20 +87,6 @@ class IngestionService:
             return None
         return existing.document_id if existing else None
 
-    async def _find_existing_by_hash(
-        self, collection_name: str, content_hash: str
-    ) -> str | None:
-        """Find an existing document by content hash (exact duplicate check)."""
-        try:
-            docs = await self.store.get_documents(collection_name)
-            for doc in docs:
-                meta = doc.additional_info or {}
-                if meta.get("content_hash") == content_hash:
-                    return doc.document_id
-        except Exception:
-            log_file_error(logger, "Could not check for existing document", level=logging.WARNING)
-        return None
-
     async def ingest_file(
         self,
         filepath: Path,
@@ -143,16 +129,12 @@ class IngestionService:
                 document.metadata.filename = Path(source_path).name
 
             existing_id = None
-            if replace:
-                if document.metadata.source_path:
-                    existing_id = await self._find_existing_by_source(
-                        collection_name, document.metadata.source_path
-                    )
-                # Check by content hash when path lookup missed (exact duplicate detection)
-                if not existing_id and document.metadata.content_hash:
-                    existing_id = await self._find_existing_by_hash(
-                        collection_name, document.metadata.content_hash
-                    )
+            # Keelstone (#88): a document replaces only the previous version of its own path.
+            # Upstream also replaced any document with the same content when the path missed: a
+            # synced file deleted the vectors of an upload or of another source's file, whose row
+            # stayed done and unsearchable.
+            if replace and document.metadata.source_path:
+                existing_id = await self._find_existing_by_source(collection_name, document.metadata.source_path)
 
             inserting = True
             await self.store.insert_document(
