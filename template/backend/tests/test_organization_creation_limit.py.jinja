@@ -1,55 +1,94 @@
-{%- if enable_teams and enable_rate_limiting and use_jwt %}
+{%- if enable_teams and use_jwt and use_postgresql %}
 """A person creates a bounded number of organizations a day (Keelstone, #88).
 
 Limits of agent turns are kept per person in each organization; without a bound on new
-organizations, a person could multiply them by creating organizations.
+organizations, a person could multiply them by creating organizations. The bound is counted in
+the database (the organizations the person created in the last 24 hours), so it holds while the
+rate limiter's store is down. Against a real PostgreSQL.
 """
 
-from collections.abc import AsyncGenerator
-from datetime import UTC, datetime
-from types import SimpleNamespace
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+import uuid
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
 
-from app.api import deps
-from app.core.config import settings
-from app.main import app
-from app.services.rate_limit.rules import DEFAULT_RATE_LIMITS, RateLimitCategory
+from app.core.exceptions import RateLimitError
+from app.schemas.organization import OrganizationCreate
+from app.services import organization as organization_module
+from app.services.organization import ORGANIZATIONS_PER_DAY, OrganizationService
+from app.db.tenancy import Principal
+from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
 
-ORGANIZATIONS = f"{settings.API_V1_STR}/orgs"
+pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture
-async def creating() -> AsyncGenerator[tuple[AsyncClient, MagicMock], None]:
-    def organization(*_: Any, **__: Any) -> SimpleNamespace:
-        return SimpleNamespace(
-            id=uuid4(), name="Acme", slug=f"acme-{uuid4().hex[:6]}", is_personal=False, avatar_url=None,
-            default_locale=None, created_at=datetime.now(UTC), updated_at=None,
+async def database() -> AsyncIterator[SegregatedDatabase]:
+    await require_postgres("organization creation limit")
+    async with segregated_database() as database:
+        yield database
+
+
+async def test_the_organizations_beyond_the_daily_limit_are_refused(database: SegregatedDatabase) -> None:
+    from contextlib import asynccontextmanager
+
+    from app.db.session import _managed_session
+
+    @asynccontextmanager
+    async def system(reason: str) -> AsyncIterator[object]:
+        async with _managed_session(database.system) as session:
+            yield session
+
+    async with database.system() as db:
+        person = await insert_row(db, "users", email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
+        personal = (await OrganizationService(db).create_personal_org(person, "person@example.com")).id
+        # Created two days ago: out of the window.
+        await insert_row(
+            db, "organizations", name="Old", slug=f"old-{uuid.uuid4().hex[:6]}", created_by_user_id=person,
+            created_at=datetime.now(UTC) - timedelta(days=2),
         )
+        await db.commit()
 
-    service = MagicMock(create=AsyncMock(side_effect=organization))
-    person = MagicMock(id=uuid4())
-    app.dependency_overrides[deps.get_current_user] = lambda: person
-    app.dependency_overrides[deps.get_organization_service] = lambda: service
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        yield client, service
-    app.dependency_overrides.clear()
+    assert ORGANIZATIONS_PER_DAY == 10
+    created = 0
+    with patch.object(organization_module, "system_session", system):
+        for number in range(ORGANIZATIONS_PER_DAY):
+            async with database.system() as db:
+                await OrganizationService(db).create(OrganizationCreate(name=f"Acme {number}"), owner_id=person)
+                await db.commit()
+                created += 1
+        # The person leaves one of them: in a request's session they would no longer see it.
+        async with database.system() as db:
+            left = (await db.execute(
+                text("SELECT id FROM organizations WHERE created_by_user_id = :p AND NOT is_personal"
+                     " AND created_at > now() - interval '1 hour' LIMIT 1"),
+                {"p": person},
+            )).scalar_one()
+            successor = await insert_row(db, "users", email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
+            await insert_row(db, "organization_members", organization_id=left, user_id=successor, role="owner")
+            await db.execute(
+                text("DELETE FROM organization_members WHERE organization_id = :o AND user_id = :p"), {"o": left, "p": person}
+            )
+            await db.commit()
+        # A request's session (the API's) counts in a system session, outside row level security.
+        async with database.app() as db:
+            with (
+                acting_as(Principal(user_id=person, organization_id=personal)),
+                pytest.raises(RateLimitError) as refused,
+            ):
+                await OrganizationService(db).create(OrganizationCreate(name="One more"), owner_id=person)
 
-
-@pytest.mark.anyio
-async def test_the_organizations_beyond_the_daily_limit_are_refused(creating: tuple[AsyncClient, MagicMock]) -> None:
-    client, service = creating
-    allowed = DEFAULT_RATE_LIMITS[RateLimitCategory.ORGANIZATION_CREATE].per_user
-    assert allowed == 10
-
-    statuses = [(await client.post(ORGANIZATIONS, json={"name": f"Acme {n}"})).status_code for n in range(allowed + 1)]
-
-    assert statuses == [201] * allowed + [429]
-    assert service.create.await_count == allowed
+    assert created == ORGANIZATIONS_PER_DAY
+    assert refused.value.details is not None and refused.value.details["limit"] == ORGANIZATIONS_PER_DAY
+    assert "Retry-After" in (refused.value.headers or {})
+    async with database.system() as db:
+        mine = (await db.execute(
+            text("SELECT count(*) FROM organizations WHERE created_by_user_id = :p AND NOT is_personal"), {"p": person}
+        )).scalar_one()
+    assert mine == ORGANIZATIONS_PER_DAY + 1
 {%- else %}
 """Organization creation limit - not configured."""
 {%- endif %}

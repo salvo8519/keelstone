@@ -656,6 +656,9 @@ msgstr ""
 "Hai avviato i turni con l'agente consentiti al giorno in questa "
 "organizzazione. I nuovi turni ripartono dal {resets_at}."
 
+msgid "You have created the organizations allowed per day"
+msgstr "Hai creato le organizzazioni consentite al giorno"
+
 msgid "This organization has used its monthly token budget"
 msgstr "Questa organizzazione ha esaurito il budget mensile di token"
 

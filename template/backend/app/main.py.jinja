@@ -32,7 +32,7 @@ from app.core.config import settings
 {%- if use_postgresql %}
 from app.db.migration_state import ensure_migrated
 {%- endif %}
-from app.db.session import close_db, get_db_context
+from app.db.session import close_db, declare_home_loop, get_db_context
 {%- if enable_teams and use_postgresql %}
 from app.services import usage_metering
 {%- endif %}
@@ -158,6 +158,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[{% if enable_redis or enable_
     state: LifespanState = {}
 {%- endif %}
 {%- if use_postgresql %}
+    # Keelstone (#88): this loop lives as long as the API: its sessions keep a pool.
+    declare_home_loop()
     # Keelstone (#108): a deployed API does not serve a database behind its code.
     await ensure_migrated()
 {%- endif %}

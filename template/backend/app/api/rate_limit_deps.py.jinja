@@ -59,12 +59,6 @@ def make_anonymous_rate_limit_dep(category: str):
 # limit (``auth``): behind a shared address, one user's attempts would lock colleagues out of
 # signing in. While the limiter cannot count, they answer 503.
 ReauthLimit = make_user_rate_limit_dep(RateLimitCategory.REAUTH)
-{%- if enable_teams %}
-
-# Keelstone (#88): the organizations a person creates a day. Turn limits are kept per person in
-# each organization: without this, new organizations would bring new limits.
-OrganizationCreateLimit = make_user_rate_limit_dep(RateLimitCategory.ORGANIZATION_CREATE)
-{%- endif %}
 {%- endif %}
 {%- else %}
 """Rate limit dependencies — not enabled."""

@@ -29,9 +29,9 @@ class RateLimitCategory:
     AGENT_INVOCATION = "agent_invocation"
     # Keelstone (#88): a person's turns in every organization together, beside the limit per
     # organization (``AGENT_INVOCATION``), so that more organizations do not mean more turns.
+    # Fails open like AGENT_INVOCATION (deliberate): without Redis the monthly budget and the
+    # daily turns of each organization, kept in the database, still bound the turns.
     AGENT_INVOCATION_PERSON = "agent_invocation_person"
-    # Keelstone (#88): organizations a person creates; each brings limits of its own.
-    ORGANIZATION_CREATE = "organization_create"
     AUTH = "auth"
     API_KEY = "api_key"  # Keelstone: requests authenticated by an organization API key
     API_KEY_REFUSAL = "api_key_refusal"  # Keelstone: refused API keys, per caller IP
@@ -60,7 +60,6 @@ DEFAULT_RATE_LIMITS: dict[str, RateLimitRule] = {
     # default allows a working day of conversation; per person in each organization (#88).
     RateLimitCategory.AGENT_INVOCATION: RateLimitRule(per_user=200, period_seconds=86400),
     RateLimitCategory.AGENT_INVOCATION_PERSON: RateLimitRule(per_user=400, period_seconds=86400),
-    RateLimitCategory.ORGANIZATION_CREATE: RateLimitRule(per_user=10, period_seconds=86400),
     RateLimitCategory.AUTH: RateLimitRule(per_ip=5, ip_period_seconds=900),
     # Keelstone: per key (the "user" bucket holds the key id) and per organization.
     RateLimitCategory.API_KEY: RateLimitRule(per_user=600, period_seconds=60, per_org=3000),

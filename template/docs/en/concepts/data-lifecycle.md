@@ -258,8 +258,9 @@ budget in force is used up, a search request and a new upload, retry or sync of 
 of that organization are refused with `429` and the code `BUDGET_EXHAUSTED`, with when the
 budget renews (`resets_at`), and the scheduler starts none of its syncs; an ingestion queued
 before finishes, a sync already running stops before its next file (`sync_budget_exhausted` on
-its sync log) and the next sync takes the remaining files, and a search by the agent follows the
-rules of its turn. Searches of a person are
+its sync log) and the next sync takes the remaining files (a file already indexed with the same
+content is not embedded again, as in every sync in the `new_only` mode), and a search by the
+agent follows the rules of its turn. Searches of a person are
 limited per organization (`rag_search`). OpenAI, OpenRouter and Voyage AI report the tokens of
 each call; the Gemini API, a compatible server that sends no usage and a count of zero for a
 text are estimated from the characters sent and marked `estimated`. An embedding with no

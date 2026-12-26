@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 36f2b39eea39
+source_hash: 7470369a985e
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -281,8 +281,9 @@ caricamento, retry o sincronizzazione di una knowledge base di quell'organizzazi
 rifiutati con `429` e il codice `BUDGET_EXHAUSTED`, con il momento in cui il budget si rinnova
 (`resets_at`), e lo scheduler non avvia sue sincronizzazioni; un'ingestion già in coda termina,
 una sincronizzazione già in corso si ferma prima del file successivo (`sync_budget_exhausted` nel
-suo log) e la sincronizzazione successiva elabora i file rimanenti, e una ricerca dell'agente
-segue le regole del suo turno. Le ricerche di una persona sono limitate
+suo log) e la sincronizzazione successiva elabora i file rimanenti (un file già indicizzato con lo
+stesso contenuto non viene ricalcolato, come in ogni sincronizzazione in modalità `new_only`), e
+una ricerca dell'agente segue le regole del suo turno. Le ricerche di una persona sono limitate
 per organizzazione (`rag_search`). OpenAI, OpenRouter e Voyage AI riportano i token di ogni
 chiamata; la Gemini API, un server compatibile che non invia l'uso e un conteggio pari a zero per
 un testo sono stimati dai caratteri inviati e marcati `estimated`. Un embedding senza

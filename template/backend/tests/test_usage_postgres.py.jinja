@@ -14,6 +14,7 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -882,29 +883,64 @@ async def test_new_ingestions_and_syncs_are_refused_once_the_budget_is_used_up(
     assert await _count(database, "sync_logs") == 0
 
 
-async def test_a_running_sync_stops_between_files_once_the_budget_is_used_up(
-    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+class _SyncIngestion:
+    """The ingestion of a sync: each file embeds one query (``EMBEDDING_TOKENS``) and is
+    remembered by its source path and content hash, as the vector store remembers it."""
+
+    def __init__(self) -> None:
+        import hashlib
+        from unittest.mock import MagicMock
+
+        self.embedder = _embedder(_EmbeddingProvider())
+        self.indexed: dict[str, str] = {}
+        self.ingested: list[str] = []
+        self.store = MagicMock(aclose=AsyncMock())
+        self._hash = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+
+    async def ingest_file(self, *, filepath: Any, source_path: str = "", **_: Any) -> Any:
+        from app.services.rag.models import IngestionResult, IngestionStatus
+
+        key = source_path or str(filepath.resolve())
+        self.embedder.embed_query("chunk")
+        self.indexed[key] = self._hash(filepath)
+        self.ingested.append(Path(key).name)
+        return IngestionResult(status=IngestionStatus.DONE, document_id=str(uuid.uuid4()))
+
+    async def find_existing(self, collection_name: str, source_path: str) -> str | None:
+        return "indexed" if source_path in self.indexed else None
+
+    async def get_existing_hash(self, collection_name: str, source_path: str) -> str | None:
+        return self.indexed.get(source_path)
+
+
+async def _set_budget(database: SegregatedDatabase, org: uuid.UUID, budget: int) -> None:
+    async with database.system() as db:
+        await db.execute(text("UPDATE organizations SET monthly_budget = :b WHERE id = :o"), {"b": budget, "o": org})
+        await db.commit()
+
+
+async def test_a_sync_stopped_for_budget_resumes_where_it_left_off(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Keelstone (#88): a sync checks the budget before each file; once the organization has used
-    it, the sync stops as interrupted for budget (``sync_budget_exhausted`` on its sync log), and
-    the next sync, once the budget renews or is raised, takes the files it did not reach."""
-    from pathlib import Path
+    """Keelstone (#88): a connector sync checks the budget before each file; once the organization
+    has used it, the sync stops as interrupted for budget (``sync_budget_exhausted`` on its sync
+    log). The next sync, once the budget is raised, skips the files already indexed with the same
+    content and embeds only the remaining ones."""
     from unittest.mock import MagicMock
 
     from app.db.session import _managed_session
-    from app.services.rag.models import IngestionFailure, IngestionResult, IngestionStatus
+    from app.services.rag.models import IngestionFailure
     from app.worker.tasks import rag_tasks
 
     user, org = await _people(database)
     collection = await _knowledge_base(database, org, user)
+    await _set_budget(database, org, EMBEDDING_TOKENS)
     async with database.system() as db:
-        await db.execute(text("UPDATE organizations SET monthly_budget = :b WHERE id = :o"), {"b": EMBEDDING_TOKENS, "o": org})
         source = await insert_row(
             db, "sync_sources", organization_id=org, name="drive", connector_type="budget_test",
             collection_name=collection, config={},
         )
         await db.commit()
-    embedder = _embedder(_EmbeddingProvider())
 
     class _Connector:
         async def list_files(self, config: Any) -> list[Any]:
@@ -912,27 +948,59 @@ async def test_a_running_sync_stops_between_files_once_the_budget_is_used_up(
 
         async def download_file(self, remote: Any, directory: Path, *, config: Any) -> Path:
             path = directory / Path(remote.source_path).name
-            path.write_text("text")
+            path.write_text(f"text of {path.name}")
             return path
 
-    async def ingest(**_: Any) -> IngestionResult:
-        embedder.embed_query("chunk")
-        return IngestionResult(status=IngestionStatus.DONE, document_id=str(uuid.uuid4()))
-
-    ingestion = MagicMock(ingest_file=AsyncMock(side_effect=ingest), store=MagicMock(aclose=AsyncMock()))
+    ingestion = _SyncIngestion()
     monkeypatch.setitem(rag_tasks.CONNECTOR_REGISTRY, "budget_test", _Connector)
     monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: ingestion)
     monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
     with _system_sessions(database):
-        result = await rag_tasks._run_source_sync(str(source))
+        stopped = await rag_tasks._run_source_sync(str(source))
+        first = list(ingestion.ingested)
+        await _set_budget(database, org, 100 * EMBEDDING_TOKENS)
+        resumed = await rag_tasks._run_source_sync(str(source))
 
-    assert ingestion.ingest_file.await_count == 1
+    assert first == ["a.txt"]
+    assert ingestion.ingested == ["a.txt", "b.txt", "c.txt"]
+    assert (stopped["status"], resumed["status"], resumed["skipped"]) == ("error", "done", 1)
+    async with database.system() as db:
+        logs = (await db.execute(
+            text("SELECT status, error_message, ingested FROM sync_logs WHERE sync_source_id = :s ORDER BY started_at"),
+            {"s": source},
+        )).all()
+    assert [tuple(log) for log in logs] == [
+        ("error", IngestionFailure.SYNC_BUDGET_EXHAUSTED.value, 1), ("done", None, 2)
+    ]
+
+
+async def test_a_local_sync_stops_between_files_once_the_budget_is_used_up(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Keelstone (#88): the sync of a server directory checks the budget before each file too."""
+    from app.db.session import _managed_session
+    from app.services.rag.models import IngestionFailure
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    await _set_budget(database, org, EMBEDDING_TOKENS)
+    for name in ("a", "b", "c"):
+        (tmp_path / f"{name}.txt").write_text(f"text of {name}")
+    async with database.system() as db:
+        log = await insert_row(db, "sync_logs", source="local", collection_name=collection, mode="new_only")
+        await db.commit()
+    monkeypatch.setattr(settings, "RAG_LOCAL_SYNC_ROOT", tmp_path)
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    ingestion = _SyncIngestion()
+    with _system_sessions(database):
+        result = await rag_tasks._sync(ingestion, str(log), "local", collection, "new_only", str(tmp_path))  # type: ignore[arg-type]
+
+    assert len(ingestion.ingested) == 1
     assert result["status"] == "error"
     async with database.system() as db:
-        log = (await db.execute(
-            text("SELECT status, error_message, ingested FROM sync_logs WHERE sync_source_id = :s"), {"s": source}
-        )).one()
-    assert tuple(log) == ("error", IngestionFailure.SYNC_BUDGET_EXHAUSTED.value, 1)
+        row = (await db.execute(text("SELECT status, error_message FROM sync_logs WHERE id = :l"), {"l": log})).one()
+    assert tuple(row) == ("error", IngestionFailure.SYNC_BUDGET_EXHAUSTED.value)
 
 
 async def test_an_ingestion_queued_before_the_budget_ran_out_finishes(

@@ -15,6 +15,7 @@ from taskiq_redis import ListQueueBroker, RedisAsyncResultBackend
 
 from app.core.config import settings
 from app.db.migration_state import ensure_migrated
+from app.db.session import declare_home_loop
 from app.worker.telemetry import TelemetryMiddleware, setup_worker, shutdown_worker
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,8 @@ class WorkerScheduler(TaskiqScheduler):
     (app/worker/telemetry.py). Only the scheduler command starts and stops it."""
 
     async def startup(self) -> None:
+        # Keelstone (#88): the scheduler's loop lives as long as the process.
+        declare_home_loop()
         # Keelstone (#108): not on a database behind the code (app/db/migration_state.py).
         await ensure_migrated()
         setup_worker()

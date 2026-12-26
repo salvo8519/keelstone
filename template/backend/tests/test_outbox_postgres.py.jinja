@@ -671,7 +671,7 @@ async def test_a_discard_is_not_logged_as_a_database_error(
     with caplog.at_level(logging.INFO):
         if path == "worker":
             # The worker's own sessions (app/db/session.py), on the throwaway schema.
-            monkeypatch.setattr(db_session, "create_async_engine", in_test_schema)
+            monkeypatch.setattr(sqlalchemy_asyncio, "create_async_engine", in_test_schema)
             report = await outbox_tasks._drain(None)
             discarded = report["discarded"]
         else:

@@ -3,6 +3,7 @@
 
 import re
 import uuid
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -73,6 +74,19 @@ async def list_for_user(db: AsyncSession, user_id: UUID) -> list[Organization]:
         .order_by(Organization.is_personal.desc(), Organization.created_at.asc())
     )
     return list(result.scalars().all())
+
+
+async def created_since(db: AsyncSession, user_id: UUID, since: datetime) -> tuple[int, datetime | None]:
+    """Keelstone (#88): how many organizations, personal ones aside, ``user_id`` created from
+    ``since`` on, and when the earliest of them was created (one statement, on the index of
+    ``created_by_user_id``)."""
+    query = select(func.count(), func.min(Organization.created_at)).where(
+        Organization.created_by_user_id == user_id,
+        Organization.is_personal.is_(False),
+        Organization.created_at >= since,
+    )
+    count, earliest = (await db.execute(query)).one()
+    return int(count), earliest
 
 
 async def slug_exists(db: AsyncSession, slug: str) -> bool:
