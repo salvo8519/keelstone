@@ -1,8 +1,9 @@
 {%- if use_slack or use_telegram %}
 """In-process handler for channel-bot webhook events (Telegram, Slack).
 
-Dispatched via FastAPI ``BackgroundTasks`` from the webhook routes so the platform
-gets a fast 200 OK while routing/AI happens in the background.
+Started with ``asyncio.create_task`` by the webhook routes, which keep a reference to the task
+until it ends, so the platform gets a fast 200 OK while routing and the agent turn run in the
+API process.
 """
 
 import logging

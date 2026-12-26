@@ -237,7 +237,9 @@ The `ChatFile` model stores the `stored_object_id`, `filename`, `mime_type`, `si
 
 ### Size Limits
 
-Maximum upload size is controlled by `MAX_UPLOAD_SIZE_MB` (default 50MB).
+A chat attachment is at most 10 MB (`MAX_UPLOAD_SIZE` in `app/services/file_storage.py`);
+`MAX_UPLOAD_SIZE_MB` (default 50 MB) limits knowledge base documents. See the file processing
+guide.
 {%- endif %}
 
 {%- if enable_rag %}
