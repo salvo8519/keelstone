@@ -1,0 +1,65 @@
+{%- if use_jwt %}
+"""Chat attachments are parsed off the event loop (Keelstone, #108).
+
+Inline, a large PDF parsed in ``POST /files/upload`` blocked every request and chat stream of
+the API process until it finished. The parser is replaced by one that blocks its thread until
+a coroutine of the same loop releases it: on the loop, the coroutine could not run and the
+parser would wait for its whole timeout.
+"""
+
+import asyncio
+import threading
+
+import pytest
+
+from app.services.file_upload import FileUploadService
+
+pytestmark = pytest.mark.anyio
+
+# Long enough to tell a released parser from a timed-out one, short enough for a failing run.
+RELEASE_TIMEOUT_SECONDS = 2.0
+
+# (file type, parser replaced): the synchronous parser that does the work of each type.
+BLOCKING_PARSERS = [
+    ("text", "_parse_text_content"),
+{%- if use_all_pdf_parsers %}
+    ("pdf", "_parse_pdf_pymupdf"),
+    ("docx", "_parse_docx_content"),
+{%- elif not use_llamaparse %}
+    ("pdf", "_parse_pdf_content"),
+    ("docx", "_parse_docx_content"),
+{%- endif %}
+]
+
+
+@pytest.mark.parametrize(("file_type", "parser"), BLOCKING_PARSERS)
+async def test_the_event_loop_runs_other_work_while_an_attachment_is_parsed(
+    monkeypatch: pytest.MonkeyPatch, file_type: str, parser: str
+) -> None:
+    released = threading.Event()
+
+    def blocking_parser(*_args: object) -> str:
+        return "released" if released.wait(RELEASE_TIMEOUT_SECONDS) else "timed out"
+
+    async def other_request() -> None:
+        await asyncio.sleep(0)
+        released.set()
+
+    monkeypatch.setattr(FileUploadService, parser, staticmethod(blocking_parser))
+    service = FileUploadService(db=None)  # type: ignore[arg-type]
+
+    parsed, _ = await asyncio.gather(service.parse_content(b"%PDF", file_type), other_request())
+
+    assert parsed == "released"
+
+
+async def test_a_parser_failure_still_yields_no_content() -> None:
+    # The error mapping is unchanged: content that cannot be parsed is stored without text.
+    service = FileUploadService(db=None)  # type: ignore[arg-type]
+
+    assert await service.parse_content(b"\xff\xfe\xfa", "text") is None
+{%- if not use_llamaparse or use_all_pdf_parsers %}
+    assert await service.parse_content(b"not a pdf", "pdf") is None
+    assert await service.parse_content(b"not a docx", "docx") is None
+{%- endif %}
+{%- endif %}

@@ -1,6 +1,7 @@
 {%- if use_jwt %}
 """File upload service."""
 
+import asyncio
 import io
 import logging
 from typing import Any
@@ -75,19 +76,24 @@ class FileUploadService:
         """Parse file content based on file type.
 
         Returns extracted text content or None if parsing fails.
+
+        Keelstone (#108): the synchronous parsers (text, python-docx, PyMuPDF) run in a worker
+        thread. Upstream ran them on the event loop of the request, so one large PDF blocked every
+        request and chat stream of the API process until it was parsed. The work is bounded by
+        ``MAX_UPLOAD_SIZE``, checked before the content is read and before it is parsed.
         """
         if file_type == "text":
-            return self._parse_text_content(data, mime_type)
+            return await asyncio.to_thread(self._parse_text_content, data, mime_type)
 {%- if use_all_pdf_parsers %}
         elif file_type == "pdf":
             return await self._parse_pdf_content(data)
         elif file_type == "docx":
-            return self._parse_docx_content(data)
+            return await asyncio.to_thread(self._parse_docx_content, data)
 {%- elif not use_llamaparse %}
         elif file_type == "pdf":
-            return self._parse_pdf_content(data)
+            return await asyncio.to_thread(self._parse_pdf_content, data)
         elif file_type == "docx":
-            return self._parse_docx_content(data)
+            return await asyncio.to_thread(self._parse_docx_content, data)
 {%- endif %}
         return None
 
@@ -126,7 +132,7 @@ class FileUploadService:
 
             if not settings.LLAMAPARSE_API_KEY:
                 logger.warning("LLAMAPARSE_API_KEY not set, falling back to PyMuPDF")
-                return self._parse_pdf_pymupdf(data)
+                return await asyncio.to_thread(self._parse_pdf_pymupdf, data)
             with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
                 f.write(data)
                 temp_path = f.name
@@ -142,7 +148,7 @@ class FileUploadService:
                 os.unlink(temp_path)
         except Exception as e:
             logger.warning("LlamaParse PDF parsing failed: %s", e)
-            return self._parse_pdf_pymupdf(data)
+            return await asyncio.to_thread(self._parse_pdf_pymupdf, data)
 
     async def _parse_pdf_liteparse(self, data: bytes) -> str | None:
         """Extract text from PDF using LiteParse.
@@ -175,7 +181,7 @@ class FileUploadService:
                 os.unlink(temp_path)
         except Exception as e:
             logger.warning("LiteParse PDF parsing failed: %s", e)
-            return self._parse_pdf_pymupdf(data)
+            return await asyncio.to_thread(self._parse_pdf_pymupdf, data)
 
     async def _parse_pdf_content(self, data: bytes) -> str | None:
         """Parse PDF using the parser selected by CHAT_PDF_PARSER env var."""
@@ -185,7 +191,7 @@ class FileUploadService:
             return await self._parse_pdf_llamaparse(data)
         elif parser == "liteparse":
             return await self._parse_pdf_liteparse(data)
-        return self._parse_pdf_pymupdf(data)
+        return await asyncio.to_thread(self._parse_pdf_pymupdf, data)
 
     @staticmethod
     def _parse_docx_content(data: bytes) -> str | None:
