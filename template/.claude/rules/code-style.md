@@ -7,8 +7,9 @@ globs: ["backend/**/*.py", "*.py"]
 
 ## Formatting
 
-- Use `ruff` for linting and formatting: `ruff check . --fix && ruff format .`
-- Line length: 120 characters
+- Use `ruff` for linting and formatting, from the project root: `make format`, then `make lint`
+  (`uv run --project backend ruff ...` on every Python file of the project)
+- Line length: `line-length` of `[tool.ruff]` in `backend/pyproject.toml`, the one rule set
 
 ## Type Hints
 

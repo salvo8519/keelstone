@@ -54,4 +54,4 @@ uv run pytest tests/services/test_user.py -v
 uv run pytest --cov=app                      # coverage
 ```
 
-After writing tests, run `uv run ruff check . --fix && uv run ruff format .` and confirm `uv run pytest` is green.
+After writing tests, run `make format` and `make lint` from the project root and confirm `uv run pytest` is green.

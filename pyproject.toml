@@ -39,7 +39,8 @@ screenshots = [
 line-length = 100
 target-version = "py312"
 # The rendered backend has its own ruff configuration (template/backend/pyproject.toml.jinja);
-# template/scripts is shared tooling (agent_skills.py) and follows this configuration.
+# template/scripts follows this configuration here; in a generated project it follows the
+# backend's, through the root ruff.toml (template/ruff.toml.jinja).
 extend-exclude = ["template/backend", "template/frontend"]
 
 [tool.ruff.lint]

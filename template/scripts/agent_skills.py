@@ -142,7 +142,8 @@ def _git(*args: str, cwd: Path) -> None:
 
 
 def _from_git(skill: Skill) -> Path:
-    assert skill.repository and skill.commit
+    if not (skill.repository and skill.commit):
+        raise SkillError(skill.name, "a git skill needs a repository and a commit")
     checkout = CACHE / hashlib.sha256(skill.repository.encode()).hexdigest()[:16] / skill.commit
     source = checkout / skill.path
     if not (source / "SKILL.md").is_file():
@@ -168,7 +169,8 @@ def _from_git(skill: Skill) -> Path:
 
 
 def _from_package(skill: Skill) -> Path:
-    assert skill.package
+    if not skill.package:
+        raise SkillError(skill.name, "a package skill needs a package")
     python = skill.python or sys.executable
     code = (
         "import importlib, os, sys; "

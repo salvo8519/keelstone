@@ -355,6 +355,11 @@ build-backend = "hatchling.build"
 packages = ["app", "cli"]
 
 [tool.ruff]
+# Keelstone: the one rule set of the project. `make lint`, `make format` and both CI pipelines
+# run ruff from the project root with no paths, on every Python file (migrations and scripts/
+# included); ruff.toml at the root extends this table for the files outside backend/.
+# Python only: the code blocks of the guides are excerpts, not modules.
+include = ["*.py", "*.pyi", "**/pyproject.toml"]
 target-version = "py311"
 line-length = 100
 
@@ -391,6 +396,7 @@ ignore = [
 # Migration DDL and backfills built from constants of the migration itself, never from input.
 "alembic/versions/k0005_stored_objects.py" = ["S608"]
 "alembic/versions/k0024_api_key_scopes.py" = ["S608"]
+"alembic/versions/k0030_platform_admin_role.py" = ["S608"]
 # pgvector table names pass _validate_collection_name ([A-Za-z0-9_]); values are bound.
 "app/services/rag/vectorstore.py" = ["S608"]
 # Development data and the local development server.

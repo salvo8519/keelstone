@@ -25,7 +25,7 @@ For each changed file, verify:
 - Imports ordered: stdlib → third-party → local
 
 **Validation:**
-1. Run `cd backend && uv run ruff check .`
+1. Run `make lint` from the project root (ruff on every Python file, ty on the backend)
 2. Run `cd backend && uv run pytest` (if test files changed)
 
 Provide findings with specific file:line references and suggest fixes.

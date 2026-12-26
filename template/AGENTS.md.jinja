@@ -21,7 +21,7 @@ cd backend && uv run uvicorn app.main:app --reload
 
 # Tests & lint
 pytest
-ruff check . --fix && ruff format .
+make format lint   # from the project root: ruff on every Python file, ty on the backend
 
 # Migrations
 uv run alembic upgrade head
