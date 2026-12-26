@@ -912,7 +912,11 @@ async def test_password_hashes_are_hidden_from_the_application(world: World) -> 
 
 async def test_a_user_cannot_grant_itself_privileges(world: World) -> None:
     acting = _user(world, world.a2, world.org_a)
-    for change in ("is_app_admin = true", "role = 'admin'", "is_active = true", "oauth_id = 'x'"):
+    changes = ["is_app_admin = true", "role = 'admin'", "is_active = true"]
+{%- if enable_oauth %}
+    changes.append("oauth_id = 'x'")  # the column exists only with OAuth sign-in
+{%- endif %}
+    for change in changes:
         await _refused(world, acting, f"UPDATE users SET {change} WHERE id = :u", u=world.a2)
     await _allowed(world, acting, "UPDATE users SET full_name = 'A two' WHERE id = :u", u=world.a2)
 
