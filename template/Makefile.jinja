@@ -26,11 +26,14 @@ DEV = docker compose -f docker-compose.dev.yml $(COMPOSE_DEV_PROFILES)
 PROD = docker compose --env-file backend/.env -f docker-compose.prod.yml
 PROD_LOCAL = docker compose --env-file .env.prod-local -f docker-compose.prod.yml -f docker-compose.prod-local.yml
 
-# Wait until PostgreSQL accepts connections in the stack run by $(1).
+# Wait until PostgreSQL accepts connections in the stack run by $(1). Keelstone (#108): over TCP,
+# as the db health check asks: on its first start the image initialises the database with a
+# server that listens on the socket only and then restarts, so a check on the socket can pass
+# before the server the migrations connect to is up.
 define _wait_for_db
 	@echo "Waiting for PostgreSQL..."
 	@for i in $$(seq 1 30); do \
-		if $(1) exec -T db pg_isready -U postgres >/dev/null 2>&1; then echo "  database ready"; exit 0; fi; \
+		if $(1) exec -T db pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then echo "  database ready"; exit 0; fi; \
 		printf '.'; sleep 2; \
 	done; \
 	echo "  the database did not start within 60 seconds; see the logs"; exit 1

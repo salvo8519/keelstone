@@ -1070,3 +1070,30 @@ class TestMigrations:
             self._sql("DELETE FROM users WHERE id = ANY(:ids)", ids=list(ids.values()))
             self._alembic("upgrade", "head")
         assert not flag_column()
+
+    def test_two_upgrades_at_once_run_one_after_the_other(self):
+        """Keelstone (#108): two processes that migrate at once (two replicas, an init container
+        and a job) take the migration lock of alembic/env.py in turn: both succeed and the
+        database ends at the head, instead of one failing half way."""
+        from app.db.migration_state import code_heads
+
+        self._alembic("upgrade", "head")
+        try:
+            self._alembic("downgrade", "k0020_user_sessions")
+            runs = [
+                subprocess.Popen(
+                    [sys.executable, "-m", "alembic", "upgrade", "head"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    cwd=".",
+                )
+                for _ in range(2)
+            ]
+            results = [(run.wait(timeout=300), run.stderr.read() if run.stderr else "") for run in runs]
+            for code, log in results:
+                assert code == 0, log
+        finally:
+            self._alembic("upgrade", "head")
+        assert {row[0] for row in self._sql("SELECT version_num FROM alembic_version")} == code_heads()
+

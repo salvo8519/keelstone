@@ -120,9 +120,11 @@ spec:
 {%- endif %}
     spec:
 {{- media_pod() }}
-      # Keelstone (#108): the migrations run before the API starts. The API refuses to start on a
-      # database behind its code (app/db/migration_state.py); with one replica and the Recreate
-      # strategy, no pod of the previous release serves while they run.
+      # Keelstone (#108): the migrations run before the API of this pod starts, and the API refuses
+      # to start on a database behind its code (app/db/migration_state.py). With one replica and
+      # the Recreate strategy, the previous pod is stopped before this one migrates. The workers
+      # and schedulers of the new release refuse to start too until the migrations ran: they exit
+      # and Kubernetes restarts them with a back-off (kubernetes/pvc.yaml: more replicas).
       initContainers:
         - name: migrate
           image: {{ project_slug }}:latest

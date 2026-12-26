@@ -11,6 +11,7 @@ from arq.worker import func
 {%- endif %}
 
 from app.core.config import settings
+from app.db.migration_state import ensure_migrated
 from app.worker.arq_pool import REDIS_SETTINGS
 from app.worker.limits import (
     ARQ_JOB_TIMEOUT,
@@ -46,6 +47,8 @@ logger = logging.getLogger(__name__)
 
 async def startup(ctx: dict[str, Any]) -> None:
     """Initialize resources on worker startup."""
+    # Keelstone (#108): not on a database behind the code (app/db/migration_state.py).
+    await ensure_migrated()
     # Keelstone: the worker logs and traces as the API does (app/worker/telemetry.py).
     setup_worker()
     logger.info("ARQ worker starting up...")

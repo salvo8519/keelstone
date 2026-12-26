@@ -21,7 +21,6 @@ from app.db.migration_state import (
     ensure_migrated,
     read_revisions,
 )
-from app.db.session import system_engine
 from tests.postgres import require_postgres
 
 pytestmark = pytest.mark.anyio
@@ -31,11 +30,21 @@ def test_the_code_has_one_head() -> None:
     assert len(code_heads()) == 1
 
 
-def test_a_database_behind_the_code_is_refused() -> None:
-    with pytest.raises(DatabaseNotMigrated, match="db upgrade"):
-        check_revisions(frozenset({"k0001_previous"}))
-    with pytest.raises(DatabaseNotMigrated):
-        check_revisions(frozenset())
+def test_a_database_behind_the_code_is_refused_with_the_upgrade_to_run() -> None:
+    previous = sorted(code_heads())[0]
+    behind = migration_state.script().get_revision(previous).down_revision
+    assert isinstance(behind, str)
+    for found in (frozenset({behind}), frozenset()):
+        with pytest.raises(DatabaseNotMigrated, match="behind") as refused:
+            check_revisions(found)
+        assert "db upgrade" in str(refused.value)
+
+
+def test_a_database_ahead_of_or_unknown_to_the_code_is_refused_with_the_way_back() -> None:
+    with pytest.raises(DatabaseNotMigrated, match="unknown to this code") as refused:
+        check_revisions(frozenset({"k9999_from_a_later_release"}))
+    assert "Deploy the code that matches it" in str(refused.value)
+    assert "db upgrade" not in str(refused.value)
 
 
 def test_a_database_at_the_head_of_the_code_is_accepted() -> None:
@@ -47,7 +56,7 @@ async def test_a_deployed_api_does_not_start_on_a_database_behind_it(
     monkeypatch: pytest.MonkeyPatch, environment: str
 ) -> None:
     async def behind() -> frozenset[str]:
-        return frozenset({"k0001_previous"})
+        return frozenset()
 
     monkeypatch.setattr(settings, "ENVIRONMENT", environment)
     monkeypatch.setattr(migration_state, "read_revisions", behind)
@@ -87,6 +96,4 @@ async def test_a_migrated_database_is_read_at_the_head_and_one_behind_is_not(
             await ensure_migrated()
     finally:
         alembic("upgrade", "head")
-        # The pool of the owner login was filled in this test's event loop.
-        await system_engine.dispose()
 {%- endif %}
