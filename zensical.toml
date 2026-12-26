@@ -43,6 +43,7 @@ nav = [
       "project/decisions/0003-threat-model-0-2-0.md",
       "project/decisions/0004-backend-dependency-cutoff.md",
       "project/decisions/0005-settings-with-an-effect.md",
+      "project/decisions/0006-durable-agent-turns.md",
     ] },
     "project/provenance.md",
     "project/contributing.md",
