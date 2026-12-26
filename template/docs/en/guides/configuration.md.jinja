@@ -631,6 +631,9 @@ Limits are rules per category of route (sign-in, session refresh, agent turns, A
 others), each counted per user, per organization or per client address in Redis.
 They are defined in code, in `DEFAULT_RATE_LIMITS` (`backend/app/services/rate_limit/rules.py`):
 change a limit there. No environment variable sets them.
+The agent turns of every chat{% if use_pydantic_deep %}, the agent chat and the project chats,{% endif %} count in one
+limit per user (`AGENT_INVOCATION`); a turn over it gets the `rate_limited` error before its
+prompt is stored.
 
 | Variable | Default | Description |
 |----------|---------|-------------|

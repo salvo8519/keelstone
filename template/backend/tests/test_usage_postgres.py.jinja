@@ -1615,6 +1615,8 @@ class _ProjectSocket:
         self.events: list[dict[str, Any]] = []
         self.state = SimpleNamespace(session_claims=None)
         self.headers: dict[str, str] = {}
+        # The client's address, which the agent rate limit reads.
+        self.client = SimpleNamespace(host="203.0.113.7")
         self.closed: tuple[int, str | None] | None = None
         # Run before the second frame, with what the chat acts on (Keelstone #88: a change of
         # role while the chat is open).
@@ -1892,5 +1894,38 @@ async def test_a_project_chat_of_another_organization_is_refused_not_charged(
     ]
     assert socket.of("conversation_created") == []
     assert received == [] and await _usage_rows(database) == []
+{%- if enable_rate_limiting %}
+
+
+async def test_a_project_chat_turn_over_the_rate_limit_never_reaches_the_agent(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): the project chat counts its turns in the agent rate limit of /ws/agent
+    (one bucket per user for every chat): over the limit, a turn gets ``rate_limited`` before its
+    prompt is stored, its start recorded or the model called."""
+    from app.services.agent import AGENT_ERROR_MESSAGES, AgentError
+    from app.services.rate_limit.rules import DEFAULT_RATE_LIMITS, RateLimitCategory, RateLimitRule
+
+    monkeypatch.setitem(
+        DEFAULT_RATE_LIMITS, RateLimitCategory.AGENT_INVOCATION, RateLimitRule(per_user=1, period_seconds=60)
+    )
+    received = _deep_model(monkeypatch)
+    socket = _ProjectSocket("hello", "again")
+    await _project_chat(database, monkeypatch, socket, uuid.uuid4())
+
+    assert socket.of("error") == [
+        {"code": "rate_limited", "message": AGENT_ERROR_MESSAGES[AgentError.RATE_LIMITED]}
+    ]
+    assert "again" not in received
+    created = uuid.UUID(socket.of("conversation_created")[0]["conversation_id"])
+    rows = await _usage_rows(database)
+    assert rows and len({row["turn_id"] for row in rows}) == 1, "the first turn only"
+    async with database.system() as db:
+        prompts = (await db.execute(
+            text("SELECT count(*) FROM messages WHERE conversation_id = :c AND role = 'user'"), {"c": created}
+        )).scalar_one()
+    assert prompts == 1
+    assert await _count(database, "turn_starts") == 1
+{%- endif %}
 {%- endif %}
 {%- endif %}

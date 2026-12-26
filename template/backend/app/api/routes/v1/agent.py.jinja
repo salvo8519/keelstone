@@ -29,7 +29,7 @@ from app.services.agent import (
 )
 {%- if enable_rate_limiting and websocket_auth_jwt %}
 from app.core.exceptions import RateLimitError
-from app.db.models.user import UserRole
+from app.db.models.user import User, UserRole
 from app.services.rate_limit.rules import RateLimitCategory
 from app.services.rate_limit.service import check_rate_limit
 {%- endif %}
@@ -89,6 +89,24 @@ async def verify_api_key(api_key: str) -> bool:
     return secrets.compare_digest(api_key, settings.API_KEY)
 {%- endif %}
 
+{%- if enable_rate_limiting and websocket_auth_jwt %}
+
+
+async def turn_rate_problem(websocket: WebSocket, user: User) -> AgentError | None:
+    """Keelstone: ``RATE_LIMITED`` when the agent rate limit refuses a new turn of ``user``, else
+    None. One bucket per user (``AGENT_INVOCATION``) for every chat that starts turns, the agent
+    chat and the project chats, checked before the turn's prompt is stored (#88)."""
+    try:
+        await check_rate_limit(
+            category=RateLimitCategory.AGENT_INVOCATION,
+            client_ip=websocket.client.host if websocket.client else "unknown",
+            user_id=str(user.id),
+            is_admin=user.has_role(UserRole.ADMIN),
+        )
+    except RateLimitError:
+        return AgentError.RATE_LIMITED
+    return None
+{%- endif %}
 
 @router.websocket(AGENT_WEBSOCKET_PATH)
 async def agent_websocket(
@@ -157,15 +175,7 @@ async def agent_websocket(
 {%- endif %}
 {%- if enable_rate_limiting and websocket_auth_jwt %}
             if problem is None and turn:
-                try:
-                    await check_rate_limit(
-                        category=RateLimitCategory.AGENT_INVOCATION,
-                        client_ip=websocket.client.host if websocket.client else "unknown",
-                        user_id=str(user.id),
-                        is_admin=user.has_role(UserRole.ADMIN),
-                    )
-                except RateLimitError:
-                    problem = AgentError.RATE_LIMITED
+                problem = await turn_rate_problem(websocket, user)
 {%- endif %}
             if problem is not None:
                 await send_error(websocket, problem)
@@ -368,6 +378,13 @@ async def project_chat_websocket(
             if refusal := await turn_refusal(user, session_version, session_claims):
                 await websocket.close(code=refusal[0], reason=refusal[1])
                 break
+{%- endif %}
+{%- if enable_rate_limiting and websocket_auth_jwt %}
+            # Keelstone (#88): the agent rate limit of /ws/agent, in the same bucket (upstream
+            # applied none to the project chat).
+            if problem := await turn_rate_problem(websocket, user):
+                await send_error(websocket, problem)
+                continue
 {%- endif %}
 
             try:
