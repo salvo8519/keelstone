@@ -16,7 +16,6 @@ Commands:
 """
 
 import asyncio
-import hashlib
 import json
 from pathlib import Path
 from uuid import UUID
@@ -190,38 +189,16 @@ async def ingest_path_async(
     with tqdm(files, unit="file", desc="Syncing", ncols=80) as pbar:
         for filepath in pbar:
             pbar.set_postfix_str(filepath.name[:30], refresh=True)
+
+            # Keelstone: the rule of every sync (IngestionService.skipped_by_mode).
+            source_path = str(filepath.resolve())
+            if await ingestion.skipped_by_mode(collection, source_path, filepath, sync_mode):
+                skipped_count += 1
+                continue
             # Keelstone (#88): an organization that used its monthly budget gets no more files.
             if isinstance(payer, UUID) and await usage_limits.budget_renewal(payer) is not None:
                 out_of_budget = True
                 break
-
-            # Sync mode checks
-            source_path = str(filepath.resolve())
-            if sync_mode in ("new_only", "update_only"):
-                existing_id: str | None = await ingestion.find_existing(collection, source_path)
-
-                if sync_mode == "new_only":
-                    if existing_id:
-                        # File exists — check if content changed via hash
-                        file_hash: str = hashlib.sha256(filepath.read_bytes()).hexdigest()
-                        existing_hash: str | None = await ingestion.get_existing_hash(
-                            collection, source_path
-                        )
-                        if existing_hash and file_hash == existing_hash:
-                            skipped_count += 1
-                            continue
-                        # Hash changed — will re-ingest below
-
-                elif sync_mode == "update_only":
-                    if not existing_id:
-                        # Not in collection — skip (update_only ignores new files)
-                        skipped_count += 1
-                        continue
-                    file_hash = hashlib.sha256(filepath.read_bytes()).hexdigest()
-                    existing_hash = await ingestion.get_existing_hash(collection, source_path)
-                    if existing_hash and file_hash == existing_hash:
-                        skipped_count += 1
-                        continue
 
             async with system_session("command line: rag") as db:
                 rag_doc = await RAGDocumentService(db).create_document(

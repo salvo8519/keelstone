@@ -245,4 +245,26 @@ class Invitation(Base):
 
     def __repr__(self) -> str:
         return f"<Invitation(org={self.organization_id}, email={self.email}, status={self.status})>"
+{%- if use_postgresql %}
+
+
+class OrganizationCreation(Base):
+    """Keelstone (#88): that a person created an organization, and when. Counted by the daily
+    limit of new organizations (``ORGANIZATIONS_PER_DAY``, app/services/organization.py); kept
+    when the organization is deleted, so deleting and creating again does not reset the count.
+    Written in the transaction that creates the organization, for its author only; read and
+    deleted by the platform only (app/db/tenancy.py), after ``ORGANIZATION_CREATIONS_KEPT``."""
+
+    __tablename__ = "organization_creations"
+    __table_args__ = (Index("organization_creations_user_idx", "user_id", "created_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    def __repr__(self) -> str:
+        return f"<OrganizationCreation(user={self.user_id}, at={self.created_at})>"
+{%- endif %}
 {%- endif %}

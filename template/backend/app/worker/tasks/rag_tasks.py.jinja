@@ -3,7 +3,6 @@
 """RAG ingestion & sync tasks — processes documents asynchronously."""
 
 import asyncio
-import hashlib
 import inspect
 import json
 import logging
@@ -362,22 +361,6 @@ async def _claim_and_queue(send: Callable[[str, str], object]) -> None:
                 await RAGSyncService(db).abandon(sync_log_id)
 
 
-async def _skipped_by_mode(
-    ingestion_service: IngestionService, collection_name: str, source_path: str, filepath: Path, mode: str
-) -> bool:
-    """Keelstone: whether a sync skips a file, one rule for the local and the connector syncs.
-    ``new_only`` skips a file already indexed with the same content (``update_only`` also every
-    file not indexed yet); ``full`` skips none."""
-    if mode not in ("new_only", "update_only"):
-        return False
-    existing_id = await ingestion_service.find_existing(collection_name, source_path)
-    if not existing_id:
-        return mode == "update_only"
-    file_hash = hashlib.sha256(filepath.read_bytes()).hexdigest()
-    existing_hash = await ingestion_service.get_existing_hash(collection_name, source_path)
-    return bool(existing_hash) and file_hash == existing_hash
-
-
 async def _budget_used_up(payer: UUID | str | None) -> bool:
     """Keelstone (#88): whether the organization paying for a running sync has used its monthly
     budget (the application's own work has none)."""
@@ -483,7 +466,7 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
 
         source_path = str(filepath.resolve())
         ref = file_ref(source_path)
-        if await _skipped_by_mode(ingestion_service, collection_name, source_path, filepath, mode):
+        if await ingestion_service.skipped_by_mode(collection_name, source_path, filepath, mode):
             skipped += 1
             continue
         # Keelstone (#88): as a connector sync, the budget is read before each file.
@@ -531,7 +514,10 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
             updated=updated,
             skipped=skipped,
             failed=failed,
-            error_message=IngestionFailure.SYNC_BUDGET_EXHAUSTED if out_of_budget else None,
+            # Keelstone (#88): why, as a connector sync records it.
+            error_message=(
+                IngestionFailure.SYNC_BUDGET_EXHAUSTED if out_of_budget else IngestionFailure.SYNC if failed else None
+            ),
         )
 
     return {"status": status, "ingested": ingested, "updated": updated, "skipped": skipped, "failed": failed}
@@ -640,8 +626,8 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                     local_path = await connector.download_file(remote_file, Path(tmp_dir), config=config)
                     # Keelstone (#88): a file already indexed with the same content is not paid
                     # for again, so a sync stopped for budget resumes where it stopped.
-                    if await _skipped_by_mode(
-                        ingestion_svc, collection_name, remote_file.source_path, local_path, sync_mode
+                    if await ingestion_svc.skipped_by_mode(
+                        collection_name, remote_file.source_path, local_path, sync_mode
                     ):
                         skipped += 1
                         continue
@@ -650,7 +636,9 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                             filepath=local_path,
                             collection_name=collection_name,
                             tenant=tenant,
-                            replace=(sync_mode == "full"),
+                            # Keelstone (#88): a file indexed before is replaced, in every mode:
+                            # upstream added a second copy of its vectors outside ``full``.
+                            replace=True,
                             source_path=remote_file.source_path,
                             ref=ref,
                         )

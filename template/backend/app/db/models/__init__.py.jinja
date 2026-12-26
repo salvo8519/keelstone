@@ -51,6 +51,8 @@ from app.db.models.organization import Invitation, Organization, OrganizationMem
 from app.db.models.audit_log import AppAdminAuditLog
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
+{%- set _ = models.append("OrganizationCreation") %}
+from app.db.models.organization import OrganizationCreation
 {%- set _ = models.append("ApiKey") %}
 from app.db.models.api_key import ApiKey
 {%- set _ = models.append("StoredObject") %}

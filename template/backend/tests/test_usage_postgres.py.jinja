@@ -894,13 +894,19 @@ class _SyncIngestion:
         self.embedder = _embedder(_EmbeddingProvider())
         self.indexed: dict[str, str] = {}
         self.ingested: list[str] = []
+        # (file name, replace) of every ingestion; a name in ``failing`` fails.
+        self.calls: list[tuple[str, bool]] = []
+        self.failing: set[str] = set()
         self.store = MagicMock(aclose=AsyncMock())
         self._hash = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
 
-    async def ingest_file(self, *, filepath: Any, source_path: str = "", **_: Any) -> Any:
-        from app.services.rag.models import IngestionResult, IngestionStatus
+    async def ingest_file(self, *, filepath: Any, source_path: str = "", replace: bool = True, **_: Any) -> Any:
+        from app.services.rag.models import IngestionFailure, IngestionResult, IngestionStatus
 
         key = source_path or str(filepath.resolve())
+        self.calls.append((Path(key).name, replace))
+        if Path(key).name in self.failing:
+            return IngestionResult(status=IngestionStatus.ERROR, error_message=IngestionFailure.UNREADABLE.value)
         self.embedder.embed_query("chunk")
         self.indexed[key] = self._hash(filepath)
         self.ingested.append(Path(key).name)
@@ -911,6 +917,12 @@ class _SyncIngestion:
 
     async def get_existing_hash(self, collection_name: str, source_path: str) -> str | None:
         return self.indexed.get(source_path)
+
+    async def skipped_by_mode(self, collection_name: str, source_path: str, filepath: Any, mode: str) -> bool:
+        """The rule of the real service, on this record of what is indexed."""
+        from app.services.rag.ingestion import IngestionService
+
+        return await IngestionService.skipped_by_mode(self, collection_name, source_path, filepath, mode)  # type: ignore[arg-type]
 
 
 async def _set_budget(database: SegregatedDatabase, org: uuid.UUID, budget: int) -> None:
@@ -972,6 +984,80 @@ async def test_a_sync_stopped_for_budget_resumes_where_it_left_off(
     assert [tuple(log) for log in logs] == [
         ("error", IngestionFailure.SYNC_BUDGET_EXHAUSTED.value, 1), ("done", None, 2)
     ]
+
+
+async def test_a_connector_sync_replaces_a_changed_file_and_skips_an_unchanged_one(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): two report.pdf in different folders are two files; a changed one is
+    ingested again replacing its previous version (no duplicate vectors), an unchanged one is
+    skipped."""
+    from unittest.mock import MagicMock
+
+    from app.db.session import _managed_session
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    async with database.system() as db:
+        source = await insert_row(
+            db, "sync_sources", organization_id=org, name="drive", connector_type="reports_test",
+            collection_name=collection, config={},
+        )
+        await db.commit()
+    contents = {"sales/report.pdf": "sales v1", "legal/report.pdf": "legal v1"}
+
+    class _Connector:
+        async def list_files(self, config: Any) -> list[Any]:
+            return [MagicMock(source_path=f"drive://{path}") for path in contents]
+
+        async def download_file(self, remote: Any, directory: Path, *, config: Any) -> Path:
+            relative = remote.source_path.removeprefix("drive://")
+            path = directory / relative.replace("/", "_")
+            path.write_text(contents[relative])
+            return path
+
+    ingestion = _SyncIngestion()
+    monkeypatch.setitem(rag_tasks.CONNECTOR_REGISTRY, "reports_test", _Connector)
+    monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: ingestion)
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    with _system_sessions(database):
+        await rag_tasks._run_source_sync(str(source))
+        contents["legal/report.pdf"] = "legal v2"
+        second = await rag_tasks._run_source_sync(str(source))
+
+    assert ingestion.calls[2:] == [("report.pdf", True)]
+    assert sorted(ingestion.indexed) == ["drive://legal/report.pdf", "drive://sales/report.pdf"]
+    assert (second["ingested"], second["skipped"]) == (1, 1)
+
+
+async def test_a_local_sync_with_failed_files_records_its_reason(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Keelstone (#88): as a connector sync, a sync of a server directory with failed files says
+    why on its sync log (``sync``)."""
+    from app.db.session import _managed_session
+    from app.services.rag.models import IngestionFailure
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.txt").write_text(f"text of {name}")
+    async with database.system() as db:
+        log = await insert_row(db, "sync_logs", source="local", collection_name=collection, mode="new_only")
+        await db.commit()
+    monkeypatch.setattr(settings, "RAG_LOCAL_SYNC_ROOT", tmp_path)
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    ingestion = _SyncIngestion()
+    ingestion.failing = {"b.txt"}
+    with _system_sessions(database):
+        result = await rag_tasks._sync(ingestion, str(log), "local", collection, "new_only", str(tmp_path))  # type: ignore[arg-type]
+
+    assert (result["status"], result["failed"]) == ("error", 1)
+    async with database.system() as db:
+        row = (await db.execute(text("SELECT status, error_message FROM sync_logs WHERE id = :l"), {"l": log})).one()
+    assert tuple(row) == ("error", IngestionFailure.SYNC.value)
 
 
 async def test_a_local_sync_stops_between_files_once_the_budget_is_used_up(

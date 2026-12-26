@@ -1,13 +1,14 @@
 {%- if enable_teams %}
 import logging
 import math
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.usage_limits import ORGANIZATIONS_PER_DAY, ORGANIZATIONS_WINDOW
 from app.core.exceptions import AlreadyExistsError, AuthorizationError, BadRequestError, NotFoundError, RateLimitError
 from app.db.models.organization import OrgRole, Organization, OrganizationMember
 from app.repositories import invitation_repo, member_repo, organization_repo
@@ -22,28 +23,31 @@ logger = logging.getLogger(__name__)
 
 
 _SLUG_ATTEMPTS = 5
-# Keelstone (#88, maintainer decision): the organizations a person creates in 24 hours.
-ORGANIZATIONS_PER_DAY = 10
-ORGANIZATIONS_WINDOW = timedelta(days=1)
 {%- if use_postgresql %}
 
 
 async def _within_daily_organizations(db: AsyncSession, user_id: UUID) -> None:
-    """Refuse a new organization beyond ``ORGANIZATIONS_PER_DAY`` in ``ORGANIZATIONS_WINDOW``,
-    with when the earliest of them leaves the window. Counted outside row level security: in a
-    request's session the person would not see an organization they created and then left, so
-    the count runs in a system session; a session of the owner login (the platform, a worker,
-    the command line) sees them all and counts in its own transaction."""
+    """Keelstone (#88): refuse a new organization beyond ``ORGANIZATIONS_PER_DAY`` in
+    ``ORGANIZATIONS_WINDOW``, with when the next one is allowed.
+
+    The creations of the person are serialized first (``lock_creations``, held to the end of
+    the transaction that creates the organization), then counted from ``organization_creations``,
+    which a deleted organization leaves behind. A request's session counts in a system session
+    (the application login reads none of these rows); the lock makes another creation of the
+    person wait until this one is committed, so the count sees it.
+    """
+    await organization_repo.lock_creations(db, user_id)
     since = datetime.now(UTC) - ORGANIZATIONS_WINDOW
     if db.info.get(REQUEST_SESSION):
         async with system_session("organizations: created per day") as system:
-            count, earliest = await organization_repo.created_since(system, user_id, since)
+            created = await organization_repo.creations_since(system, user_id, since)
     else:
-        count, earliest = await organization_repo.created_since(db, user_id, since)
-    now = datetime.now(UTC)
-    if count < ORGANIZATIONS_PER_DAY:
+        created = await organization_repo.creations_since(db, user_id, since)
+    if len(created) < ORGANIZATIONS_PER_DAY:
         return
-    retry_after = max(1, math.ceil(((earliest or now) + ORGANIZATIONS_WINDOW - now).total_seconds()))
+    # The next one is allowed once enough of them leave the window to go under the limit.
+    frees_one = created[len(created) - ORGANIZATIONS_PER_DAY]
+    retry_after = max(1, math.ceil((frees_one + ORGANIZATIONS_WINDOW - datetime.now(UTC)).total_seconds()))
     raise RateLimitError(
         message="You have created the organizations allowed per day",
         details={"limit": ORGANIZATIONS_PER_DAY, "retry_after_seconds": retry_after},
@@ -139,6 +143,9 @@ class OrganizationService:
             created_by_user_id=owner_id,
             is_personal=False,
         )
+{%- if use_postgresql %}
+        await organization_repo.record_creation(self.db, owner_id)
+{%- endif %}
         await member_repo.create(
             self.db,
             organization_id=org.id,

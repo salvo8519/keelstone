@@ -12,7 +12,7 @@ from arq.worker import func
 
 from app.core.config import settings
 from app.db.migration_state import ensure_migrated
-from app.db.session import declare_home_loop
+from app.db.session import close_db, declare_home_loop
 from app.worker.arq_pool import REDIS_SETTINGS
 from app.worker.limits import (
     ARQ_JOB_TIMEOUT,
@@ -61,6 +61,8 @@ async def shutdown(ctx: dict[str, Any]) -> None:
     """Cleanup resources on worker shutdown."""
     logger.info("ARQ worker shutting down...")
     shutdown_worker()
+    # Keelstone (#88): the pools of the loop it declared (declare_home_loop) are closed.
+    await close_db()
 
 
 class WorkerSettings:

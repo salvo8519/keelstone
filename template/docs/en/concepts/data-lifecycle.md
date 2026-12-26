@@ -343,6 +343,11 @@ and admins of the organization, and deleted with token usage after `USAGE_RETENT
 
 ### Budget warnings
 
+`organization_creations` records that a person created an organization, and when, for the daily
+limit of new organizations; it is kept when the organization is deleted, written in the
+transaction that creates it, never read by the application login, and deleted by the daily
+retention task two days after the creation.
+
 When the tokens of the month reach 80% and 100% of the budget in force, the active owners and
 admins in force of the organization whose address is verified receive an e-mail. After each model call is written, the
 platform compares the month's tokens with the budget in force and records the highest threshold

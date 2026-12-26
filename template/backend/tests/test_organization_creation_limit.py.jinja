@@ -3,26 +3,32 @@
 
 Limits of agent turns are kept per person in each organization; without a bound on new
 organizations, a person could multiply them by creating organizations. The bound is counted in
-the database (the organizations the person created in the last 24 hours), so it holds while the
-rate limiter's store is down. Against a real PostgreSQL.
+the database, so it holds while the rate limiter's store is down: from ``organization_creations``,
+a record the platform keeps of each creation, which outlives the organization (deleting and
+creating again does not reset it). Creations of one person are serialized by a transaction lock,
+so requests sent at once cannot pass it together. Through the API, against a real PostgreSQL.
 """
 
+import asyncio
+import math
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from unittest.mock import patch
+from typing import Any
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from app.core.exceptions import RateLimitError
-from app.schemas.organization import OrganizationCreate
-from app.services import organization as organization_module
-from app.services.organization import ORGANIZATIONS_PER_DAY, OrganizationService
-from app.db.tenancy import Principal
-from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
+from app.core.config import settings
+from app.core.usage_limits import ORGANIZATIONS_PER_DAY, ORGANIZATIONS_WINDOW
+from app.main import app
+from app.repositories import user_repo
+from tests.postgres import SegregatedDatabase, require_postgres, segregated_database, serving, started_session
 
 pytestmark = pytest.mark.anyio
+
+ORGANIZATIONS = f"{settings.API_V1_STR}/orgs"
 
 
 @pytest.fixture
@@ -32,63 +38,90 @@ async def database() -> AsyncIterator[SegregatedDatabase]:
         yield database
 
 
-async def test_the_organizations_beyond_the_daily_limit_are_refused(database: SegregatedDatabase) -> None:
-    from contextlib import asynccontextmanager
+@pytest.fixture
+async def client(database: SegregatedDatabase) -> AsyncIterator[AsyncClient]:
+    from app.api.deps import get_redis
+    from tests.fakes import MemoryRedis
 
-    from app.db.session import _managed_session
+    redis = MemoryRedis()
+    app.dependency_overrides[get_redis] = lambda: redis
+    with serving(app, database):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            yield ac
+    app.dependency_overrides.clear()
 
-    @asynccontextmanager
-    async def system(reason: str) -> AsyncIterator[object]:
-        async with _managed_session(database.system) as session:
-            yield session
 
+async def _person(database: SegregatedDatabase) -> dict[str, str]:
     async with database.system() as db:
-        person = await insert_row(db, "users", email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
-        personal = (await OrganizationService(db).create_personal_org(person, "person@example.com")).id
-        # Created two days ago: out of the window.
-        await insert_row(
-            db, "organizations", name="Old", slug=f"old-{uuid.uuid4().hex[:6]}", created_by_user_id=person,
-            created_at=datetime.now(UTC) - timedelta(days=2),
+        user = await user_repo.create(db, email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
+        await db.commit()
+    access, _ = await started_session(database, user)
+    return {"Authorization": f"Bearer {access}"}
+
+
+async def _create(client: AsyncClient, headers: dict[str, str], number: int) -> Any:
+    return await client.post(ORGANIZATIONS, json={"name": f"Acme {number}"}, headers=headers)
+
+
+async def _organizations(database: SegregatedDatabase) -> int:
+    async with database.system() as db:
+        return int((await db.execute(text("SELECT count(*) FROM organizations WHERE NOT is_personal"))).scalar_one())
+
+
+async def test_creations_sent_at_once_stop_at_the_limit(client: AsyncClient, database: SegregatedDatabase) -> None:
+    assert ORGANIZATIONS_PER_DAY == 10
+    headers = await _person(database)
+
+    responses = await asyncio.gather(*(_create(client, headers, n) for n in range(2 * ORGANIZATIONS_PER_DAY + 5)))
+
+    statuses = sorted(response.status_code for response in responses)
+    assert statuses == [201] * ORGANIZATIONS_PER_DAY + [429] * (ORGANIZATIONS_PER_DAY + 5)
+    assert await _organizations(database) == ORGANIZATIONS_PER_DAY
+
+
+async def test_deleting_organizations_does_not_free_the_limit(client: AsyncClient, database: SegregatedDatabase) -> None:
+    headers = await _person(database)
+    for number in range(ORGANIZATIONS_PER_DAY):
+        assert (await _create(client, headers, number)).status_code == 201
+    async with database.system() as db:  # every organization deleted, as their deletion does
+        await db.execute(text("DELETE FROM organizations WHERE NOT is_personal"))
+        oldest = (await db.execute(text("SELECT min(created_at) FROM organization_creations"))).scalar_one()
+        await db.commit()
+
+    refused = await _create(client, headers, ORGANIZATIONS_PER_DAY)
+
+    assert refused.status_code == 429
+    assert await _organizations(database) == 0
+    # The next creation is allowed once the oldest counted one leaves the window.
+    expected = math.ceil((oldest + ORGANIZATIONS_WINDOW - datetime.now(UTC)).total_seconds())
+    assert abs(int(refused.headers["Retry-After"]) - expected) <= 5
+
+
+async def test_creations_older_than_the_window_do_not_count(client: AsyncClient, database: SegregatedDatabase) -> None:
+    headers = await _person(database)
+    for number in range(ORGANIZATIONS_PER_DAY):
+        assert (await _create(client, headers, number)).status_code == 201
+    async with database.system() as db:
+        await db.execute(
+            text("UPDATE organization_creations SET created_at = :old"),
+            {"old": datetime.now(UTC) - ORGANIZATIONS_WINDOW - timedelta(minutes=1)},
         )
         await db.commit()
 
-    assert ORGANIZATIONS_PER_DAY == 10
-    created = 0
-    with patch.object(organization_module, "system_session", system):
-        for number in range(ORGANIZATIONS_PER_DAY):
-            async with database.system() as db:
-                await OrganizationService(db).create(OrganizationCreate(name=f"Acme {number}"), owner_id=person)
-                await db.commit()
-                created += 1
-        # The person leaves one of them: in a request's session they would no longer see it.
-        async with database.system() as db:
-            left = (await db.execute(
-                text("SELECT id FROM organizations WHERE created_by_user_id = :p AND NOT is_personal"
-                     " AND created_at > now() - interval '1 hour' LIMIT 1"),
-                {"p": person},
-            )).scalar_one()
-            successor = await insert_row(db, "users", email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
-            await insert_row(db, "organization_members", organization_id=left, user_id=successor, role="owner")
-            await db.execute(
-                text("DELETE FROM organization_members WHERE organization_id = :o AND user_id = :p"), {"o": left, "p": person}
-            )
-            await db.commit()
-        # A request's session (the API's) counts in a system session, outside row level security.
-        async with database.app() as db:
-            with (
-                acting_as(Principal(user_id=person, organization_id=personal)),
-                pytest.raises(RateLimitError) as refused,
-            ):
-                await OrganizationService(db).create(OrganizationCreate(name="One more"), owner_id=person)
+    assert (await _create(client, headers, ORGANIZATIONS_PER_DAY)).status_code == 201
 
-    assert created == ORGANIZATIONS_PER_DAY
-    assert refused.value.details is not None and refused.value.details["limit"] == ORGANIZATIONS_PER_DAY
-    assert "Retry-After" in (refused.value.headers or {})
-    async with database.system() as db:
-        mine = (await db.execute(
-            text("SELECT count(*) FROM organizations WHERE created_by_user_id = :p AND NOT is_personal"), {"p": person}
-        )).scalar_one()
-    assert mine == ORGANIZATIONS_PER_DAY + 1
+
+async def test_the_application_login_cannot_read_or_change_the_record(
+    client: AsyncClient, database: SegregatedDatabase
+) -> None:
+    """Written with the organization in the request's transaction, for its own author only; no
+    one else reads, changes or deletes it (only the platform, in system sessions)."""
+    headers = await _person(database)
+    assert (await _create(client, headers, 0)).status_code == 201
+    async with database.app() as db:
+        assert (await db.execute(text("SELECT count(*) FROM organization_creations"))).scalar_one() == 0
+        assert (await db.execute(text("DELETE FROM organization_creations"))).rowcount == 0
+        assert (await db.execute(text("UPDATE organization_creations SET created_at = now()"))).rowcount == 0
 {%- else %}
 """Organization creation limit - not configured."""
 {%- endif %}

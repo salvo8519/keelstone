@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 7470369a985e
+source_hash: 4ea4ad5cb0a4
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -373,6 +373,11 @@ turni sono scritti solo dalla piattaforma, letti dagli owner e dagli admin dell'
 eliminati con l'uso dei token dopo `USAGE_RETENTION_MONTHS`.
 
 ### Avvisi sul budget
+
+`organization_creations` registra che una persona ha creato un'organizzazione, e quando, per il
+limite giornaliero di nuove organizzazioni; resta quando l'organizzazione viene eliminata, è
+scritta nella transazione che la crea, non è mai letta dal login dell'applicazione ed è eliminata
+dal task giornaliero di retention due giorni dopo la creazione.
 
 Quando i token del mese raggiungono l'80% e il 100% del budget in vigore, gli owner e gli admin
 attivi e non sospesi dell'organizzazione con un indirizzo verificato ricevono un'email. Dopo la scrittura di ogni chiamata al

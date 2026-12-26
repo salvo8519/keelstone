@@ -640,9 +640,12 @@ organizations (`AGENT_INVOCATION_PERSON`, 400 a day), so that creating organizat
 multiply a person's turns; a turn over either gets the `rate_limited` error before its prompt is
 stored. Like every category except sign-in and re-authentication, both are allowed while Redis
 cannot count them (deliberate: the monthly budget and the daily turns of each organization, kept
-in the database, still bound the turns). A person creates at most 10 organizations in 24 hours,
-counted in the database (`ORGANIZATIONS_PER_DAY` in `backend/app/services/organization.py`), so
-that limit holds without Redis.
+in the database, still bound the turns). A person creates at most 10 organizations in 24 hours
+(`ORGANIZATIONS_PER_DAY` in `backend/app/core/usage_limits.py`), counted in the database from
+`organization_creations`, a record of each creation that outlives the organization, so the
+limit holds without Redis and deleting an organization does not free it; the creations of one
+person are serialized, so requests sent at once do not pass it together. A refusal is a `429`
+whose `Retry-After` says when the next creation is allowed.
 {%- if enable_rag %} The knowledge searches of a person (`/rag/search`) have
 their own limit per person in each organization (`RAG_SEARCH`); an API key counts in
 `API_KEY`.{% endif %}

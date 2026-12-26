@@ -1,0 +1,47 @@
+{%- if enable_teams and use_postgresql %}
+"""record of the organizations each person creates (Keelstone, #88)
+
+Revision ID: k0031_organization_creations
+Revises: k0030_platform_admin_role
+Create Date: 2026-12-26T15:00:00+00:00
+
+Creates organization_creations: one row per organization a person creates, written in the
+transaction that creates it, kept when the organization is deleted. The daily limit of new
+organizations (ORGANIZATIONS_PER_DAY in app/core/usage_limits.py) counts it, so deleting and
+creating again does not reset it. The application login only inserts its own rows
+(app/db/tenancy.py); the platform reads them and deletes them after ORGANIZATION_CREATIONS_KEPT.
+
+No rows are backfilled: organizations created before the upgrade do not count. The downgrade
+drops the table.
+"""
+
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects.postgresql import UUID
+
+from app.db.tenancy import segregation_statements
+
+revision = "k0031_organization_creations"
+down_revision = "k0030_platform_admin_role"
+branch_labels = None
+depends_on = None
+
+ORGANIZATION_CREATIONS = "organization_creations"
+
+
+def upgrade() -> None:
+    op.create_table(
+        ORGANIZATION_CREATIONS,
+        sa.Column("id", UUID(as_uuid=True), primary_key=True),
+        sa.Column("user_id", UUID(as_uuid=True), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index("organization_creations_user_idx", ORGANIZATION_CREATIONS, ["user_id", "created_at"])
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({ORGANIZATION_CREATIONS}):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    op.drop_table(ORGANIZATION_CREATIONS)
+{%- endif %}
