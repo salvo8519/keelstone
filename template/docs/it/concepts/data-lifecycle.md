@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 08012ec6e4db
+source_hash: 691ee117515d
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -353,7 +353,7 @@ eliminati con l'uso dei token dopo `USAGE_RETENTION_MONTHS`.
 ### Avvisi sul budget
 
 Quando i token del mese raggiungono l'80% e il 100% del budget in vigore, gli owner e gli admin
-attivi e non sospesi dell'organizzazione ricevono un'email. Dopo la scrittura di ogni chiamata al
+attivi e non sospesi dell'organizzazione con un indirizzo verificato ricevono un'email. Dopo la scrittura di ogni chiamata al
 modello, la piattaforma confronta i token del mese con il budget in vigore e registra la soglia più
 alta raggiunta, con quel budget, in `budget_warnings` (una riga per organizzazione e mese) nella
 transazione che accoda le email nella outbox. A parità di budget la registrazione sale solo verso
@@ -362,19 +362,24 @@ che terminano insieme in più worker accodano ogni avviso una volta sola, e un a
 accodato di nuovo quando la outbox lo ha già eliminato. Una chiamata che porta il mese da sotto
 l'80% al 100% invia solo l'avviso del 100%.
 
-Quando il budget in vigore è diverso da quello dell'ultimo avviso (lo ha cambiato un owner o un
-admin, oppure l'operatore della piattaforma ha cambiato il predefinito o il tetto), le soglie
-vengono valutate da capo per il nuovo budget: un budget aumentato ed esaurito di nuovo nello stesso
-mese invia un nuovo avviso del 100%, preceduto da un nuovo avviso dell'80% quando il consumo lo
-supera. Una modifica fatta nella schermata Consumi o su `PUT /usage/limits` viene verificata appena
-la richiesta è conclusa, quindi un budget abbassato sotto il consumo del mese comunica subito la
-soglia ora raggiunta; una modifica delle impostazioni della piattaforma è comunicata alla chiamata
-al modello successiva, o al primo turno che il budget rifiuta. Un controllo che fallisce è
+Quando il budget in vigore cambia (lo ha modificato un owner o un admin, oppure l'operatore della
+piattaforma ha cambiato il predefinito o il tetto), la piattaforma calcola la soglia raggiunta con
+il nuovo budget. Se è più alta della soglia già comunicata nel mese viene comunicata; altrimenti il
+nuovo budget e quella soglia vengono registrati senza avvisi, e in seguito viene comunicata solo una
+soglia superata verso l'alto con il nuovo budget. Un budget aumentato ed esaurito di nuovo nello
+stesso mese invia quindi un nuovo avviso dell'80% e poi uno nuovo del 100%, un budget abbassato
+sotto il consumo del mese comunica la soglia appena raggiunta, e cambiare il budget senza superare
+una soglia non invia nulla. Una modifica fatta nella schermata Consumi o su `PUT /usage/limits`
+viene verificata appena la richiesta è conclusa; una modifica delle impostazioni della piattaforma
+viene verificata alla chiamata al modello successiva, o al primo turno che il budget rifiuta. Un
+controllo che non cambia nulla costa una sola istruzione SQL. Un controllo che fallisce è
 registrato nei log come `budget_warning_failed` e non fa fallire la chiamata, il turno o la
 richiesta; il controllo successivo riprova.
 
 Ogni email viene verificata di nuovo al momento dell'invio: parte solo verso un owner o un admin
-ancora in carica con un account attivo (non sospeso, rimosso o declassato), solo entro il mese a
+ancora in carica con un account attivo e un indirizzo verificato (non sospeso, rimosso o
+declassato; chiunque può registrare un indirizzo, quindi un avviso su un'organizzazione va solo a
+un indirizzo che il titolare ha confermato), solo entro il mese a
 cui si riferisce e solo se il budget in vigore è ancora quello che indica e la soglia è ancora
 raggiunta; altrimenti viene scartata, e un budget cambiato viene valutato da capo come sopra.
 Indica l'organizzazione, la soglia, il budget e il momento del rinnovo in UTC, con un link alla

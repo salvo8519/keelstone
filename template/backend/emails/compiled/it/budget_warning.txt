@@ -9,6 +9,6 @@ Quando il budget è esaurito, i nuovi turni dell'agente vengono rifiutati fino a
 Verifica l'utilizzo e il budget:
 [[usage_url]]
 
-Ricevi questo avviso perché sei owner o admin di [[org_name]]. Ogni avviso viene inviato una volta al mese.
+Ricevi questo avviso perché sei owner o admin di [[org_name]]. Ogni avviso viene inviato una volta al mese per ciascun budget.
 
 Il team di [[app_name]]

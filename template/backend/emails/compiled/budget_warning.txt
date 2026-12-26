@@ -9,6 +9,6 @@ When the budget is used up, new agent turns are refused until it renews on [[res
 Review the usage and the budget:
 [[usage_url]]
 
-You receive this warning because you are an owner or admin of [[org_name]]. Each warning is sent once a month.
+You receive this warning because you are an owner or admin of [[org_name]]. Each warning is sent once a month for each budget.
 
 — The [[app_name]] Team

@@ -86,7 +86,9 @@ class Company:
 async def company(database: SegregatedDatabase) -> Company:
     async with database.system() as db:
         owner, admin, stranger = [
-            (await user_repo.create(db, email=f"{name}-{uuid.uuid4().hex[:6]}@example.com", hashed_password="x")).id
+            (await user_repo.create(
+                db, email=f"{name}-{uuid.uuid4().hex[:6]}@example.com", hashed_password="x", email_verified=True
+            )).id
             for name in ("owner", "admin", "stranger")
         ]
         org = await OrganizationService(db).create(OrganizationCreate(name="Erp"), owner)
@@ -433,9 +435,13 @@ async def test_a_key_upload_never_replaces_another_document(
 {%- endif %}
 
 
-async def _member(database: SegregatedDatabase, company: Company, role: OrgRole) -> uuid.UUID:
+async def _member(
+    database: SegregatedDatabase, company: Company, role: OrgRole, *, verified: bool = True
+) -> uuid.UUID:
     async with database.system() as db:
-        user = await user_repo.create(db, email=f"{role}-{uuid.uuid4().hex[:6]}@example.com", hashed_password="x")
+        user = await user_repo.create(
+            db, email=f"{role}-{uuid.uuid4().hex[:6]}@example.com", hashed_password="x", email_verified=verified
+        )
         db.add(OrganizationMember(organization_id=company.id, user_id=user.id, role=role.value))
         await db.commit()
     return user.id
@@ -962,5 +968,39 @@ async def test_a_reminder_lists_the_keys_and_leaves_out_those_rotated_or_suspend
         await db.commit()
     with patch("app.services.account_emails.get_email_service", return_value=email):
         assert (await outbox.drain(database.system)).discarded == 2
+
+
+async def test_a_manager_whose_address_is_not_verified_gets_no_key_reminder(
+    database: SegregatedDatabase, company: Company
+) -> None:
+    """Security review of #69 (L4): anyone may register an address, so the notices about an
+    organization's keys go to managers who proved theirs; checked at queueing and at sending."""
+    unverified = await _member(database, company, OrgRole.OWNER, verified=False)
+    await _expiring(database, company, "invoices", timedelta(days=3))
+    assert (await _retention(database))["key_expiry_reminders"] == 2
+    assert {user for user, _ in await _reminders(database)} == {str(company.owner), str(company.admin)}
+    assert str(unverified) not in {user for user, _ in await _reminders(database)}
+    async with database.system() as db:
+        await db.execute(text("UPDATE users SET email_verified = false WHERE id = :u"), {"u": company.admin})
+        await db.commit()
+    email = MagicMock()
+    email.send_api_key_expiring = AsyncMock()
+    with patch("app.services.account_emails.get_email_service", return_value=email):
+        report = await outbox.drain(database.system)
+    assert (report.delivered, report.discarded) == (1, 1)
+
+
+async def test_a_manager_whose_address_is_not_verified_gets_no_key_creator_notice(
+    client: AsyncClient, database: SegregatedDatabase, company: Company, mailbox: MagicMock
+) -> None:
+    second_owner = await _member(database, company, OrgRole.OWNER, verified=False)
+    await _key(database, company, Scope.CONVERSATIONS_READ)
+    owner = {**await _signed_in(database, company.owner), "X-Organization-Id": str(company.id)}
+    demoted = await client.patch(f"{API}/orgs/{company.id}/members/{company.admin}", json={"role": "member"}, headers=owner)
+    assert demoted.status_code == 200, demoted.text
+    assert [n["user_id"] for n in await _notices(database)] == [str(second_owner)]
+    report = await outbox.drain(database.system)
+    assert (report.delivered, report.discarded) == (0, 1)
+    mailbox.send_key_creator_changed.assert_not_awaited()
 {%- endif %}
 {%- endif %}

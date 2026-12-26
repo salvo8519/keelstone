@@ -21,6 +21,7 @@ from sqlalchemy import (
     Subquery,
     Text,
     and_,
+    case,
     cast,
     delete,
     func,
@@ -40,7 +41,7 @@ from app.core.usage_limits import BUDGET_WARNING_KIND
 from app.core.utc_calendar import midnight
 from app.db.models.api_key import ApiKey
 from app.db.models.conversation import Conversation
-from app.db.models.organization import {% if enable_email %}ORG_MANAGER_ROLES, {% endif %}OrganizationMember
+from app.db.models.organization import {% if enable_email %}ORG_MANAGER_ROLES, {% endif %}Organization, OrganizationMember
 {%- if enable_email %}
 from app.db.models.outbox_event import OutboxEvent
 {%- endif %}
@@ -225,45 +226,58 @@ async def delete_turn_starts(db: AsyncConnection, *, before: date) -> int:
 # --- Budget warnings (Keelstone, #69) ----------------------------------------------------------
 
 
-async def warned(db: AsyncSession, organization_id: UUID, month: date) -> tuple[int, int] | None:
-    """The threshold the organization's managers were last warned of in ``month`` and the budget
-    it was a share of, or None."""
-    query = select(BudgetWarning.threshold, BudgetWarning.budget).where(
-        BudgetWarning.organization_id == organization_id, BudgetWarning.month == month
+async def budget_state(db: AsyncSession, organization_id: UUID, month: date) -> RowMapping | None:
+    """In one statement, what a check of the budget warnings reads: the organization's own budget
+    (``monthly_budget``, None for the platform default), the tokens it used from ``month`` on
+    (``used``, as ``tokens_since``) and the warning recorded for ``month`` (``threshold`` and
+    ``budget``, None when there is none); None when the organization does not exist."""
+    used = (
+        select(func.coalesce(func.sum(UsageDaily.input_tokens + UsageDaily.output_tokens), 0))
+        .where(UsageDaily.organization_id == Organization.id, UsageDaily.day >= month)
+        .scalar_subquery()
     )
-    row = (await db.execute(query)).one_or_none()
-    return (row.threshold, row.budget) if row is not None else None
+    query = (
+        select(
+            Organization.monthly_budget, used.label("used"), BudgetWarning.threshold, BudgetWarning.budget
+        )
+        .select_from(Organization)
+        .outerjoin(BudgetWarning, and_(BudgetWarning.organization_id == Organization.id, BudgetWarning.month == month))
+        .where(Organization.id == organization_id)
+    )
+    return (await db.execute(query)).mappings().one_or_none()
 
 
 async def record_budget_warning(
     db: AsyncSession, *, organization_id: UUID, month: date, threshold: int, budget: int
 ) -> bool:
-    """Record that the organization's managers are warned of ``threshold`` of ``budget`` in
-    ``month``; whether it is new. One statement, an insert that changes an existing row only for
-    a higher threshold of the same budget, or for another budget (the thresholds evaluated afresh
-    for it): of two transactions recording one warning at once, the second waits for the first
-    and then finds it recorded, so each threshold is told once per budget, organization and
-    month."""
+    """Record ``threshold``, the highest reached in ``month`` under ``budget`` (``NO_THRESHOLD``
+    for none), as one statement; whether it is to be told. An existing row changes when the
+    threshold is higher (told) or the budget differs (recorded silently when the threshold is not
+    higher). Of two transactions recording one warning at once, the second waits for the first's
+    row and then finds it recorded, so each threshold is told once per budget, organization and
+    month; ``warned_at`` moves only when a threshold is told, which the statement returns."""
     statement = insert(BudgetWarning).values(
         organization_id=organization_id, month=month, threshold=threshold, budget=budget
     )
+    told = BudgetWarning.threshold < statement.excluded.threshold
     statement = statement.on_conflict_do_update(
         index_elements=[BudgetWarning.organization_id, BudgetWarning.month],
-        set_={"threshold": statement.excluded.threshold, "budget": statement.excluded.budget, "warned_at": func.now()},
-        where=or_(
-            BudgetWarning.budget != statement.excluded.budget,
-            BudgetWarning.threshold < statement.excluded.threshold,
-        ),
-    ).returning(BudgetWarning.threshold)
-    return (await db.execute(statement)).scalar_one_or_none() is not None
+        set_={
+            "threshold": statement.excluded.threshold,
+            "budget": statement.excluded.budget,
+            "warned_at": case((told, func.now()), else_=BudgetWarning.warned_at),
+        },
+        where=or_(told, BudgetWarning.budget != statement.excluded.budget),
+    ).returning(BudgetWarning.warned_at == func.now())
+    return bool((await db.execute(statement)).scalar_one_or_none())
 {%- if enable_email %}
 
 
 async def queue_budget_warnings(
     db: AsyncSession, *, organization_id: UUID, month: date, threshold: int, budget: int
 ) -> list[UUID]:
-    """One e-mail per active owner or administrator in force of the organization, about
-    ``threshold`` of ``budget`` in ``month``; the ids of the events queued. Idempotent by its key
+    """One e-mail per active owner or administrator in force of the organization whose address is
+    verified, about ``threshold`` of ``budget`` in ``month``; the ids of the events queued. Idempotent by its key
     (kind, organization, month, budget, threshold, recipient). The payload names the recipient,
     the organization, the month, the budget and the threshold only: the e-mail checks the
     recipient and the budget in force again when it is sent (app/services/account_emails.py)."""
@@ -295,6 +309,7 @@ async def queue_budget_warnings(
             OrganizationMember.role.in_(ORG_MANAGER_ROLES),
             in_force(),
             User.is_active,
+            User.email_verified,
         )
     )
     result = await db.execute(

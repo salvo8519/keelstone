@@ -324,7 +324,7 @@ and admins of the organization, and deleted with token usage after `USAGE_RETENT
 ### Budget warnings
 
 When the tokens of the month reach 80% and 100% of the budget in force, the active owners and
-admins in force of the organization receive an e-mail. After each model call is written, the
+admins in force of the organization whose address is verified receive an e-mail. After each model call is written, the
 platform compares the month's tokens with the budget in force and records the highest threshold
 reached, with that budget, in `budget_warnings` (one row per organization and month) in the
 transaction that queues the e-mails in the outbox. For the same budget the record is raised only
@@ -333,17 +333,21 @@ at once in several workers queue each warning once, and a warning is not queued 
 outbox has removed it. A call that takes the month from below 80% to 100% sends the 100% warning
 only.
 
-When the budget in force differs from the one of the last warning (an owner or admin changed it,
-or the platform operator changed the default or the cap), the thresholds are evaluated afresh for
-it: a budget raised and used up again in the same month sends a new 100% warning, after a new 80%
-one when the usage passes it. A change made on the Usage screen or at `PUT /usage/limits` is
-checked once the request is over, so a budget lowered below the month's usage tells at once what
-is now reached; a change of the platform settings is told at the next model call, or at the first
-turn the budget refuses. A check that fails is logged as `budget_warning_failed` and does not
+When the budget in force changes (an owner or admin changed it, or the platform operator changed
+the default or the cap), the platform computes the threshold reached under the new budget. If it is
+higher than the threshold already told for the month, it is told; otherwise the new budget and
+that threshold are recorded silently, and only a threshold crossed upward under the new budget is
+told later. A budget raised and used up again in the same month therefore sends a new 80% warning
+and then a new 100% one, a budget lowered below the month's usage tells what is newly reached, and
+changing the budget without crossing a threshold sends nothing. A change made on the Usage screen
+or at `PUT /usage/limits` is checked once the request is over; a change of the platform settings
+is checked at the next model call, or at the first turn the budget refuses. A check that changes
+nothing costs one statement. A check that fails is logged as `budget_warning_failed` and does not
 fail the call, the turn or the request; the next check tries again.
 
 Each e-mail is checked again when it is sent: it goes only to an owner or admin who is still
-in force with an active account (not suspended, removed or demoted), only within the month it is
+in force with an active account and a verified address (not suspended, removed or demoted; anyone
+may register an address, so a notice about an organization goes only to one its holder proved), only within the month it is
 about, and only while the budget in force is the one it states and the threshold is still
 reached; otherwise it is discarded, and a changed budget is evaluated afresh as above. It states
 the organization, the threshold, the budget and when it renews in UTC, with a link to the Usage

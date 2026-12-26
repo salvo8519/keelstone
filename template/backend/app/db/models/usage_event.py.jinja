@@ -39,7 +39,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.usage_limits import WARNING_THRESHOLDS
+from app.core.usage_limits import NO_THRESHOLD, WARNING_THRESHOLDS
 from app.core.utc_calendar import add_months, midnight, month_of
 from app.db.base import Base
 
@@ -164,23 +164,25 @@ class TurnStart(Base):
         return f"<TurnStart(id={self.id}, organization_id={self.organization_id})>"
 
 
-# Keelstone (#69): a warning names one of the thresholds of app/core/usage_limits.py.
+# Keelstone (#69): a warning names one of the thresholds of app/core/usage_limits.py, or none yet
+# under the budget in force.
 BUDGET_WARNING_CONSTRAINT = "threshold"
-BUDGET_WARNING_CHECK = f"threshold IN ({', '.join(str(threshold) for threshold in WARNING_THRESHOLDS)})"
+BUDGET_WARNING_CHECK = f"threshold IN ({', '.join(str(t) for t in (NO_THRESHOLD, *WARNING_THRESHOLDS))})"
 
 
 class BudgetWarning(Base):
     """The highest share of its monthly token budget an organization's owners and admins were
     warned of in one month, and the budget in force it was a share of (Keelstone, #69).
 
-    One row per organization and month (UTC), written by the platform when the month's usage
-    reaches a threshold of ``WARNING_THRESHOLDS``, in the transaction that queues the e-mails. For
-    the same budget it is raised only to a higher threshold, so each threshold is told once per
-    budget, organization and month, whatever the outbox keeps and however many calls end at once;
-    once the budget in force differs, the thresholds are evaluated afresh for it (maintainer
-    decision: a budget raised and used up again is told again)
-    (``usage_event_repo.record_budget_warning``). Read by the owners and admins of the
-    organization; kept as long as token usage (``USAGE_RETENTION_MONTHS``).
+    One row per organization and month (UTC), written by the platform in the transaction that
+    queues the e-mails (``usage_event_repo.record_budget_warning``). A threshold is told when the
+    month's usage crosses it upward under the budget in force: for the same budget each threshold
+    once, whatever the outbox keeps and however many calls end at once. When the budget in force
+    changes, the threshold reached under the new one is recorded with it; it is told only if it is
+    higher than the one recorded, otherwise it is recorded silently (``NO_THRESHOLD`` when none is
+    reached), so a budget raised and used up again is told again, and changing the budget is not a
+    way to send e-mails (maintainer decision, security review of #69). Read by the owners and
+    admins of the organization; kept as long as token usage (``USAGE_RETENTION_MONTHS``).
     """
 
     __tablename__ = "budget_warnings"

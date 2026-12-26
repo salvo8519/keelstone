@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 4901d08b680f -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 73bd0417744f -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -279,7 +279,7 @@ nella pagina API keys o su `/api/v1/api-keys`.
 | Scadenza | 7, 30, 60 o 90 giorni, una data personalizzata entro 3650 giorni, o nessuna dove l'organizzazione non fissa una durata massima |
 | Durata massima | Facoltativa, per organizzazione (90, 180 o 365 giorni, o un numero personalizzato da 1 a 3650); limita la scadenza delle chiavi create e ruotate da quel momento |
 | Rotazione | Una chiave sostitutiva con gli stessi scope e la stessa discendenza, con la stessa durata di prima o una nuova scadenza; la vecchia funziona per la sovrapposizione scelta (nessuna, 1 ora, 24 ore, 7 giorni, o un numero di ore personalizzato fino a 7 giorni) |
-| Promemoria | Con l'e-mail, owner e amministratori sono avvisati 7 giorni e 1 giorno prima che una chiave scada, con un'e-mail al giorno che elenca le chiavi |
+| Promemoria | Con l'e-mail, owner e amministratori in carica con un indirizzo verificato sono avvisati 7 giorni e 1 giorno prima che una chiave scada, con un'e-mail al giorno che elenca le chiavi; gli avvisi su un'organizzazione vanno solo a un indirizzo che il titolare ha confermato, perché chiunque può registrare un indirizzo |
 | Revoca | Immediata |
 | Limiti | Le richieste sono limitate per chiave e per organizzazione |
 | Audit | Creazione, rotazione e revoca sono registrate con il membro che ha agito; un uso rifiutato con la chiave come autore |

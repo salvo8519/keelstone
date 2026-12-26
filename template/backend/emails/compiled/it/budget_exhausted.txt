@@ -9,6 +9,6 @@ I nuovi turni dell'agente vengono rifiutati fino al rinnovo del budget il [[rese
 Verifica l'utilizzo e il budget:
 [[usage_url]]
 
-Ricevi questo avviso perché sei owner o admin di [[org_name]]. Ogni avviso viene inviato una volta al mese.
+Ricevi questo avviso perché sei owner o admin di [[org_name]]. Ogni avviso viene inviato una volta al mese per ciascun budget.
 
 Il team di [[app_name]]

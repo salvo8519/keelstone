@@ -312,13 +312,24 @@ async def _prepare_account_deletion_scheduled(db: AsyncSession, delivery: Delive
     return send
 
 
+async def _notice_recipient(db: AsyncSession, user_id: UUID) -> User:
+    """Keelstone: the recipient of a notice about an organization, if its account is active and
+    its address verified (security review of #69: anyone may register an address, so a notice
+    about an organization goes only to an address its holder proved); Discard otherwise."""
+    user = await user_repo.get_by_id(db, user_id)
+    if user is None or not user.is_active or not user.email_verified:
+        raise Discard("the recipient no longer manages the organization in force")
+    return user
+
+
 async def _manager_in_force(db: AsyncSession, organization_id: UUID, user_id: UUID) -> User:
-    """Keelstone (block C): the recipient of a notice about the organization's API keys, if it is
-    still an active owner or administrator in force (``member_repo.get``, the rule of a membership
-    in force); Discard otherwise."""
-    manager = await user_repo.get_by_id(db, user_id)
-    membership = await member_repo.get(db, organization_id=organization_id, user_id=user_id) if manager else None
-    if manager is None or not manager.is_active or membership is None or membership.role not in ORG_MANAGER_ROLES:
+    """Keelstone (block C): the recipient of a notice about the organization (its API keys, its
+    budget), if it is still an owner or administrator in force (``member_repo.get``, the rule of a
+    membership in force) with an active account and a verified address
+    (``_notice_recipient``); Discard otherwise."""
+    manager = await _notice_recipient(db, user_id)
+    membership = await member_repo.get(db, organization_id=organization_id, user_id=user_id)
+    if membership is None or membership.role not in ORG_MANAGER_ROLES:
         raise Discard("the recipient no longer manages the organization in force")
     return manager
 
@@ -374,9 +385,7 @@ async def _prepare_api_key_expiring(db: AsyncSession, delivery: Delivery) -> Sen
     time zone (``TIMEZONE``)."""
     event = delivery.payload
     recipient_id = UUID(event["user_id"])
-    manager = await user_repo.get_by_id(db, recipient_id)
-    if manager is None or not manager.is_active:
-        raise Discard("the recipient no longer manages the organization in force")
+    manager = await _notice_recipient(db, recipient_id)
     now, zone = datetime.now(UTC), ZoneInfo(settings.TIMEZONE)
     managed: dict[UUID, str | None] = {}
     lines = []

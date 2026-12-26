@@ -267,7 +267,7 @@ the API keys page or at `/api/v1/api-keys`.
 | Expiry | 7, 30, 60 or 90 days, a custom date within 3650 days, or none where the organization sets no maximum age |
 | Maximum age | Optional, per organization (90, 180 or 365 days, or a custom number from 1 to 3650); caps the expiry of the keys created and rotated from then on |
 | Rotation | A replacement key with the same scopes and lineage, with the same duration as before or a new expiry; the old one works for the overlap chosen (none, 1 hour, 24 hours, 7 days, or a custom number of hours up to 7 days) |
-| Reminders | With e-mail, the owners and administrators are told 7 days and 1 day before a key expires, in one e-mail a day listing the keys |
+| Reminders | With e-mail, the owners and administrators in force with a verified address are told 7 days and 1 day before a key expires, in one e-mail a day listing the keys; notices about an organization go only to an address its holder proved, since anyone may register an address |
 | Revocation | Immediate |
 | Limits | Requests are limited per key and per organization |
 | Audit | Creation, rotation and revocation are recorded with the member who acted; a refused use with the key as its actor |

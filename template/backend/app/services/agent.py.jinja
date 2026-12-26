@@ -635,8 +635,9 @@ async def limit_refusal(organization_id: UUID | str, user_id: Any, start: _TurnS
         return TurnRefused(AgentError.TURN_FAILED)
     start.start_id = admission.start_id
     if admission.budget_resets_at is not None:
-        # Keelstone (#69): a budget used up with no call left to tell it (lowered below the
-        # month's usage, a platform default or cap lowered) is told on the first refused turn.
+        # Keelstone (#69): a budget used up with no call left to tell it (a platform default or cap
+        # lowered below the month's usage) is told here. Runs on every turn the budget refuses:
+        # one statement when nothing changes, and a threshold already told is not told again.
         await usage_limits.recheck_budget(organization_id)
         return _limit_refused(AgentError.BUDGET_EXHAUSTED, admission.budget_resets_at)
     if admission.quota_resets_at is not None:
