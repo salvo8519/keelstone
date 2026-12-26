@@ -35,12 +35,6 @@ def upgrade() -> None:
             postgresql.UUID(as_uuid=True),
             nullable=False,
         ),
-{%- if enable_billing %}
-        sa.Column("stripe_customer_id", sa.String(64), nullable=True),
-        sa.Column("subscription_tier", sa.String(32), nullable=False, server_default="free"),
-        sa.Column("credits_balance", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("trial_ends_at", sa.DateTime(timezone=True), nullable=True),
-{%- endif %}
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -60,10 +54,6 @@ def upgrade() -> None:
     op.create_index("ix_organization_slug", "organizations", ["slug"], unique=True)
     op.create_index("ix_organization_is_personal", "organizations", ["is_personal"])
     op.create_index("ix_organization_created_by", "organizations", ["created_by_user_id"])
-{%- if enable_billing %}
-    op.create_index("ix_organization_stripe_customer", "organizations", ["stripe_customer_id"], unique=True)
-    op.create_index("ix_organization_tier", "organizations", ["subscription_tier"])
-{%- endif %}
 
     op.create_table(
         "organization_members",

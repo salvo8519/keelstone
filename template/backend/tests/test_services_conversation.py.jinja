@@ -1,4 +1,4 @@
-{%- if use_sqlalchemy %}
+
 """Tests for ConversationService (PostgreSQL async variant)."""
 
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -962,4 +962,3 @@ class TestConversationServiceExportAll:
             assert len(result[0]["messages"]) == 1
             assert result[0]["messages"][0]["role"] == "user"
             assert result[0]["messages"][0]["content"] == "Hello"
-{%- endif %}

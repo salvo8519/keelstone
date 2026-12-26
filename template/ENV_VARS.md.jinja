@@ -171,24 +171,6 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 {%- endif %}
 {%- endif %}
 
-{%- if enable_billing %}
-
-## Stripe billing
-
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `STRIPE_SECRET_KEY` | **required** | — | `sk_live_...` (or `sk_test_...` for testing) |
-| `STRIPE_WEBHOOK_SECRET` | **required** | — | `whsec_...` from Stripe Dashboard webhook config |
-| `STRIPE_PUBLISHABLE_KEY` | **required** | — | `pk_live_...` exposed to frontend |
-| `BILLING_DEFAULT_CURRENCY` | optional | `{{ billing_default_currency }}` | ISO-4217 currency code |
-| `BILLING_TRIAL_DAYS` | optional | `{{ billing_trial_days_default }}` | Default trial length |
-{%- if enable_credits_system %}
-| `CREDITS_PER_USD` | optional | `{{ billing_credits_per_usd }}` | Conversion rate token-cost → credits |
-| `CREDITS_LOW_THRESHOLD` | optional | `{{ billing_credits_low_threshold }}` | Triggers low-credits email |
-| `CREDITS_FREE_TIER_GRANT` | optional | `{{ billing_credits_free_tier_grant }}` | Granted to new orgs on signup |
-{%- endif %}
-{%- endif %}
-
 {%- if enable_sentry %}
 
 ## Sentry

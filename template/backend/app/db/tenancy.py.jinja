@@ -117,7 +117,9 @@ ROTATED_LINEAGE_SETTING = "app.rotated_lineage"
 # one lineage, so that the last one deleted sees the others gone (KEY_LINEAGE_LOCK_TRIGGER).
 KEY_LINEAGE_LOCK = "keelstone.key_lineage:"
 POLICY_PREFIX = "keelstone_"
-# Tables the application login must not touch at all (no privilege), with the reason.
+# Tables the application login must not touch at all (no privilege), with the reason: the one list
+# of the tables without policies. A test fails when a table of the project is in neither POLICIES
+# nor here, so a new table cannot be forgotten, and when an entry names no table of the project.
 CLOSED_TABLES: dict[str, str] = {
     "alembic_version": "migrations, run by the owner login",
     # Its rows name e-mail addresses and what to send them; written and delivered by system
@@ -543,8 +545,8 @@ def without_projects(policy: Policy) -> Policy:
 # downgrade, as written then).
 ORGANIZATION_UPDATE = f"{S}.has_org_role(id, ARRAY['owner', 'admin']) AND {ACTIVE_ORGANIZATION.format(column='id')}"
 
-# table -> policies for TENANT_ROLE. Tables in UNISOLATED_TABLES carry the reason they have
-# none (closed to the application login). Tables a project does not have are skipped.
+# table -> policies for TENANT_ROLE. A table without policies is closed to the application login
+# and listed in CLOSED_TABLES with the reason. Tables a project does not have are skipped.
 POLICIES: dict[str, list[Policy]] = {
     "users": [
         Policy("SELECT", using=f"id = {ME} OR {S}.shares_organization(id)"),
@@ -801,14 +803,6 @@ POLICIES: dict[str, list[Policy]] = {
 # Keelstone (block B): tables the application login only reads. It is granted SELECT and nothing
 # else, on top of policies that allow nothing else: the rows are written by system sessions.
 READ_ONLY_TABLES = frozenset({"usage_events", "usage_daily", "turn_starts", "budget_warnings"})
-
-# Tables closed to the application login (no policy), with the reason. A test fails when a
-# table of the project is in neither POLICIES nor here, so a new table cannot be forgotten.
-UNISOLATED_TABLES: dict[str, str] = {
-    "subscription": "billing, updated by payment webhooks through the system session",
-    "credit_transaction": "billing, updated by payment webhooks through the system session",
-    "usage_event": "billing, written by metering through the system session",
-}
 
 # Columns the application login cannot read. Password hashes are read by sign-in, reset and
 # linking, which run in system sessions; a password change reads the user's own hash through a

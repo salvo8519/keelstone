@@ -125,7 +125,6 @@ Catches missing required env vars early. See `ENV_VARS.md` for the full list.
 - [ ] `/api/v1/health` returns `{"status": "ok"}`
 - [ ] `alembic current` matches expected revision
 {% if use_frontend %}- [ ] Frontend renders, login flow works end-to-end
-{% endif %}{% if enable_billing %}- [ ] Stripe test webhook delivers (use Stripe CLI: `stripe listen --forward-to https://your-domain/api/v1/billing/webhook`)
 {% endif %}{% if enable_email %}- [ ] Test email sends (trigger password-reset flow)
 {% endif %}- [ ] Logs flowing to your aggregator{% if enable_sentry %} + Sentry capturing errors{% endif %}{% if enable_logfire %} + Logfire receiving traces{% endif %}
 - [ ] Reverse proxy enforces HTTPS

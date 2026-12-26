@@ -561,8 +561,6 @@ def test_the_deployed_secret_lists_are_the_expected_ones() -> None:
         "S3_RAG_SECRET_KEY",
         "IDP_SHARED_SECRET",
         "SLACK_SIGNING_SECRET",
-        "STRIPE_SECRET_KEY",
-        "STRIPE_WEBHOOK_SECRET",
         "RESEND_API_KEY",
     )
 
@@ -589,7 +587,7 @@ def test_every_setting_named_like_a_secret_is_checked_or_exempted() -> None:
 
 
 def test_the_stand_ins_of_optional_secrets_in_env_example_do_not_start() -> None:
-    """For example the Stripe stand-ins ("..._xxx") where billing is part of the project."""
+    """A stand-in that .env.example ships for an optional secret is refused where deployed."""
     examples = _example_secrets()
     for name in [name for name in OPTIONAL_SECRETS if name in examples]:
         _assert_refused_by_the_rule(name, examples[name])

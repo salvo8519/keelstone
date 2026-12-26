@@ -1,5 +1,5 @@
 {%- if enable_rate_limiting %}
-"""RateLimitService — per-category, per-plan, sliding-window rate limiter."""
+"""RateLimitService — per-category, sliding-window rate limiter."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from fastapi import Request
 
 from app.core.config import settings
 from app.core.exceptions import RateLimitError, StoreUnavailableError
-from app.services.rate_limit.rules import DEFAULT_RATE_LIMITS, FAIL_CLOSED_CATEGORIES, RateLimitRule
+from app.services.rate_limit.rules import DEFAULT_RATE_LIMITS, FAIL_CLOSED_CATEGORIES
 from app.services.rate_limit.storage import (
     RateLimitResult,
     RateLimitStorage,
@@ -118,7 +118,6 @@ async def check_rate_limit(
     user_id: str | None = None,
     org_id: str | None = None,
     is_admin: bool = False,
-    plan_features: dict | None = None,
 ) -> None:
     """Check rate limit; raise HTTP 429 if exceeded.
 
@@ -132,7 +131,6 @@ async def check_rate_limit(
         user_id: Authenticated user ID (None for anonymous callers).
         org_id: Active organization ID (None for no-org context).
         is_admin: If True, all limits are bypassed.
-        plan_features: org.subscription.price.plan.features dict (or None for free-tier defaults).
     """
     # Keelstone: RATE_LIMITS_DISABLED is refused in deployed environments (app/core/config.py).
     if is_admin or settings.RATE_LIMITS_DISABLED:
@@ -140,16 +138,7 @@ async def check_rate_limit(
 
     storage = _get_storage()
 
-    # Resolve rule: plan features > defaults
-    rule: RateLimitRule | None = None
-    if plan_features:
-        rl = plan_features.get("rate_limits", {})
-        if category in rl:
-            rule = RateLimitRule.from_dict(rl[category])
-
-    if rule is None:
-        rule = DEFAULT_RATE_LIMITS.get(category)
-
+    rule = DEFAULT_RATE_LIMITS.get(category)
     if rule is None or rule.is_unlimited():
         return
 
@@ -194,27 +183,6 @@ def _raise_429(result: RateLimitResult, category: str, scope: str) -> None:
         headers={"Retry-After": str(retry_after)},
     )
 
-{%- if enable_teams %}
-
-
-def organization_plan_features(active_org: object) -> dict | None:
-    """Read plan features off the org's subscription, if it has one.
-
-    Every hop is optional: an org may have no subscription, a subscription may
-    predate the price/plan link, and a plan's ``features`` column is nullable.
-    """
-    subscription = getattr(active_org, "subscription", None)
-    if subscription is None:
-        return None
-    price = getattr(subscription, "price", None)
-    if price is None:
-        return None
-    plan = getattr(price, "plan", None)
-    if plan is None:
-        return None
-    features: dict | None = plan.features
-    return features or {}
-{%- endif %}
 
 {%- else %}
 """Rate limit service — not enabled."""

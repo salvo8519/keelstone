@@ -64,9 +64,6 @@ from app.api.routes.v1 import api_keys, workload
 {%- if enable_teams and enable_rag and use_jwt %}
 from app.api.routes.v1 import knowledge_bases
 {%- endif %}
-{%- if enable_billing and enable_teams %}
-from app.api.routes.v1 import billing
-{%- endif %}
 {%- if enable_newsletter_signup %}
 from app.api.routes.v1 import marketing
 {%- endif %}
@@ -199,10 +196,6 @@ v1_router.include_router(usage.admin_router, prefix="/admin/usage/{organization_
 {%- if enable_teams and enable_rag and use_jwt %}
 
 v1_router.include_router(knowledge_bases.router, prefix="/kb", tags=["knowledge-bases"])
-{%- endif %}
-{%- if enable_billing and enable_teams %}
-
-v1_router.include_router(billing.router, prefix="/billing", tags=["billing"])
 {%- endif %}
 {%- if enable_newsletter_signup %}
 v1_router.include_router(marketing.router, tags=["marketing"])

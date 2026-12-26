@@ -1,36 +1,5 @@
 {%- if use_celery or use_taskiq or use_arq or use_prefect %}
 """Background tasks."""
-
-{%- if enable_credits_system and enable_usage_anomaly_detection %}
-from app.worker.tasks.anomaly_tasks import detect_usage_spikes_task
-{%- endif %}
-{%- if enable_credits_system %}
-{%- if use_prefect %}
-from app.worker.tasks.cleanup_tasks import (
-    cleanup_usage_events_flow,
-    refresh_usage_matview_flow,
-)
-{%- else %}
-from app.worker.tasks.cleanup_tasks import (
-    cleanup_usage_events_task,
-    refresh_usage_matview_task,
-)
-{%- endif %}
-{%- endif %}
-{%- if enable_email and enable_billing %}
-{%- if use_prefect %}
-from app.worker.tasks.email_tasks import send_trial_reminders_flow
-{%- else %}
-from app.worker.tasks.email_tasks import send_trial_reminders_task
-{%- endif %}
-{%- endif %}
-{%- if enable_email and enable_credits_system %}
-{%- if use_prefect %}
-from app.worker.tasks.email_tasks import send_low_credits_alerts_flow
-{%- else %}
-from app.worker.tasks.email_tasks import send_low_credits_alerts_task
-{%- endif %}
-{%- endif %}
 {%- if enable_rag %}
 {%- if use_prefect %}
 from app.worker.tasks.rag_tasks import (
@@ -83,32 +52,6 @@ __all__ = [
 {%- endif %}
     "sync_single_source_task",
     "sweep_stale_rag_jobs_task",
-{%- endif %}
-{%- endif %}
-{%- if enable_credits_system %}
-{%- if use_prefect %}
-    "cleanup_usage_events_flow",
-    "refresh_usage_matview_flow",
-{%- else %}
-    "cleanup_usage_events_task",
-    "refresh_usage_matview_task",
-{%- endif %}
-{%- if enable_usage_anomaly_detection %}
-    "detect_usage_spikes_task",
-{%- endif %}
-{%- endif %}
-{%- if enable_email and enable_billing %}
-{%- if use_prefect %}
-    "send_trial_reminders_flow",
-{%- else %}
-    "send_trial_reminders_task",
-{%- endif %}
-{%- endif %}
-{%- if enable_email and enable_credits_system %}
-{%- if use_prefect %}
-    "send_low_credits_alerts_flow",
-{%- else %}
-    "send_low_credits_alerts_task",
 {%- endif %}
 {%- endif %}
 ]

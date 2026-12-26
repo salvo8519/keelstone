@@ -38,10 +38,6 @@ def _build_org_read(org: Any, member_count: int, role: str) -> OrganizationRead:
         role=role,
         created_at=org.created_at,
         updated_at=org.updated_at,
-{%- if enable_billing %}
-        subscription_tier=getattr(org, "subscription_tier", "free"),
-        credits_balance=getattr(org, "credits_balance", 0),
-{%- endif %}
     )
 
 

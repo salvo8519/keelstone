@@ -61,11 +61,6 @@ class OrganizationRead(BaseSchema, TimestampSchema):
     default_locale: str | None = None
     member_count: int = 0
     role: str  # current user's role in this org
-{%- if enable_billing %}
-    subscription_tier: str = "free"
-    seats_limit: int | None = None
-    credits_balance: int = 0
-{%- endif %}
 
 
 class OrganizationList(BaseSchema):

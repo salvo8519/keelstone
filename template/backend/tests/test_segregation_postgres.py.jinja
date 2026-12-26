@@ -25,7 +25,6 @@ from app.db.tenancy import (
     CLOSED_TABLES,
     POLICIES,
     TENANT_ROLE,
-    UNISOLATED_TABLES,
     Principal,
     login_statements,
     security_schema,
@@ -47,10 +46,31 @@ def test_the_application_login_name_cannot_carry_sql() -> None:
             login_statements(name, "secret")
 
 
+# Alembic's own table is created by the migrations, outside the models.
+MIGRATION_TABLES = frozenset({"alembic_version"})
+
+
+def _unaccounted(tables: set[str]) -> list[str]:
+    """Tables without segregation rules: in neither POLICIES nor CLOSED_TABLES."""
+    return sorted(tables - set(POLICIES) - set(CLOSED_TABLES))
+
+
+def _dead_closed_tables(tables: set[str]) -> list[str]:
+    """Entries of CLOSED_TABLES that name no table of the project."""
+    return sorted(set(CLOSED_TABLES) - tables - MIGRATION_TABLES)
+
+
 def test_every_table_has_policies_or_a_reason_to_be_closed() -> None:
     tables = set(Base.metadata.tables)
-    unaccounted = tables - set(POLICIES) - set(UNISOLATED_TABLES) - set(CLOSED_TABLES)
-    assert not unaccounted, f"tables without segregation rules: {sorted(unaccounted)}"
+    assert _unaccounted(tables) == [], "tables without segregation rules"
+    assert _dead_closed_tables(tables) == [], "closed tables the project does not have"
+
+
+def test_a_table_without_policies_or_a_reason_to_be_closed_is_reported() -> None:
+    tables = set(Base.metadata.tables)
+    assert _unaccounted(tables | {"forgotten_table"}) == ["forgotten_table"]
+    some_closed = next(iter(set(CLOSED_TABLES) - MIGRATION_TABLES))
+    assert _dead_closed_tables(tables - {some_closed}) == [some_closed]
 
 
 @dataclass
@@ -892,7 +912,11 @@ async def test_password_hashes_are_hidden_from_the_application(world: World) -> 
 
 async def test_a_user_cannot_grant_itself_privileges(world: World) -> None:
     acting = _user(world, world.a2, world.org_a)
-    for change in ("is_app_admin = true", "role = 'admin'", "is_active = true", "oauth_id = 'x'"):
+    changes = ["is_app_admin = true", "role = 'admin'", "is_active = true"]
+{%- if enable_oauth %}
+    changes.append("oauth_id = 'x'")  # the column exists only with OAuth sign-in
+{%- endif %}
+    for change in changes:
         await _refused(world, acting, f"UPDATE users SET {change} WHERE id = :u", u=world.a2)
     await _allowed(world, acting, "UPDATE users SET full_name = 'A two' WHERE id = :u", u=world.a2)
 

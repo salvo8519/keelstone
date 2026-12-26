@@ -276,17 +276,6 @@ def get_invitation_service(db: DBSession) -> InvitationService:
 OrganizationSvc = Annotated[OrganizationService, Depends(get_organization_service)]
 MemberSvc = Annotated[MemberService, Depends(get_member_service)]
 InvitationSvc = Annotated[InvitationService, Depends(get_invitation_service)]
-{%- if enable_billing %}
-from app.services.billing import BillingService
-
-
-def get_billing_service(db: DBSession) -> BillingService:
-    """Create BillingService instance with database session."""
-    return BillingService(db)
-
-
-BillingSvc = Annotated[BillingService, Depends(get_billing_service)]
-{%- endif %}
 {%- endif %}
 
 {%- if use_jwt %}

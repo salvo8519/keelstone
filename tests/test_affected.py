@@ -190,7 +190,14 @@ def test_conditional_shared_infrastructure_runs_the_other_answers(path: str) -> 
 
 
 def test_a_plain_module_imported_by_conditional_code_runs_the_other_answers() -> None:
-    assert "answers" in plan(["template/backend/app/worker/tasks/anomaly_tasks.py"]).checks
+    path = "template/backend/app/commands/example.py"
+    assert (ROOT / path).is_file(), "the example must be a plain module of the template"
+    result = plan([path])
+    assert "answers" in result.checks
+    assert any(
+        reason.startswith("app.commands.example is imported by conditional code")
+        for reason in result.reasons
+    ), result.reasons
 
 
 @pytest.mark.parametrize("path", ["template/frontend/package.json", "template/frontend/bun.lock"])
