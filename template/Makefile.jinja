@@ -26,14 +26,28 @@ DEV = docker compose -f docker-compose.dev.yml $(COMPOSE_DEV_PROFILES)
 PROD = docker compose --env-file backend/.env -f docker-compose.prod.yml
 PROD_LOCAL = docker compose --env-file .env.prod-local -f docker-compose.prod.yml -f docker-compose.prod-local.yml
 
-# Wait until PostgreSQL accepts connections in the stack run by $(1).
+# Wait until PostgreSQL accepts connections in the stack run by $(1). Keelstone (#108): over TCP,
+# as the db health check asks: on its first start the image initialises the database with a
+# server that listens on the socket only and then restarts, so a check on the socket can pass
+# before the server the migrations connect to is up.
 define _wait_for_db
 	@echo "Waiting for PostgreSQL..."
 	@for i in $$(seq 1 30); do \
-		if $(1) exec -T db pg_isready -U postgres >/dev/null 2>&1; then echo "  database ready"; exit 0; fi; \
+		if $(1) exec -T db pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then echo "  database ready"; exit 0; fi; \
 		printf '.'; sleep 2; \
 	done; \
 	echo "  the database did not start within 60 seconds; see the logs"; exit 1
+endef
+
+# Keelstone (#108): build the production stack run by $(1), migrate its database, then start it.
+# The API refuses to start on a database behind its code (app/db/migration_state.py), and code
+# that served before its migrations ran could read rules that are not there yet.
+define _start_migrated
+	$(1) build
+	$(1) up -d db
+	$(call _wait_for_db,$(1))
+	$(1) run --rm --no-deps app {{ project_slug }} db upgrade
+	$(1) up -d
 endef
 
 backend/.env:
@@ -151,10 +165,8 @@ docker-shell: ## Open a shell in the backend container
 	print(f'QDRANT_API_KEY={t(32)}'){% endif %}" > $@
 	@echo "Generated .env.prod-local with random secrets (ignored by git)."
 
-prod-local: backend/.env .env.prod-local ## Build and start the production stack on localhost (production settings, plain HTTP)
-	$(PROD_LOCAL) up -d --build
-	$(call _wait_for_db,$(PROD_LOCAL))
-	$(PROD_LOCAL) exec -T app {{ project_slug }} db upgrade
+prod-local: backend/.env .env.prod-local ## Build the production stack on localhost, migrate, start it (production settings, plain HTTP)
+	$(call _start_migrated,$(PROD_LOCAL))
 	@echo ""
 	@echo "Production stack running on this machine (ENVIRONMENT=production):"
 	@echo "  API       http://localhost:{{ backend_port }}  (the reference at /docs is off in production)"
@@ -194,11 +206,9 @@ prod-local-clean: ## Remove the local production stack with its volumes (deletes
 
 ##@ Production (Docker Compose with Traefik and TLS, secrets in backend/.env)
 
-prod: ## Build and start the production stack, apply migrations
+prod: ## Build the production stack, apply migrations, then start it
 	@test -f backend/.env || (echo "backend/.env is missing: copy backend/.env.example and set real secrets" && exit 1)
-	$(PROD) up -d --build
-	$(call _wait_for_db,$(PROD))
-	$(PROD) exec -T app {{ project_slug }} db upgrade
+	$(call _start_migrated,$(PROD))
 	@echo "Production stack running behind Traefik (DOMAIN and ACME_EMAIL in backend/.env)."
 
 prod-down: ## Stop the production stack

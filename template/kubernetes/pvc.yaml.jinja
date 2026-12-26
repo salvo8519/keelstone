@@ -3,6 +3,10 @@
 # ReadWriteOnce: one node mounts it, so the API runs one replica (deployment.yaml). To run more,
 # use a storage class that offers ReadWriteMany (NFS, Amazon EFS, Azure Files), set it below
 # with accessModes [ReadWriteMany], then raise the replicas and use the RollingUpdate strategy.
+# Then every new pod migrates in its init container: alembic/env.py takes a lock, so they migrate
+# one after the other. During a rolling update the pods of the previous release keep serving on
+# the migrated database, so each migration must expand first (add, never remove or rename what
+# the previous release reads) and contract in a later release.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

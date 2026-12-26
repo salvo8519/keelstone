@@ -11,12 +11,13 @@ Two roles are defined in `app/db/models/user.py`:
   profile, view their own conversations, upload files to chat, and search
   the knowledge base.
 
-A platform administrator has the `admin` role and the `is_app_admin` flag; `User.has_role()`
-requires both, and administrators have every user permission. The two are written together
-by `user_repo.set_platform_admin` (the first account, `FIRST_ADMIN_EMAIL`,
+A platform administrator has the `admin` role, the only source of platform administration
+(`User.has_role()`), and administrators have every user permission. The role is written by
+`user_repo.set_platform_admin` (the first account, `FIRST_ADMIN_EMAIL`,
 `cmd create-app-admin`) or by an administrator through `/users`. Self-registration takes
 `UserRegister` (e-mail, password, name) and always creates a plain user; the application
-login cannot change `role` or `is_app_admin` in the database (column privileges).
+login cannot change `role` in the database (column privileges). The `is_app_admin` field of
+the administration's user list is derived from the role.
 
 ## Dependency Aliases
 
@@ -26,7 +27,6 @@ These are defined in `app/api/deps.py` and used throughout the route layer:
 |-------|------------|--------------|
 | `CurrentUser` | `Depends(get_current_user)` | Any authenticated user |
 | `CurrentAdmin` | `Depends(RoleChecker(UserRole.ADMIN))` | Admin role required |
-| `CurrentSuperuser` | `Depends(get_current_active_superuser)` | Admin role required (legacy alias) |
 
 ## Endpoint Access Matrix
 

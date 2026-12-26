@@ -61,7 +61,7 @@ def frames(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     monkeypatch.setattr(agent_route.AgentSession, "shutdown", shutdown)
     monkeypatch.setattr(agent_route, "turn_refusal", _session(current=True), raising=False)
     user = User(
-        id=uuid.uuid4(), email="u@example.com", role="user", is_app_admin=False, is_active=True, token_epoch=0
+        id=uuid.uuid4(), email="u@example.com", role="user", is_active=True, token_epoch=0
     )
     app.dependency_overrides[get_current_user_ws] = lambda: user
 {%- if enable_teams and use_postgresql %}

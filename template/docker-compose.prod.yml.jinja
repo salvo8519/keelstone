@@ -22,7 +22,9 @@
 #   1. Fill backend/.env with real production secrets (cp backend/.env.example
 #      backend/.env if it doesn't exist yet). The same file is used for dev and
 #      prod — there is no separate .env.prod.
-#   2. Run: make prod   (or: docker compose --env-file backend/.env -f docker-compose.prod.yml up -d)
+#   2. Run: make prod, which migrates the database before it starts the API (the API refuses to
+#      start on a database behind its code). By hand: build, `up -d db`, then
+#      `run --rm --no-deps app <project> db upgrade`, then `up -d`.
 {%- if include_traefik_service %}
 #
 # Prerequisites:
@@ -281,7 +283,7 @@ services:
     networks:
       - backend-internal
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-postgres}"]
       interval: 10s
       timeout: 5s
       retries: 5

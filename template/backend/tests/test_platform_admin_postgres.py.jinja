@@ -2,9 +2,12 @@
 """Platform administration cannot be obtained by registering (Keelstone).
 
 Upstream registered users with ``UserCreate``, the administrators' schema, so a request with
-``"role": "admin"`` created an administrator of the whole platform. Administration now needs
-the admin role and the ``is_app_admin`` flag, written together and only by administrators.
+``"role": "admin"`` created an administrator of the whole platform. Administration is now the
+admin role alone, written only by administrators (#108: the ``is_app_admin`` flag, a second source
+of the same rule, is gone).
 """
+
+import asyncio
 
 import pytest
 {%- if enable_pagination %}
@@ -26,13 +29,14 @@ def test_the_registration_schema_has_no_role_and_no_status() -> None:
     assert registered.model_dump() == {"email": "eve@example.com", "password": "password123", "full_name": None}
 
 
-@pytest.mark.parametrize(("role", "flag", "admin"), [("admin", True, True), ("admin", False, False), ("user", True, False)])
-def test_administration_needs_the_role_and_the_flag(role: str, flag: bool, admin: bool) -> None:
-    assert User(email="x@example.com", role=role, is_app_admin=flag).has_role(UserRole.ADMIN) is admin
+def test_the_role_is_the_only_source_of_platform_administration() -> None:
+    assert "is_app_admin" not in User.__table__.c
+    admin = User(email="x@example.com", role=UserRole.ADMIN.value)
+    assert admin.has_role(UserRole.ADMIN) and admin.has_role(UserRole.USER)
 
 
 def test_a_plain_user_does_not_pass_an_admin_check() -> None:
-    user = User(email="x@example.com", role="user", is_app_admin=False)
+    user = User(email="x@example.com", role="user")
     assert user.has_role(UserRole.USER)
     assert not user.has_role(UserRole.ADMIN)
 
@@ -50,19 +54,38 @@ async def test_registering_with_an_admin_role_creates_a_plain_user(db) -> None:
     assert first.has_role(UserRole.ADMIN), "the first account still administers the platform"
     payload = {"email": "eve@example.com", "password": "password123", "role": "admin"}
     eve = await service.register(UserRegister.model_validate(payload))
-    assert (eve.role, eve.is_app_admin) == ("user", False)
+    assert eve.role == "user"
     assert not eve.has_role(UserRole.ADMIN)
 
 
-async def test_administrators_grant_and_revoke_the_role_and_the_flag_together(db) -> None:
+async def test_two_first_sign_ups_at_once_make_one_administrator() -> None:
+    """The first account administers the platform. Two registrations on an empty database each
+    counted no account before the other committed, and both became administrators: the second
+    count now waits for the first registration to end."""
+    await require_postgres("platform administration")
+    async with segregated_database() as database, database.system() as first, database.system() as second:
+        ada = await UserService(first).register(UserRegister(email="ada@example.com", password="password123"))
+        racing = asyncio.create_task(
+            UserService(second).register(UserRegister(email="bob@example.com", password="password123"))
+        )
+        await asyncio.sleep(1)
+        waited = not racing.done()
+        await first.commit()
+        bob = await racing
+        await second.commit()
+    assert (ada.role, bob.role) == (UserRole.ADMIN.value, UserRole.USER.value)
+    assert waited, "the second registration did not wait for the first"
+
+
+async def test_administrators_grant_and_revoke_the_platform_role(db) -> None:
     service = UserService(db)
     await service.register(UserRegister(email="owner@example.com", password="password123"))
     created = await service.create(UserCreate(email="ops@example.com", password="password123", role=UserRole.ADMIN))
     assert created.has_role(UserRole.ADMIN)
     demoted = await service.update(created.id, UserUpdate(role=UserRole.USER))
-    assert (demoted.role, demoted.is_app_admin) == ("user", False)
+    assert demoted.role == "user" and not demoted.has_role(UserRole.ADMIN)
     promoted = await user_repo.set_platform_admin(db, demoted, admin=True)
-    assert (promoted.role, promoted.is_app_admin) == ("admin", True)
+    assert promoted.role == "admin" and promoted.has_role(UserRole.ADMIN)
 
 {%- if enable_pagination %}
 

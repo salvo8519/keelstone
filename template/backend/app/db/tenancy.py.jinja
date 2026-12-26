@@ -820,6 +820,8 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     # with the application login. The policy limits a user to their own row, and the database
     # refuses to lower it (NON_DECREASING_COLUMNS). The address changes only through its
     # confirmation link, which runs in a system session (UserService.confirm_email_change).
+    # Keelstone (#108): is_app_admin, dropped by k0030, stays listed: the migrations before k0030
+    # apply these rules too, and the application login never wrote the flag in any revision.
     "users": (
         "role", "is_app_admin", "is_active", "oauth_provider", "oauth_id", "external_user_id",
         "email", "email_verified", "deletion_requested_at", "purge_started_at",
@@ -904,10 +906,6 @@ def definer_clause(schema: str, volatility: str = "STABLE") -> str:
 def _functions(schema: str) -> list[str]:
     """Functions the policies use. SECURITY DEFINER ones run as the owner, so they read the
     membership and share tables without recursing into those tables' own policies."""
-    member = (
-        "SELECT EXISTS (SELECT 1 FROM organization_members m"
-        f" WHERE m.organization_id = org AND m.user_id = {S}.current_user_id() AND {_in_force('m')})"
-    )
     # A membership of the acting user, in force or suspended (a suspended member may still leave).
     own_membership = (
         "EXISTS (SELECT 1 FROM organization_members m"
@@ -988,8 +986,6 @@ def _functions(schema: str) -> list[str]:
                                    WHERE k.lineage_id = c.{KEY_LINEAGE_COLUMN} AND k.organization_id = c.organization_id);
                 RETURN NULL;
             END $$""",
-        f"""CREATE OR REPLACE FUNCTION {S}.is_member(org uuid) RETURNS boolean {definer} AS
-            $$ {member} $$""",
         # A user belongs to an organization through membership; an API key acts for its own.
         f"""CREATE OR REPLACE FUNCTION {S}.in_organization(org uuid) RETURNS boolean {definer} AS
             $$ SELECT org IS NOT NULL AND (
@@ -1006,8 +1002,6 @@ def _functions(schema: str) -> list[str]:
                 JOIN organization_members theirs ON theirs.organization_id = mine.organization_id
                 WHERE mine.user_id = {S}.current_user_id() AND theirs.user_id = other
                 AND {_in_force('mine')}) $$""",
-        f"""CREATE OR REPLACE FUNCTION {S}.has_members(org uuid) RETURNS boolean {definer} AS
-            $$ SELECT EXISTS (SELECT 1 FROM organization_members m WHERE m.organization_id = org) $$""",
         # Keelstone (#88): whether ``org`` is the acting user's own personal organization, and
         # whether the request acts in it as a member in force.
         f"""CREATE OR REPLACE FUNCTION {S}.own_personal_organization(org uuid) RETURNS boolean {definer} AS

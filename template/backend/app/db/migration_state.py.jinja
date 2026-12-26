@@ -1,0 +1,113 @@
+{%- if use_postgresql %}
+"""Keelstone (#108): deployed processes run only on a database migrated to the head of their code.
+
+The rules of the database (row level security, column privileges, the functions of the security
+schema) and the code that relies on them change together, in one release. Code that runs before
+its migrations reads a database that does not have them yet: when k0030 made the admin role the
+only source of platform administration, an account with the role and without the old flag would
+have administered the platform until the migration ran. In a deployed environment
+(``DEPLOYED_ENVIRONMENTS``) the API (its lifespan), the task workers and the schedulers
+(app/worker/) therefore refuse to start until the revision of the database is the head of the
+code; the deployment runs the migrations first (``make prod``, the init container of Kubernetes).
+Locally and in the tests the schema may come from ``create_all``, with no revision, and nothing
+is read.
+
+``MIGRATION_LOCK`` is the lock alembic/env.py holds while it migrates, so two processes that
+migrate at once run one after the other.
+"""
+
+import asyncio
+import logging
+from pathlib import Path
+
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from alembic.util import CommandError
+from sqlalchemy import NullPool, text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from app.core.config import DEPLOYED_ENVIRONMENTS, settings
+
+logger = logging.getLogger(__name__)
+
+BACKEND = Path(__file__).resolve().parents[2]
+# The session advisory lock of the migrations (alembic/env.py), by name.
+MIGRATION_LOCK = "keelstone.migrations"
+
+
+class DatabaseNotMigrated(RuntimeError):
+    """The revision of the database is not the head of the code."""
+
+
+def script() -> ScriptDirectory:
+    """The migrations shipped with the code."""
+    config = Config(str(BACKEND / "alembic.ini"))
+    config.set_main_option("script_location", str(BACKEND / "alembic"))
+    return ScriptDirectory.from_config(config)
+
+
+def code_heads() -> frozenset[str]:
+    """The head revisions of the migrations shipped with the code."""
+    return frozenset(script().get_heads())
+
+
+async def read_revisions() -> frozenset[str]:
+    """The revisions recorded in the database (none before the first migration). The version
+    table is closed to the application login, so the owner login reads it, on a connection of
+    its own (no pool outlives the event loop of a worker's start-up)."""
+    engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+    try:
+        async with engine.connect() as connection:
+            if await connection.scalar(text("SELECT to_regclass('alembic_version')")) is None:
+                return frozenset()
+            return frozenset((await connection.scalars(text("SELECT version_num FROM alembic_version"))).all())
+    finally:
+        await engine.dispose()
+
+
+def _unknown(found: frozenset[str]) -> list[str]:
+    """The revisions of ``found`` that the code does not have (a later release wrote them)."""
+    migrations = script()
+    unknown = []
+    for revision in sorted(found):
+        try:
+            known = migrations.get_revision(revision) is not None
+        except CommandError:
+            known = False
+        if not known:
+            unknown.append(revision)
+    return unknown
+
+
+def check_revisions(found: frozenset[str]) -> None:
+    """Raise unless ``found`` is the head of the code, saying which way to go."""
+    expected = code_heads()
+    if found == expected:
+        return
+    if unknown := _unknown(found):
+        raise DatabaseNotMigrated(
+            f"The database is at {unknown}, unknown to this code (head {sorted(expected)}): it is ahead"
+            " of it. Deploy the code that matches it, or downgrade it with that code first."
+        )
+    raise DatabaseNotMigrated(
+        f"The database is behind the code: at {sorted(found) or 'no revision'}, the code needs"
+        f" {sorted(expected)}. Run the migrations (db upgrade) before starting it."
+    )
+
+
+async def ensure_migrated() -> None:
+    """In a deployed environment, raise unless the database is at the head of the code."""
+    if settings.ENVIRONMENT not in DEPLOYED_ENVIRONMENTS:
+        return
+    check_revisions(await read_revisions())
+
+
+def exit_unless_migrated(process: str) -> None:
+    """``ensure_migrated`` for the start-up hooks that run without an event loop and swallow
+    exceptions (Celery's signals log them): the process exits instead."""
+    try:
+        asyncio.run(ensure_migrated())
+    except DatabaseNotMigrated as refused:
+        logger.critical("%s does not start: %s", process, refused)
+        raise SystemExit(f"{process}: {refused}") from refused
+{%- endif %}

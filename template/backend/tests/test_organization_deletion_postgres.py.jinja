@@ -376,7 +376,7 @@ async def test_an_administrator_impersonating_the_owner_cannot_delete(client, da
     ada = await _user(database, "ada@example.com", password=False)
     async with database.system() as db:
         root = await user_repo.create(db, email="root@example.com", hashed_password=get_password_hash(PASSWORD),
-                                      role="admin", is_app_admin=True)
+                                      role="admin")
         await db.commit()
     team = await _team(database, "Team", owner=ada.id, members={})
 

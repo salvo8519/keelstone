@@ -104,7 +104,6 @@ async def create(
     full_name: str | None = None,
     is_active: bool = True,
     role: str = "user",
-    is_app_admin: bool = False,
     email_verified: bool = False,
 {%- if enable_oauth %}
     oauth_provider: str | None = None,
@@ -124,7 +123,6 @@ async def create(
         full_name=full_name,
         is_active=is_active,
         role=role,
-        is_app_admin=is_app_admin,
         email_verified=email_verified,
 {%- if enable_oauth %}
         oauth_provider=oauth_provider,
@@ -171,15 +169,13 @@ async def has_password(db: AsyncSession, user_id: UUID) -> bool:
 
 
 async def set_platform_admin(db: AsyncSession, user: User, admin: bool) -> User:
-    """Keelstone: grant or revoke platform administration. The role and the flag are written
-    together, because ``User.has_role`` requires both. An account scheduled for deletion is not
-    promoted (``ensure_can_be_promoted``)."""
+    """Keelstone: grant or revoke platform administration, the admin role (``User.has_role``).
+    An account scheduled for deletion is not promoted (``ensure_can_be_promoted``)."""
     if admin:
         # Read again under the lock a deletion request takes, so a request in progress is seen.
         user = await get_by_id_for_update(db, user.id) or user
         ensure_can_be_promoted(user)
     user.role = UserRole.ADMIN.value if admin else UserRole.USER.value
-    user.is_app_admin = admin
     await db.flush()
     await db.refresh(user)
     return user
@@ -202,13 +198,13 @@ async def update_avatar(db: AsyncSession, user_id: UUID, avatar_url: str) -> Use
 
 async def list_non_admin_ids(db: AsyncSession) -> list[UUID]:
     """Ids of the users without the admin role - those ``delete_non_admins`` removes."""
-    result = await db.execute(select(User.id).where(User.role != "admin"))
+    result = await db.execute(select(User.id).where(User.role != UserRole.ADMIN.value))
     return list(result.scalars().all())
 
 
 async def delete_non_admins(db: AsyncSession) -> int:
     """Bulk-delete users without the admin role. Returns affected row count."""
-    result = await db.execute(sql_delete(User).where(User.role != "admin"))
+    result = await db.execute(sql_delete(User).where(User.role != UserRole.ADMIN.value))
     await db.flush()
     return affected_rows(result)
 

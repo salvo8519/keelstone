@@ -42,8 +42,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-from app.db import tenancy
-from app.db.tenancy import security_schema, segregation_statements
+from app.db import retired_functions, tenancy
+from app.db.tenancy import TENANT_ROLE, security_schema, segregation_statements
 
 revision = "k0021_member_suspension"
 down_revision = "k0020_user_sessions"
@@ -92,6 +92,10 @@ def upgrade() -> None:
     for statement in segregation_statements(_segregated()):
         op.execute(statement)
     security = security_schema("public")
+    # Keelstone (#108): is_member and has_members, which the rules of the head no longer create,
+    # from their frozen text (app/db/retired_functions.py): every revision up to k0029 has them.
+    for statement in retired_functions.statements(security, TENANT_ROLE):
+        op.execute(statement)
     op.execute(f'SELECT "{security}".drop_shares_outside_organization(NULL)')
     op.execute(f'SELECT "{security}".drop_unread_kept_conversations()')
 
@@ -100,6 +104,12 @@ def downgrade() -> None:
     # The functions and the policies of organizations and chat_files without the columns and the
     # rules of this migration, before the columns go.
     without = WITHOUT_MEMBERS.format(alias="")
+    security = security_schema("public")
+    # Keelstone (#108): has_members, which the rule of an organization without members reads, from
+    # its frozen text; is_member reads the suspension column, which goes below.
+    for statement in retired_functions.statements(security, TENANT_ROLE, ("has_members(uuid)",)):
+        op.execute(statement)
+    op.execute(f'DROP FUNCTION IF EXISTS "{security}".is_member(uuid)')
 
     def previous(rule: str | None) -> str | None:
         return rule.replace(tenancy._never_populated(), without) if rule else rule
@@ -119,7 +129,6 @@ def downgrade() -> None:
             op.execute(statement)
     for trigger in (tenancy.MEMBERSHIP_END_TRIGGER, tenancy.POPULATED_TRIGGER):
         op.execute(f'DROP TRIGGER IF EXISTS {trigger} ON "{TABLE}"')
-    security = security_schema("public")
     for function in ADDED_FUNCTIONS:
         op.execute(f'DROP FUNCTION IF EXISTS "{security}".{function}')
     op.drop_column(ORGANIZATIONS, "populated")
