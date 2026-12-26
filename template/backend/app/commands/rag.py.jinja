@@ -16,9 +16,9 @@ Commands:
 """
 
 import asyncio
-import hashlib
 import json
 from pathlib import Path
+from uuid import UUID
 
 import click
 
@@ -40,7 +40,8 @@ from app.services.rag.evaluation import (
 )
 from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import IngestionFailure, ingestion_failure_message
-from app.services.knowledge_base import collection_tenant
+from app.services import usage_limits, usage_metering
+from app.services.knowledge_base import collection_payer, collection_tenant
 from app.services.rag.retrieval import RetrievalService
 from app.services.rag.tenancy import TenantFilter
 from app.services.rag.vectorstore import BaseVectorStore, build_vector_store
@@ -174,9 +175,12 @@ async def ingest_path_async(
     error_count = 0
     replaced_count = 0
     skipped_count = 0
+    out_of_budget = False
 
     async with system_session("command line: rag") as db:
         tenant = await collection_tenant(db, collection)
+        # Keelstone (#88): a knowledge base of an organization pays for its embeddings.
+        payer = await collection_payer(db, collection)
         sync_log = await RAGSyncService(db).create_sync_log(
             source="local", collection_name=collection, mode=sync_mode
         )
@@ -186,33 +190,15 @@ async def ingest_path_async(
         for filepath in pbar:
             pbar.set_postfix_str(filepath.name[:30], refresh=True)
 
-            # Sync mode checks
+            # Keelstone: the rule of every sync (IngestionService.skipped_by_mode).
             source_path = str(filepath.resolve())
-            if sync_mode in ("new_only", "update_only"):
-                existing_id: str | None = await ingestion.find_existing(collection, source_path)
-
-                if sync_mode == "new_only":
-                    if existing_id:
-                        # File exists — check if content changed via hash
-                        file_hash: str = hashlib.sha256(filepath.read_bytes()).hexdigest()
-                        existing_hash: str | None = await ingestion.get_existing_hash(
-                            collection, source_path
-                        )
-                        if existing_hash and file_hash == existing_hash:
-                            skipped_count += 1
-                            continue
-                        # Hash changed — will re-ingest below
-
-                elif sync_mode == "update_only":
-                    if not existing_id:
-                        # Not in collection — skip (update_only ignores new files)
-                        skipped_count += 1
-                        continue
-                    file_hash = hashlib.sha256(filepath.read_bytes()).hexdigest()
-                    existing_hash = await ingestion.get_existing_hash(collection, source_path)
-                    if existing_hash and file_hash == existing_hash:
-                        skipped_count += 1
-                        continue
+            if await ingestion.skipped_by_mode(collection, source_path, filepath, sync_mode):
+                skipped_count += 1
+                continue
+            # Keelstone (#88): an organization that used its monthly budget gets no more files.
+            if isinstance(payer, UUID) and await usage_limits.budget_renewal(payer) is not None:
+                out_of_budget = True
+                break
 
             async with system_session("command line: rag") as db:
                 rag_doc = await RAGDocumentService(db).create_document(
@@ -225,9 +211,10 @@ async def ingest_path_async(
 
             try:
                 # Keelstone: the logs name the document by its id; the terminal keeps the name.
-                result = await ingestion.ingest_file(
-                    filepath=filepath, collection_name=collection, tenant=tenant, replace=replace, ref=doc_id
-                )
+                async with usage_metering.metered_work(payer):
+                    result = await ingestion.ingest_file(
+                        filepath=filepath, collection_name=collection, tenant=tenant, replace=replace, ref=doc_id
+                    )
                 async with system_session("command line: rag") as db:
                     # Keelstone: a failure is recorded with its reason; a document deleted
                     # meanwhile takes the vectors just written.
@@ -259,12 +246,13 @@ async def ingest_path_async(
     async with system_session("command line: rag") as db:
         await RAGSyncService(db).complete_sync(
             sync_log_id,
-            status="done" if error_count == 0 else "error",
+            status="done" if error_count == 0 and not out_of_budget else "error",
             total_files=len(files),
             ingested=success_count - replaced_count,
             updated=replaced_count,
             skipped=skipped_count,
             failed=error_count,
+            error_message=IngestionFailure.SYNC_BUDGET_EXHAUSTED if out_of_budget else None,
         )
 
     click.echo()
@@ -276,6 +264,9 @@ async def ingest_path_async(
     success(msg)
     if error_count > 0:
         error(f"Failed: {error_count} files")
+    if out_of_budget:
+        error(ingestion_failure_message(IngestionFailure.SYNC_BUDGET_EXHAUSTED) or "")
+        return error_count + 1
     return error_count
 
 
@@ -348,13 +339,15 @@ async def search_async(
     info(f"Searching collection '{collection}' for: \"{query}\"")
     click.echo()
 
-    # Administration: the CLI sees every tenant of the collection.
-    results = await retrieval.retrieve(
-        query=query,
-        collection_name=collection,
-        tenants=TenantFilter.everything(),
-        limit=top_k,
-    )
+    # Administration: the CLI sees every tenant of the collection, and its queries are the
+    # application's own work (#88).
+    async with usage_metering.metered_work(usage_metering.APPLICATION):
+        results = await retrieval.retrieve(
+            query=query,
+            collection_name=collection,
+            tenants=TenantFilter.everything(),
+            limit=top_k,
+        )
 
     if not results:
         warning("No results found.")
@@ -420,14 +413,15 @@ async def evaluate_async(
     cases = load_cases(dataset)
     reference = load_baseline(baseline) if baseline is not None else None
     # Administration: the evaluation sees every tenant of the collection, as rag-search does.
-    report = await evaluate(
-        retrieval,
-        cases,
-        collection=collection,
-        tenants=TenantFilter.everything(),
-        embedding_model=embedding_model,
-        top_k=top_k,
-    )
+    async with usage_metering.metered_work(usage_metering.APPLICATION):
+        report = await evaluate(
+            retrieval,
+            cases,
+            collection=collection,
+            tenants=TenantFilter.everything(),
+            embedding_model=embedding_model,
+            top_k=top_k,
+        )
     info(f"Evaluated {report.cases} questions on '{collection}' (top {top_k}, {embedding_model})")
     click.echo(f"  hit rate:             {report.hit_rate:.4f}")
     click.echo(f"  recall:               {report.recall:.4f}")

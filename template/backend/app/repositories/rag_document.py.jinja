@@ -280,19 +280,14 @@ async def delete_for_kb(db: AsyncSession, kb_id: UUID) -> list[UUID]:
 
 
 async def delete_replaced(
-    db: AsyncSession, *, collection_name: str, vector_document_id: str, keep_id: UUID
+    db: AsyncSession, *, collection_name: str, vector_document_id: str, keep_id: UUID | None
 ) -> list[UUID]:
     """Keelstone: delete the documents of ``collection_name`` whose vectors ``vector_document_id``
     a replacement removed, but ``keep_id``; returns the stored objects they referenced."""
-    result = await db.execute(
-        sql_delete(RAGDocument)
-        .where(
-            RAGDocument.collection_name == collection_name,
-            RAGDocument.vector_document_id == vector_document_id,
-            RAGDocument.id != keep_id,
-        )
-        .returning(RAGDocument.stored_object_id)
-    )
+    conditions = [RAGDocument.collection_name == collection_name, RAGDocument.vector_document_id == vector_document_id]
+    if keep_id is not None:
+        conditions.append(RAGDocument.id != keep_id)
+    result = await db.execute(sql_delete(RAGDocument).where(*conditions).returning(RAGDocument.stored_object_id))
     await db.flush()
     return [object_id for object_id in result.scalars() if object_id is not None]
 

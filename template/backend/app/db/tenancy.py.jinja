@@ -786,6 +786,11 @@ POLICIES: dict[str, list[Policy]] = {
     # Keelstone (#69): the budget threshold the owners and admins were warned of in a month; written
     # by the platform only, in the statement that queues the warnings.
     "budget_warnings": [Policy("SELECT", using=_ORG_ADMIN)],
+    # Keelstone (#88): the organizations a person created, counted by the daily limit of new
+    # organizations. Written with the organization, in the request's transaction, by its author
+    # only; never read, changed or deleted by the application login (no other policy): the limit
+    # counts it in a system session, and the retention task deletes it.
+    "organization_creations": [Policy("INSERT", check=f"user_id = {ME}")],
     # Append-only for the application: it records, only system code reads.
     # Written, never read, by the application login: an entry names its own actor, or the
     # organization of the API key that acts. Read by the platform administration only.

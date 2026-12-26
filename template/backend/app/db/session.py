@@ -10,13 +10,17 @@
   organizations by design.
 """
 
+import asyncio
 import logging
+import threading
+import weakref
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
 
 from fastapi.exceptions import RequestValidationError, WebSocketRequestValidationError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext import asyncio as sqlalchemy_asyncio
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
@@ -42,18 +46,93 @@ EXPECTED_ERRORS: tuple[type[Exception], ...] = (
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 
-def _engine(url: str, server_settings: dict[str, str]) -> AsyncEngine:
-    return create_async_engine(
+def _engine(url: str, server_settings: dict[str, str], *, pooled: bool = True) -> AsyncEngine:
+    pool: dict[str, Any] = (
+        {"pool_size": settings.DB_POOL_SIZE, "max_overflow": settings.DB_MAX_OVERFLOW, "pool_timeout": settings.DB_POOL_TIMEOUT}
+        if pooled
+        else {"poolclass": NullPool}
+    )
+    # Keelstone (#88): through the module, so that the engines created after tracing is set up
+    # (those of other event loops) are instrumented by the wrapper of OpenTelemetry.
+    return sqlalchemy_asyncio.create_async_engine(
         url,
         echo=settings.DB_ECHO,
-        pool_size=settings.DB_POOL_SIZE,
-        max_overflow=settings.DB_MAX_OVERFLOW,
-        pool_timeout=settings.DB_POOL_TIMEOUT,
         # Keelstone: errors and echo carry the values of a statement (hashes, e-mail addresses,
         # message text); they reach the logs only when debugging.
         hide_parameters=not settings.DEBUG,
         connect_args={"server_settings": server_settings},
+        **pool,
     )
+
+
+class LoopSessions:
+    """Keelstone (#88): the sessions of one login, safe in successive event loops.
+
+    The connections of an asyncpg pool belong to the event loop that opened them. A Celery task
+    runs its coroutine with ``asyncio.run``, a new loop for every task, and the command line runs
+    several in one process: a module-level pooled engine used in one loop failed in the next
+    (``RuntimeError``, then ``InterfaceError``).
+
+    Only a loop that lives as long as its process keeps a pool, and it says so: the API's
+    lifespan and the start of a Taskiq or ARQ worker call ``declare_home_loop``. Every other
+    loop, and every loop of a process that declares none (a Celery worker, the command line),
+    gets an engine of its own without a pool, which keeps no connection once a session ends, so
+    nothing outlives its loop. Fixing it where the engine is chosen covers every caller of
+    ``system_session`` and ``get_db_context``; one long-lived loop per Celery process would have
+    covered the workers only.
+    """
+
+    def __init__(self, url: str, server_settings: dict[str, str], *, info: dict[str, Any] | None = None) -> None:
+        self.url = url
+        self.server_settings = server_settings
+        self.info = info or {}
+        self.home_maker = self._maker(pooled=True)
+        self._home: weakref.ref[asyncio.AbstractEventLoop] | None = None
+        self._others: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, async_sessionmaker[AsyncSession]] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._lock = threading.Lock()
+
+    def _maker(self, *, pooled: bool) -> async_sessionmaker[AsyncSession]:
+        engine = _engine(self.url, self.server_settings, pooled=pooled)
+        return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False, info=self.info)
+
+    @property
+    def engine(self) -> AsyncEngine:
+        """The pooled engine of the home loop."""
+        bind = self.home_maker.kw["bind"]
+        assert isinstance(bind, AsyncEngine)  # noqa: S101 - set by _maker, for the type checker
+        return bind
+
+    def declare_home(self) -> None:
+        """Make the running loop the one that keeps the pool. A loop that is still running keeps
+        its home (``RuntimeError``); one that has closed gives it up to a new pool (an application
+        started again in one process, as the tests do)."""
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            home = self._home() if self._home is not None else None
+            if home is loop:
+                return
+            if home is not None and not home.is_closed():
+                raise RuntimeError("the home event loop of these sessions is already declared")
+            if self._home is not None:
+                # The connections of the closed loop cannot be closed from this one: dropped.
+                self.engine.sync_engine.dispose(close=False)
+                self.home_maker = self._maker(pooled=True)
+            self._home = weakref.ref(loop)
+            self._others.pop(loop, None)
+
+    def maker(self) -> async_sessionmaker[AsyncSession]:
+        """The session maker of the running event loop."""
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._home is not None and self._home() is loop:
+                return self.home_maker
+            maker = self._others.get(loop)
+            if maker is None:
+                maker = self._maker(pooled=False)
+                self._others[loop] = maker
+            return maker
 
 
 def timeout_settings() -> dict[str, str]:
@@ -71,14 +150,24 @@ def timeout_settings() -> dict[str, str]:
 ENGINE_SETTINGS: dict[str, dict[str, str]] = {"application": timeout_settings(), "system": {}}
 
 # Requests: the application login.
-engine = _engine(settings.APP_DATABASE_URL, ENGINE_SETTINGS["application"])
-async_session_maker = async_sessionmaker(
-    engine, class_=AsyncSession, expire_on_commit=False, info={REQUEST_SESSION: True}
+_request_sessions = LoopSessions(
+    settings.APP_DATABASE_URL, ENGINE_SETTINGS["application"], info={REQUEST_SESSION: True}
 )
+engine = _request_sessions.engine
+async_session_maker = _request_sessions.home_maker
 
 # System work: the owner login.
-system_engine = _engine(settings.DATABASE_URL, ENGINE_SETTINGS["system"])
-system_session_maker = async_sessionmaker(system_engine, class_=AsyncSession, expire_on_commit=False)
+_system_sessions = LoopSessions(settings.DATABASE_URL, ENGINE_SETTINGS["system"])
+system_engine = _system_sessions.engine
+system_session_maker = _system_sessions.home_maker
+
+
+def declare_home_loop() -> None:
+    """Keelstone (#88): the running event loop lives as long as the process (the API's lifespan,
+    a Taskiq or ARQ worker's start), so its sessions keep a pool (``LoopSessions``). A Celery
+    worker never declares one: each task's loop opens and closes its own connections."""
+    _request_sessions.declare_home()
+    _system_sessions.declare_home()
 
 
 @asynccontextmanager
@@ -105,14 +194,14 @@ async def _managed_session(
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
     """Session of the application login, for FastAPI dependencies."""
-    async with _managed_session(async_session_maker) as session:
+    async with _managed_session(_request_sessions.maker()) as session:
         yield session
 
 
 @asynccontextmanager
 async def get_db_context() -> AsyncGenerator[AsyncSession, None]:
     """Session of the application login, as a context manager (WebSockets, agent turns)."""
-    async with _managed_session(async_session_maker) as session:
+    async with _managed_session(_request_sessions.maker()) as session:
         yield session
 
 
@@ -120,7 +209,7 @@ async def get_db_context() -> AsyncGenerator[AsyncSession, None]:
 async def system_session(reason: str) -> AsyncGenerator[AsyncSession, None]:
     """Session of the owner login, outside row level security. ``reason`` is logged."""
     system_logger.info("system session: %s", reason, extra={"reason": reason})
-    async with _managed_session(system_session_maker) as session:
+    async with _managed_session(_system_sessions.maker()) as session:
         yield session
 
 
@@ -133,7 +222,9 @@ async def worker_engine(*, pooled: bool = True) -> AsyncGenerator[AsyncEngine, N
     most two connections, reused within the block.
     """
     pool: dict[str, Any] = {"pool_size": 1, "max_overflow": 1} if pooled else {"poolclass": NullPool}
-    engine = create_async_engine(settings.DATABASE_URL, echo=False, hide_parameters=not settings.DEBUG, **pool)
+    engine = sqlalchemy_asyncio.create_async_engine(
+        settings.DATABASE_URL, echo=False, hide_parameters=not settings.DEBUG, **pool
+    )
     try:
         yield engine
     finally:
@@ -165,6 +256,6 @@ async def get_worker_db_context() -> AsyncGenerator[AsyncSession, None]:
 
 
 async def close_db() -> None:
-    """Close database connections."""
-    await engine.dispose()
-    await system_engine.dispose()
+    """Close database connections (the pools of the home loop, ``declare_home_loop``)."""
+    await _request_sessions.engine.dispose()
+    await _system_sessions.engine.dispose()

@@ -113,6 +113,8 @@ class IngestionFailure(StrEnum):
     # Set by the task at its soft time limit (app/worker/limits.py).
     TIMED_OUT = "timed_out"
     SYNC_TIMED_OUT = "sync_timed_out"
+    # Keelstone (#88): the organization used its monthly budget while the sync ran.
+    SYNC_BUDGET_EXHAUSTED = "sync_budget_exhausted"
 
 
 INGESTION_FAILURE_MESSAGES: dict[IngestionFailure, str] = {
@@ -139,6 +141,10 @@ INGESTION_FAILURE_MESSAGES: dict[IngestionFailure, str] = {
     ),
     IngestionFailure.SYNC_TIMED_OUT: N_(
         "The sync took longer than its time limit. Start it again, or sync fewer files at a time."
+    ),
+    IngestionFailure.SYNC_BUDGET_EXHAUSTED: N_(
+        "The sync stopped because the organization has used its monthly token budget. The next sync takes the"
+        " remaining files once the budget renews or is raised."
     ),
 }
 

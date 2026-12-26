@@ -191,10 +191,16 @@ async def tokens_since(db: AsyncSession, organization_id: UUID, start: date) -> 
     return int((await db.execute(query)).scalar_one())
 
 
+def turns_lock_key(organization_id: UUID, user_id: UUID) -> str:
+    """The advisory lock of the turns ``user_id`` starts in the organization, named as the
+    platform's other locks (``keelstone.``)."""
+    return f"keelstone.turn_starts:{organization_id}:{user_id}"
+
+
 async def lock_turns(db: AsyncSession, organization_id: UUID, user_id: UUID) -> None:
     """Hold, until the transaction ends, the lock of the turns ``user_id`` starts in the
     organization: two turns started at once are counted one after the other."""
-    key = f"turn_starts:{organization_id}:{user_id}"
+    key = turns_lock_key(organization_id, user_id)
     await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
 
 

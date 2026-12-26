@@ -1,0 +1,57 @@
+{%- if use_taskiq or use_arq %}
+"""Long-lived workers close their database pools when they stop (Keelstone, #88).
+
+The Taskiq worker and scheduler and the ARQ worker declare their event loop as the one that
+keeps a pool (``declare_home_loop``); at shutdown they close it (``close_db``), as the API does,
+instead of leaving the connections to the server's timeout.
+"""
+
+from unittest.mock import AsyncMock
+
+import pytest
+
+pytestmark = pytest.mark.anyio
+{%- if use_taskiq %}
+
+
+async def test_the_taskiq_worker_closes_the_database_at_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    from taskiq import TaskiqEvents
+
+    from app.worker import taskiq_worker
+
+    closed = AsyncMock()
+    monkeypatch.setattr(taskiq_worker, "close_db", closed, raising=False)
+    monkeypatch.setattr(taskiq_worker, "shutdown_worker", lambda: None)
+    for handler in taskiq_worker.broker.event_handlers[TaskiqEvents.WORKER_SHUTDOWN]:
+        await handler(taskiq_worker.broker.state)
+
+    closed.assert_awaited_once()
+
+
+async def test_the_taskiq_scheduler_closes_the_database_at_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.worker import taskiq_app
+
+    closed = AsyncMock()
+    monkeypatch.setattr(taskiq_app, "close_db", closed, raising=False)
+    monkeypatch.setattr(taskiq_app, "shutdown_worker", lambda: None)
+    monkeypatch.setattr(taskiq_app.TaskiqScheduler, "shutdown", AsyncMock())
+    await taskiq_app.scheduler.shutdown()
+
+    closed.assert_awaited_once()
+{%- endif %}
+{%- if use_arq %}
+
+
+async def test_the_arq_worker_closes_the_database_at_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.worker import arq_app
+
+    closed = AsyncMock()
+    monkeypatch.setattr(arq_app, "close_db", closed, raising=False)
+    monkeypatch.setattr(arq_app, "shutdown_worker", lambda: None)
+    await arq_app.shutdown({})
+
+    closed.assert_awaited_once()
+{%- endif %}
+{%- else %}
+"""Worker shutdown - not configured (no Taskiq or ARQ worker)."""
+{%- endif %}

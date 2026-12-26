@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: 4b3022aa2282
+source_hash: 4bc570412373
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -133,6 +133,7 @@ alcuni aggiornamenti incidentali in sessioni di sistema soddisfano.
 | `projects`, `project_members` (solo Pydantic Deep) | Membri in vigore dell'organizzazione secondo il ruolo nel progetto, mai sopra il ruolo nell'organizzazione | `k0023` | `test_a_project_is_reached_in_its_organization_by_its_members_in_force`, `test_a_viewer_of_the_organization_is_at_most_a_viewer_of_its_projects`, `test_project_members_hold_a_member_role_and_are_checked_by_managers_only` |
 | `usage_events`, `usage_daily`, `turn_starts`, `budget_warnings` | Leggono owner e admin | `k0022`, `k0028`, `k0029` | `test_usage_is_read_by_the_admins_of_its_organization_only`, `test_members_viewers_suspended_admins_and_other_organizations_read_nothing`, `test_warnings_are_read_by_the_admins_of_the_organization_and_written_by_the_platform_only` |
 | `app_admin_audit_logs` | Solo inserimento, con l'utente che agisce o l'organizzazione della chiave che agisce | `k0004`, `k0020` | `test_the_audit_log_is_append_only_for_the_application`, `test_only_the_system_writes_audit_entries_without_an_actor` |
+| `organization_creations` | Solo inserimento, della propria creazione; la piattaforma conta ed elimina | `k0031` | `test_the_application_login_cannot_read_or_change_the_record`, `test_deleting_organizations_does_not_free_the_limit` |
 
 Ogni tabella ha almeno un test. `test_every_table_has_policies_or_a_reason_to_be_closed`
 fallisce quando una tabella dei modelli non è in nessuna delle dichiarazioni.

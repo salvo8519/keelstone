@@ -1,0 +1,80 @@
+{%- if enable_rag %}
+"""The tokens each embedding provider reports, which metering writes (Keelstone, #88).
+
+OpenAI and the servers compatible with it (OpenRouter included) return the input tokens of a call
+in ``usage.prompt_tokens``, Voyage AI in ``total_tokens``; the Gemini API returns none, and a
+compatible server may send no usage: metering then estimates the tokens from the characters sent.
+"""
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+{%- if use_gemini_embeddings %}
+from google.genai import types as genai_types
+{%- endif %}
+{%- if use_openai_embeddings %}
+
+from app.services.rag.embeddings import OpenAIEmbeddingProvider
+{%- elif use_voyage_embeddings %}
+
+from app.services.rag.embeddings import VoyageEmbeddingProvider
+{%- elif use_gemini_embeddings %}
+
+from app.services.rag.embeddings import GeminiEmbeddingProvider
+{%- endif %}
+{%- if use_openai_embeddings %}
+
+
+def _openai(usage: object) -> OpenAIEmbeddingProvider:
+    provider = OpenAIEmbeddingProvider(model="text-embedding-3-small", api_key="test-openai")
+    provider.client = MagicMock()
+    provider.client.embeddings.create.return_value = SimpleNamespace(
+        data=[SimpleNamespace(embedding=[0.1]), SimpleNamespace(embedding=[0.2])], usage=usage
+    )
+    return provider
+
+
+def test_openai_reports_the_input_tokens_of_the_call() -> None:
+    assert _openai(SimpleNamespace(prompt_tokens=11, total_tokens=11)).embed_texts(["a", "b"]) == ([[0.1], [0.2]], 11)
+
+
+def test_a_compatible_server_without_usage_reports_no_tokens() -> None:
+    assert _openai(None).embed_texts(["a", "b"]) == ([[0.1], [0.2]], None)
+
+
+@pytest.mark.parametrize(("system", "expected"), [(None, "openai"), ("openrouter", "openrouter")])
+def test_the_provider_names_its_system(system: str | None, expected: str) -> None:
+    options = {} if system is None else {"system": system}
+    provider = OpenAIEmbeddingProvider(model="m", api_key="test-openai", **options)
+    assert provider.system == expected
+{%- endif %}
+{%- if use_voyage_embeddings %}
+
+
+@pytest.mark.parametrize(("document", "input_type"), [(False, "query"), (True, "document")])
+def test_voyage_reports_the_tokens_of_the_call(document: bool, input_type: str) -> None:
+    provider = VoyageEmbeddingProvider(model="voyage-3", api_key="test-voyage")
+    provider.client = MagicMock()
+    provider.client.embed.return_value = SimpleNamespace(embeddings=[[1]], total_tokens=3)
+
+    assert provider.embed_texts(["a"], document=document) == ([[1.0]], 3)
+    assert provider.client.embed.call_args.kwargs["input_type"] == input_type
+    assert provider.system == "voyage"
+{%- endif %}
+{%- if use_gemini_embeddings %}
+
+
+def test_gemini_reports_no_tokens() -> None:
+    provider = GeminiEmbeddingProvider(model="gemini-embedding-001", api_key="test-google")
+    provider.client = MagicMock()
+    provider.client.models.embed_content.return_value = genai_types.EmbedContentResponse(
+        embeddings=[genai_types.ContentEmbedding(values=[0.5])]
+    )
+
+    assert provider.embed_texts(["a"]) == ([[0.5]], None)
+    assert provider.system == "google"
+{%- endif %}
+{%- else %}
+"""Embedding token tests - not configured (no vector database)."""
+{%- endif %}

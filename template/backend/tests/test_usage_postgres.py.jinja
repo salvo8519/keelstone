@@ -14,6 +14,7 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -518,6 +519,684 @@ async def test_the_shutdown_waits_for_the_usage_being_written(database: Segregat
 async def _usage_rows(database: SegregatedDatabase) -> list[Any]:
     async with database.system() as db:
         return list((await db.execute(text("SELECT * FROM usage_events ORDER BY occurred_at"))).mappings())
+{%- if enable_rag and use_jwt and (use_celery or use_taskiq or use_arq) %}
+
+
+# --- Embeddings (#88): metered to the organization they are made for ---------------------------
+
+
+EMBEDDING_TOKENS = 7
+
+
+class _EmbeddingProvider:
+    """An embedding provider that reports ``tokens`` for every call (None: no count), and the
+    texts it was sent."""
+
+    system = "openai"
+    model = "text-embedding-test"
+
+    def __init__(self, tokens: int | None = EMBEDDING_TOKENS) -> None:
+        self.tokens = tokens
+        self.sent: list[list[str]] = []
+
+    def embed_texts(self, texts: list[str], *, document: bool = False) -> tuple[list[list[float]], int | None]:
+        self.sent.append(list(texts))
+        return [[0.0] * settings.rag.embeddings_config.dim for _ in texts], self.tokens
+
+    def warmup(self) -> None:
+        return None
+
+
+def _embedder(provider: _EmbeddingProvider) -> Any:
+    from app.services.rag.embeddings import EmbeddingService
+
+    return EmbeddingService(settings.rag, provider=provider)  # type: ignore[arg-type]
+
+
+def _chunks(*texts: str) -> Any:
+    from unittest.mock import MagicMock
+
+    document = MagicMock()
+    document.chunked_pages = [MagicMock(chunk_content=chunk) for chunk in texts]
+    return document
+
+
+async def _knowledge_base(database: SegregatedDatabase, organization: uuid.UUID, user: uuid.UUID) -> str:
+    """A knowledge base of ``organization``: its collection name."""
+    collection = f"kb_{uuid.uuid4().hex[:12]}"
+    async with database.system() as db:
+        await insert_row(
+            db, "knowledge_bases", name="KB", scope="org", collection_name=collection,
+            organization_id=organization, owner_user_id=user,
+        )
+        await db.commit()
+    return collection
+
+
+async def _queued_document(database: SegregatedDatabase, collection: str, organization: uuid.UUID, user: uuid.UUID) -> uuid.UUID:
+    from app.db.models.rag_document import RAGDocument
+    from app.db.models.stored_object import StoredObject
+
+    async with database.system() as db:
+        original = StoredObject(user_id=user, content_type="text/plain", backend="local", storage_key="rag/a.txt")
+        db.add(original)
+        await db.flush()
+        document = RAGDocument(
+            collection_name=collection, filename="a.txt", filesize=1, filetype="txt",
+            stored_object_id=original.id, status="processing", organization_id=organization,
+        )
+        db.add(document)
+        await db.commit()
+        return document.id
+
+
+async def test_the_ingestion_of_a_document_is_metered_to_the_organization_of_its_knowledge_base(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker opens the metering of the knowledge base's organization before it embeds: the
+    embedding call is a usage row of that organization, of no turn; another organization's usage
+    is untouched."""
+    from unittest.mock import MagicMock
+
+    from app.db.session import _managed_session
+    from app.services.stored_object import StoredObjectService
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    _, other = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    document = await _queued_document(database, collection, org, user)
+    provider = _EmbeddingProvider()
+    embedder = _embedder(provider)
+
+    async def ingest(**_: Any) -> Any:
+        embedder.embed_document(_chunks("first chunk", "second chunk"))
+        raise RuntimeError("stop after the embedding")
+
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    monkeypatch.setattr(StoredObjectService, "copy_to_file", AsyncMock())
+    ingestion = MagicMock(ingest_file=AsyncMock(side_effect=ingest), store=MagicMock())
+    with _system_sessions(database), pytest.raises(RuntimeError, match="after the embedding"):
+        await rag_tasks._ingest(ingestion, str(document), collection, str(uuid.uuid4()), False)
+
+    rows = await _usage_rows(database)
+    assert provider.sent == [["first chunk", "second chunk"]]
+    assert [
+        (row["organization_id"], row["turn_id"], row["provider"], row["model"], row["input_tokens"],
+         row["output_tokens"], row["estimated"])
+        for row in rows
+    ] == [(org, None, "openai", "text-embedding-test", EMBEDDING_TOKENS, 0, False)]
+    async with database.system() as db:
+        assert await usage_event_repo.tokens_since(db, other, date(2000, 1, 1)) == 0
+
+
+async def test_a_search_inside_a_turn_is_the_turns_usage(database: SegregatedDatabase) -> None:
+    user, org = await _people(database)
+    turn = uuid.uuid4()
+    provider = _EmbeddingProvider()
+    with _system_sessions(database):
+        async with usage_metering.metered_turn(turn):
+            usage_metering.attribute(organization_id=org, user_id=user)
+            _embedder(provider).embed_query("what changed?")
+
+    rows = await _usage_rows(database)
+    assert [(row["organization_id"], row["user_id"], row["turn_id"], row["input_tokens"]) for row in rows] == [
+        (org, user, turn, EMBEDDING_TOKENS)
+    ]
+
+
+async def test_a_search_request_is_metered_to_the_callers_organization_only(
+    database: SegregatedDatabase,
+) -> None:
+    """/rag/search embeds the query for the organization the request acts in."""
+    user, org = await _people(database)
+    _, other = await _people(database)
+    with _system_sessions(database):
+        await _search(_search_caller(user, org), _embedder(_EmbeddingProvider()))
+
+    rows = await _usage_rows(database)
+    assert [(row["organization_id"], row["user_id"], row["turn_id"]) for row in rows] == [(org, user, None)]
+    async with database.system() as db:
+        assert await usage_event_repo.tokens_since(db, other, date(2000, 1, 1)) == 0
+
+
+async def test_embeddings_count_toward_the_monthly_budget(database: SegregatedDatabase) -> None:
+    """Embedding tokens are part of the month's tokens: at the budget, new turns are refused and
+    the owners are warned; they start no turn themselves."""
+    from app.services import usage_limits
+
+    user, org = await _people(database)
+    other_user, other = await _people(database)
+    async with database.system() as db:
+        await db.execute(text("UPDATE organizations SET monthly_budget = :b WHERE id = :o"), {"b": EMBEDDING_TOKENS, "o": org})
+        await db.commit()
+    with _system_sessions(database):
+        async with usage_metering.metered_work(org):
+            _embedder(_EmbeddingProvider()).embed_document(_chunks("a chunk"))
+        refused = await usage_limits.admit_turn(org, user, turn_id=None)
+        admitted = await usage_limits.admit_turn(other, other_user, turn_id=None)
+
+    async with database.system() as db:
+        assert await usage_event_repo.tokens_since(db, org, date(2000, 1, 1)) == EMBEDDING_TOKENS
+        warned = (await db.execute(
+            text("SELECT threshold FROM budget_warnings WHERE organization_id = :o"), {"o": org}
+        )).scalars().all()
+    assert refused.budget_resets_at is not None
+    assert admitted.start_id is not None
+    assert warned == [100]
+    assert await _count(database, "turn_starts", f"organization_id = '{org}'") == 0
+
+
+async def test_an_embedding_with_no_organization_is_refused_before_the_call(
+    database: SegregatedDatabase, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fail closed: outside a turn and outside the metering of an organization, the provider is
+    not called; a job that names no organization is refused when it starts."""
+    provider = _EmbeddingProvider()
+    with _system_sessions(database), caplog.at_level(logging.ERROR):
+        with pytest.raises(usage_metering.UnattributedUsageError):
+            _embedder(provider).embed_query("anyone?")
+        with pytest.raises(usage_metering.UnattributedUsageError):
+            async with usage_metering.metered_work(None):
+                _embedder(provider).embed_query("anyone?")
+        async with usage_metering.metered_turn(uuid.uuid4()):
+            # A turn not yet attributed to its organization.
+            with pytest.raises(usage_metering.UnattributedUsageError):
+                _embedder(provider).embed_query("anyone?")
+
+    assert provider.sent == []
+    assert await _usage_rows(database) == []
+    messages = [record.message for record in caplog.records]
+    assert (messages.count("usage_unattributed_call"), messages.count("usage_unattributed_work")) == (2, 1)
+
+
+async def test_the_applications_own_work_is_not_an_organizations_usage(database: SegregatedDatabase) -> None:
+    """The knowledge bases of the application (and the command line) are fed for every user, by
+    the platform: their embeddings run and are no organization's usage."""
+    from app.services.knowledge_base import collection_payer
+
+    user, org = await _people(database)
+    collection = f"kb_{uuid.uuid4().hex[:12]}"
+    async with database.system() as db:
+        await insert_row(db, "knowledge_bases", name="App", scope="app", collection_name=collection)
+        await db.commit()
+        assert await collection_payer(db, collection) == usage_metering.APPLICATION
+        assert await collection_payer(db, "no_knowledge_base") == usage_metering.APPLICATION
+        assert await collection_payer(db, await _knowledge_base(database, org, user)) == org
+    provider = _EmbeddingProvider(tokens=None)
+    with _system_sessions(database):
+        async with usage_metering.metered_work(usage_metering.APPLICATION):
+            _embedder(provider).embed_document(_chunks("platform text"))
+
+    assert provider.sent == [["platform text"]]
+    assert await _usage_rows(database) == []
+
+
+async def test_an_embedding_without_a_count_is_estimated_from_its_characters(database: SegregatedDatabase) -> None:
+    """Gemini's API reports no tokens for embeddings: the call is estimated from the characters
+    sent (usage_metering.CHARACTERS_PER_TOKEN) and marked as such."""
+    _, org = await _people(database)
+    with _system_sessions(database):
+        async with usage_metering.metered_work(org):
+            _embedder(_EmbeddingProvider(tokens=None)).embed_document(_chunks("x" * 10, "y" * 7))
+
+    rows = await _usage_rows(database)
+    assert [(row["input_tokens"], row["output_tokens"], row["estimated"]) for row in rows] == [
+        (usage_metering.estimate_tokens(17), 0, True)
+    ]
+
+
+async def test_a_count_of_zero_for_a_text_is_estimated(database: SegregatedDatabase) -> None:
+    """A provider or gateway that answers 0 tokens for a text it embedded did not count it."""
+    _, org = await _people(database)
+    with _system_sessions(database):
+        async with usage_metering.metered_work(org):
+            _embedder(_EmbeddingProvider(tokens=0)).embed_query("x" * 9)
+
+    rows = await _usage_rows(database)
+    assert [(row["input_tokens"], row["estimated"]) for row in rows] == [(usage_metering.estimate_tokens(9), True)]
+
+
+# --- The budget caps embeddings (#88, maintainer decision) -------------------------------------
+
+
+async def _budget_used_up(database: SegregatedDatabase, org: uuid.UUID) -> None:
+    """The organization's monthly budget, set to what one embedding uses, used up by one."""
+    async with database.system() as db:
+        await db.execute(text("UPDATE organizations SET monthly_budget = :b WHERE id = :o"), {"b": EMBEDDING_TOKENS, "o": org})
+        await db.commit()
+    with _system_sessions(database):
+        async with usage_metering.metered_work(org):
+            _embedder(_EmbeddingProvider()).embed_query("used")
+
+
+def _search_caller(user: uuid.UUID, org: uuid.UUID) -> Any:
+    from app.api.deps import Caller
+    from app.db.models.user import User
+
+    return Caller(organization_id=org, user=User(id=user, email="u@example.com", role="user", is_active=True))
+
+
+async def _search(caller: Any, embedder: Any) -> Any:
+    from unittest.mock import MagicMock
+
+    from app.api.routes.v1 import rag as rag_route
+    from app.schemas.rag import RAGSearchRequest
+
+    async def retrieve(*, query: str, **_: Any) -> list[Any]:
+        embedder.embed_query(query)
+        return []
+
+    return await rag_route.search_documents(
+        RAGSearchRequest(query="where?", collection_name="kb"),
+        http_request=MagicMock(client=None),
+        caller=caller,
+        retrieval_service=MagicMock(retrieve=AsyncMock(side_effect=retrieve)),
+        kb_svc=MagicMock(list_accessible_collection_names=AsyncMock(return_value=["kb"])),
+    )
+
+
+async def test_a_search_request_is_refused_once_the_budget_is_used_up(database: SegregatedDatabase) -> None:
+    from app.core.exceptions import BudgetExhaustedError
+    from app.core.usage_limits import budget_resets_at
+
+    user, org = await _people(database)
+    other_user, other = await _people(database)
+    await _budget_used_up(database, org)
+    provider = _EmbeddingProvider()
+    with _system_sessions(database):
+        with pytest.raises(BudgetExhaustedError) as refused:
+            await _search(_search_caller(user, org), _embedder(provider))
+        assert provider.sent == []
+        await _search(_search_caller(other_user, other), _embedder(provider))
+
+    assert refused.value.code == "BUDGET_EXHAUSTED"
+    assert refused.value.status_code == 429
+    assert refused.value.details == {"resets_at": budget_resets_at(datetime.now(UTC)).isoformat()}
+    assert "Retry-After" in (refused.value.headers or {})
+    assert provider.sent == [["where?"]]
+
+
+async def test_a_refusal_tells_the_owners_only_when_the_budget_was_not_told_yet(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): a refusal after the 100 percent warning is recorded reads the budget and
+    nothing else; without the warning recorded it tells the owners (``recheck_budget``)."""
+    from app.services import usage_limits
+
+    _, org = await _people(database)
+    await _budget_used_up(database, org)
+    rechecked: list[Any] = []
+
+    async def recheck(organization_id: Any, **_: Any) -> None:
+        rechecked.append(organization_id)
+
+    monkeypatch.setattr(usage_limits, "recheck_budget", recheck)
+    with _system_sessions(database):
+        assert await usage_limits.budget_renewal(org) is not None
+        assert rechecked == []
+        async with database.system() as db:
+            await db.execute(text("DELETE FROM budget_warnings WHERE organization_id = :o"), {"o": org})
+            await db.commit()
+        assert await usage_limits.budget_renewal(org) is not None
+    assert rechecked == [org]
+
+
+async def test_new_ingestions_and_syncs_are_refused_once_the_budget_is_used_up(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An upload, a retry or a sync of a knowledge base whose organization has used its budget is
+    refused before anything is stored or queued; the scheduler skips its sources. The application's
+    knowledge bases are not capped by an organization's budget."""
+    from app.core.exceptions import BudgetExhaustedError
+    from app.services.knowledge_base import require_collection_budget
+    from app.services.rag_document import RAGDocumentService
+    from app.services.stored_object import ObjectOwner
+    from app.services.sync_source import SyncSourceService
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    app_collection = f"kb_{uuid.uuid4().hex[:12]}"
+    async with database.system() as db:
+        await insert_row(db, "knowledge_bases", name="App", scope="app", collection_name=app_collection)
+        source = await insert_row(
+            db, "sync_sources", organization_id=org, name="drive", connector_type="s3",
+            collection_name=collection, config={}, schedule_minutes=5,
+        )
+        await db.commit()
+    await _budget_used_up(database, org)
+
+    with _system_sessions(database):
+        async with database.system() as db:
+            with pytest.raises(BudgetExhaustedError):
+                await RAGDocumentService(db).dispatch_upload(
+                    collection_name=collection, upload=AsyncMock(), filename="a.txt", replace=False,
+                    vector_store=AsyncMock(), owner=ObjectOwner.organization(org), organization_id=org,
+                )
+            with pytest.raises(BudgetExhaustedError):
+                await SyncSourceService(db).trigger_sync(str(source))
+            assert await SyncSourceService(db).claim_due_syncs() == []
+            await require_collection_budget(db, app_collection)
+            await db.rollback()
+
+    assert await _count(database, "rag_documents") == 0
+    assert await _count(database, "sync_logs") == 0
+
+
+class _SyncIngestion:
+    """The ingestion of a sync: each file embeds one query (``EMBEDDING_TOKENS``) and is
+    remembered by its source path and content hash, as the vector store remembers it."""
+
+    def __init__(self) -> None:
+        import hashlib
+        from unittest.mock import MagicMock
+
+        self.embedder = _embedder(_EmbeddingProvider())
+        self.indexed: dict[str, str] = {}
+        self.ingested: list[str] = []
+        # (file name, replace) of every ingestion; a name in ``failing`` fails.
+        self.calls: list[tuple[str, bool]] = []
+        self.failing: set[str] = set()
+        # The id of the document indexed for each source path, which a replacement removes.
+        self.ids: dict[str, str] = {}
+        self.store = MagicMock(aclose=AsyncMock())
+        self._hash = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+
+    async def ingest_file(self, *, filepath: Any, source_path: str = "", replace: bool = True, **_: Any) -> Any:
+        from app.services.rag.models import IngestionFailure, IngestionResult, IngestionStatus
+
+        key = source_path or str(filepath.resolve())
+        self.calls.append((Path(key).name, replace))
+        if Path(key).name in self.failing:
+            return IngestionResult(status=IngestionStatus.ERROR, error_message=IngestionFailure.UNREADABLE.value)
+        self.embedder.embed_query("chunk")
+        self.indexed[key] = self._hash(filepath)
+        self.ingested.append(Path(key).name)
+        document_id = str(uuid.uuid4())
+        replaced = self.ids.get(key) if replace else None
+        self.ids[key] = document_id
+        return IngestionResult(status=IngestionStatus.DONE, document_id=document_id, replaced_id=replaced)
+
+    async def find_existing(self, collection_name: str, source_path: str) -> str | None:
+        return "indexed" if source_path in self.indexed else None
+
+    async def get_existing_hash(self, collection_name: str, source_path: str) -> str | None:
+        return self.indexed.get(source_path)
+
+    async def skipped_by_mode(self, collection_name: str, source_path: str, filepath: Any, mode: str) -> bool:
+        """The rule of the real service, on this record of what is indexed."""
+        from app.services.rag.ingestion import IngestionService
+
+        return await IngestionService.skipped_by_mode(self, collection_name, source_path, filepath, mode)  # type: ignore[arg-type]
+
+
+async def _set_budget(database: SegregatedDatabase, org: uuid.UUID, budget: int) -> None:
+    async with database.system() as db:
+        await db.execute(text("UPDATE organizations SET monthly_budget = :b WHERE id = :o"), {"b": budget, "o": org})
+        await db.commit()
+
+
+async def test_a_sync_stopped_for_budget_resumes_where_it_left_off(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Keelstone (#88): a connector sync checks the budget before each file; once the organization
+    has used it, the sync stops as interrupted for budget (``sync_budget_exhausted`` on its sync
+    log). The next sync, once the budget is raised, skips the files already indexed with the same
+    content and embeds only the remaining ones."""
+    from unittest.mock import MagicMock
+
+    from app.db.session import _managed_session
+    from app.services.rag.models import IngestionFailure
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    await _set_budget(database, org, EMBEDDING_TOKENS)
+    async with database.system() as db:
+        source = await insert_row(
+            db, "sync_sources", organization_id=org, name="drive", connector_type="budget_test",
+            collection_name=collection, config={},
+        )
+        await db.commit()
+
+    class _Connector:
+        async def list_files(self, config: Any) -> list[Any]:
+            return [MagicMock(source_path=f"remote/{name}.txt") for name in ("a", "b", "c")]
+
+        async def download_file(self, remote: Any, directory: Path, *, config: Any) -> Path:
+            path = directory / Path(remote.source_path).name
+            path.write_text(f"text of {path.name}")
+            return path
+
+    ingestion = _SyncIngestion()
+    monkeypatch.setitem(rag_tasks.CONNECTOR_REGISTRY, "budget_test", _Connector)
+    monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: ingestion)
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    with _system_sessions(database):
+        stopped = await rag_tasks._run_source_sync(str(source))
+        first = list(ingestion.ingested)
+        await _set_budget(database, org, 100 * EMBEDDING_TOKENS)
+        resumed = await rag_tasks._run_source_sync(str(source))
+
+    assert first == ["a.txt"]
+    assert ingestion.ingested == ["a.txt", "b.txt", "c.txt"]
+    assert (stopped["status"], resumed["status"], resumed["skipped"]) == ("error", "done", 1)
+    async with database.system() as db:
+        logs = (await db.execute(
+            text("SELECT status, error_message, ingested FROM sync_logs WHERE sync_source_id = :s ORDER BY started_at"),
+            {"s": source},
+        )).all()
+    assert [tuple(log) for log in logs] == [
+        ("error", IngestionFailure.SYNC_BUDGET_EXHAUSTED.value, 1), ("done", None, 2)
+    ]
+
+
+async def test_a_connector_sync_replaces_a_changed_file_and_skips_an_unchanged_one(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): two report.pdf in different folders are two files; a changed one is
+    ingested again replacing its previous version (no duplicate vectors), an unchanged one is
+    skipped."""
+    from unittest.mock import MagicMock
+
+    from app.db.session import _managed_session
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    async with database.system() as db:
+        source = await insert_row(
+            db, "sync_sources", organization_id=org, name="drive", connector_type="reports_test",
+            collection_name=collection, config={},
+        )
+        await db.commit()
+    contents = {"sales/report.pdf": "sales v1", "legal/report.pdf": "legal v1"}
+
+    class _Connector:
+        async def list_files(self, config: Any) -> list[Any]:
+            return [MagicMock(source_path=f"drive://{path}") for path in contents]
+
+        async def download_file(self, remote: Any, directory: Path, *, config: Any) -> Path:
+            relative = remote.source_path.removeprefix("drive://")
+            path = directory / relative.replace("/", "_")
+            path.write_text(contents[relative])
+            return path
+
+    ingestion = _SyncIngestion()
+    monkeypatch.setitem(rag_tasks.CONNECTOR_REGISTRY, "reports_test", _Connector)
+    monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: ingestion)
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    with _system_sessions(database):
+        await rag_tasks._run_source_sync(str(source))
+        # A row of the replaced version (an earlier upload of it, say) goes with its vectors.
+        legal = next(key for key in ingestion.ids if key.endswith("legal/report.pdf"))
+        async with database.system() as db:
+            await insert_row(
+                db, "rag_documents", collection_name=collection, filename="report.pdf", filesize=1, filetype="pdf",
+                status="done", vector_document_id=ingestion.ids[legal], organization_id=org,
+            )
+            await db.commit()
+        contents["legal/report.pdf"] = "legal v2"
+        second = await rag_tasks._run_source_sync(str(source))
+
+    assert ingestion.calls[2:] == [("report.pdf", True)]
+    assert len(ingestion.indexed) == 2
+    assert (second["ingested"], second["skipped"]) == (1, 1)
+    assert await _count(database, "rag_documents") == 0
+
+
+async def test_two_sources_with_the_same_remote_path_do_not_replace_each_other(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): the path a synced file is indexed under names its source, so two sources
+    of one knowledge base (two buckets with the same key, two drives) keep their own files."""
+    from unittest.mock import MagicMock
+
+    from app.db.session import _managed_session
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    async with database.system() as db:
+        sources = [
+            await insert_row(
+                db, "sync_sources", organization_id=org, name=name, connector_type="shared_test",
+                collection_name=collection, config={"text": name},
+            )
+            for name in ("first", "second")
+        ]
+        await db.commit()
+
+    class _Connector:
+        async def list_files(self, config: Any) -> list[Any]:
+            return [MagicMock(source_path="s3://reports/q1.pdf")]
+
+        async def download_file(self, remote: Any, directory: Path, *, config: Any) -> Path:
+            path = directory / "q1.pdf"
+            path.write_text(config["text"])
+            return path
+
+    ingestion = _SyncIngestion()
+    monkeypatch.setitem(rag_tasks.CONNECTOR_REGISTRY, "shared_test", _Connector)
+    monkeypatch.setattr(rag_tasks, "_build_ingestion_service", lambda: ingestion)
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    with _system_sessions(database):
+        for source in sources:
+            await rag_tasks._run_source_sync(str(source))
+
+    assert len(ingestion.indexed) == 2
+    assert all(str(source) in key for source, key in zip(sources, ingestion.indexed, strict=True))
+    assert [replace for _, replace in ingestion.calls] == [True, True]
+
+
+async def test_a_local_sync_with_failed_files_records_its_reason(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Keelstone (#88): as a connector sync, a sync of a server directory with failed files says
+    why on its sync log (``sync``)."""
+    from app.db.session import _managed_session
+    from app.services.rag.models import IngestionFailure
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.txt").write_text(f"text of {name}")
+    async with database.system() as db:
+        log = await insert_row(db, "sync_logs", source="local", collection_name=collection, mode="new_only")
+        await db.commit()
+    monkeypatch.setattr(settings, "RAG_LOCAL_SYNC_ROOT", tmp_path)
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    ingestion = _SyncIngestion()
+    ingestion.failing = {"b.txt"}
+    with _system_sessions(database):
+        result = await rag_tasks._sync(ingestion, str(log), "local", collection, "new_only", str(tmp_path))  # type: ignore[arg-type]
+
+    assert (result["status"], result["failed"]) == ("error", 1)
+    async with database.system() as db:
+        row = (await db.execute(text("SELECT status, error_message FROM sync_logs WHERE id = :l"), {"l": log})).one()
+    assert tuple(row) == ("error", IngestionFailure.SYNC.value)
+
+
+async def test_a_local_sync_stops_between_files_once_the_budget_is_used_up(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Keelstone (#88): the sync of a server directory checks the budget before each file too."""
+    from app.db.session import _managed_session
+    from app.services.rag.models import IngestionFailure
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    await _set_budget(database, org, EMBEDDING_TOKENS)
+    for name in ("a", "b", "c"):
+        (tmp_path / f"{name}.txt").write_text(f"text of {name}")
+    async with database.system() as db:
+        log = await insert_row(db, "sync_logs", source="local", collection_name=collection, mode="new_only")
+        await db.commit()
+    monkeypatch.setattr(settings, "RAG_LOCAL_SYNC_ROOT", tmp_path)
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    ingestion = _SyncIngestion()
+    with _system_sessions(database):
+        result = await rag_tasks._sync(ingestion, str(log), "local", collection, "new_only", str(tmp_path))  # type: ignore[arg-type]
+
+    assert len(ingestion.ingested) == 1
+    assert result["status"] == "error"
+    async with database.system() as db:
+        row = (await db.execute(text("SELECT status, error_message FROM sync_logs WHERE id = :l"), {"l": log})).one()
+    assert tuple(row) == ("error", IngestionFailure.SYNC_BUDGET_EXHAUSTED.value)
+
+
+async def test_an_ingestion_queued_before_the_budget_ran_out_finishes(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import MagicMock
+
+    from app.db.session import _managed_session
+    from app.services.stored_object import StoredObjectService
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    document = await _queued_document(database, collection, org, user)
+    await _budget_used_up(database, org)
+    provider = _EmbeddingProvider()
+    embedder = _embedder(provider)
+
+    async def ingest(**_: Any) -> Any:
+        embedder.embed_document(_chunks("late chunk"))
+        raise RuntimeError("stop after the embedding")
+
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    monkeypatch.setattr(StoredObjectService, "copy_to_file", AsyncMock())
+    ingestion = MagicMock(ingest_file=AsyncMock(side_effect=ingest), store=MagicMock())
+    with _system_sessions(database), pytest.raises(RuntimeError, match="after the embedding"):
+        await rag_tasks._ingest(ingestion, str(document), collection, str(uuid.uuid4()), False)
+
+    assert provider.sent == [["late chunk"]]
+{%- if enable_rate_limiting %}
+
+
+async def test_the_search_rate_limit_counts_each_person_in_each_organization(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A person in two organizations is a separate user in each (#88)."""
+    from app.core.exceptions import RateLimitError
+    from app.services.rate_limit.rules import DEFAULT_RATE_LIMITS, RateLimitCategory, RateLimitRule
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS, RateLimitCategory.RAG_SEARCH, RateLimitRule(per_user=1, period_seconds=60))
+    user, org = await _people(database)
+    _, other = await _people(database)
+    embedder = _embedder(_EmbeddingProvider())
+    with _system_sessions(database):
+        await _search(_search_caller(user, org), embedder)
+        with pytest.raises(RateLimitError):
+            await _search(_search_caller(user, org), embedder)
+        await _search(_search_caller(user, other), embedder)
+
+    assert len(await _usage_rows(database)) == 2
+{%- endif %}
+{%- endif %}
 {%- if use_pydantic_ai or use_pydantic_deep %}
 
 
@@ -1168,7 +1847,7 @@ async def test_an_admission_that_waits_too_long_for_its_lock_refuses_the_turn(
     calls = _fake_model(monkeypatch)
     async with _Turns(database, monkeypatch, in_company=True) as turns:
         async with database.system() as holder:
-            key = f"turn_starts:{turns.company}:{turns.user.id}"
+            key = usage_event_repo.turns_lock_key(turns.company, turns.user.id)
             await holder.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": key})
             await turns.turn({"message": "and now?"})
             await holder.rollback()
@@ -1615,6 +2294,8 @@ class _ProjectSocket:
         self.events: list[dict[str, Any]] = []
         self.state = SimpleNamespace(session_claims=None)
         self.headers: dict[str, str] = {}
+        # The client's address, which the agent rate limit reads.
+        self.client = SimpleNamespace(host="203.0.113.7")
         self.closed: tuple[int, str | None] | None = None
         # Run before the second frame, with what the chat acts on (Keelstone #88: a change of
         # role while the chat is open).
@@ -1892,5 +2573,38 @@ async def test_a_project_chat_of_another_organization_is_refused_not_charged(
     ]
     assert socket.of("conversation_created") == []
     assert received == [] and await _usage_rows(database) == []
+{%- if enable_rate_limiting %}
+
+
+async def test_a_project_chat_turn_over_the_rate_limit_never_reaches_the_agent(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): the project chat counts its turns in the agent rate limit of /ws/agent
+    (one bucket per user for every chat): over the limit, a turn gets ``rate_limited`` before its
+    prompt is stored, its start recorded or the model called."""
+    from app.services.agent import AGENT_ERROR_MESSAGES, AgentError
+    from app.services.rate_limit.rules import DEFAULT_RATE_LIMITS, RateLimitCategory, RateLimitRule
+
+    monkeypatch.setitem(
+        DEFAULT_RATE_LIMITS, RateLimitCategory.AGENT_INVOCATION, RateLimitRule(per_user=1, period_seconds=60)
+    )
+    received = _deep_model(monkeypatch)
+    socket = _ProjectSocket("hello", "again")
+    await _project_chat(database, monkeypatch, socket, uuid.uuid4())
+
+    assert socket.of("error") == [
+        {"code": "rate_limited", "message": AGENT_ERROR_MESSAGES[AgentError.RATE_LIMITED]}
+    ]
+    assert "again" not in received
+    created = uuid.UUID(socket.of("conversation_created")[0]["conversation_id"])
+    rows = await _usage_rows(database)
+    assert rows and len({row["turn_id"] for row in rows}) == 1, "the first turn only"
+    async with database.system() as db:
+        prompts = (await db.execute(
+            text("SELECT count(*) FROM messages WHERE conversation_id = :c AND role = 'user'"), {"c": created}
+        )).scalar_one()
+    assert prompts == 1
+    assert await _count(database, "turn_starts") == 1
+{%- endif %}
 {%- endif %}
 {%- endif %}

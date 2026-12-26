@@ -3,7 +3,6 @@
 """RAG ingestion & sync tasks — processes documents asynchronously."""
 
 import asyncio
-import hashlib
 import inspect
 import json
 import logging
@@ -30,7 +29,8 @@ from app.services.rag.documents import DocumentProcessor
 from app.services.rag.file_logs import FileTaskError, file_ref, log_file_error
 from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import IngestionFailure
-from app.services.knowledge_base import collection_tenant, source_tenant
+from app.services import usage_limits, usage_metering
+from app.services.knowledge_base import collection_payer, collection_tenant, source_tenant
 from app.services.sync_source import SyncSourceService
 from app.services.rag.vectorstore import build_vector_store
 from app.services.rag_status import StatusEvent, publish_statuses
@@ -361,6 +361,21 @@ async def _claim_and_queue(send: Callable[[str, str], object]) -> None:
                 await RAGSyncService(db).abandon(sync_log_id)
 
 
+def synced_path(source_id: str, remote_path: str) -> str:
+    """Keelstone (#88): the path a file of a sync source is indexed under: the remote path (an
+    ``s3://bucket/key``, a ``gdrive://`` id) named by its source, so that two sources of one
+    knowledge base with the same remote path (two endpoints with the same bucket and key) keep
+    their own files instead of replacing each other's. It ends with the remote path, so its file
+    name is the file's."""
+    return f"source/{source_id}/{remote_path}"
+
+
+async def _budget_used_up(payer: UUID | str | None) -> bool:
+    """Keelstone (#88): whether the organization paying for a running sync has used its monthly
+    budget (the application's own work has none)."""
+    return isinstance(payer, UUID) and await usage_limits.budget_renewal(payer) is not None
+
+
 async def _run_ingestion(rag_document_id: str, collection_name: str, stored_object_id: str, replace: bool) -> dict[str, Any]:
     return await _with_ingestion_service(
         _ingest, rag_document_id, collection_name, stored_object_id, replace
@@ -376,6 +391,8 @@ async def _ingest(ingestion_service: IngestionService, rag_document_id: str, col
     # retry is left (Celery retries; the other backends fail at once).
     async with get_worker_db_context() as db:
         tenant = await collection_tenant(db, collection_name)
+        # Keelstone (#88): the embeddings are metered to the knowledge base's organization.
+        payer = await collection_payer(db, collection_name)
         # Keelstone: the file name is read from the document, not passed with the task: task
         # backends log the arguments of a task (Celery writes them with a failure).
         try:
@@ -397,7 +414,8 @@ async def _ingest(ingestion_service: IngestionService, rag_document_id: str, col
         file_path = Path(tmp_dir) / f"{rag_document_id}{Path(source_path).suffix.lower()}"
         async with get_worker_db_context() as db:
             await StoredObjectService(db).copy_to_file(UUID(stored_object_id), file_path)
-        result = await ingestion_service.ingest_file(filepath=file_path, collection_name=collection_name, tenant=tenant, replace=replace, source_path=source_path, ref=rag_document_id)
+        async with usage_metering.metered_work(payer):
+            result = await ingestion_service.ingest_file(filepath=file_path, collection_name=collection_name, tenant=tenant, replace=replace, source_path=source_path, ref=rag_document_id)
     async with get_worker_db_context() as db:
         documents = RAGDocumentService(db)
         status = await documents.finish_ingestion(
@@ -443,8 +461,10 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
     allowed = {ext.value for ext in DocumentExtensions}
     files = [f for f in files if f.suffix.lower() in allowed]
     ingested = updated = skipped = failed = 0
+    out_of_budget = False
     async with get_worker_db_context() as db:
         tenant = await collection_tenant(db, collection_name)
+        payer = await collection_payer(db, collection_name)
 
     for filepath in files:
         async with get_worker_db_context() as db:
@@ -455,30 +475,17 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
 
         source_path = str(filepath.resolve())
         ref = file_ref(source_path)
-        if mode in ("new_only", "update_only"):
-            existing_id = await ingestion_service.find_existing(collection_name, source_path)
-
-            if mode == "new_only":
-                if existing_id:
-                    # File exists — check if content changed via hash
-                    file_hash = hashlib.sha256(filepath.read_bytes()).hexdigest()
-                    existing_hash = await ingestion_service.get_existing_hash(collection_name, source_path)
-                    if existing_hash and file_hash == existing_hash:
-                        skipped += 1
-                        continue
-                    # Hash changed — will re-ingest below
-
-            elif mode == "update_only":
-                if not existing_id:
-                    skipped += 1
-                    continue
-                file_hash = hashlib.sha256(filepath.read_bytes()).hexdigest()
-                existing_hash = await ingestion_service.get_existing_hash(collection_name, source_path)
-                if existing_hash and file_hash == existing_hash:
-                    skipped += 1
-                    continue
+        if await ingestion_service.skipped_by_mode(collection_name, source_path, filepath, mode):
+            skipped += 1
+            continue
+        # Keelstone (#88): as a connector sync, the budget is read before each file.
+        if await _budget_used_up(payer):
+            out_of_budget = True
+            logger.info("Sync %s stopped: the organization has used its budget", sync_log_id)
+            break
         try:
-            result = await ingestion_service.ingest_file(filepath=filepath, collection_name=collection_name, tenant=tenant, replace=True, ref=ref)
+            async with usage_metering.metered_work(payer):
+                result = await ingestion_service.ingest_file(filepath=filepath, collection_name=collection_name, tenant=tenant, replace=True, ref=ref)
             # Keelstone: the rule of RAGDocumentService.finish_ingestion: done with the id written.
             if (indexed_id := result.indexed_id) is not None:
                 if result.replaced_id is not None:
@@ -504,18 +511,25 @@ async def _sync(ingestion_service: IngestionService, sync_log_id: str, source: s
             )
             failed += 1
 
+    # Keelstone: the status the sync log records is the task's too (upstream returned "done"
+    # after failed files).
+    status = "done" if failed == 0 and not out_of_budget else "error"
     async with get_worker_db_context() as db:
         await RAGSyncService(db).complete_sync(
             sync_log_id,
-            status="done" if failed == 0 else "error",
+            status=status,
             total_files=len(files),
             ingested=ingested,
             updated=updated,
             skipped=skipped,
             failed=failed,
+            # Keelstone (#88): why, as a connector sync records it.
+            error_message=(
+                IngestionFailure.SYNC_BUDGET_EXHAUSTED if out_of_budget else IngestionFailure.SYNC if failed else None
+            ),
         )
 
-    return {"status": "done", "ingested": ingested, "updated": updated, "skipped": skipped, "failed": failed}
+    return {"status": status, "ingested": ingested, "updated": updated, "skipped": skipped, "failed": failed}
 
 
 
@@ -555,6 +569,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
     Fetches files from a remote connector (e.g. Google Drive, S3), downloads them
     to a temporary directory, and ingests each into the vector store.
     """
+    from app.services.rag_document import RAGDocumentService
     from app.services.rag_sync import RAGSyncService
     async with get_worker_db_context() as db:
         source_svc = SyncSourceService(db)
@@ -585,6 +600,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
                 await _update_sync_log(sync_log_id, "error", IngestionFailure.SOURCE_MISCONFIGURED)
             return {"status": "error", "message": message}
         tenant = found
+        payer = await collection_payer(db, collection_name)
 
         # Keelstone: the trigger and the scheduler open the sync log when they queue the run
         # (SyncSourceService.trigger_sync, claim_due_syncs). Upstream's scheduler queued none,
@@ -601,6 +617,9 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
     ingestion_svc = _build_ingestion_service()
 
     ingested = skipped = failed = total = 0
+    # Keelstone (#88): the budget is read before each file; a sync whose organization used it up
+    # stops there, and the next sync, once the budget renews or is raised, takes the rest.
+    out_of_budget = False
 
     try:
         files = await connector.list_files(config)
@@ -608,20 +627,37 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             for remote_file in files:
+                if await _budget_used_up(payer):
+                    out_of_budget = True
+                    logger.info("Source sync %s stopped: the organization has used its budget", source_id)
+                    break
                 ref = file_ref(remote_file.source_path)
+                indexed_path = synced_path(source_id, remote_file.source_path)
                 try:
                     local_path = await connector.download_file(remote_file, Path(tmp_dir), config=config)
-                    result = await ingestion_svc.ingest_file(
-                        filepath=local_path,
-                        collection_name=collection_name,
-                        tenant=tenant,
-                        replace=(sync_mode == "full"),
-                        source_path=remote_file.source_path,
-                        ref=ref,
-                    )
+                    # Keelstone (#88): a file already indexed with the same content is not paid
+                    # for again, so a sync stopped for budget resumes where it stopped.
+                    if await ingestion_svc.skipped_by_mode(collection_name, indexed_path, local_path, sync_mode):
+                        skipped += 1
+                        continue
+                    async with usage_metering.metered_work(payer):
+                        result = await ingestion_svc.ingest_file(
+                            filepath=local_path,
+                            collection_name=collection_name,
+                            tenant=tenant,
+                            # Keelstone (#88): a file indexed before is replaced, in every mode:
+                            # upstream added a second copy of its vectors outside ``full``.
+                            replace=True,
+                            source_path=indexed_path,
+                            ref=ref,
+                        )
                     # Keelstone: upstream counted a failed file as ingested.
                     if result.indexed_id is not None:
                         ingested += 1
+                        # Keelstone (#88): the row of a replaced version goes with its vectors.
+                        if result.replaced_id is not None:
+                            async with get_worker_db_context() as db:
+                                await RAGDocumentService(db).forget_replaced(collection_name, result)
                     else:
                         failed += 1
                 except Exception:
@@ -640,23 +676,32 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
         except Exception:
             log_file_error(logger, "vector_store_close_failed", level=logging.WARNING)
 
+    status = "error" if failed or out_of_budget else "done"
+    reason: IngestionFailure | None = None
+    error: str | None = None
+    if out_of_budget:
+        reason = IngestionFailure.SYNC_BUDGET_EXHAUSTED
+        error = reason.value
+    elif failed:
+        reason = IngestionFailure.SYNC
+        error = f"{failed} files failed"
     async with get_worker_db_context() as db:
         sync_svc = RAGSyncService(db)
         source_svc = SyncSourceService(db)
         try:
             await sync_svc.complete_sync(
                 log_id,
-                status="done" if not failed else "error",
+                status=status,
                 total_files=total,
                 ingested=ingested,
                 skipped=skipped,
                 failed=failed,
-                error_message=IngestionFailure.SYNC if failed else None,
+                error_message=reason,
             )
             await source_svc.update_after_sync(
                 source_id,
-                status="done" if not failed else "error",
-                error=f"{failed} files failed" if failed else None,
+                status=status,
+                error=error,
             )
         except Exception:
             log_file_error(logger, "Failed to update sync status for source %s", source_id)
@@ -666,7 +711,7 @@ async def _run_source_sync(source_id: str, sync_log_id: str | None = None) -> di
         source_id, total, ingested, skipped, failed,
     )
     return {
-        "status": "done" if not failed else "error",
+        "status": status,
         "total": total,
         "ingested": ingested,
         "skipped": skipped,

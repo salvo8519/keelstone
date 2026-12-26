@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 691ee117515d
+source_hash: 4ea4ad5cb0a4
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -269,9 +269,31 @@ ciò che è stato inviato e ricevuto (quattro caratteri per token, una costante 
 il tipo, le istruzioni e le definizioni degli strumenti) e marcata `estimated`; `usage_daily`
 conta queste chiamate in `estimated_calls`. Un turno la cui conversazione non è stata salvata non
 esegue il modello, quindi nessun uso resta non registrato. Sono misurate le chiamate al modello
-dei turni di chat dell'agente, con i loro subagenti e i riassunti della loro cronologia; le
-chiamate fuori da un turno (embedding, descrizione delle immagini durante l'ingestion, job in
-background) non sono ancora misurate. Una partizione predefinita conserva le righe di un mese la
+dei turni di chat dell'agente, con i loro subagenti e i riassunti della loro cronologia, e ogni
+chiamata di embedding. Un embedding dentro un turno (una ricerca dell'agente) è uso del turno.
+Fuori da un turno è uso dell'organizzazione per cui si lavora, senza turno: l'ingestion e la
+sincronizzazione di una knowledge base le paga l'organizzazione della knowledge base (una
+personale l'organizzazione personale), chiunque le avvii, riga di comando e sincronizzazione
+locale comprese, una richiesta di ricerca l'organizzazione in cui la richiesta agisce. I token
+degli embedding contano nel budget mensile e nei suoi avvisi; non avviano turni, quindi i turni
+giornalieri non cambiano. Esaurito il budget in vigore, una richiesta di ricerca e un nuovo
+caricamento, retry o sincronizzazione di una knowledge base di quell'organizzazione sono
+rifiutati con `429` e il codice `BUDGET_EXHAUSTED`, con il momento in cui il budget si rinnova
+(`resets_at`), e lo scheduler non avvia sue sincronizzazioni; un'ingestion già in coda termina,
+una sincronizzazione già in corso si ferma prima del file successivo (`sync_budget_exhausted` nel
+suo log) e la sincronizzazione successiva elabora i file rimanenti (un file già indicizzato con lo
+stesso contenuto non viene ricalcolato, come in ogni sincronizzazione in modalità `new_only`), e
+una ricerca dell'agente segue le regole del suo turno. Le ricerche di una persona sono limitate
+per organizzazione (`rag_search`). OpenAI, OpenRouter e Voyage AI riportano i token di ogni
+chiamata; la Gemini API, un server compatibile che non invia l'uso e un conteggio pari a zero per
+un testo sono stimati dai caratteri inviati e marcati `estimated`. Un embedding senza
+un'organizzazione a cui addebitarlo è rifiutato prima di chiamare il provider e registrato nei log
+(`usage_unattributed_call`, `usage_unattributed_work`). Sono lavoro della piattaforma solo le
+knowledge base dell'applicazione (scope `app`) e i comandi che non hanno come destinazione la
+knowledge base di un'organizzazione (una ricerca o una valutazione su tutti i tenant): i loro
+embedding vengono eseguiti e non sono uso di alcuna organizzazione. Una scrittura dell'uso che
+fallisce è registrata come `usage_record_failed` e l'uso va perso: va monitorata con un allarme.
+Una partizione predefinita conserva le righe di un mese la
 cui partizione manca (lo scheduler era fermo); il task le sposta nel loro mese e registra
 `usage_default_partition_rows`, e la readiness probe riporta i mesi di partizioni pronte in
 anticipo (`usage_partitions`). Ogni istruzione del task attende un lock al massimo due secondi e
@@ -351,6 +373,11 @@ turni sono scritti solo dalla piattaforma, letti dagli owner e dagli admin dell'
 eliminati con l'uso dei token dopo `USAGE_RETENTION_MONTHS`.
 
 ### Avvisi sul budget
+
+`organization_creations` registra che una persona ha creato un'organizzazione, e quando, per il
+limite giornaliero di nuove organizzazioni; resta quando l'organizzazione viene eliminata, è
+scritta nella transazione che la crea, non è mai letta dal login dell'applicazione ed è eliminata
+dal task giornaliero di retention due giorni dopo la creazione.
 
 Quando i token del mese raggiungono l'80% e il 100% del budget in vigore, gli owner e gli admin
 attivi e non sospesi dell'organizzazione con un indirizzo verificato ricevono un'email. Dopo la scrittura di ogni chiamata al

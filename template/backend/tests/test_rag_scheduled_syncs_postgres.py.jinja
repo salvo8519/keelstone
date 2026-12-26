@@ -17,7 +17,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -190,4 +190,70 @@ async def test_a_run_the_broker_refuses_ends_its_sync_and_the_others_are_queued(
         rows = (await session.execute(select(SyncLog.sync_source_id, SyncLog.status, SyncLog.error_message))).all()
     states = {row[0]: (row[1], row[2]) for row in rows}
     assert states[refused] == ("error", "sync") and states[accepted] == ("running", None)
+{%- if enable_teams and use_jwt %}
+
+
+async def _organization_source(database: SegregatedDatabase, *, budget_used_up: bool) -> uuid.UUID:
+    """A scheduled source of an organization's knowledge base; the organization has budget left,
+    or has used it up this month."""
+    from datetime import UTC, datetime
+
+    async with database.system() as session:
+        user = await insert_row(session, "users", email=f"{uuid.uuid4().hex[:8]}@example.com", hashed_password="x")
+        org = await insert_row(
+            session, "organizations", name="O", slug=f"o-{uuid.uuid4().hex[:8]}", created_by_user_id=user,
+            monthly_budget=10,
+        )
+        collection = f"kb_{uuid.uuid4().hex[:12]}"
+        await insert_row(
+            session, "knowledge_bases", name="KB", scope="org", collection_name=collection,
+            organization_id=org, owner_user_id=user,
+        )
+        if budget_used_up:
+            await session.execute(
+                text(
+                    "INSERT INTO usage_daily (organization_id, day, provider, model, calls, input_tokens)"
+                    " VALUES (:o, :d, 'p', 'm', 1, 10)"
+                ),
+                {"o": org, "d": datetime.now(UTC).date()},
+            )
+        source = await insert_row(
+            session, "sync_sources", organization_id=org, name="drive", connector_type="s3",
+            collection_name=collection, config={}, schedule_minutes=60,
+        )
+        await session.commit()
+        return source
+
+
+async def test_the_scheduler_keeps_queuing_in_successive_event_loops_and_skips_a_used_up_budget(
+    database: SegregatedDatabase, queued: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keelstone (#88): the budget is read through ``system_session`` at every tick. On Celery each
+    tick is a new event loop: a session bound to the loop of an earlier tick stopped every
+    scheduled sync from the second tick on. Each tick queues the sources of the organization
+    with budget left, never those of the organization that used it up."""
+    from app.db import session as db_session
+
+    monkeypatch.setattr(
+        db_session,
+        "_system_sessions",
+        db_session.LoopSessions(
+            settings.DATABASE_URL, {**db_session.ENGINE_SETTINGS["system"], "search_path": database.schema}
+        ),
+    )
+    funded = {await _organization_source(database, budget_used_up=False) for _ in range(2)}
+    used_up = await _organization_source(database, budget_used_up=True)
+    queued_per_tick = []
+    for _ in range(3):
+        await _tick()
+        queued_per_tick.append(len(queued.call_args_list))
+        async with database.system() as session:  # the runs end; the sources are due again
+            await session.execute(update(SyncLog).values(status="done"))
+            await session.execute(text("UPDATE sync_sources SET last_sync_at = now() - interval '2 hours'"))
+            await session.commit()
+
+    assert queued_per_tick == [2, 4, 6]
+    assert {run[0] for run in _runs(queued)} == {str(source) for source in funded}
+    assert str(used_up) not in {run[0] for run in _runs(queued)}
+{%- endif %}
 {%- endif %}

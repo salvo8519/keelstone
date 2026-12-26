@@ -3,14 +3,22 @@
 
 import re
 import uuid
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select{% if use_postgresql %}, text{% endif %}
+{%- if use_postgresql %}
+from sqlalchemy import delete, insert
+from sqlalchemy.ext.asyncio import AsyncConnection
+{%- endif %}
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db.models.organization import Organization, OrganizationMember
+{%- if use_postgresql %}
+from app.db.models.organization import OrganizationCreation
+{%- endif %}
 {%- if use_postgresql %}
 from app.db.tenancy import security_schema
 {%- endif %}
@@ -73,6 +81,43 @@ async def list_for_user(db: AsyncSession, user_id: UUID) -> list[Organization]:
         .order_by(Organization.is_personal.desc(), Organization.created_at.asc())
     )
     return list(result.scalars().all())
+
+
+{%- if use_postgresql %}
+# Keelstone (#88): the advisory lock of a person's new organizations, named as the platform's
+# other locks (``keelstone.``).
+CREATIONS_LOCK = "keelstone.organization_creations:"
+
+
+async def lock_creations(db: AsyncSession, user_id: UUID) -> None:
+    """Keelstone (#88): hold, until the transaction ends, the lock of the organizations
+    ``user_id`` creates, so that creations sent at once are counted one after the other."""
+    key = f"{CREATIONS_LOCK}{user_id}"
+    await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
+
+
+async def creations_since(db: AsyncSession, user_id: UUID, since: datetime) -> list[datetime]:
+    """Keelstone (#88): when ``user_id`` created organizations from ``since`` on, oldest first
+    (``organization_creations``: kept when an organization is deleted)."""
+    query = (
+        select(OrganizationCreation.created_at)
+        .where(OrganizationCreation.user_id == user_id, OrganizationCreation.created_at >= since)
+        .order_by(OrganizationCreation.created_at)
+    )
+    return list((await db.execute(query)).scalars())
+
+
+async def record_creation(db: AsyncSession, user_id: UUID) -> None:
+    """Keelstone (#88): record that ``user_id`` created an organization (no row is read back: the
+    application login inserts its own rows and reads none)."""
+    await db.execute(insert(OrganizationCreation).values(user_id=user_id))
+
+
+async def delete_creations_before(db: AsyncSession | AsyncConnection, before: datetime) -> int:
+    """Keelstone (#88): the retention of ``organization_creations``."""
+    result = await db.execute(delete(OrganizationCreation).where(OrganizationCreation.created_at < before))
+    return int(getattr(result, "rowcount", 0) or 0)
+{%- endif %}
 
 
 async def slug_exists(db: AsyncSession, slug: str) -> bool:

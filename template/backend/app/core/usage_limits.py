@@ -35,6 +35,12 @@ NO_THRESHOLD = 0
 # budget of the month reached a threshold: each threshold once per organization, month and
 # budget in force (``budget_warnings``, app/services/usage_limits.py, ``warn_on_budget``).
 BUDGET_WARNING_KIND = "usage.budget_warning"
+# Keelstone (#88, maintainer decision): the organizations a person creates in a rolling window.
+# Limits of turns are kept per person in each organization: more organizations would otherwise
+# mean more turns. Counted from ``organization_creations``, kept ``ORGANIZATION_CREATIONS_KEPT``.
+ORGANIZATIONS_PER_DAY = 10
+ORGANIZATIONS_WINDOW = timedelta(days=1)
+ORGANIZATION_CREATIONS_KEPT = 2 * ORGANIZATIONS_WINDOW
 
 
 # The platform operator may cap what owners and admins set (``USAGE_MONTHLY_BUDGET_CAP``,

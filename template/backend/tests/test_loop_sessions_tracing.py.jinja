@@ -1,0 +1,42 @@
+{%- if not logfire and use_postgresql %}
+"""The engines of secondary event loops are traced (Keelstone, #88).
+
+``setup_tracing`` instruments the engines of the module and wraps ``create_async_engine`` for the
+engines created later; an engine of another loop (a Celery task, the command line) is created
+through the module attribute, so its statements produce spans too.
+"""
+
+import asyncio
+
+from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from sqlalchemy import text
+
+from app.db import session as db_session
+from tests.postgres import require_postgres
+from tests.tracing import provider_with
+
+
+async def _select_one(sessions: db_session.LoopSessions) -> None:
+    await require_postgres("traced sessions of a secondary loop")
+    async with sessions.maker()() as db:
+        await db.execute(text("SELECT 1"))
+
+
+def test_a_secondary_loop_produces_sql_spans() -> None:
+    exporter = InMemorySpanExporter()
+    instrumentor = SQLAlchemyInstrumentor()
+    # No other test instruments SQLAlchemy: the provider below is the one that gets the spans.
+    assert not instrumentor.is_instrumented_by_opentelemetry
+    instrumentor.instrument(tracer_provider=provider_with(exporter))
+    try:
+        sessions = db_session.LoopSessions(db_session.settings.DATABASE_URL, db_session.ENGINE_SETTINGS["system"])
+        asyncio.run(_select_one(sessions))
+    finally:
+        instrumentor.uninstrument()
+
+    statements = [str(span.attributes.get("db.statement", "")) for span in exporter.get_finished_spans()]
+    assert any("SELECT 1" in statement for statement in statements), statements
+{%- else %}
+"""Tracing of secondary loops - not configured (Logfire, or no PostgreSQL)."""
+{%- endif %}

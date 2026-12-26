@@ -247,9 +247,29 @@ received (four characters per token, a constant per attachment by kind, the inst
 definitions of the tools) and marked `estimated`; `usage_daily` counts these calls in
 `estimated_calls`. A turn whose conversation could not be saved does not run the model, so no
 usage goes unrecorded. Measured are the model calls of the agent's chat turns, with their
-subagents and the summaries of their history; model calls
-outside a turn (embeddings, image descriptions during ingestion, background jobs) are not
-measured yet. A default partition keeps the rows of a month whose partition is missing (the
+subagents and the summaries of their history, and every embedding call. An embedding inside a
+turn (a search by the agent) is the turn's usage. Outside a turn it is the usage of the
+organization the work is done for, with no turn: the ingestion and the sync of a knowledge base
+are paid by the organization of the knowledge base (a personal one by the personal
+organization), whoever starts them, the command line and the local sync included, and a search
+request by the organization the request acts in. Embedding tokens count toward the monthly
+budget and its warnings; they start no turn, so the daily turns are not affected. Once the
+budget in force is used up, a search request and a new upload, retry or sync of a knowledge base
+of that organization are refused with `429` and the code `BUDGET_EXHAUSTED`, with when the
+budget renews (`resets_at`), and the scheduler starts none of its syncs; an ingestion queued
+before finishes, a sync already running stops before its next file (`sync_budget_exhausted` on
+its sync log) and the next sync takes the remaining files (a file already indexed with the same
+content is not embedded again, as in every sync in the `new_only` mode), and a search by the
+agent follows the rules of its turn. Searches of a person are
+limited per organization (`rag_search`). OpenAI, OpenRouter and Voyage AI report the tokens of
+each call; the Gemini API, a compatible server that sends no usage and a count of zero for a
+text are estimated from the characters sent and marked `estimated`. An embedding with no
+organization to charge is refused before the provider is called and logged
+(`usage_unattributed_call`, `usage_unattributed_work`). Only the knowledge bases of the
+application (scope `app`) and commands without an organization's knowledge base as target (a
+search or an evaluation over every tenant) are the platform's own work: their embeddings run
+and are no organization's usage. A usage write that fails is logged as `usage_record_failed`
+and the usage is lost: alert on it. A default partition keeps the rows of a month whose partition is missing (the
 scheduler was down); the task moves them to their month and logs `usage_default_partition_rows`,
 and the readiness probe reports the months of partitions ready ahead (`usage_partitions`). Each
 statement of the task waits at most two seconds for a lock and is retried at the next run, so it
@@ -322,6 +342,11 @@ a budget those calls then use up. Turn starts are written by the platform only, 
 and admins of the organization, and deleted with token usage after `USAGE_RETENTION_MONTHS`.
 
 ### Budget warnings
+
+`organization_creations` records that a person created an organization, and when, for the daily
+limit of new organizations; it is kept when the organization is deleted, written in the
+transaction that creates it, never read by the application login, and deleted by the daily
+retention task two days after the creation.
 
 When the tokens of the month reach 80% and 100% of the budget in force, the active owners and
 admins in force of the organization whose address is verified receive an e-mail. After each model call is written, the

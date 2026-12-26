@@ -95,6 +95,17 @@ class RateLimitError(AppException):
     status_code = 429
 
 
+class BudgetExhaustedError(AppException):
+    """Keelstone (#88): the organization has used its monthly token budget (429). New work that
+    calls a model for it (a search, an ingestion, a sync) is refused until the budget renews,
+    named in ``details["resets_at"]``, or is raised. The code of the agent chat's refusal
+    (``budget_exhausted``), upper case as every code of the API."""
+
+    message = "This organization has used its monthly token budget"
+    code = "BUDGET_EXHAUSTED"
+    status_code = 429
+
+
 class BadRequestError(AppException):
     """Bad request (400)."""
 

@@ -1,6 +1,7 @@
 {%- if enable_rag %}
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -11,7 +12,7 @@ from app.core.config import settings
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.embeddings import EmbeddingService
 from app.services.rag.file_logs import file_ref, log_file_error
-from app.services.rag.models import Document, IngestionFailure, IngestionResult, IngestionStatus
+from app.services.rag.models import Document, DocumentInfo, IngestionFailure, IngestionResult, IngestionStatus
 from app.services.rag.vectorstore import BaseVectorStore
 {%- if use_milvus %}
 from app.services.rag.vectorstore import MilvusVectorStore as VectorStore
@@ -61,37 +62,30 @@ class IngestionService:
             except Exception:
                 log_file_error(logger, "Webhook event dispatch failed: %s", event, level=logging.WARNING)
 
+    async def _existing(self, collection_name: str, source_path: str) -> DocumentInfo | None:
+        """Keelstone (#88): the indexed document of ``source_path``: the one with that exact path;
+        failing that, one with the same file name that was indexed without a path (upstream took
+        the first document with the same file name, so of two report.pdf in different folders a
+        changed one was skipped and an unchanged one embedded again)."""
+        docs = await self.store.get_documents(collection_name)
+        for doc in docs:
+            if (doc.additional_info or {}).get("source_path") == source_path:
+                return doc
+        name = Path(source_path).name
+        for doc in docs:
+            if not (doc.additional_info or {}).get("source_path") and doc.filename == name:
+                return doc
+        return None
+
     async def _find_existing_by_source(
         self, collection_name: str, source_path: str
     ) -> str | None:
         try:
-            docs = await self.store.get_documents(collection_name)
-            for doc in docs:
-                meta = doc.additional_info or {}
-                if meta.get("source_path") == source_path:
-                    return doc.document_id
-                # Also check top-level metadata fields
-                # (source_path is stored in metadata dict per chunk)
-            for doc in docs:
-                if doc.filename and doc.filename == Path(source_path).name:
-                    return doc.document_id
+            existing = await self._existing(collection_name, source_path)
         except Exception:
             log_file_error(logger, "Could not check for existing document", level=logging.WARNING)
-        return None
-
-    async def _find_existing_by_hash(
-        self, collection_name: str, content_hash: str
-    ) -> str | None:
-        """Find an existing document by content hash (exact duplicate check)."""
-        try:
-            docs = await self.store.get_documents(collection_name)
-            for doc in docs:
-                meta = doc.additional_info or {}
-                if meta.get("content_hash") == content_hash:
-                    return doc.document_id
-        except Exception:
-            log_file_error(logger, "Could not check for existing document", level=logging.WARNING)
-        return None
+            return None
+        return existing.document_id if existing else None
 
     async def ingest_file(
         self,
@@ -135,16 +129,12 @@ class IngestionService:
                 document.metadata.filename = Path(source_path).name
 
             existing_id = None
-            if replace:
-                if document.metadata.source_path:
-                    existing_id = await self._find_existing_by_source(
-                        collection_name, document.metadata.source_path
-                    )
-                # Check by content hash when path lookup missed (exact duplicate detection)
-                if not existing_id and document.metadata.content_hash:
-                    existing_id = await self._find_existing_by_hash(
-                        collection_name, document.metadata.content_hash
-                    )
+            # Keelstone (#88): a document replaces only the previous version of its own path.
+            # Upstream also replaced any document with the same content when the path missed: a
+            # synced file deleted the vectors of an upload or of another source's file, whose row
+            # stayed done and unsearchable.
+            if replace and document.metadata.source_path:
+                existing_id = await self._find_existing_by_source(collection_name, document.metadata.source_path)
 
             inserting = True
             await self.store.insert_document(
@@ -203,23 +193,23 @@ class IngestionService:
 
     async def get_existing_hash(self, collection_name: str, source_path: str) -> str | None:
         try:
-            docs = await self.store.get_documents(collection_name)
-            doc_id: str | None = None
-            content_hash: str | None = None
-            for doc in docs:
-                meta = doc.additional_info or {}
-                if doc_id is None:
-                    if meta.get("source_path") == source_path:
-                        doc_id = doc.document_id
-                        content_hash = meta.get("content_hash")
-                        break
-                    if doc.filename and doc.filename == Path(source_path).name:
-                        doc_id = doc.document_id
-                        content_hash = meta.get("content_hash")
-            return content_hash
+            existing = await self._existing(collection_name, source_path)
         except Exception:
             log_file_error(logger, "Could not retrieve existing hash", level=logging.WARNING)
-        return None
+            return None
+        return (existing.additional_info or {}).get("content_hash") if existing else None
+
+    async def skipped_by_mode(self, collection_name: str, source_path: str, filepath: Path, mode: str) -> bool:
+        """Keelstone: whether a sync skips a file, one rule for the local and the connector syncs
+        and the command line. ``new_only`` skips a file already indexed with the same content
+        (``update_only`` also every file not indexed yet); ``full`` skips none."""
+        if mode not in ("new_only", "update_only"):
+            return False
+        if not await self.find_existing(collection_name, source_path):
+            return mode == "update_only"
+        file_hash = hashlib.sha256(filepath.read_bytes()).hexdigest()
+        existing_hash = await self.get_existing_hash(collection_name, source_path)
+        return bool(existing_hash) and file_hash == existing_hash
 
     async def remove_document(self, collection_name: str, document_id: str) -> bool:
         """Wipes all traces of a document from the vector store."""

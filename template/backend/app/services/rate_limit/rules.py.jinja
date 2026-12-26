@@ -27,6 +27,11 @@ class RateLimitCategory:
     # Keelstone: only categories that a route applies (upstream also defined READ_API, WEBHOOK
     # and RAG_UPLOAD, which no route checked).
     AGENT_INVOCATION = "agent_invocation"
+    # Keelstone (#88): a person's turns in every organization together, beside the limit per
+    # organization (``AGENT_INVOCATION``), so that more organizations do not mean more turns.
+    # Fails open like AGENT_INVOCATION (deliberate): without Redis the monthly budget and the
+    # daily turns of each organization, kept in the database, still bound the turns.
+    AGENT_INVOCATION_PERSON = "agent_invocation_person"
     AUTH = "auth"
     API_KEY = "api_key"  # Keelstone: requests authenticated by an organization API key
     API_KEY_REFUSAL = "api_key_refusal"  # Keelstone: refused API keys, per caller IP
@@ -44,13 +49,17 @@ class RateLimitCategory:
     # Keelstone: invitation accepts, per user. A token cannot be guessed; the limit keeps one
     # session from spending the server on attempts.
     INVITATION = "invitation"
+    # Keelstone (#88): knowledge searches of a person in an organization (``member_key``); each
+    # embeds a query at the organization's cost. API keys count in ``API_KEY``.
+    RAG_SEARCH = "rag_search"
 
 
 # Limits of each category
 DEFAULT_RATE_LIMITS: dict[str, RateLimitRule] = {
     # Keelstone: applied to every chat turn (upstream defined it and never applied it), so the
-    # default allows a working day of conversation.
+    # default allows a working day of conversation; per person in each organization (#88).
     RateLimitCategory.AGENT_INVOCATION: RateLimitRule(per_user=200, period_seconds=86400),
+    RateLimitCategory.AGENT_INVOCATION_PERSON: RateLimitRule(per_user=400, period_seconds=86400),
     RateLimitCategory.AUTH: RateLimitRule(per_ip=5, ip_period_seconds=900),
     # Keelstone: per key (the "user" bucket holds the key id) and per organization.
     RateLimitCategory.API_KEY: RateLimitRule(per_user=600, period_seconds=60, per_org=3000),
@@ -61,6 +70,7 @@ DEFAULT_RATE_LIMITS: dict[str, RateLimitRule] = {
         per_user=5, period_seconds=900, per_ip=20, ip_period_seconds=900
     ),
     RateLimitCategory.INVITATION: RateLimitRule(per_user=10, period_seconds=900),
+    RateLimitCategory.RAG_SEARCH: RateLimitRule(per_user=60, period_seconds=60),
 }
 
 # Keelstone: categories whose routes are refused (503) when the storage cannot count a call,

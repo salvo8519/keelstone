@@ -184,6 +184,12 @@ class RAGDocumentService:
              passed a copy under ``MEDIA_DIR/_rag_tmp``, which only a worker sharing that disk
              could read, and which was never removed).
         """
+{%- if enable_teams and use_jwt and use_postgresql %}
+        # Keelstone (#88): nothing is stored or queued for an organization that used its budget.
+        from app.services.knowledge_base import require_collection_budget
+
+        await require_collection_budget(self.db, collection_name)
+{%- endif %}
         allowed = get_supported_formats(getattr(settings, "PDF_PARSER", "pymupdf"))
         max_size = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
@@ -365,13 +371,17 @@ class RAGDocumentService:
             return "deleted"
         return "done"
 
-    async def forget_replaced(self, collection_name: str, result: IngestionResult, *, keep_id: str) -> None:
+    async def forget_replaced(self, collection_name: str, result: IngestionResult, *, keep_id: str | None = None) -> None:
         """Keelstone: a replacement removed the vectors of the previous version; its row and
-        stored original go too (upstream left the row done, listed but never found by search)."""
+        stored original go too (upstream left the row done, listed but never found by search).
+        ``keep_id``: the row of the new version, when the caller made one."""
         if result.replaced_id is None:
             return
         for stored_object_id in await rag_document_repo.delete_replaced(
-            self.db, collection_name=collection_name, vector_document_id=result.replaced_id, keep_id=UUID(keep_id)
+            self.db,
+            collection_name=collection_name,
+            vector_document_id=result.replaced_id,
+            keep_id=UUID(keep_id) if keep_id else None,
         ):
             await StoredObjectService(self.db).delete(stored_object_id)
 
@@ -405,6 +415,11 @@ class RAGDocumentService:
                 message="This document keeps no original file: sync its source again",
                 details={"doc_id": doc_id},
             )
+{%- if enable_teams and use_jwt and use_postgresql %}
+        from app.services.knowledge_base import require_collection_budget
+
+        await require_collection_budget(self.db, doc.collection_name)
+{%- endif %}
         # Keelstone: the check above and the change below are one conditional update, so two
         # retries at once queue one ingestion; the other is refused as for a document that has
         # not failed.

@@ -60,6 +60,20 @@ def reset_rate_limit_storage(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rate_limit_service, "_storage", InMemoryStorage())
     monkeypatch.setattr(rate_limit_service, "_local_sampler", rate_limit_service.LocalSampler())
 {%- endif %}
+{%- if enable_rag and enable_teams and use_jwt and use_postgresql %}
+
+
+@pytest.fixture
+def budget_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keelstone (#88): the organization of a knowledge base has budget left, for unit tests of
+    uploads, retries and syncs without a database (the budget is tested against PostgreSQL,
+    tests/test_usage_postgres.py)."""
+    from unittest.mock import AsyncMock
+
+    from app.services import knowledge_base
+
+    monkeypatch.setattr(knowledge_base, "require_collection_budget", AsyncMock())
+{%- endif %}
 
 
 {%- if enable_redis %}
