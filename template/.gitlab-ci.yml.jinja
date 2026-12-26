@@ -43,7 +43,7 @@ ruff-check:
   stage: lint
   extends: .python_base
   script:
-    - uv run ruff check
+    - cd "$CI_PROJECT_DIR" && uv run --project backend ruff check
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -52,7 +52,7 @@ ruff-format:
   stage: lint
   extends: .python_base
   script:
-    - uv run ruff format --check
+    - cd "$CI_PROJECT_DIR" && uv run --project backend ruff format --check
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

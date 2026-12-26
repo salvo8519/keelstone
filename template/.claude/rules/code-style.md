@@ -8,7 +8,7 @@ globs: ["backend/**/*.py", "*.py"]
 ## Formatting
 
 - Use `ruff` for linting and formatting: `ruff check . --fix && ruff format .`
-- Line length: 120 characters
+- Line length: 100 characters (`[tool.ruff]` in `backend/pyproject.toml`)
 
 ## Type Hints
 

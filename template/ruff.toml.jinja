@@ -1,0 +1,13 @@
+{#- Rendered, not copied: as template/ruff.toml, Keelstone's own lint would read it for
+    template/scripts and fail on the extend, since backend/pyproject.toml exists only once
+    rendered. -#}
+# The ruff rules of the files outside backend/ (scripts/): the rules of the backend, from
+# backend/pyproject.toml, the one place where they are defined. `make lint`, `make format` and
+# both CI pipelines run ruff from the project root on the whole project; files under backend/
+# take backend/pyproject.toml, every other Python file takes this file.
+extend = "backend/pyproject.toml"
+
+[lint.extend-per-file-ignores]
+# Development tools that run git, towncrier and zensical from the PATH, with arguments from
+# the repository and its lock files, never from a request.
+"scripts/**" = ["S603", "S607"]

@@ -13,15 +13,17 @@ import yaml
 from affected import TYPE_CHECKED_ANSWERS, backend_tests_from_env
 from conftest import ROOT, Render
 from test_docs_site import assert_inter_is_served, google_font_references
+from test_render import RUFF_COMMAND
 
 pytestmark = pytest.mark.generated
 
 # As the generated CI and the backend image install: from uv.lock only, which fails on drift.
 SYNC = ["uv", "sync", "--locked", "--quiet"]
-# The lint of the generated Makefile and pipelines: the whole backend, no paths, so the
-# migrations are linted too (test_lint_covers_the_whole_backend in tests/test_render.py).
-RUFF_CHECK = ["uv", "run", "ruff", "check"]
-RUFF_FORMAT_CHECK = ["uv", "run", "ruff", "format", "--check"]
+# The lint of the generated Makefile and pipelines, run from the project root: every Python
+# file, no paths, so the migrations and scripts/ are linted too (RUFF_COMMAND and
+# test_lint_covers_the_whole_project in tests/test_render.py).
+RUFF_CHECK = [*RUFF_COMMAND.split(), "check"]
+RUFF_FORMAT_CHECK = [*RUFF_COMMAND.split(), "format", "--check"]
 
 
 def _run(command: list[str], cwd: Path) -> str:
@@ -35,8 +37,8 @@ def test_default_project_backend_passes_its_checks(render: Render) -> None:
     """Lint, types, message catalogs and the backend test suite (PostgreSQL tests included)."""
     backend = render({"project_name": "acme_service"}) / "backend"
     _run(SYNC, backend)
-    _run(RUFF_CHECK, backend)
-    _run(RUFF_FORMAT_CHECK, backend)
+    _run(RUFF_CHECK, backend.parent)
+    _run(RUFF_FORMAT_CHECK, backend.parent)
     # The type check of the generated CI (lint job): a break of it once reached a release.
     _run(["uv", "run", "ty", "check"], backend)
     _run(["uv", "run", "python", "-m", "app.core.i18n_catalog", "check"], backend)
@@ -70,8 +72,8 @@ def test_other_answers_pass_lint_and_type_checks(
     # The application imports with the locked versions: a dependency release that breaks an
     # import (pydantic-ai-harness 1.0 under pydantic-deep 0.3) fails here, not in a new project.
     _run(["uv", "run", "python", "-c", "import app.main"], backend)
-    _run(RUFF_CHECK, backend)
-    _run(RUFF_FORMAT_CHECK, backend)
+    _run(RUFF_CHECK, backend.parent)
+    _run(RUFF_FORMAT_CHECK, backend.parent)
     _run(["uv", "run", "ty", "check"], backend)
     # Every setting rendered with these answers has an effect (issue 84), and every agent
     # framework says who its turns run for (block C): seconds, no database.

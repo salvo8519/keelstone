@@ -379,13 +379,17 @@ def test_pipelines_call_existing_make_targets(render: Render, case: str) -> None
         assert {"prod-local", "prod-local-check", "prod-local-clean"} <= called, called
 
 
-@pytest.mark.parametrize("case", list(CASES))
-def test_lint_covers_the_whole_backend(render: Render, case: str) -> None:
-    """Every ruff command of the Makefile and the pipelines lints the whole backend.
+# The one ruff command of the generated project: from its root, with the backend's ruff.
+RUFF_COMMAND = "uv run --project backend ruff"
 
-    No command names directories: the scope is the backend directory, with the exclusions of
-    `[tool.ruff]` in backend/pyproject.toml, so the migrations, and any directory added later,
-    are linted by every gate (k0030 once shipped two S608 findings past a list of paths).
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_lint_covers_the_whole_project(render: Render, case: str) -> None:
+    """Every ruff command of the Makefile and the pipelines lints every Python file of the project.
+
+    No command names directories: each runs from the project root, so the migrations, scripts/
+    and any directory added later are linted by every gate (k0030 once shipped two S608
+    findings past a list of paths). One rule set: ruff.toml at the root extends the backend's.
     """
     project = render(answers(case))
     sources = [
@@ -393,23 +397,31 @@ def test_lint_covers_the_whole_backend(render: Render, case: str) -> None:
         project / ".gitlab-ci.yml",
         *(project / ".github" / "workflows").glob("*.yml"),
     ]
-    # A command, not a step name: `uv run [--directory backend] ruff ...`.
-    ruff = re.compile(r"\buv run (?:--directory backend )?ruff (check|format)\b(.*)$")
+    # A command, not a step name.
+    ruff = re.compile(r"^(?!\s*-?\s*name:).*\bruff (check|format)\b(.*)$")
     commands = [
-        (path.name, match.group(1), match.group(2).split())
+        (path.name, line.strip(), match.group(1), match.group(2).split())
         for path in sources
         if path.is_file()
         for line in path.read_text(encoding="utf-8").splitlines()
         if (match := ruff.search(line))
     ]
-    kinds = {kind for _, kind, _ in commands}
-    assert kinds == {"check", "format"}, commands
-    with_paths = [
-        (name, kind, args)
-        for name, kind, args in commands
-        if any(not a.startswith("-") for a in args)
+    assert {kind for _, _, kind, _ in commands} == {"check", "format"}, commands
+    wrong = [
+        (name, line)
+        for name, line, _, args in commands
+        if f"{RUFF_COMMAND} " not in line or any(not a.startswith("-") for a in args)
     ]
-    assert not with_paths, with_paths
+    assert not wrong, wrong
+    # GitLab jobs start in backend/ (.python_base): the lint goes back to the root first.
+    gitlab = project / ".gitlab-ci.yml"
+    if gitlab.is_file():
+        for line in gitlab.read_text(encoding="utf-8").splitlines():
+            if RUFF_COMMAND in line:
+                assert line.strip().startswith('- cd "$CI_PROJECT_DIR" && '), line
+    root = tomllib.loads((project / "ruff.toml").read_text(encoding="utf-8"))
+    assert root["extend"] == "backend/pyproject.toml"
+    assert (project / "scripts" / "version.py").is_file()
 
 
 def test_repository_ci_uses_the_tool_versions_of_the_template() -> None:
