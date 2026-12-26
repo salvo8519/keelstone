@@ -783,6 +783,9 @@ POLICIES: dict[str, list[Policy]] = {
     # Keelstone (#69): the turns people started, counted by the daily quota; written by the platform
     # only, like usage.
     "turn_starts": [Policy("SELECT", using=_ORG_ADMIN)],
+    # Keelstone (#69): the budget threshold the owners and admins were warned of in a month; written
+    # by the platform only, in the statement that queues the warnings.
+    "budget_warnings": [Policy("SELECT", using=_ORG_ADMIN)],
     # Append-only for the application: it records, only system code reads.
     # Written, never read, by the application login: an entry names its own actor, or the
     # organization of the API key that acts. Read by the platform administration only.
@@ -799,7 +802,7 @@ POLICIES: dict[str, list[Policy]] = {
 
 # Keelstone (block B): tables the application login only reads. It is granted SELECT and nothing
 # else, on top of policies that allow nothing else: the rows are written by system sessions.
-READ_ONLY_TABLES = frozenset({"usage_events", "usage_daily", "turn_starts"})
+READ_ONLY_TABLES = frozenset({"usage_events", "usage_daily", "turn_starts", "budget_warnings"})
 
 # Columns the application login cannot read. Password hashes are read by sign-in, reset and
 # linking, which run in system sessions; a password change reads the user's own hash through a

@@ -1,0 +1,14 @@
+Subject: [[org_name]] ha esaurito il budget mensile di token su [[app_name]]
+
+Ciao [[name]],
+
+L'organizzazione [[org_name]] ha esaurito il budget mensile di [[budget]] token per i turni dell'agente.
+
+I nuovi turni dell'agente vengono rifiutati fino al rinnovo del budget il [[resets_at]], o finché un owner o un admin non lo aumenta. I turni già in corso terminano.
+
+Verifica l'utilizzo e il budget:
+[[usage_url]]
+
+Ricevi questo avviso perché sei owner o admin di [[org_name]]. Ogni avviso viene inviato una volta al mese per ciascun budget.
+
+Il team di [[app_name]]

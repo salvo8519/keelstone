@@ -62,6 +62,7 @@ from app.services.member import MEMBERSHIP_SUSPENDED
 {%- endif %}
 {%- if enable_teams and use_postgresql %}
 from app.core.logging import acting_admin_var
+from app.core.utc_calendar import utc_text
 from app.db.session import system_session
 from app.db.tenancy import bound_organization
 from app.repositories import conversation_repo
@@ -126,7 +127,8 @@ class AgentError(StrEnum):
     READ_ONLY = "read_only"
     # Keelstone (block B, #69, maintainer decisions): the organization has used its monthly token
     # budget, or the user has started the turns allowed per day in it; the event says when the
-    # limit renews (``resets_at``). Codes of app/services/usage_limits.py (``LimitReached``).
+    # limit renews (``resets_at``). Refused by ``limit_refusal``, from the ``Admission`` of
+    # app/services/usage_limits.py.
     BUDGET_EXHAUSTED = "budget_exhausted"
     TURN_QUOTA_EXHAUSTED = "turn_quota_exhausted"
 
@@ -633,6 +635,10 @@ async def limit_refusal(organization_id: UUID | str, user_id: Any, start: _TurnS
         return TurnRefused(AgentError.TURN_FAILED)
     start.start_id = admission.start_id
     if admission.budget_resets_at is not None:
+        # Keelstone (#69): a budget used up with no call left to tell it (a platform default or cap
+        # lowered below the month's usage) is told here. Runs on every turn the budget refuses:
+        # one statement when nothing changes, and a threshold already told is not told again.
+        await usage_limits.recheck_budget(organization_id)
         return _limit_refused(AgentError.BUDGET_EXHAUSTED, admission.budget_resets_at)
     if admission.quota_resets_at is not None:
         return _limit_refused(AgentError.TURN_QUOTA_EXHAUSTED, admission.quota_resets_at)
@@ -641,7 +647,7 @@ async def limit_refusal(organization_id: UUID | str, user_id: Any, start: _TurnS
 
 def _limit_refused(code: AgentError, resets_at: datetime) -> TurnRefused:
     return TurnRefused(
-        code, values={"resets_at": f"{resets_at:%Y-%m-%d %H:%M} UTC"}, resets_at=resets_at.isoformat()
+        code, values={"resets_at": utc_text(resets_at)}, resets_at=resets_at.isoformat()
     )
 
 

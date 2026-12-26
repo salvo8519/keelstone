@@ -28,6 +28,13 @@ DEFAULT_DAILY_TURNS_PER_USER = 200
 # refuses new turns.
 WARNING_THRESHOLDS = (80, 100)
 EXHAUSTED = WARNING_THRESHOLDS[-1]
+# Recorded for a month when the budget in force changes to one under which no threshold is
+# reached yet: the first threshold crossed under it is told (``budget_warnings``).
+NO_THRESHOLD = 0
+# The outbox kind of the e-mail that tells the owners and admins of an organization that its
+# budget of the month reached a threshold: each threshold once per organization, month and
+# budget in force (``budget_warnings``, app/services/usage_limits.py, ``warn_on_budget``).
+BUDGET_WARNING_KIND = "usage.budget_warning"
 
 
 # The platform operator may cap what owners and admins set (``USAGE_MONTHLY_BUDGET_CAP``,

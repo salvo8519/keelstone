@@ -1,0 +1,14 @@
+Subject: [[org_name]] has used [[threshold]]% of its monthly token budget on [[app_name]]
+
+Hi [[name]],
+
+The organization [[org_name]] has used [[threshold]]% of its monthly budget of [[budget]] tokens for agent turns.
+
+When the budget is used up, new agent turns are refused until it renews on [[resets_at]], or until an owner or admin raises it.
+
+Review the usage and the budget:
+[[usage_url]]
+
+You receive this warning because you are an owner or admin of [[org_name]]. Each warning is sent once a month for each budget.
+
+— The [[app_name]] Team

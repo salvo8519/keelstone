@@ -36,17 +36,20 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import usage_limits
 from app.core.api_keys import EXPIRY_REMINDER_KIND
 from app.core.config import settings
 from app.core.security import EMAIL_CHANGE_TTL, MAGIC_LINK_TTL, PASSWORD_RESET_TTL, create_email_change_token
+from app.core.utc_calendar import utc_text
 from app.db.models.organization import ORG_MANAGER_ROLES
 from app.db.models.user import User
 from app.db.tenancy import KEY_CREATOR_NOTICE
-from app.repositories import api_key_repo, member_repo, organization_repo, user_repo
+from app.repositories import api_key_repo, member_repo, organization_repo, usage_event_repo, user_repo
 from app.services.api_key import ApiKeyService
 from app.services.email.providers.base import SendResult
 from app.services.email.service import EmailKey, EmailService, frontend_link, frontend_page, get_email_service
 from app.services.outbox import HANDLER_TIMEOUT, NOTICE_MAX_ATTEMPTS, Delivery, Discard, EventKind, Send, enqueue
+from app.services.usage_limits import budget_in_force
 
 KIND_PREFIX = "account_email."
 # The least lifetime a link must have left when it is sent: time for the message to arrive and
@@ -309,13 +312,24 @@ async def _prepare_account_deletion_scheduled(db: AsyncSession, delivery: Delive
     return send
 
 
+async def _notice_recipient(db: AsyncSession, user_id: UUID) -> User:
+    """Keelstone: the recipient of a notice about an organization, if its account is active and
+    its address verified (security review of #69: anyone may register an address, so a notice
+    about an organization goes only to an address its holder proved); Discard otherwise."""
+    user = await user_repo.get_by_id(db, user_id)
+    if user is None or not user.is_active or not user.email_verified:
+        raise Discard("the recipient no longer manages the organization in force")
+    return user
+
+
 async def _manager_in_force(db: AsyncSession, organization_id: UUID, user_id: UUID) -> User:
-    """Keelstone (block C): the recipient of a notice about the organization's API keys, if it is
-    still an active owner or administrator in force (``member_repo.get``, the rule of a membership
-    in force); Discard otherwise."""
-    manager = await user_repo.get_by_id(db, user_id)
-    membership = await member_repo.get(db, organization_id=organization_id, user_id=user_id) if manager else None
-    if manager is None or not manager.is_active or membership is None or membership.role not in ORG_MANAGER_ROLES:
+    """Keelstone (block C): the recipient of a notice about the organization (its API keys, its
+    budget), if it is still an owner or administrator in force (``member_repo.get``, the rule of a
+    membership in force) with an active account and a verified address
+    (``_notice_recipient``); Discard otherwise."""
+    manager = await _notice_recipient(db, user_id)
+    membership = await member_repo.get(db, organization_id=organization_id, user_id=user_id)
+    if membership is None or membership.role not in ORG_MANAGER_ROLES:
         raise Discard("the recipient no longer manages the organization in force")
     return manager
 
@@ -371,9 +385,7 @@ async def _prepare_api_key_expiring(db: AsyncSession, delivery: Delivery) -> Sen
     time zone (``TIMEZONE``)."""
     event = delivery.payload
     recipient_id = UUID(event["user_id"])
-    manager = await user_repo.get_by_id(db, recipient_id)
-    if manager is None or not manager.is_active:
-        raise Discard("the recipient no longer manages the organization in force")
+    manager = await _notice_recipient(db, recipient_id)
     now, zone = datetime.now(UTC), ZoneInfo(settings.TIMEZONE)
     managed: dict[UUID, str | None] = {}
     lines = []
@@ -417,6 +429,53 @@ async def _prepare_api_key_expiring(db: AsyncSession, delivery: Delivery) -> Sen
     return send
 
 
+async def _prepare_budget_warning(db: AsyncSession, delivery: Delivery) -> Send:
+    """Keelstone (#69): the warning that the organization's tokens of the month reached a
+    threshold of its budget (``usage_limits.warn_on_budget``). Sent only to an owner or
+    administrator in force with an active account (``_manager_in_force``), only within the month
+    it is about, only while the budget in force is the one of the warning (a budget changed
+    meanwhile is evaluated afresh, ``usage_limits.warn_on_budget``) and the threshold is still
+    reached. States the budget in force and when it renews, in UTC, and no
+    usage beyond the threshold. Written in the recipient's language, or the organization's."""
+    event = delivery.payload
+    organization_id, threshold = UUID(event["organization_id"]), int(event["threshold"])
+    manager = await _manager_in_force(db, organization_id, UUID(event["user_id"]))
+    organization = await organization_repo.get_by_id(db, organization_id)
+    now = datetime.now(UTC)
+    month = usage_limits.month_start(now).date()
+    if organization is None:
+        raise Discard("the organization no longer exists")
+    if event["month"] != month.isoformat():
+        raise Discard("the budget of that month has renewed")
+    budget = budget_in_force(organization)
+    if budget != int(event["budget"]):
+        # The thresholds are evaluated afresh for the budget in force (warn_on_budget).
+        raise Discard("the budget in force is no longer the one of the warning")
+    reached = usage_limits.threshold_reached(await usage_event_repo.tokens_since(db, organization_id, month), budget)
+    if reached is None or reached < threshold:
+        raise Discard("the threshold is no longer reached with the budget in force")
+    recipient = _recipient(manager)
+    language = EmailService.language(manager.locale or organization.default_locale)
+
+    async def send() -> None:
+        _accepted(
+            await get_email_service().send_budget_warning(
+                to=recipient["to"],
+                name=recipient["name"],
+                language=language,
+                delivery_id=str(delivery.id),
+                org_name=organization.name,
+                threshold=threshold,
+                exhausted=threshold >= usage_limits.EXHAUSTED,
+                budget=budget,
+                resets_at=utc_text(usage_limits.budget_resets_at(now)),
+                usage_url=frontend_page("/usage"),
+            )
+        )
+
+    return send
+
+
 EVENT_KINDS: dict[str, EventKind] = {
     kind(EmailKey.WELCOME): EventKind(_prepare_welcome),
     kind(EmailKey.ACCOUNT_EXISTS): EventKind(_prepare_account_exists),
@@ -431,5 +490,6 @@ EVENT_KINDS: dict[str, EventKind] = {
     # The managers decide on keys that outlive their creator's role: retried for days.
     KEY_CREATOR_NOTICE: EventKind(_prepare_key_creator_changed, NOTICE_MAX_ATTEMPTS),
     EXPIRY_REMINDER_KIND: EventKind(_prepare_api_key_expiring),
+    usage_limits.BUDGET_WARNING_KIND: EventKind(_prepare_budget_warning),
 }
 {%- endif %}

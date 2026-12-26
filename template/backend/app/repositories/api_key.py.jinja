@@ -114,9 +114,9 @@ async def queue_expiry_reminders(db: AsyncSession | AsyncConnection, *, now: dat
     reached: a key found a day before its expiry gets that reminder only), and is marked with it in
     the same statement, so it is reminded once per threshold whatever the outbox keeps. Not a key
     revoked or rotated (``revoked_at`` set), nor one whose creator's account deletion is scheduled.
-    Each active owner or administrator in force gets one e-mail listing the due keys of all the
-    organizations they manage; its idempotency key names the recipient and those keys. A key that
-    no manager can be told of is marked all the same. Run by the daily retention task in a system
+    Each active owner or administrator in force with a verified address gets one e-mail listing
+    the due keys of all the organizations they manage; its idempotency key names the recipient and
+    those keys. A key that no manager can be told of is marked all the same. Run by the daily retention task in a system
     transaction; the e-mail checks every key and the recipient again when it is sent
     (app/services/account_emails.py)."""
     # Constants as SQL literals: PostgreSQL infers no type for a parameter of these functions.
@@ -166,7 +166,7 @@ async def queue_expiry_reminders(db: AsyncSession | AsyncConnection, *, now: dat
         .select_from(due)
         .join(OrganizationMember, OrganizationMember.organization_id == due.c.organization_id)
         .join(User, User.id == OrganizationMember.user_id)
-        .where(OrganizationMember.role.in_(ORG_MANAGER_ROLES), in_force(), User.is_active)
+        .where(OrganizationMember.role.in_(ORG_MANAGER_ROLES), in_force(), User.is_active, User.email_verified)
         .group_by(OrganizationMember.user_id)
     )
     result = await db.execute(

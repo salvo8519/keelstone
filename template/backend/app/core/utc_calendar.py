@@ -24,3 +24,9 @@ def midnight(day: date) -> datetime:
 def utc_day(moment: datetime) -> date:
     """The day (UTC) of ``moment``, whatever its time zone."""
     return moment.astimezone(UTC).date()
+
+
+def utc_text(moment: datetime) -> str:
+    """``moment`` as text in UTC to the minute (``2027-01-01 00:00 UTC``): how a message names when
+    a limit renews (Keelstone, #69)."""
+    return f"{moment.astimezone(UTC):%Y-%m-%d %H:%M} UTC"

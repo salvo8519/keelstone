@@ -21,10 +21,25 @@ import re
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import BigInteger, Boolean, Date, DateTime, ForeignKey, Index, Integer, String, false, func, text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    SmallInteger,
+    String,
+    false,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.core.usage_limits import NO_THRESHOLD, WARNING_THRESHOLDS
 from app.core.utc_calendar import add_months, midnight, month_of
 from app.db.base import Base
 
@@ -147,6 +162,47 @@ class TurnStart(Base):
 
     def __repr__(self) -> str:
         return f"<TurnStart(id={self.id}, organization_id={self.organization_id})>"
+
+
+# Keelstone (#69): a warning names one of the thresholds of app/core/usage_limits.py, or none yet
+# under the budget in force.
+BUDGET_WARNING_CONSTRAINT = "threshold"
+BUDGET_WARNING_CHECK = f"threshold IN ({', '.join(str(t) for t in (NO_THRESHOLD, *WARNING_THRESHOLDS))})"
+
+
+class BudgetWarning(Base):
+    """The highest share of its monthly token budget an organization's owners and admins were
+    warned of in one month, and the budget in force it was a share of (Keelstone, #69).
+
+    One row per organization and month (UTC), written by the platform in the transaction that
+    queues the e-mails (``usage_event_repo.record_budget_warning``). A threshold is told when the
+    month's usage crosses it upward under the budget in force: for the same budget each threshold
+    once, whatever the outbox keeps and however many calls end at once. When the budget in force
+    changes, the threshold reached under the new one is recorded with it; it is told only if it is
+    higher than the one recorded, otherwise it is recorded silently (``NO_THRESHOLD`` when none is
+    reached), so a budget raised and used up again is told again, and changing the budget is not a
+    way to send e-mails (maintainer decision, security review of #69). Read by the owners and
+    admins of the organization; kept as long as token usage (``USAGE_RETENTION_MONTHS``).
+    """
+
+    __tablename__ = "budget_warnings"
+    __table_args__ = (
+        CheckConstraint(BUDGET_WARNING_CHECK, name=BUDGET_WARNING_CONSTRAINT),
+        Index("budget_warnings_month_idx", "month"),
+    )
+
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), primary_key=True
+    )
+    # The first day of the month (UTC) whose budget the warning is about.
+    month: Mapped[date] = mapped_column(Date, primary_key=True)
+    threshold: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    # The budget in force, in tokens, that the threshold was a share of.
+    budget: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    warned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    def __repr__(self) -> str:
+        return f"<BudgetWarning(organization_id={self.organization_id}, month={self.month})>"
 
 
 class RetentionRun(Base):

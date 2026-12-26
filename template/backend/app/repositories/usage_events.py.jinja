@@ -13,16 +13,41 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, RowMapping, Subquery, and_, delete, func, select, text, update
+from sqlalchemy import (
+    BigInteger,
+    ColumnElement,
+    Integer,
+    RowMapping,
+    Subquery,
+    Text,
+    and_,
+    case,
+    cast,
+    delete,
+    func,
+    literal,
+    literal_column,
+    or_,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
+{%- if enable_email %}
+from app.core.usage_limits import BUDGET_WARNING_KIND
+{%- endif %}
 from app.core.utc_calendar import midnight
 from app.db.models.api_key import ApiKey
 from app.db.models.conversation import Conversation
-from app.db.models.organization import OrganizationMember
+from app.db.models.organization import {% if enable_email %}ORG_MANAGER_ROLES, {% endif %}Organization, OrganizationMember
+{%- if enable_email %}
+from app.db.models.outbox_event import OutboxEvent
+{%- endif %}
 from app.db.models.usage_event import (
     DEFAULT_PARTITION,
+    BudgetWarning,
     RetentionRun,
     TurnStart,
     UsageDaily,
@@ -35,6 +60,9 @@ from app.db.models.usage_event import (
 )
 from app.db.models.user import User
 from app.db.results import affected_rows
+{%- if enable_email %}
+from app.repositories.member import in_force
+{%- endif %}
 
 _DAILY_TOTALS = ("calls", "input_tokens", "output_tokens", "cached_tokens", "estimated_calls")
 _EVENTS = UsageEvent.__tablename__
@@ -193,6 +221,110 @@ async def delete_turn_start(db: AsyncSession, start_id: UUID) -> None:
 async def delete_turn_starts(db: AsyncConnection, *, before: date) -> int:
     """Delete the turn starts of the days before ``before``."""
     return affected_rows(await db.execute(delete(TurnStart).where(TurnStart.started_at < midnight(before))))
+
+
+# --- Budget warnings (Keelstone, #69) ----------------------------------------------------------
+
+
+async def budget_state(db: AsyncSession, organization_id: UUID, month: date) -> RowMapping | None:
+    """In one statement, what a check of the budget warnings reads: the organization's own budget
+    (``monthly_budget``, None for the platform default), the tokens it used from ``month`` on
+    (``used``, as ``tokens_since``) and the warning recorded for ``month`` (``threshold`` and
+    ``budget``, None when there is none); None when the organization does not exist."""
+    used = (
+        select(func.coalesce(func.sum(UsageDaily.input_tokens + UsageDaily.output_tokens), 0))
+        .where(UsageDaily.organization_id == Organization.id, UsageDaily.day >= month)
+        .scalar_subquery()
+    )
+    query = (
+        select(
+            Organization.monthly_budget, used.label("used"), BudgetWarning.threshold, BudgetWarning.budget
+        )
+        .select_from(Organization)
+        .outerjoin(BudgetWarning, and_(BudgetWarning.organization_id == Organization.id, BudgetWarning.month == month))
+        .where(Organization.id == organization_id)
+    )
+    return (await db.execute(query)).mappings().one_or_none()
+
+
+async def record_budget_warning(
+    db: AsyncSession, *, organization_id: UUID, month: date, threshold: int, budget: int
+) -> bool:
+    """Record ``threshold``, the highest reached in ``month`` under ``budget`` (``NO_THRESHOLD``
+    for none), as one statement; whether it is to be told. An existing row changes when the
+    threshold is higher (told) or the budget differs (recorded silently when the threshold is not
+    higher). Of two transactions recording one warning at once, the second waits for the first's
+    row and then finds it recorded, so each threshold is told once per budget, organization and
+    month; ``warned_at`` moves only when a threshold is told, which the statement returns."""
+    statement = insert(BudgetWarning).values(
+        organization_id=organization_id, month=month, threshold=threshold, budget=budget
+    )
+    told = BudgetWarning.threshold < statement.excluded.threshold
+    statement = statement.on_conflict_do_update(
+        index_elements=[BudgetWarning.organization_id, BudgetWarning.month],
+        set_={
+            "threshold": statement.excluded.threshold,
+            "budget": statement.excluded.budget,
+            "warned_at": case((told, func.now()), else_=BudgetWarning.warned_at),
+        },
+        where=or_(told, BudgetWarning.budget != statement.excluded.budget),
+    ).returning(BudgetWarning.warned_at == func.now())
+    return bool((await db.execute(statement)).scalar_one_or_none())
+{%- if enable_email %}
+
+
+async def queue_budget_warnings(
+    db: AsyncSession, *, organization_id: UUID, month: date, threshold: int, budget: int
+) -> list[UUID]:
+    """One e-mail per active owner or administrator in force of the organization whose address is
+    verified, about ``threshold`` of ``budget`` in ``month``; the ids of the events queued. Idempotent by its key
+    (kind, organization, month, budget, threshold, recipient). The payload names the recipient,
+    the organization, the month, the budget and the threshold only: the e-mail checks the
+    recipient and the budget in force again when it is sent (app/services/account_emails.py)."""
+    # Typed parameters: PostgreSQL infers no type for an argument of these variadic functions.
+    kind = cast(literal(BUDGET_WARNING_KIND), Text)
+    month_text = cast(literal(month.isoformat()), Text)
+    threshold_text = cast(literal(str(threshold)), Text)
+    budget_text = cast(literal(str(budget)), Text)
+    recipients = (
+        select(
+            func.gen_random_uuid(),
+            kind,
+            func.jsonb_build_object(
+                literal_column("'user_id'"), OrganizationMember.user_id,
+                literal_column("'organization_id'"), OrganizationMember.organization_id,
+                literal_column("'month'"), month_text,
+                literal_column("'threshold'"), cast(literal(threshold), Integer),
+                literal_column("'budget'"), cast(literal(budget), BigInteger),
+            ),
+            func.concat_ws(
+                literal_column("':'"), kind, OrganizationMember.organization_id, month_text, budget_text,
+                threshold_text, OrganizationMember.user_id,
+            ),
+        )
+        .select_from(OrganizationMember)
+        .join(User, User.id == OrganizationMember.user_id)
+        .where(
+            OrganizationMember.organization_id == organization_id,
+            OrganizationMember.role.in_(ORG_MANAGER_ROLES),
+            in_force(),
+            User.is_active,
+            User.email_verified,
+        )
+    )
+    result = await db.execute(
+        insert(OutboxEvent)
+        .from_select(["id", "kind", "payload", "idempotency_key"], recipients, include_defaults=False)
+        .on_conflict_do_nothing(index_elements=[OutboxEvent.idempotency_key])
+        .returning(OutboxEvent.id)
+    )
+    return list(result.scalars())
+{%- endif %}
+
+
+async def delete_budget_warnings(db: AsyncConnection, *, before: date) -> int:
+    """Delete the budget warnings of the months before the month of ``before``."""
+    return affected_rows(await db.execute(delete(BudgetWarning).where(BudgetWarning.month < month_of(before))))
 
 
 # --- Reads of one organization's usage (Keelstone, block B) ------------------------------------
