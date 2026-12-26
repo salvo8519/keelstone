@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import Connection, create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
@@ -465,4 +467,33 @@ def test_the_latest_migration_downgrades_and_upgrades_to_the_same_rules(migrated
         "Downgrading the latest migration and upgrading again does not give the catalogue of a fresh"
         " upgrade: the downgrade removes or changes what the upgrade does not apply again.\n\n" + diff
     )
+
+
+def test_the_latest_migration_downgrades_to_a_fresh_upgrade_of_the_revision_before(
+    database: Callable[[], str],
+) -> None:
+    """Keelstone (#108): the downgrade of the latest migration gives the catalogue a database
+    upgraded to the revision before it has (the position of a column added back aside, which the
+    catalogue does not compare)."""
+    config = Config(str(BACKEND / "alembic.ini"))
+    config.set_main_option("script_location", str(BACKEND / "alembic"))
+    head = ScriptDirectory.from_config(config).get_current_head()
+    previous = ScriptDirectory.from_config(config).get_revision(head).down_revision
+    assert isinstance(previous, str), f"the latest migration {head} has no single previous revision"
+    fresh = database()
+    alembic(fresh, "upgrade", previous)
+    downgraded = database()
+    alembic(downgraded, "upgrade", "head")
+    alembic(downgraded, "downgrade", previous)
+    diff = difference(
+        build(fresh).catalogue,
+        build(downgraded).catalogue,
+        f"upgrade {previous}",
+        f"upgrade head, downgrade {previous}",
+    )
+    assert not diff, (
+        "The downgrade of the latest migration does not give the catalogue of a fresh upgrade to the"
+        " revision before it: it leaves, misses or changes rules.\n\n" + diff
+    )
+
 {%- endif %}

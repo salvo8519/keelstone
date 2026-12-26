@@ -80,6 +80,9 @@ logger = logging.getLogger(__name__)
 # Keelstone: how recent a sign-in must be for an account without a password to change its
 # e-mail address (UserService.confirm_identity).
 REAUTHENTICATION_WINDOW = timedelta(minutes=5)
+# Keelstone (#108): the transaction lock under which an account is found to be the first
+# (UserService._is_first_user).
+FIRST_USER_LOCK = "keelstone.first_user"
 
 
 def _claiming_address(user: User, update_data: dict[str, Any]) -> dict[str, Any]:
@@ -144,9 +147,22 @@ class UserService:
             self.background.add_task(outbox.request_delivery, ids)
 {%- endif %}
 
+    async def _count_users(self) -> int:
+        return (await self.db.execute(select(func.count()).select_from(User))).scalar_one()
+
     async def _is_first_user(self) -> bool:
-        count = (await self.db.execute(select(func.count()).select_from(User))).scalar_one()
-        return count == 0
+        """Whether the account being created is the first, which administers the platform.
+
+        Keelstone (#108): two registrations on an empty database each counted no account before
+        the other committed, and both became administrators. While the database has no account,
+        the count is taken again under a transaction lock (FIRST_USER_LOCK), so the second waits
+        for the first to end and counts it. The lock is held until the commit; once an account
+        exists, nothing waits.
+        """
+        if await self._count_users():
+            return False
+        await self.db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(FIRST_USER_LOCK, 0))))
+        return not await self._count_users()
 
     async def get_by_id(self, user_id: UUID) -> User:
         user = await user_repo.get_by_id(self.db, user_id)
@@ -303,10 +319,9 @@ class UserService:
                 details={"email": user_in.email},
             )
 
-        is_first_user = await self._is_first_user()
-
-        # Hashing is deliberately slow: off the event loop.
+        # Hashing is deliberately slow: off the event loop, and before the first-user lock.
         hashed_password = await run_in_threadpool(get_password_hash, user_in.password)
+        is_first_user = await self._is_first_user()
         user = await user_repo.create(
             self.db,
             email=user_in.email,

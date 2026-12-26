@@ -198,13 +198,13 @@ async def update_avatar(db: AsyncSession, user_id: UUID, avatar_url: str) -> Use
 
 async def list_non_admin_ids(db: AsyncSession) -> list[UUID]:
     """Ids of the users without the admin role - those ``delete_non_admins`` removes."""
-    result = await db.execute(select(User.id).where(User.role != "admin"))
+    result = await db.execute(select(User.id).where(User.role != UserRole.ADMIN.value))
     return list(result.scalars().all())
 
 
 async def delete_non_admins(db: AsyncSession) -> int:
     """Bulk-delete users without the admin role. Returns affected row count."""
-    result = await db.execute(sql_delete(User).where(User.role != "admin"))
+    result = await db.execute(sql_delete(User).where(User.role != UserRole.ADMIN.value))
     await db.flush()
     return affected_rows(result)
 

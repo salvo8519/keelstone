@@ -147,8 +147,10 @@ the owner, with `search_path = pg_catalog, <schema>, pg_temp`.
 | `drop_shares_outside_organization`, `drop_unread_kept_conversations` | Definer, volatile | Clean-up after a membership ends | `test_shares_and_links_end_with_the_membership`, the `test_a_kept_conversation_goes_when_*` tests |
 | `hand_over_projects`, `queue_workspace_removal`, `drop_project_members_outside_organization`, `organization_successor`, `drop_project_shares_of`, `queue_key_creator_notices` | System only (`SYSTEM_FUNCTIONS`) | End of a membership: succession, project hand-over, outbox events | `test_a_removed_owner_hands_projects_over_and_does_not_get_them_back`, `test_a_project_passes_to_the_oldest_owner_of_the_organization`, `test_the_owners_are_told_when_the_creator_of_keys_in_force_leaves_or_is_demoted` |
 
-`is_member` and `has_members`, which no policy called, were removed in #108 (`k0030`); the
-downgrade of `k0021`, the only one that reads `has_members`, writes it from frozen text.
+`is_member` and `has_members`, which no policy called, were removed in #108 (`k0030`). Their
+frozen text (`app/db/retired_functions.py`) is what the migrations use: `k0021` creates them, the
+downgrade of `k0030` recreates them with their privileges, and the downgrade of `k0021` writes
+`has_members`, which its rule reads.
 
 The project functions are created in every render, also where no project table exists; they
 check `to_regclass` at run time (`app/db/tenancy.py`, `project_tables_missing`). In four of the
@@ -317,6 +319,7 @@ test of the SQL it generates.
   pattern from the next rules migration only and keep the history as it is (proposed: the
   second, with the test of slice 7 run on all of them).
 - `is_member` and `has_members`: drop them at head, or keep them while a downgrade reads them.
-  Decided: removed; a downgrade that needs one recreates it only there (done, `k0030`).
+  Decided: removed, with exact downgrades (done, `k0030`, frozen text in
+  `app/db/retired_functions.py`).
 - Platform administrator: the role, the `is_app_admin` column, or both required. Decided: the
   role is the single source; the column goes, with a data migration (done, `k0030`).

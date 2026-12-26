@@ -1008,9 +1008,10 @@ class TestMigrations:
     def test_platform_admin_role_migration_and_its_downgrade(self):
         """Keelstone (#108, k0030): the admin role is the only source of platform administration.
         An account had it with the role and the is_app_admin flag together; the upgrade keeps
-        the role of those, gives every other account the user role and drops the flag, with the
-        unused functions is_member and has_members. The downgrade derives the flag from the role,
-        readable and not writable by the application login, as before."""
+        the role of those, gives every other account the user role (and logs how many, without ids
+        or addresses) and drops the flag, with the unused functions is_member and has_members. The
+        downgrade derives the flag from the role, readable and not writable by the application
+        login, and writes the two functions again, as before."""
         from app.db.tenancy import TENANT_ROLE
 
         accounts = {
@@ -1038,7 +1039,7 @@ class TestMigrations:
         assert not flag_column() and unused_functions() == 0
         try:
             self._alembic("downgrade", "k0029_budget_warnings")
-            assert flag_column()
+            assert flag_column() and unused_functions() == 2
             assert self._sql(
                 "SELECT has_column_privilege(:r, 'users', 'is_app_admin', 'SELECT'),"
                 " has_column_privilege(:r, 'users', 'is_app_admin', 'UPDATE')",
@@ -1052,9 +1053,11 @@ class TestMigrations:
                     r=role,
                     f=flag,
                 )
-            self._alembic("upgrade", "head")
+            log = self._alembic("upgrade", "head")
             assert not flag_column() and unused_functions() == 0
             assert roles() == accounts
+            assert "k0030: 1 account(s) had the admin role without is_app_admin" in log, log
+            assert not any(str(user) in log for user in ids.values()), log
             self._alembic("downgrade", "k0029_budget_warnings")
             flags = dict(self._sql("SELECT id, is_app_admin FROM users WHERE id = ANY(:ids)", ids=list(ids.values())))
             assert {key: flags[ids[key]] for key in accounts} == {key: role == "admin" for key, role in accounts.items()}

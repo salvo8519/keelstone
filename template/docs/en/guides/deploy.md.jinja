@@ -20,14 +20,14 @@ For staging or small production:
 cp backend/.env.example backend/.env
 # Edit backend/.env with production values (see ENV_VARS.md)
 
-# 2. Build + start
-docker compose up -d --build
+# 2. Build, migrate, then start (what `make prod` does). The migrations run before the API:
+#    in staging and production it refuses to start on a database behind its code.
+docker compose --env-file backend/.env -f docker-compose.prod.yml build
+docker compose --env-file backend/.env -f docker-compose.prod.yml up -d db
+docker compose --env-file backend/.env -f docker-compose.prod.yml run --rm --no-deps app {{ project_slug }} db upgrade
+docker compose --env-file backend/.env -f docker-compose.prod.yml up -d
 
-# 3. Apply migrations
-docker compose exec app uv run alembic upgrade head
-
-
-# 4. Verify
+# 3. Verify
 curl http://localhost:{{ backend_port }}/api/v1/health
 {% if use_frontend %}# Frontend: http://localhost:{{ frontend_port }}{% endif %}
 ```

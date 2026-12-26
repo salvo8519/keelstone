@@ -36,6 +36,17 @@ define _wait_for_db
 	echo "  the database did not start within 60 seconds; see the logs"; exit 1
 endef
 
+# Keelstone (#108): build the production stack run by $(1), migrate its database, then start it.
+# The API refuses to start on a database behind its code (app/db/migration_state.py), and code
+# that served before its migrations ran could read rules that are not there yet.
+define _start_migrated
+	$(1) build
+	$(1) up -d db
+	$(call _wait_for_db,$(1))
+	$(1) run --rm --no-deps app {{ project_slug }} db upgrade
+	$(1) up -d
+endef
+
 backend/.env:
 	cp backend/.env.example backend/.env
 	@echo "Created backend/.env from backend/.env.example (development values)."
@@ -151,10 +162,8 @@ docker-shell: ## Open a shell in the backend container
 	print(f'QDRANT_API_KEY={t(32)}'){% endif %}" > $@
 	@echo "Generated .env.prod-local with random secrets (ignored by git)."
 
-prod-local: backend/.env .env.prod-local ## Build and start the production stack on localhost (production settings, plain HTTP)
-	$(PROD_LOCAL) up -d --build
-	$(call _wait_for_db,$(PROD_LOCAL))
-	$(PROD_LOCAL) exec -T app {{ project_slug }} db upgrade
+prod-local: backend/.env .env.prod-local ## Build the production stack on localhost, migrate, start it (production settings, plain HTTP)
+	$(call _start_migrated,$(PROD_LOCAL))
 	@echo ""
 	@echo "Production stack running on this machine (ENVIRONMENT=production):"
 	@echo "  API       http://localhost:{{ backend_port }}  (the reference at /docs is off in production)"
@@ -194,11 +203,9 @@ prod-local-clean: ## Remove the local production stack with its volumes (deletes
 
 ##@ Production (Docker Compose with Traefik and TLS, secrets in backend/.env)
 
-prod: ## Build and start the production stack, apply migrations
+prod: ## Build the production stack, apply migrations, then start it
 	@test -f backend/.env || (echo "backend/.env is missing: copy backend/.env.example and set real secrets" && exit 1)
-	$(PROD) up -d --build
-	$(call _wait_for_db,$(PROD))
-	$(PROD) exec -T app {{ project_slug }} db upgrade
+	$(call _start_migrated,$(PROD))
 	@echo "Production stack running behind Traefik (DOMAIN and ACME_EMAIL in backend/.env)."
 
 prod-down: ## Stop the production stack

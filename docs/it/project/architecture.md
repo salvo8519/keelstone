@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: b480c7b9d5fd
+source_hash: 4b3022aa2282
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -154,8 +154,9 @@ girano come il proprietario, con `search_path = pg_catalog, <schema>, pg_temp`.
 | `hand_over_projects`, `queue_workspace_removal`, `drop_project_members_outside_organization`, `organization_successor`, `drop_project_shares_of`, `queue_key_creator_notices` | Solo sistema (`SYSTEM_FUNCTIONS`) | Fine di un'appartenenza: successione, passaggio dei progetti, eventi di outbox | `test_a_removed_owner_hands_projects_over_and_does_not_get_them_back`, `test_a_project_passes_to_the_oldest_owner_of_the_organization`, `test_the_owners_are_told_when_the_creator_of_keys_in_force_leaves_or_is_demoted` |
 
 `is_member` e `has_members`, che nessuna policy chiamava, sono state tolte con la #108
-(`k0030`); il downgrade di `k0021`, l'unico che legge `has_members`, la scrive da un testo
-congelato.
+(`k0030`). Le migrazioni usano il loro testo congelato (`app/db/retired_functions.py`): `k0021`
+le crea, il downgrade di `k0030` le ricrea con i loro privilegi, e il downgrade di `k0021` scrive
+`has_members`, che la sua regola legge.
 
 Le funzioni dei progetti si creano in ogni render, anche dove non esiste nessuna tabella dei
 progetti; controllano `to_regclass` a runtime (`app/db/tenancy.py`, `project_tables_missing`).
@@ -329,7 +330,8 @@ dietro un test golden dell'SQL che genera.
   congelati, oppure applicare lo schema dalla prossima migrazione di regole e lasciare la
   storia com'è (proposta: la seconda, con il test della fetta 7 eseguito su tutte).
 - `is_member` e `has_members`: toglierle in head, oppure tenerle finché un downgrade le legge.
-  Deciso: tolte; un downgrade che ne ha bisogno la ricrea solo lì (fatto, `k0030`).
+  Deciso: tolte, con downgrade esatti (fatto, `k0030`, testo congelato in
+  `app/db/retired_functions.py`).
 - Amministratore della piattaforma: il ruolo, la colonna `is_app_admin`, o entrambi richiesti.
   Deciso: il ruolo è l'unica fonte; la colonna se ne va, con una migrazione dei dati (fatto,
   `k0030`).

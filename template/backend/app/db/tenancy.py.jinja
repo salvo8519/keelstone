@@ -820,8 +820,10 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     # with the application login. The policy limits a user to their own row, and the database
     # refuses to lower it (NON_DECREASING_COLUMNS). The address changes only through its
     # confirmation link, which runs in a system session (UserService.confirm_email_change).
+    # Keelstone (#108): is_app_admin, dropped by k0030, stays listed: the migrations before k0030
+    # apply these rules too, and the application login never wrote the flag in any revision.
     "users": (
-        "role", "is_active", "oauth_provider", "oauth_id", "external_user_id",
+        "role", "is_app_admin", "is_active", "oauth_provider", "oauth_id", "external_user_id",
         "email", "email_verified", "deletion_requested_at", "purge_started_at",
     ),
     # Keelstone (#88): and its project, set at its creation.

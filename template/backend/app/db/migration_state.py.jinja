@@ -1,0 +1,62 @@
+{%- if use_postgresql %}
+"""Keelstone (#108): a deployed API serves only a database migrated to the head of its code.
+
+The rules of the database (row level security, column privileges, the functions of the security
+schema) and the code that relies on them change together, in one release. Code that runs before
+its migrations reads a database that does not have them yet: when k0030 made the admin role the
+only source of platform administration, an account with the role and without the old flag would
+have administered the platform until the migration ran. In a deployed environment
+(``DEPLOYED_ENVIRONMENTS``) the API therefore refuses to start until the revision of the database
+is the head of the code; the deployment runs the migrations first (``make prod``, the init
+container of Kubernetes). Locally and in the tests the schema may come from ``create_all``, with
+no revision, and nothing is read.
+"""
+
+from pathlib import Path
+
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import text
+
+from app.core.config import DEPLOYED_ENVIRONMENTS, settings
+from app.db.session import system_session
+
+BACKEND = Path(__file__).resolve().parents[2]
+
+
+class DatabaseNotMigrated(RuntimeError):
+    """The revision of the database is not the head of the code."""
+
+
+def code_heads() -> frozenset[str]:
+    """The head revisions of the migrations shipped with the code."""
+    config = Config(str(BACKEND / "alembic.ini"))
+    config.set_main_option("script_location", str(BACKEND / "alembic"))
+    return frozenset(ScriptDirectory.from_config(config).get_heads())
+
+
+async def read_revisions() -> frozenset[str]:
+    """The revisions recorded in the database (none before the first migration). The version
+    table is closed to the application login, so the owner login reads it."""
+    async with system_session("startup: revision of the database") as db:
+        if await db.scalar(text("SELECT to_regclass('alembic_version')")) is None:
+            return frozenset()
+        return frozenset((await db.scalars(text("SELECT version_num FROM alembic_version"))).all())
+
+
+def check_revisions(found: frozenset[str]) -> None:
+    """Raise unless ``found`` is the head of the code."""
+    expected = code_heads()
+    if found != expected:
+        raise DatabaseNotMigrated(
+            f"The database is at {sorted(found) or 'no revision'} and the code needs {sorted(expected)}:"
+            " run the migrations (db upgrade) before starting the API."
+        )
+
+
+async def ensure_migrated() -> None:
+    """In a deployed environment, raise unless the database is at the head of the code."""
+    if settings.ENVIRONMENT not in DEPLOYED_ENVIRONMENTS:
+        return
+    check_revisions(await read_revisions())
+{%- endif %}

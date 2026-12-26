@@ -7,6 +7,8 @@ admin role alone, written only by administrators (#108: the ``is_app_admin`` fla
 of the same rule, is gone).
 """
 
+import asyncio
+
 import pytest
 {%- if enable_pagination %}
 from fastapi_pagination import Params, set_params
@@ -54,6 +56,25 @@ async def test_registering_with_an_admin_role_creates_a_plain_user(db) -> None:
     eve = await service.register(UserRegister.model_validate(payload))
     assert eve.role == "user"
     assert not eve.has_role(UserRole.ADMIN)
+
+
+async def test_two_first_sign_ups_at_once_make_one_administrator() -> None:
+    """The first account administers the platform. Two registrations on an empty database each
+    counted no account before the other committed, and both became administrators: the second
+    count now waits for the first registration to end."""
+    await require_postgres("platform administration")
+    async with segregated_database() as database, database.system() as first, database.system() as second:
+        ada = await UserService(first).register(UserRegister(email="ada@example.com", password="password123"))
+        racing = asyncio.create_task(
+            UserService(second).register(UserRegister(email="bob@example.com", password="password123"))
+        )
+        await asyncio.sleep(1)
+        waited = not racing.done()
+        await first.commit()
+        bob = await racing
+        await second.commit()
+    assert (ada.role, bob.role) == (UserRole.ADMIN.value, UserRole.USER.value)
+    assert waited, "the second registration did not wait for the first"
 
 
 async def test_administrators_grant_and_revoke_the_platform_role(db) -> None:

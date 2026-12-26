@@ -120,6 +120,30 @@ spec:
 {%- endif %}
     spec:
 {{- media_pod() }}
+      # Keelstone (#108): the migrations run before the API starts. The API refuses to start on a
+      # database behind its code (app/db/migration_state.py); with one replica and the Recreate
+      # strategy, no pod of the previous release serves while they run.
+      initContainers:
+        - name: migrate
+          image: {{ project_slug }}:latest
+          imagePullPolicy: Always
+          command: ["{{ project_slug }}", "db", "upgrade"]
+          envFrom:
+            - configMapRef:
+                name: {{ dns_name }}-config
+            - secretRef:
+                name: {{ dns_name }}-secrets
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: {{ container_uid }}
+            allowPrivilegeEscalation: false
       containers:
         - name: backend
           image: {{ project_slug }}:latest

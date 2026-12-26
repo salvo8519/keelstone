@@ -29,6 +29,9 @@ from app.api.router import api_router
 from app.api.routes.v1.agent import AGENT_WEBSOCKET_PATH
 {%- endif %}
 from app.core.config import settings
+{%- if use_postgresql %}
+from app.db.migration_state import ensure_migrated
+{%- endif %}
 from app.db.session import close_db, get_db_context
 {%- if enable_teams and use_postgresql %}
 from app.services import usage_metering
@@ -153,6 +156,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[{% if enable_redis or enable_
     """
 {%- if enable_redis or enable_rag or use_telegram or use_slack %}
     state: LifespanState = {}
+{%- endif %}
+{%- if use_postgresql %}
+    # Keelstone (#108): a deployed API does not serve a database behind its code.
+    await ensure_migrated()
 {%- endif %}
 {%- if enable_logfire %}
     setup_logfire()
