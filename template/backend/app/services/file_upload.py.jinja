@@ -6,11 +6,11 @@ import contextvars
 import functools
 import io
 import logging
+import os
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 {%- if use_all_pdf_parsers or use_llamaparse %}
-import os
 import tempfile
 {%- endif %}
 
@@ -45,6 +45,13 @@ def parse_executor() -> ThreadPoolExecutor:
     thread busy waits in the queue of the pool without holding the event loop.
     """
     return ThreadPoolExecutor(max_workers=settings.UPLOAD_PARSE_CONCURRENCY, thread_name_prefix="upload-parse")
+
+
+# A process forked after the pool was created (a server that forks its workers after importing
+# the application) inherits the pool but not its threads: its parses would wait forever. The
+# child starts with no pool and creates its own at its first parse.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=parse_executor.cache_clear)
 
 
 async def run_parser(parser: Callable[..., str | None], *args: Any) -> str | None:
