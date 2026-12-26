@@ -11,16 +11,15 @@ from pathlib import Path
 import pytest
 import yaml
 from affected import TYPE_CHECKED_ANSWERS, backend_tests_from_env
-from conftest import ROOT, Render
+from conftest import ROOT, RUFF_COMMAND, Render
 from test_docs_site import assert_inter_is_served, google_font_references
-from test_render import RUFF_COMMAND
 
 pytestmark = pytest.mark.generated
 
 # As the generated CI and the backend image install: from uv.lock only, which fails on drift.
 SYNC = ["uv", "sync", "--locked", "--quiet"]
 # The lint of the generated Makefile and pipelines, run from the project root: every Python
-# file, no paths, so the migrations and scripts/ are linted too (RUFF_COMMAND and
+# file, no paths, so the migrations and scripts/ are linted too (RUFF_COMMAND in conftest.py,
 # test_lint_covers_the_whole_project in tests/test_render.py).
 RUFF_CHECK = [*RUFF_COMMAND.split(), "check"]
 RUFF_FORMAT_CHECK = [*RUFF_COMMAND.split(), "format", "--check"]

@@ -273,13 +273,13 @@ test: ## Run the backend tests (PostgreSQL tests need a database: make docker-db
 test-cov: ## Run the backend tests with a coverage report (htmlcov/)
 	uv run --directory backend pytest tests/ -v --cov=app --cov-report=html --cov-report=term-missing
 
-lint: ## Lint, format check and type check of the backend; versions in step with VERSION
+lint: ## Lint and format check of the project, type check of the backend; versions in step with VERSION
 	python3 scripts/version.py check
 	uv run --project backend ruff check
 	uv run --project backend ruff format --check
 	uv run --directory backend ty check
 
-format: ## Format the backend and apply safe lint fixes
+format: ## Format the project and apply safe lint fixes
 	uv run --project backend ruff format
 	uv run --project backend ruff check --fix
 

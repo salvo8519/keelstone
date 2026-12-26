@@ -25,7 +25,7 @@ docker compose up
 
 ## Code style
 
-- **Python:** ruff (`uv run ruff check . --fix && uv run ruff format .`). Line length 100 (`[tool.ruff]` in `backend/pyproject.toml`).
+- **Python:** ruff, from the project root: `make format`, then `make lint`. One rule set, `[tool.ruff]` in `backend/pyproject.toml` (line length included); the root `ruff.toml` extends it to `scripts/`.
 - **Type hints:** modern syntax (`str | None`, `list[X]`, `dict[str, Any]`). Use `Annotated[T, Depends(...)]` for DI in route signatures.
 {%- if use_frontend %}
 - **TypeScript:** strict mode, no `any` unless typed external API. ESLint + Prettier (run `bun run lint`).
@@ -68,13 +68,13 @@ See `docs/en/guides/architecture.md` for the full layered architecture rules.
 
 ## Pre-commit
 
-Configured via `.pre-commit-config.yaml`. Install once:
+Configured in `backend/.pre-commit-config.yaml`; `make install` installs the hooks, or once:
 
 ```bash
-uv run pre-commit install
+uv run --directory backend pre-commit install
 ```
 
-Will run ruff + (frontend lint if present) on every commit. Bypass with `--no-verify` only when fixing a hook bug.
+On every commit: whitespace, YAML, TOML and secret checks, then ruff and ty with the versions of `backend/uv.lock`, as `make lint` runs them. Bypass with `--no-verify` only when fixing a hook bug.
 {%- endif %}
 
 ## Container images
@@ -106,7 +106,7 @@ when their tag changes.
 
 ## Pull-request checklist
 
-- [ ] `uv run ruff check . && uv run ruff format --check .` clean
+- [ ] `make lint` clean
 {%- if use_frontend %}
 - [ ] `cd frontend && bunx tsc --noEmit` clean
 {%- endif %}

@@ -6,8 +6,14 @@
 # both CI pipelines run ruff from the project root on the whole project; files under backend/
 # take backend/pyproject.toml, every other Python file takes this file.
 extend = "backend/pyproject.toml"
+# The GitLab pipeline keeps its uv and pip caches in the project directory (UV_CACHE_DIR and
+# PIP_CACHE_DIR in .gitlab-ci.yml, under .cache/): installed packages, not project code.
+extend-exclude = [".cache"]
 
 [lint.extend-per-file-ignores]
-# Development tools that run git, towncrier and zensical from the PATH, with arguments from
-# the repository and its lock files, never from a request.
-"scripts/**" = ["S603", "S607"]
+# Development tools that start programs with arguments from the repository and its lock files,
+# never from a request: agent_skills.py runs git and the interpreter a skill of
+# skills.lock.toml names (S603), docs.py runs git-cliff, towncrier and zensical (S603, S607:
+# found on the PATH, as installed by uv sync).
+"scripts/agent_skills.py" = ["S603", "S607"]
+"scripts/docs.py" = ["S603", "S607"]

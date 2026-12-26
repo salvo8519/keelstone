@@ -14,6 +14,8 @@ from copier import run_copy
 ROOT = Path(__file__).resolve().parents[1]
 
 Render = Callable[[dict[str, Any]], Path]
+# The one ruff command of a generated project: from its root, with the ruff of backend/uv.lock.
+RUFF_COMMAND = "uv run --project backend ruff"
 
 
 @pytest.fixture(scope="session")
