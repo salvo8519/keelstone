@@ -355,6 +355,11 @@ build-backend = "hatchling.build"
 packages = ["app", "cli"]
 
 [tool.ruff]
+# Keelstone: the one rule set of the project. `make lint`, `make format` and both CI pipelines
+# run ruff from the project root with no paths, on every Python file (migrations and scripts/
+# included); ruff.toml at the root extends this table for the files outside backend/.
+# Python only: the code blocks of the guides are excerpts, not modules.
+include = ["*.py", "*.pyi", "**/pyproject.toml"]
 target-version = "py311"
 line-length = 100
 

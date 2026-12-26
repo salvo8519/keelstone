@@ -12,5 +12,5 @@ Fix the issue: $ARGUMENTS
    - `db.flush()` in repositories (not `commit`)
    - Type hints on all changed signatures
 5. **Test** — run `cd backend && uv run pytest` to verify no regressions
-6. **Lint** — run `cd backend && uv run ruff check . --fix && uv run ruff format .`
+6. **Lint** — run `make format` and `make lint` from the project root
 7. **Summary** — explain what was changed and why

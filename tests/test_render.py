@@ -20,7 +20,7 @@ import pytest
 import yaml
 from backend_versions import CUTOFF_FORMAT, cooldown_days, cutoff
 from check_style import FORBIDDEN
-from conftest import Render
+from conftest import RUFF_COMMAND, Render
 
 from copier import run_copy
 
@@ -377,6 +377,97 @@ def test_pipelines_call_existing_make_targets(render: Render, case: str) -> None
     assert called <= targets, called - targets
     if CASES[case].get("enable_docker", True):
         assert {"prod-local", "prod-local-check", "prod-local-clean"} <= called, called
+
+
+# The ruff commands a gate may run, as (subcommand, flags): no paths, no option that narrows the
+# scope. `make format` writes; every gate checks.
+ALLOWED_RUFF = {("check", ()), ("check", ("--fix",)), ("format", ()), ("format", ("--check",))}
+GATE_RUFF = {("check", ()), ("format", ("--check",))}
+# A command, not a step name: `uv run --project backend ruff <check|format> [flags]`.
+RUFF_LINE = re.compile(r"^(?!\s*-?\s*name:).*\bruff (check|format)\b(.*)$")
+# Directories ruff skips by default that a project or its CI may hold (.cache: UV_CACHE_DIR of
+# the GitLab pipeline, excluded by the root ruff.toml).
+NOT_PROJECT_CODE = {".git", ".venv", "node_modules", ".cache"}
+
+
+def _ruff_commands(path: Path) -> list[tuple[str, str, tuple[str, ...]]]:
+    """(line, subcommand, arguments) of every ruff command in a Makefile or pipeline."""
+    return [
+        (line.strip(), match.group(1), tuple(match.group(2).split()))
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if (match := RUFF_LINE.search(line))
+    ]
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_lint_covers_the_whole_project(render: Render, case: str) -> None:
+    """Every ruff command of the Makefile and the pipelines lints every Python file of the project.
+
+    No command names directories or narrows the scope: each runs from the project root, so the
+    migrations, scripts/ and any directory added later are linted by every gate (k0030 once
+    shipped two S608 findings past a list of paths). One rule set: ruff.toml at the root extends
+    the backend's.
+    """
+    project = render(answers(case))
+    makefile = project / "Makefile"
+    workflows = sorted((project / ".github" / "workflows").glob("*.yml"))
+    gitlab = project / ".gitlab-ci.yml"
+    # Each gate checks and format-checks on its own: a step removed from one file fails here.
+    gates = [makefile, gitlab if gitlab.is_file() else project / ".github/workflows/ci.yml"]
+    for path in [makefile, *workflows, *([gitlab] if gitlab.is_file() else [])]:
+        commands = _ruff_commands(path)
+        if path in gates:
+            assert {(kind, args) for _, kind, args in commands} >= GATE_RUFF, (path.name, commands)
+        for line, kind, args in commands:
+            assert f"{RUFF_COMMAND} {kind}" in line, (path.name, line)
+            assert (kind, args) in ALLOWED_RUFF, (path.name, line)
+            # GitLab jobs start in backend/ (.python_base): the lint goes back to the root first.
+            if path == gitlab:
+                assert line.startswith('- cd "$CI_PROJECT_DIR" && '), line
+    root = tomllib.loads((project / "ruff.toml").read_text(encoding="utf-8"))
+    assert root["extend"] == "backend/pyproject.toml"
+    # What ruff lints from the root, with the configuration of the project: every Python file.
+    listed = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--show-files"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    linted = {
+        Path(line.strip()).resolve().relative_to(project.resolve())
+        for line in listed.splitlines()
+        if line.strip().endswith(".py")
+    }
+    expected = {
+        path.relative_to(project)
+        for path in project.rglob("*.py")
+        if not NOT_PROJECT_CODE & set(path.relative_to(project).parts)
+    }
+    assert {Path("scripts/version.py"), Path("backend/alembic/env.py")} <= expected
+    assert linted == expected, (expected - linted, linted - expected)
+
+
+def test_pre_commit_runs_the_locked_tools_of_make_lint(render: Render) -> None:
+    """The ruff and ty hooks run the tools of backend/uv.lock, as `make lint` does: a pinned hook
+    repository is a second source of versions (it held ruff 0.15 under a 0.17 lock)."""
+    config = yaml.safe_load(
+        (render(answers("defaults")) / "backend" / ".pre-commit-config.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    repos = {repo["repo"] for repo in config["repos"]}
+    assert not {r for r in repos if "astral-sh" in r}, repos
+    hooks = {
+        hook["id"]: hook
+        for repo in config["repos"]
+        if repo["repo"] == "local"
+        for hook in repo["hooks"]
+    }
+    assert hooks["ruff"]["entry"].startswith(f"{RUFF_COMMAND} check --fix"), hooks["ruff"]
+    assert hooks["ruff-format"]["entry"].startswith(f"{RUFF_COMMAND} format"), hooks["ruff-format"]
+    assert hooks["ty"]["entry"] == "uv run --directory backend ty check", hooks["ty"]
+    assert all(hook["language"] == "system" for hook in hooks.values()), hooks
 
 
 def test_repository_ci_uses_the_tool_versions_of_the_template() -> None:

@@ -37,4 +37,4 @@ Follow the project's layered architecture. Create files in this order:
 
 9. **Test** (`backend/tests/`): mirror source structure
 
-10. Lint: `cd backend && uv run ruff check . --fix && uv run ruff format .`
+10. Lint: `make format` and `make lint` from the project root

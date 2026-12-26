@@ -174,6 +174,8 @@ TEMPLATE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("template/scripts/agent_skills.py", ()),
     ("template/scripts/version.py", ()),
     ("template/scripts/export_demo_html.py.jinja", ()),
+    # The ruff rules of scripts/: the lint of the backend check covers the whole project.
+    ("template/ruff.toml.jinja", ()),
 )
 # Outside template/ and SHARED: the documentation of the repository, its process tooling and
 # the render tests. They do not reach a generated project.

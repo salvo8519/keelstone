@@ -36,6 +36,13 @@ def test_a_frontend_change_runs_the_frontend_without_backend_tests() -> None:
     assert result.backend_tests == set()
 
 
+def test_the_root_lint_rules_run_the_backend_lint() -> None:
+    """The backend check lints the whole project, scripts/ included (#108)."""
+    result = plan(["template/ruff.toml.jinja"])
+    assert result.checks == {"backend"}
+    assert result.backend_tests == set()
+
+
 def test_the_generated_client_runs_the_contract() -> None:
     assert "contract" in plan(["template/frontend/src/client/sdk.gen.ts"]).checks
 

@@ -23,7 +23,7 @@ cd backend
 uv run uvicorn app.main:app --reload --port {{ backend_port }}
 uv run pytest
 uv run pytest tests/test_file.py::test_name -v
-uv run ruff check . --fix && uv run ruff format .
+make -C .. format lint   # from the project root: ruff on every Python file, ty on the backend
 uv run ty check
 
 # Database migrations
