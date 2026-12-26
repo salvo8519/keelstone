@@ -42,8 +42,11 @@ from app.services.rag.models import SearchResult
 from app.services.rag.retrieval import RetrievalService
 from app.services.rag.tenancy import TenantFilter
 {%- if enable_teams and use_jwt %}
-from app.services import usage_metering
+from app.services import usage_limits, usage_metering
 from app.services.knowledge_base import ORGANIZATION_INTEGRATIONS
+{%- if enable_rate_limiting %}
+from app.services.rate_limit import RateLimitCategory, check_rate_limit, client_ip, member_key
+{%- endif %}
 {%- endif %}
 from app.schemas.rag import (
     RAGCollectionInfo,
@@ -201,6 +204,7 @@ async def list_documents(
 async def search_documents(
     request: RAGSearchRequest,
 {%- if enable_teams and use_jwt %}
+    http_request: Request,
     # First: the caller and its scope are checked before the retrieval services are built.
     caller: ReadsKnowledge,
     retrieval_service: RetrievalSvc,
@@ -234,7 +238,18 @@ async def search_documents(
         raise NotFoundError(message="Collection not found")
 {%- endif %}
 {%- if enable_teams and use_jwt %}
-    # Keelstone (#88): the query's embedding is the usage of the organization the request acts in.
+{%- if enable_rate_limiting %}
+    # Keelstone (#88): a person's searches, per organization; an API key has its own limit.
+    if caller.user is not None:
+        await check_rate_limit(
+            category=RateLimitCategory.RAG_SEARCH,
+            client_ip=client_ip(http_request),
+            user_id=member_key(caller.organization_id, caller.user.id),
+        )
+{%- endif %}
+    # Keelstone (#88): no search for an organization that used its monthly budget (429), and the
+    # query's embedding is the usage of the organization the request acts in.
+    await usage_limits.require_budget(caller.organization_id)
     async with usage_metering.metered_work(
         caller.organization_id, user_id=caller.user_id, api_key_id=caller.api_key_id
     ):

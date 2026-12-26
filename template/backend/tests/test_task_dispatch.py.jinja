@@ -16,6 +16,10 @@ from app.services import rag_document as module
 from app.services.rag_document import RAGDocumentService
 from app.services.stored_object import ObjectOwner
 from app.worker.tasks import rag_tasks
+{%- if enable_teams and use_jwt and use_postgresql %}
+
+pytestmark = pytest.mark.usefixtures("budget_left")
+{%- endif %}
 
 
 def _service_with_stored_object(monkeypatch: pytest.MonkeyPatch) -> RAGDocumentService:

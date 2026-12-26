@@ -111,6 +111,13 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+def member_key(organization_id: object, user_id: object) -> str:
+    """Keelstone (#88): the "user" bucket of a person acting in an organization. A person in two
+    organizations is a separate user in each, so their calls in one do not use up the limit of
+    the other."""
+    return f"{organization_id}:{user_id}"
+
+
 async def check_rate_limit(
     *,
     category: str,

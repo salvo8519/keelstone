@@ -656,6 +656,9 @@ msgstr ""
 "Hai avviato i turni con l'agente consentiti al giorno in questa "
 "organizzazione. I nuovi turni ripartono dal {resets_at}."
 
+msgid "This organization has used its monthly token budget"
+msgstr "Questa organizzazione ha esaurito il budget mensile di token"
+
 msgid "There is no pending action to resume."
 msgstr "Non ci sono azioni in sospeso da riprendere."
 

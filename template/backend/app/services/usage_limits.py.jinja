@@ -19,6 +19,7 @@ platform writes turn starts.
 """
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
@@ -31,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import usage_limits
 from app.core.audit import record_audit
 from app.core.config import settings
-from app.core.exceptions import NotFoundError, ValidationError
+from app.core.exceptions import BudgetExhaustedError, NotFoundError, ValidationError
 from app.db.models.organization import Organization
 from app.db.session import SessionFactory, system_session
 from app.repositories import organization_repo, usage_event_repo
@@ -89,9 +90,8 @@ async def admit_turn(
         if organization is None:
             # The turn's organization was checked a moment ago: a failure, which refuses the turn.
             raise LookupError("the organization of the turn was not found")
-        used = await usage_event_repo.tokens_since(db, organization_id, usage_limits.month_start(now).date())
-        if usage_limits.threshold_reached(used, budget_in_force(organization)) == usage_limits.EXHAUSTED:
-            return Admission(budget_resets_at=usage_limits.budget_resets_at(now))
+        if budget_resets := await _budget_used_up(db, organization, now):
+            return Admission(budget_resets_at=budget_resets)
         await usage_event_repo.lock_turns(db, organization_id, user_id)
         turns = await usage_event_repo.turns_since(db, organization_id, user_id, usage_limits.day_start(now))
         if turns >= daily_turns_in_force(organization):
@@ -100,6 +100,43 @@ async def admit_turn(
             db, organization_id=organization_id, user_id=user_id, turn_id=turn_id
         )
     return Admission(start_id=start_id)
+
+
+async def _budget_used_up(db: AsyncSession, organization: Organization, now: datetime) -> datetime | None:
+    """When the budget in force renews, if the organization has used it this month; else None."""
+    used = await usage_event_repo.tokens_since(db, organization.id, usage_limits.month_start(now).date())
+    if usage_limits.threshold_reached(used, budget_in_force(organization)) == usage_limits.EXHAUSTED:
+        return usage_limits.budget_resets_at(now)
+    return None
+
+
+async def budget_renewal(organization_id: UUID | str, *, now: datetime | None = None) -> datetime | None:
+    """When the monthly budget of the organization renews, if it is used up; else None. The owners
+    are told as on a refused turn (``recheck_budget``)."""
+    now = now or datetime.now(UTC)
+    organization_id = UUID(str(organization_id))
+    async with system_session("usage: budget of new work") as db:
+        organization = await organization_repo.get_by_id(db, organization_id)
+        resets_at = None if organization is None else await _budget_used_up(db, organization, now)
+    if resets_at is not None:
+        await recheck_budget(organization_id)
+    return resets_at
+
+
+async def require_budget(organization_id: UUID | str, *, now: datetime | None = None) -> None:
+    """Keelstone (#88, maintainer decision): refuse new work that calls a model for the
+    organization outside a turn (a search request, an ingestion, a sync) once its monthly budget
+    is used up, as a new turn is refused: ``BudgetExhaustedError`` (429), with when the budget
+    renews. Work already queued finishes; a turn follows its own admission."""
+    now = now or datetime.now(UTC)
+    resets_at = await budget_renewal(organization_id, now=now)
+    if resets_at is None:
+        return
+    raise BudgetExhaustedError(
+        message="This organization has used its monthly token budget",
+        details={"resets_at": resets_at.isoformat()},
+        headers={"Retry-After": str(max(1, math.ceil((resets_at - now).total_seconds())))},
+    )
 
 
 async def warn_on_budget(

@@ -251,14 +251,22 @@ subagents and the summaries of their history, and every embedding call. An embed
 turn (a search by the agent) is the turn's usage. Outside a turn it is the usage of the
 organization the work is done for, with no turn: the ingestion and the sync of a knowledge base
 are paid by the organization of the knowledge base (a personal one by the personal
-organization), and a search request by the organization the request acts in. Embedding tokens
-count toward the monthly budget and its warnings; they start no turn, so the daily turns are not
-affected. OpenAI, OpenRouter and Voyage AI report the tokens of each call; the Gemini API and a
-compatible server that sends no usage report none, and the call is estimated from the characters
-sent and marked `estimated`. An embedding with no organization to charge is refused before the
-provider is called and logged (`usage_unattributed_call`, `usage_unattributed_work`). The
-knowledge bases of the application and the command line are the platform's own work: their
-embeddings run and are no organization's usage. A default partition keeps the rows of a month whose partition is missing (the
+organization), whoever starts them, the command line and the local sync included, and a search
+request by the organization the request acts in. Embedding tokens count toward the monthly
+budget and its warnings; they start no turn, so the daily turns are not affected. Once the
+budget in force is used up, a search request and a new upload, retry or sync of a knowledge base
+of that organization are refused with `429` and the code `BUDGET_EXHAUSTED`, with when the
+budget renews (`resets_at`), and the scheduler starts none of its syncs; work queued before
+finishes, and a search by the agent follows the rules of its turn. Searches of a person are
+limited per organization (`rag_search`). OpenAI, OpenRouter and Voyage AI report the tokens of
+each call; the Gemini API, a compatible server that sends no usage and a count of zero for a
+text are estimated from the characters sent and marked `estimated`. An embedding with no
+organization to charge is refused before the provider is called and logged
+(`usage_unattributed_call`, `usage_unattributed_work`). Only the knowledge bases of the
+application (scope `app`) and commands without an organization's knowledge base as target (a
+search or an evaluation over every tenant) are the platform's own work: their embeddings run
+and are no organization's usage. A usage write that fails is logged as `usage_record_failed`
+and the usage is lost: alert on it. A default partition keeps the rows of a month whose partition is missing (the
 scheduler was down); the task moves them to their month and logs `usage_default_partition_rows`,
 and the readiness probe reports the months of partitions ready ahead (`usage_partitions`). Each
 statement of the task waits at most two seconds for a lock and is retried at the next run, so it

@@ -22,8 +22,12 @@ SEARCH = f"{settings.API_V1_STR}/rag/search"
 
 
 @pytest.fixture
-async def search_client() -> AsyncGenerator[tuple[AsyncClient, MagicMock], None]:
-    """A member of an organization whose only visible knowledge base is ``ours``."""
+async def search_client(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[tuple[AsyncClient, MagicMock], None]:
+    """A member of an organization whose only visible knowledge base is ``ours``, with budget
+    left (the budget is tested against PostgreSQL, tests/test_usage_postgres.py)."""
+    from app.services import usage_limits
+
+    monkeypatch.setattr(usage_limits, "require_budget", AsyncMock())
     kb_service = MagicMock()
     kb_service.list_accessible_collection_names = AsyncMock(return_value=["ours"])
     retrieval = MagicMock()

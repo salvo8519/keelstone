@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: bbd2fccf4c35
+source_hash: ee96f7fd9dd9
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -273,15 +273,24 @@ dei turni di chat dell'agente, con i loro subagenti e i riassunti della loro cro
 chiamata di embedding. Un embedding dentro un turno (una ricerca dell'agente) è uso del turno.
 Fuori da un turno è uso dell'organizzazione per cui si lavora, senza turno: l'ingestion e la
 sincronizzazione di una knowledge base le paga l'organizzazione della knowledge base (una
-personale l'organizzazione personale), una richiesta di ricerca l'organizzazione in cui la
-richiesta agisce. I token degli embedding contano nel budget mensile e nei suoi avvisi; non
-avviano turni, quindi i turni giornalieri non cambiano. OpenAI, OpenRouter e Voyage AI riportano i
-token di ogni chiamata; la Gemini API e un server compatibile che non invia l'uso non ne riportano,
-e la chiamata è stimata dai caratteri inviati e marcata `estimated`. Un embedding senza
+personale l'organizzazione personale), chiunque le avvii, riga di comando e sincronizzazione
+locale comprese, una richiesta di ricerca l'organizzazione in cui la richiesta agisce. I token
+degli embedding contano nel budget mensile e nei suoi avvisi; non avviano turni, quindi i turni
+giornalieri non cambiano. Esaurito il budget in vigore, una richiesta di ricerca e un nuovo
+caricamento, retry o sincronizzazione di una knowledge base di quell'organizzazione sono
+rifiutati con `429` e il codice `BUDGET_EXHAUSTED`, con il momento in cui il budget si rinnova
+(`resets_at`), e lo scheduler non avvia sue sincronizzazioni; il lavoro già in coda termina, e
+una ricerca dell'agente segue le regole del suo turno. Le ricerche di una persona sono limitate
+per organizzazione (`rag_search`). OpenAI, OpenRouter e Voyage AI riportano i token di ogni
+chiamata; la Gemini API, un server compatibile che non invia l'uso e un conteggio pari a zero per
+un testo sono stimati dai caratteri inviati e marcati `estimated`. Un embedding senza
 un'organizzazione a cui addebitarlo è rifiutato prima di chiamare il provider e registrato nei log
-(`usage_unattributed_call`, `usage_unattributed_work`). Le knowledge base dell'applicazione e la
-riga di comando sono lavoro della piattaforma: i loro embedding vengono eseguiti e non sono uso di
-alcuna organizzazione. Una partizione predefinita conserva le righe di un mese la
+(`usage_unattributed_call`, `usage_unattributed_work`). Sono lavoro della piattaforma solo le
+knowledge base dell'applicazione (scope `app`) e i comandi che non hanno come destinazione la
+knowledge base di un'organizzazione (una ricerca o una valutazione su tutti i tenant): i loro
+embedding vengono eseguiti e non sono uso di alcuna organizzazione. Una scrittura dell'uso che
+fallisce è registrata come `usage_record_failed` e l'uso va perso: va monitorata con un allarme.
+Una partizione predefinita conserva le righe di un mese la
 cui partizione manca (lo scheduler era fermo); il task le sposta nel loro mese e registra
 `usage_default_partition_rows`, e la readiness probe riporta i mesi di partizioni pronte in
 anticipo (`usage_partitions`). Ogni istruzione del task attende un lock al massimo due secondi e

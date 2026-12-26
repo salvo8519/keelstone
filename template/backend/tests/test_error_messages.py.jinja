@@ -22,7 +22,7 @@ from app.services.rag_document import RAGDocumentService
 from app.services.stored_object import ObjectOwner
 {%- endif %}
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio{% if enable_rag and enable_teams and use_postgresql %}, pytest.mark.usefixtures("budget_left"){% endif %}]
 
 
 async def test_a_missing_role_names_the_role_in_details() -> None:

@@ -7,7 +7,7 @@ from app.services.rate_limit.rules import (
     RateLimitCategory,
     RateLimitRule,
 )
-from app.services.rate_limit.service import check_rate_limit, client_ip
+from app.services.rate_limit.service import check_rate_limit, client_ip, member_key
 
 # The FastAPI dependencies are in app/api/rate_limit_deps.py: they read the caller through
 # app/api/deps.py, which this package must not import.
@@ -19,6 +19,7 @@ __all__ = [
     "RateLimitRule",
     "check_rate_limit",
     "client_ip",
+    "member_key",
 ]
 {%- else %}
 """Rate limiting — not enabled."""

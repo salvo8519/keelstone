@@ -264,11 +264,12 @@ def require_payer() -> None:
 def record_call(*, provider: str | None, model: str | None, input_tokens: int | None, input_characters: int) -> None:
     """A model call that streams nothing and returns no text (an embedding) ended: written at
     once with the input tokens the provider reported, or estimated from ``input_characters``
-    when it reported none. Nothing is written for the application's own work."""
+    when it reported none, or 0 for a text it was sent (a gateway that does not count). Nothing
+    is written for the application's own work."""
     scope = _turn.get()
     if scope is None or scope.application:
         return
-    if input_tokens is None:
+    if input_tokens is None or (input_tokens <= 0 and input_characters > 0):
         call = _call(provider, model, estimate_tokens(input_characters), 0, 0, estimated=True)
     else:
         call = _call(provider, model, input_tokens, 0, 0)

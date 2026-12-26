@@ -6,7 +6,7 @@ from typing import Any
 {%- if websocket_auth_api_key %}
 import secrets
 {%- endif %}
-{%- if use_pydantic_deep and use_jwt %}
+{%- if (use_pydantic_deep and use_jwt) or (enable_rate_limiting and websocket_auth_jwt) %}
 from uuid import UUID
 {%- endif %}
 
@@ -31,7 +31,7 @@ from app.services.agent import (
 from app.core.exceptions import RateLimitError
 from app.db.models.user import User, UserRole
 from app.services.rate_limit.rules import RateLimitCategory
-from app.services.rate_limit.service import check_rate_limit
+from app.services.rate_limit.service import check_rate_limit, member_key
 {%- endif %}
 from app.services.agent_session import AgentSession
 {%- if websocket_auth_jwt %}
@@ -92,15 +92,17 @@ async def verify_api_key(api_key: str) -> bool:
 {%- if enable_rate_limiting and websocket_auth_jwt %}
 
 
-async def turn_rate_problem(websocket: WebSocket, user: User) -> AgentError | None:
-    """Keelstone: ``RATE_LIMITED`` when the agent rate limit refuses a new turn of ``user``, else
-    None. One bucket per user (``AGENT_INVOCATION``) for every chat that starts turns, the agent
-    chat and the project chats, checked before the turn's prompt is stored (#88)."""
+async def turn_rate_problem(websocket: WebSocket, user: User, organization_id: UUID | None) -> AgentError | None:
+    """Keelstone: ``RATE_LIMITED`` when the agent rate limit refuses a new turn of ``user`` in
+    ``organization_id``, else None. One bucket per person in each organization
+    (``AGENT_INVOCATION``, ``member_key``: a person in two organizations is a separate user in
+    each) for every chat that starts turns, the agent chat and the project chats, checked before
+    the turn's prompt is stored (#88)."""
     try:
         await check_rate_limit(
             category=RateLimitCategory.AGENT_INVOCATION,
             client_ip=websocket.client.host if websocket.client else "unknown",
-            user_id=str(user.id),
+            user_id=member_key(organization_id, user.id) if organization_id is not None else str(user.id),
             is_admin=user.has_role(UserRole.ADMIN),
         )
     except RateLimitError:
@@ -175,7 +177,7 @@ async def agent_websocket(
 {%- endif %}
 {%- if enable_rate_limiting and websocket_auth_jwt %}
             if problem is None and turn:
-                problem = await turn_rate_problem(websocket, user)
+                problem = await turn_rate_problem(websocket, user, {% if enable_teams and use_postgresql %}organization_id{% else %}None{% endif %})
 {%- endif %}
             if problem is not None:
                 await send_error(websocket, problem)
@@ -382,7 +384,7 @@ async def project_chat_websocket(
 {%- if enable_rate_limiting and websocket_auth_jwt %}
             # Keelstone (#88): the agent rate limit of /ws/agent, in the same bucket (upstream
             # applied none to the project chat).
-            if problem := await turn_rate_problem(websocket, user):
+            if problem := await turn_rate_problem(websocket, user, {% if enable_teams and use_postgresql %}organization_id{% else %}None{% endif %}):
                 await send_error(websocket, problem)
                 continue
 {%- endif %}

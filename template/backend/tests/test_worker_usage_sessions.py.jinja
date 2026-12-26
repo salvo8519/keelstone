@@ -1,0 +1,62 @@
+{%- if enable_teams and use_postgresql %}
+"""Usage written by a worker uses the worker's sessions (Keelstone, #88).
+
+A Celery task runs in an event loop of its own, which the connections of the application's engine
+do not belong to: usage written there with ``system_session`` fails, is logged as
+``usage_record_failed`` and is lost. Worker code therefore meters with
+``usage_metering.metered_work(..., sessions=...)`` and never calls ``record_call`` outside it.
+"""
+
+import ast
+from pathlib import Path
+
+import pytest
+
+WORKER = Path(__file__).resolve().parents[1] / "app" / "worker"
+
+
+def unsafe_usage_calls(source: str) -> list[int]:
+    """The lines of ``source`` that would write usage without the worker's sessions."""
+    lines = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+        if name == "record_call" or (
+            name == "metered_work" and not any(keyword.arg == "sessions" for keyword in node.keywords)
+        ):
+            lines.append(node.lineno)
+    return lines
+
+
+@pytest.mark.parametrize(
+    ("source", "found"),
+    [
+        ("usage_metering.metered_work(org)", [1]),
+        ("metered_work(org, sessions=get_worker_db_context)", []),
+        ("usage_metering.record_call(provider='p', model='m', input_tokens=1, input_characters=1)", [1]),
+    ],
+)
+def test_the_rule_finds_usage_written_without_worker_sessions(source: str, found: list[int]) -> None:
+    assert unsafe_usage_calls(source) == found
+
+
+def test_worker_code_writes_usage_with_the_worker_sessions() -> None:
+    offenders = {
+        str(path.relative_to(WORKER)): lines
+        for path in sorted(WORKER.rglob("*.py"))
+        if (lines := unsafe_usage_calls(path.read_text(encoding="utf-8")))
+    }
+    assert offenders == {}
+{%- if enable_rag %}
+
+
+def test_the_rule_reads_the_ingestion_tasks() -> None:
+    """Not vacuous: the ingestion tasks meter their embeddings."""
+    source = (WORKER / "tasks" / "rag_tasks.py").read_text(encoding="utf-8")
+    assert source.count("metered_work(") >= 3
+{%- endif %}
+{%- else %}
+"""Worker usage sessions - not configured (no usage metering)."""
+{%- endif %}

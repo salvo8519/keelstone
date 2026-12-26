@@ -15,7 +15,7 @@ from app.db.tenancy import acting_as_service
 from app.repositories import conversation_repo, knowledge_base_repo, member_repo, organization_repo
 from app.repositories import sync_source as sync_source_repo
 from app.schemas.knowledge_base import KnowledgeBaseCreate, KnowledgeBaseUpdate
-from app.services import usage_metering
+from app.services import usage_limits, usage_metering
 from app.services.rag.tenancy import APP_TENANT, TenantFilter, knowledge_base_tenant
 from app.services.rag.vectorstore import BaseVectorStore, require_valid_collection_name
 from app.services.rag_document import RAGDocumentService
@@ -71,6 +71,22 @@ async def collection_payer(db: AsyncSession, collection_name: str) -> UUID | str
     if kb is None or kb.scope == KBScope.APP.value:
         return usage_metering.APPLICATION
     return kb.organization_id
+
+
+async def require_collection_budget(db: AsyncSession, collection_name: str) -> None:
+    """Refuse new embedding work for ``collection_name`` (an upload, a retry, a sync) when the
+    organization that pays for it (``collection_payer``) has used its monthly budget (Keelstone,
+    #88): ``BudgetExhaustedError``. The application's knowledge bases are no organization's."""
+    payer = await collection_payer(db, collection_name)
+    if isinstance(payer, UUID):
+        await usage_limits.require_budget(payer)
+
+
+async def collection_budget_used_up(db: AsyncSession, collection_name: str) -> bool:
+    """Whether the organization that pays for ``collection_name`` has used its monthly budget:
+    the scheduler queues no sync of it."""
+    payer = await collection_payer(db, collection_name)
+    return isinstance(payer, UUID) and await usage_limits.budget_renewal(payer) is not None
 
 
 async def source_tenant(db: AsyncSession, collection_name: str, organization_id: UUID | None) -> str | None:

@@ -648,31 +648,10 @@ async def test_a_search_request_is_metered_to_the_callers_organization_only(
     database: SegregatedDatabase,
 ) -> None:
     """/rag/search embeds the query for the organization the request acts in."""
-    from unittest.mock import MagicMock
-
-    from app.api.deps import Caller
-    from app.api.routes.v1 import rag as rag_route
-    from app.db.models.user import User
-    from app.schemas.rag import RAGSearchRequest
-
     user, org = await _people(database)
     _, other = await _people(database)
-    provider = _EmbeddingProvider()
-    embedder = _embedder(provider)
-
-    async def retrieve(*, query: str, **_: Any) -> list[Any]:
-        embedder.embed_query(query)
-        return []
-
-    caller = Caller(organization_id=org, user=User(id=user, email="u@example.com", role="user", is_active=True))
-    knowledge = MagicMock(list_accessible_collection_names=AsyncMock(return_value=["kb"]))
     with _system_sessions(database):
-        await rag_route.search_documents(
-            RAGSearchRequest(query="where?", collection_name="kb"),
-            caller=caller,
-            retrieval_service=MagicMock(retrieve=AsyncMock(side_effect=retrieve)),
-            kb_svc=knowledge,
-        )
+        await _search(_search_caller(user, org), _embedder(_EmbeddingProvider()))
 
     rows = await _usage_rows(database)
     assert [(row["organization_id"], row["user_id"], row["turn_id"]) for row in rows] == [(org, user, None)]
@@ -764,6 +743,169 @@ async def test_an_embedding_without_a_count_is_estimated_from_its_characters(dat
     assert [(row["input_tokens"], row["output_tokens"], row["estimated"]) for row in rows] == [
         (usage_metering.estimate_tokens(17), 0, True)
     ]
+
+
+async def test_a_count_of_zero_for_a_text_is_estimated(database: SegregatedDatabase) -> None:
+    """A provider or gateway that answers 0 tokens for a text it embedded did not count it."""
+    _, org = await _people(database)
+    with _system_sessions(database):
+        async with usage_metering.metered_work(org):
+            _embedder(_EmbeddingProvider(tokens=0)).embed_query("x" * 9)
+
+    rows = await _usage_rows(database)
+    assert [(row["input_tokens"], row["estimated"]) for row in rows] == [(usage_metering.estimate_tokens(9), True)]
+
+
+# --- The budget caps embeddings (#88, maintainer decision) -------------------------------------
+
+
+async def _budget_used_up(database: SegregatedDatabase, org: uuid.UUID) -> None:
+    """The organization's monthly budget, set to what one embedding uses, used up by one."""
+    async with database.system() as db:
+        await db.execute(text("UPDATE organizations SET monthly_budget = :b WHERE id = :o"), {"b": EMBEDDING_TOKENS, "o": org})
+        await db.commit()
+    with _system_sessions(database):
+        async with usage_metering.metered_work(org):
+            _embedder(_EmbeddingProvider()).embed_query("used")
+
+
+def _search_caller(user: uuid.UUID, org: uuid.UUID) -> Any:
+    from app.api.deps import Caller
+    from app.db.models.user import User
+
+    return Caller(organization_id=org, user=User(id=user, email="u@example.com", role="user", is_active=True))
+
+
+async def _search(caller: Any, embedder: Any) -> Any:
+    from unittest.mock import MagicMock
+
+    from app.api.routes.v1 import rag as rag_route
+    from app.schemas.rag import RAGSearchRequest
+
+    async def retrieve(*, query: str, **_: Any) -> list[Any]:
+        embedder.embed_query(query)
+        return []
+
+    return await rag_route.search_documents(
+        RAGSearchRequest(query="where?", collection_name="kb"),
+        http_request=MagicMock(client=None),
+        caller=caller,
+        retrieval_service=MagicMock(retrieve=AsyncMock(side_effect=retrieve)),
+        kb_svc=MagicMock(list_accessible_collection_names=AsyncMock(return_value=["kb"])),
+    )
+
+
+async def test_a_search_request_is_refused_once_the_budget_is_used_up(database: SegregatedDatabase) -> None:
+    from app.core.exceptions import BudgetExhaustedError
+    from app.core.usage_limits import budget_resets_at
+
+    user, org = await _people(database)
+    other_user, other = await _people(database)
+    await _budget_used_up(database, org)
+    provider = _EmbeddingProvider()
+    with _system_sessions(database):
+        with pytest.raises(BudgetExhaustedError) as refused:
+            await _search(_search_caller(user, org), _embedder(provider))
+        assert provider.sent == []
+        await _search(_search_caller(other_user, other), _embedder(provider))
+
+    assert refused.value.code == "BUDGET_EXHAUSTED"
+    assert refused.value.status_code == 429
+    assert refused.value.details == {"resets_at": budget_resets_at(datetime.now(UTC)).isoformat()}
+    assert "Retry-After" in (refused.value.headers or {})
+    assert provider.sent == [["where?"]]
+
+
+async def test_new_ingestions_and_syncs_are_refused_once_the_budget_is_used_up(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An upload, a retry or a sync of a knowledge base whose organization has used its budget is
+    refused before anything is stored or queued; the scheduler skips its sources. The application's
+    knowledge bases are not capped by an organization's budget."""
+    from app.core.exceptions import BudgetExhaustedError
+    from app.services.knowledge_base import require_collection_budget
+    from app.services.rag_document import RAGDocumentService
+    from app.services.stored_object import ObjectOwner
+    from app.services.sync_source import SyncSourceService
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    app_collection = f"kb_{uuid.uuid4().hex[:12]}"
+    async with database.system() as db:
+        await insert_row(db, "knowledge_bases", name="App", scope="app", collection_name=app_collection)
+        source = await insert_row(
+            db, "sync_sources", organization_id=org, name="drive", connector_type="s3",
+            collection_name=collection, config={}, schedule_minutes=5,
+        )
+        await db.commit()
+    await _budget_used_up(database, org)
+
+    with _system_sessions(database):
+        async with database.system() as db:
+            with pytest.raises(BudgetExhaustedError):
+                await RAGDocumentService(db).dispatch_upload(
+                    collection_name=collection, upload=AsyncMock(), filename="a.txt", replace=False,
+                    vector_store=AsyncMock(), owner=ObjectOwner.organization(org), organization_id=org,
+                )
+            with pytest.raises(BudgetExhaustedError):
+                await SyncSourceService(db).trigger_sync(str(source))
+            assert await SyncSourceService(db).claim_due_syncs() == []
+            await require_collection_budget(db, app_collection)
+            await db.rollback()
+
+    assert await _count(database, "rag_documents") == 0
+    assert await _count(database, "sync_logs") == 0
+
+
+async def test_an_ingestion_queued_before_the_budget_ran_out_finishes(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import MagicMock
+
+    from app.db.session import _managed_session
+    from app.services.stored_object import StoredObjectService
+    from app.worker.tasks import rag_tasks
+
+    user, org = await _people(database)
+    collection = await _knowledge_base(database, org, user)
+    document = await _queued_document(database, collection, org, user)
+    await _budget_used_up(database, org)
+    provider = _EmbeddingProvider()
+    embedder = _embedder(provider)
+
+    async def ingest(**_: Any) -> Any:
+        embedder.embed_document(_chunks("late chunk"))
+        raise RuntimeError("stop after the embedding")
+
+    monkeypatch.setattr(rag_tasks, "get_worker_db_context", lambda: _managed_session(database.system))
+    monkeypatch.setattr(StoredObjectService, "copy_to_file", AsyncMock())
+    ingestion = MagicMock(ingest_file=AsyncMock(side_effect=ingest), store=MagicMock())
+    with _system_sessions(database), pytest.raises(RuntimeError, match="after the embedding"):
+        await rag_tasks._ingest(ingestion, str(document), collection, str(uuid.uuid4()), False)
+
+    assert provider.sent == [["late chunk"]]
+{%- if enable_rate_limiting %}
+
+
+async def test_the_search_rate_limit_counts_each_person_in_each_organization(
+    database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A person in two organizations is a separate user in each (#88)."""
+    from app.core.exceptions import RateLimitError
+    from app.services.rate_limit.rules import DEFAULT_RATE_LIMITS, RateLimitCategory, RateLimitRule
+
+    monkeypatch.setitem(DEFAULT_RATE_LIMITS, RateLimitCategory.RAG_SEARCH, RateLimitRule(per_user=1, period_seconds=60))
+    user, org = await _people(database)
+    _, other = await _people(database)
+    embedder = _embedder(_EmbeddingProvider())
+    with _system_sessions(database):
+        await _search(_search_caller(user, org), embedder)
+        with pytest.raises(RateLimitError):
+            await _search(_search_caller(user, org), embedder)
+        await _search(_search_caller(user, other), embedder)
+
+    assert len(await _usage_rows(database)) == 2
+{%- endif %}
 {%- endif %}
 {%- if use_pydantic_ai or use_pydantic_deep %}
 

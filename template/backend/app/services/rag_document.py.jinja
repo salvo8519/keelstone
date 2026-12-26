@@ -184,6 +184,12 @@ class RAGDocumentService:
              passed a copy under ``MEDIA_DIR/_rag_tmp``, which only a worker sharing that disk
              could read, and which was never removed).
         """
+{%- if enable_teams and use_jwt and use_postgresql %}
+        # Keelstone (#88): nothing is stored or queued for an organization that used its budget.
+        from app.services.knowledge_base import require_collection_budget
+
+        await require_collection_budget(self.db, collection_name)
+{%- endif %}
         allowed = get_supported_formats(getattr(settings, "PDF_PARSER", "pymupdf"))
         max_size = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
@@ -405,6 +411,11 @@ class RAGDocumentService:
                 message="This document keeps no original file: sync its source again",
                 details={"doc_id": doc_id},
             )
+{%- if enable_teams and use_jwt and use_postgresql %}
+        from app.services.knowledge_base import require_collection_budget
+
+        await require_collection_budget(self.db, doc.collection_name)
+{%- endif %}
         # Keelstone: the check above and the change below are one conditional update, so two
         # retries at once queue one ingestion; the other is refused as for a document that has
         # not failed.

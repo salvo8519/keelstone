@@ -184,5 +184,27 @@ def test_turns_over_the_quota_never_reach_the_agent(
         websocket.send_json({"type": "stop"})
         assert websocket.receive_json()["type"] == "reached_agent"
     assert frames == [{"type": "stop"}]
+{%- if enable_teams and use_postgresql %}
+
+
+@pytest.mark.anyio
+async def test_the_turn_rate_limit_counts_each_person_in_each_organization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A person in two organizations is a separate user in each (#88): the turns of one do not use
+    up the limit of the other."""
+    from types import SimpleNamespace
+
+    from app.services.rate_limit.rules import DEFAULT_RATE_LIMITS, RateLimitCategory, RateLimitRule
+
+    monkeypatch.setitem(
+        DEFAULT_RATE_LIMITS, RateLimitCategory.AGENT_INVOCATION, RateLimitRule(per_user=1, period_seconds=60)
+    )
+    user = User(id=uuid.uuid4(), email="u@example.com", role="user", is_app_admin=False, is_active=True)
+    websocket: Any = SimpleNamespace(client=None)
+    first, second = uuid.uuid4(), uuid.uuid4()
+
+    assert await agent_route.turn_rate_problem(websocket, user, first) is None
+    assert await agent_route.turn_rate_problem(websocket, user, first) == AgentError.RATE_LIMITED
+    assert await agent_route.turn_rate_problem(websocket, user, second) is None
+{%- endif %}
 {%- endif %}
 {%- endif %}

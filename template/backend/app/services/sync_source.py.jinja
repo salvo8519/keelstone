@@ -3,6 +3,7 @@
 """Sync source service — org-scoped integration management."""
 
 import json
+import logging
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -15,6 +16,9 @@ from app.db.models.knowledge_base import KBScope
 from app.db.models.sync_log import SyncLog
 from app.db.models.sync_source import SyncSource
 from app.services.knowledge_base import ORGANIZATION_INTEGRATIONS
+{%- if enable_teams and use_jwt and use_postgresql %}
+from app.services.knowledge_base import collection_budget_used_up, require_collection_budget
+{%- endif %}
 from app.services.rag.connectors import CONNECTOR_REGISTRY
 from app.repositories import sync_log as sync_log_repo
 from app.repositories import sync_source as sync_source_repo
@@ -34,6 +38,8 @@ from app.worker.telemetry import enqueue
 from app.worker.background import fire_and_forget
 from app.worker.background.rag import sync_source_in_background
 {%- endif %}
+
+logger = logging.getLogger(__name__)
 
 _SECRET_MASK = "••••••"  # noqa: S105 - what the interface shows instead of a secret
 
@@ -396,6 +402,10 @@ class SyncSourceService:
                 message="Cannot sync a source without an assigned knowledge base collection.",
                 details={"source_id": source_id},
             )
+{%- if enable_teams and use_jwt and use_postgresql %}
+        # Keelstone (#88): no new sync for an organization that used its budget.
+        await require_collection_budget(self.db, source.collection_name)
+{%- endif %}
         await sync_source_repo.lock_for_sync(self.db, source.id, wait=True)
         if await sync_log_repo.has_unfinished(self.db, source.id):
             raise ConflictError(
@@ -460,6 +470,13 @@ class SyncSourceService:
                 continue
             if await sync_log_repo.has_unfinished(self.db, source.id):
                 continue
+{%- if enable_teams and use_jwt and use_postgresql %}
+            # Keelstone (#88): the scheduler starts no sync for an organization that used its
+            # budget; the source is due again once the budget renews or is raised.
+            if source.collection_name and await collection_budget_used_up(self.db, source.collection_name):
+                logger.info("sync_skipped_budget_used_up", extra={"source_id": str(source.id)})
+                continue
+{%- endif %}
             log = await self._open_log(source)
             claims.append((str(source.id), str(log.id)))
         return claims
