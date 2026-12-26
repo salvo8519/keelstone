@@ -84,19 +84,8 @@ async def test_errors_are_problem_details_in_the_requested_language(language: st
 # Emails ------------------------------------------------------------------------------------
 
 PLACEHOLDER = re.compile(r"\[\[\w+\]\]")
-# Templates of features outside the Keelstone profile (billing, credits) are not translated.
-TRANSLATED_EMAILS = [
-    EmailKey.WELCOME,
-    EmailKey.EMAIL_VERIFICATION,
-    EmailKey.EMAIL_CHANGE,
-    EmailKey.EMAIL_CHANGE_REQUESTED,
-    EmailKey.EMAIL_CHANGED,
-    EmailKey.MAGIC_LINK,
-    EmailKey.PASSWORD_RESET,
-    EmailKey.ACCOUNT_EXISTS,
-    EmailKey.INVITATION,
-    EmailKey.NEWSLETTER_WELCOME,
-]
+# Every email the project sends is translated into every language of the project.
+TRANSLATED_EMAILS = list(EmailKey)
 
 
 @pytest.mark.parametrize("language", OTHER_LANGUAGES)

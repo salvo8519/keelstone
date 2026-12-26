@@ -71,9 +71,6 @@ We aim to acknowledge within 48h and ship a fix within 7 days for high-severity 
 {%- if enable_admin_features_audit_log %}
 - **Audit log** — admin-mutating actions (user updates, deletes, impersonations, role changes) recorded in `app_admin_audit_log` table with actor + IP + payload snapshot.
 {%- endif %}
-{%- if enable_billing %}
-- **Stripe webhooks** — signature verified via `stripe.Webhook.construct_event(secret=STRIPE_WEBHOOK_SECRET)`. Idempotency table prevents replay.
-{%- endif %}
 {%- if enable_rag %}
 - **RAG documents** — file uploads scoped per-org. No public read endpoint; all retrieval happens server-side during chat.
 {%- endif %}
@@ -103,9 +100,6 @@ We aim to acknowledge within 48h and ship a fix within 7 days for high-severity 
 - [ ] Enforce HTTPS at the proxy layer.
 - [ ] Run `pip-audit` / `bun audit` in CI for dependency vulnerabilities.
 - [ ] Configure database backups + restore test schedule.
-{%- if enable_billing %}
-- [ ] Subscribe Stripe webhook to all relevant events; verify endpoint via Stripe CLI.
-{%- endif %}
 
 ## Compliance
 

@@ -11,8 +11,6 @@ generate_env = "{{ generate_env }}" == "True"
 
 use_database = "{{ use_database }}" == "True"
 use_postgresql = "{{ use_postgresql }}" == "True"
-use_sqlalchemy = "{{ use_sqlalchemy }}" == "True"
-use_sqlmodel = "{{ use_sqlmodel }}" == "True"
 use_pydantic_ai = "{{ use_pydantic_ai }}" == "True"
 use_langchain = "{{ use_langchain }}" == "True"
 use_langgraph = "{{ use_langgraph }}" == "True"
@@ -59,10 +57,7 @@ use_telegram = "{{ use_telegram }}" == "True"
 use_slack = "{{ use_slack }}" == "True"
 enable_docker = "{{ enable_docker }}" == "True"
 enable_teams = "{{ enable_teams }}" == "True"
-enable_billing = "{{ enable_billing }}" == "True"
-enable_credits_system = "{{ enable_credits_system }}" == "True"
 enable_usage_dashboard = "{{ enable_usage_dashboard }}" == "True"
-enable_usage_anomaly_detection = "{{ enable_usage_anomaly_detection }}" == "True"
 enable_email = "{{ enable_email }}" == "True"
 enable_newsletter_signup = "{{ enable_newsletter_signup }}" == "True"
 enable_marketing_site = "{{ enable_marketing_site }}" == "True"
@@ -371,15 +366,8 @@ if not enable_session_management:
 # admin routes (`admin_conversations.py`, `admin_ratings.py`) are removed in
 # the no-AI block above; `admin_stats.py` keeps working because its
 # conversation/message metrics are Jinja-guarded by use_ai.
-if not enable_admin_panel or not use_postgresql or not use_sqlalchemy:
+if not enable_admin_panel or not use_postgresql:
     remove_file(os.path.join(backend_app, "admin.py"))
-
-# Stripe events listing requires the StripeEvent model — drop it (and the
-# proxy) when billing is off. The /admin/stripe-events page itself is removed
-# in the billing-off block elsewhere.
-if not enable_billing and use_frontend:
-    frontend_src_for_admin = os.path.join(os.getcwd(), "frontend", "src")
-    remove_dir(os.path.join(frontend_src_for_admin, "app", "api", "admin", "stripe-events"))
 
 if not enable_redis:
     remove_file(os.path.join(backend_app, "clients", "redis.py"))
@@ -499,7 +487,7 @@ if not use_pydantic_deep:
 backend_tests = os.path.join(os.getcwd(), "backend", "tests")
 if not enable_redis:
     remove_file(os.path.join(backend_tests, "test_clients.py"))
-if not (use_postgresql and use_sqlalchemy):
+if not use_postgresql:
     remove_file(os.path.join(backend_tests, "test_services_conversation.py"))
 if not (enable_admin_panel and use_postgresql):
     remove_file(os.path.join(backend_tests, "test_admin.py"))
@@ -665,8 +653,6 @@ for subdir in [
     "worker",
     "worker/tasks",
     "worker/background",
-    "services/billing",
-    "services/billing/handlers",
     "services/channels",
     "services/email",
     "services/email/providers",
@@ -869,10 +855,6 @@ if not enable_teams:
     remove_file(os.path.join(backend_app, "api", "routes", "v1", "knowledge_bases.py"))
     remove_file(os.path.join(backend_tests, "test_kb_scoping.py"))
     remove_file(os.path.join(backend_tests, "test_conversation_kb_toggle.py"))
-    remove_file(os.path.join(backend_app, "services", "billing.py"))
-    remove_file(os.path.join(backend_app, "schemas", "billing.py"))
-    remove_file(os.path.join(backend_app, "api", "routes", "v1", "billing.py"))
-    remove_file(os.path.join(backend_tests, "test_stripe_seats.py"))
     if use_frontend:
         frontend_src = os.path.join(os.getcwd(), "frontend", "src")
         remove_dir(os.path.join(frontend_src, "components", "teams"))
@@ -885,84 +867,14 @@ if not enable_teams:
         remove_file(os.path.join(frontend_src, "hooks", "use-invitations.ts"))
         remove_file(os.path.join(frontend_src, "stores", "org-store.ts"))
         remove_file(os.path.join(frontend_src, "types", "organization.ts"))
-        # Also remove KB/billing frontend since they depend on teams
+        # Also remove KB frontend since it depends on teams
         remove_dir(os.path.join(frontend_src, "components", "kb"))
         remove_dir(os.path.join(frontend_src, "app", "api", "kb"))
         remove_dir(os.path.join(frontend_src, "app", "[locale]", "(dashboard)", "kb"))
         remove_file(os.path.join(frontend_src, "hooks", "use-knowledge-bases.ts"))
         remove_file(os.path.join(frontend_src, "hooks", "use-org-integrations.ts"))
         remove_file(os.path.join(frontend_src, "types", "knowledge-base.ts"))
-        remove_dir(os.path.join(frontend_src, "components", "billing"))
-        remove_dir(os.path.join(frontend_src, "app", "api", "billing"))
-        remove_dir(os.path.join(frontend_src, "app", "[locale]", "(dashboard)", "billing"))
-        remove_file(os.path.join(frontend_src, "hooks", "use-billing.ts"))
-        remove_file(os.path.join(frontend_src, "types", "billing.ts"))
-        # Keep lib/teaser-plans.ts — it's pure static fallback data with no
-        # billing dependencies. The /pricing landing page imports it and
-        # gracefully renders teaser cards when the live `/billing/plans`
-        # endpoint is unavailable (which is exactly the case here).
-        remove_dir(
-            os.path.join(frontend_src, "app", "[locale]", "(dashboard)", "admin", "stripe-events"),
-        )
         remove_file(os.path.join(frontend_src, "components", "dashboard", "team-summary.tsx"))
-
-if not enable_billing:
-    remove_dir(os.path.join(os.getcwd(), ".claude", "skills", "billing-stripe"))
-    remove_file(os.path.join(backend_app, "schemas", "billing.py"))
-    remove_file(os.path.join(backend_app, "api", "routes", "v1", "billing.py"))
-    remove_file(os.path.join(backend_tests, "test_stripe_seats.py"))
-    # Remove the entire billing services subpackage (facade + Stripe client + handlers)
-    remove_dir(os.path.join(backend_app, "services", "billing"))
-    # Remove billing repositories and models
-    remove_file(os.path.join(backend_app, "repositories", "plan.py"))
-    remove_file(os.path.join(backend_app, "repositories", "subscription.py"))
-    remove_file(os.path.join(backend_app, "repositories", "stripe_event.py"))
-    remove_file(os.path.join(backend_app, "repositories", "credit_transaction.py"))
-    remove_file(os.path.join(backend_app, "repositories", "usage_event.py"))
-    remove_file(os.path.join(backend_app, "db", "models", "plan.py"))
-    remove_file(os.path.join(backend_app, "db", "models", "subscription.py"))
-    remove_file(os.path.join(backend_app, "db", "models", "stripe_event.py"))
-    remove_file(os.path.join(backend_app, "db", "models", "credit_transaction.py"))
-    remove_file(os.path.join(backend_app, "commands", "sync_stripe_plans.py"))
-    if use_frontend:
-        frontend_src = os.path.join(os.getcwd(), "frontend", "src")
-        remove_dir(os.path.join(frontend_src, "components", "billing"))
-        remove_dir(os.path.join(frontend_src, "app", "api", "billing"))
-        remove_dir(os.path.join(frontend_src, "app", "[locale]", "(dashboard)", "billing"))
-        remove_file(os.path.join(frontend_src, "hooks", "use-billing.ts"))
-        remove_file(os.path.join(frontend_src, "types", "billing.ts"))
-        # teaser-plans.ts stays — it's the fallback data for /pricing when
-        # there is no live billing backend. /pricing imports it directly.
-        remove_dir(
-            os.path.join(frontend_src, "app", "[locale]", "(dashboard)", "admin", "stripe-events"),
-        )
-        remove_file(os.path.join(frontend_src, "components", "dashboard", "subscription-chip.tsx"))
-        remove_file(os.path.join(frontend_src, "components", "dashboard", "tool-usage.tsx"))
-        remove_file(os.path.join(frontend_src, "components", "dashboard", "top-models.tsx"))
-        # billing/me/* proxy depends on the billing backend
-        remove_dir(os.path.join(frontend_src, "app", "api", "billing", "me"))
-        # Settings → Integrations tab depends on useBilling for the Stripe
-        # portal link. Drop the page when billing is off; the settings index
-        # auto-skips it because the layout reads the directory.
-        remove_dir(
-            os.path.join(
-                frontend_src, "app", "[locale]", "(dashboard)", "settings", "integrations",
-            ),
-        )
-
-# Backend-only cleanup. Frontend usage UI (usage-gauge, usage-timeline,
-# /billing/usage page) STAYS regardless — these are imported by the dashboard
-# and pricing flows and gracefully degrade when the API returns no data.
-if not enable_credits_system:
-    remove_file(os.path.join(backend_app, "repositories", "credit_transaction.py"))
-    remove_file(os.path.join(backend_app, "repositories", "usage_event.py"))
-    remove_file(os.path.join(backend_app, "db", "models", "credit_transaction.py"))
-
-if not enable_usage_anomaly_detection:
-    remove_file(os.path.join(backend_app, "services", "anomaly_detection.py"))
-    # Worker task imports the service — remove together to avoid an import error
-    # at app boot. Schedule entries in celery_app are already feature-gated.
-    remove_file(os.path.join(backend_app, "worker", "tasks", "anomaly_tasks.py"))
 
 if not enable_email:
     remove_dir(os.path.join(backend_app, "services", "email"))

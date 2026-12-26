@@ -2674,8 +2674,8 @@ export class AdminStatsService {
     /**
      * Get Admin Stats
      *
-     * Aggregate workspace metrics. Billing fields are 0 when billing is
-     * disabled in the deployment.
+     * Aggregate workspace metrics. The billing fields are always 0: the
+     * project has no billing.
      */
     public static getAdminStats<ThrowOnError extends boolean = true>(options?: Options<adminStatsGetAdminStatsData, ThrowOnError>): RequestResult<adminStatsGetAdminStatsResponses, unknown, ThrowOnError> {
         return (options?.client ?? client).get<adminStatsGetAdminStatsResponses, unknown, ThrowOnError>({

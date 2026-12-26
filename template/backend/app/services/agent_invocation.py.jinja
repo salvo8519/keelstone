@@ -41,9 +41,6 @@ from app.agents.deepagents_assistant import get_agent
 {%- if (use_langchain or use_langgraph or use_deepagents) and enable_teams and enable_rag %}
 from app.agents.tools.rag_tool import _active_kb_collections
 {%- endif %}
-{%- if use_pydantic_ai and enable_billing and enable_credits_system %}
-from app.services.usage import UsageService
-{%- endif %}
 
 
 @dataclass
@@ -215,29 +212,6 @@ class AgentInvocationService:
         )
 
         tool_events = self._extract_tool_events(result.all_messages())
-{%- if enable_billing and enable_credits_system %}
-        organization_id = kwargs.get("organization_id")
-        if organization_id is not None:
-            try:
-                usage = result.usage()
-                effective_model = assistant.model_name or model_name or "unknown"
-                await UsageService(self.db).record(
-                    organization_id=organization_id,
-                    model=effective_model,
-                    provider=_provider_from_model(effective_model),
-                    input_tokens=getattr(usage, "input_tokens", 0) or 0,
-                    output_tokens=getattr(usage, "output_tokens", 0) or 0,
-                    cached_tokens=getattr(usage, "cache_read_tokens", 0) or 0,
-                    ai_framework="pydantic_ai",
-                    actor_user_id=kwargs.get("user_id"),
-                    conversation_id=kwargs.get("conversation_id"),
-                )
-            except Exception:
-                logger.exception(
-                    "channel_usage_record_failed",
-                    extra={"org_id": str(organization_id)},
-                )
-{%- endif %}
 
         return str(result.output), tool_events
 

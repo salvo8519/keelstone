@@ -16,7 +16,6 @@ from app.commands import (
 )
 from app.commands.example import hello
 {%- if use_database %}
-from app.commands.cleanup import cleanup
 from app.commands.seed import seed
 {%- endif %}
 
@@ -141,24 +140,3 @@ class TestHelloCommand:
         result = runner.invoke(hello, ["--name", "Alice"])
         assert result.exit_code == 0
         assert "Alice" in result.output
-
-
-{%- if use_database %}
-
-
-class TestCleanupCommand:
-    """Tests for the cleanup command."""
-
-    def test_cleanup_dry_run(self):
-        """Test cleanup command with --dry-run."""
-        runner = CliRunner()
-        result = runner.invoke(cleanup, ["--dry-run"])
-        assert result.exit_code == 0
-        assert "[DRY RUN]" in result.output
-
-    def test_cleanup_with_days_option(self):
-        """Test cleanup command with --days option."""
-        runner = CliRunner()
-        result = runner.invoke(cleanup, ["--dry-run", "--days", "7"])
-        assert result.exit_code == 0
-{%- endif %}

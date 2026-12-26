@@ -46,12 +46,10 @@ def test_tags_are_read_from_operations_only() -> None:
 def test_no_placeholder_contact() -> None:
     contact = app.openapi()["info"].get("contact", {})
     assert not str(contact.get("email", "")).endswith("@example.com")
-{%- if not enable_billing %}
 
 
 def test_no_billing_route_without_billing() -> None:
     assert not [path for path in app.openapi()["paths"] if "stripe" in path]
-{%- endif %}
 {%- if not websocket_auth_api_key %}
 
 
