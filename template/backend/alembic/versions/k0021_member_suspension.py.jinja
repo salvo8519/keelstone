@@ -57,6 +57,13 @@ SEGREGATED = {TABLE, ORGANIZATIONS, "conversations", "conversation_shares", "cha
 CHAT_FILES = "chat_files"
 # The rule of an organization without members, as k0020 had it (no column).
 WITHOUT_MEMBERS = "NOT @.has_members({alias}id)"
+# Keelstone (#108): the function of that rule, as k0020 had it. The head rules no longer create it
+# (k0030 drops it), so the downgrade that needs it writes it, before the rules that read it.
+HAS_MEMBERS = (
+    'CREATE OR REPLACE FUNCTION "{security}".has_members(org uuid) RETURNS boolean'
+    ' LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, "public", pg_temp AS'
+    " $$ SELECT EXISTS (SELECT 1 FROM organization_members m WHERE m.organization_id = org) $$"
+)
 # The policies of chat_files as k0020 left them: a file read by its uploader or with its message.
 _ME = tenancy.ME
 PREVIOUS_CHAT_FILES = [
@@ -100,6 +107,9 @@ def downgrade() -> None:
     # The functions and the policies of organizations and chat_files without the columns and the
     # rules of this migration, before the columns go.
     without = WITHOUT_MEMBERS.format(alias="")
+    security = security_schema("public")
+    # Executable by the application login only: segregation_statements below grants it.
+    op.execute(HAS_MEMBERS.format(security=security))
 
     def previous(rule: str | None) -> str | None:
         return rule.replace(tenancy._never_populated(), without) if rule else rule
@@ -119,7 +129,6 @@ def downgrade() -> None:
             op.execute(statement)
     for trigger in (tenancy.MEMBERSHIP_END_TRIGGER, tenancy.POPULATED_TRIGGER):
         op.execute(f'DROP TRIGGER IF EXISTS {trigger} ON "{TABLE}"')
-    security = security_schema("public")
     for function in ADDED_FUNCTIONS:
         op.execute(f'DROP FUNCTION IF EXISTS "{security}".{function}')
     op.drop_column(ORGANIZATIONS, "populated")

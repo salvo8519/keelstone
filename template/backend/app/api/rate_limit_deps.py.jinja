@@ -16,6 +16,7 @@ from app.api.deps import ActiveOrg, CurrentUser
 {%- else %}
 from app.api.deps import CurrentUser
 {%- endif %}
+from app.db.models.user import UserRole
 from app.services.rate_limit import RateLimitCategory, check_rate_limit, client_ip
 
 
@@ -42,7 +43,7 @@ def make_rate_limit_dep(category: str):
             client_ip=client_ip(request),
             user_id=str(user.id),
             org_id=str(active_org.id),
-            is_admin=getattr(user, "is_app_admin", False),
+            is_admin=user.has_role(UserRole.ADMIN),
         )
 {%- else %}
 
@@ -51,7 +52,7 @@ def make_rate_limit_dep(category: str):
             category=category,
             client_ip=client_ip(request),
             user_id=str(user.id),
-            is_admin=getattr(user, "is_app_admin", False),
+            is_admin=user.has_role(UserRole.ADMIN),
         )
 {%- endif %}
 

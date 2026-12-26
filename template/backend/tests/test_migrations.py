@@ -298,8 +298,8 @@ class TestMigrations:
         try:
             for user in users:
                 self._sql(
-                    "INSERT INTO users (id, email, is_active, role, is_app_admin, deletion_requested_at)"
-                    " VALUES (:id, :email, false, 'user', false, now())",
+                    "INSERT INTO users (id, email, is_active, role, deletion_requested_at)"
+                    " VALUES (:id, :email, false, 'user', now())",
                     id=user,
                     email=f"{user}@example.com",
                 )
@@ -401,7 +401,7 @@ class TestMigrations:
         try:
             for author in (user, orphan_author):
                 self._sql(
-                    "INSERT INTO users (id, email, is_active, role, is_app_admin) VALUES (:id, :email, true, 'user', false)",
+                    "INSERT INTO users (id, email, is_active, role) VALUES (:id, :email, true, 'user')",
                     id=author,
                     email=f"{author}@example.com",
                 )
@@ -581,7 +581,7 @@ class TestMigrations:
         try:
             for who in (author, reader):
                 self._sql(
-                    "INSERT INTO users (id, email, is_active, role, is_app_admin) VALUES (:u, :e, true, 'user', false)",
+                    "INSERT INTO users (id, email, is_active, role) VALUES (:u, :e, true, 'user')",
                     u=who,
                     e=f"{who}@example.com",
                 )
@@ -719,7 +719,7 @@ class TestMigrations:
         import uuid
 
         functions = (
-            "'in_organization', 'has_org_role', 'is_member', 'shares_organization', 'conversation_member'"
+            "'in_organization', 'has_org_role', 'shares_organization', 'conversation_member'"
         )
 
         def state() -> tuple[int, bool, bool]:
@@ -744,7 +744,7 @@ class TestMigrations:
             assert state() == (0, False, False)
             for who in (user, member):
                 self._sql(
-                    "INSERT INTO users (id, email, is_active, role, is_app_admin) VALUES (:u, :e, true, 'user', false)",
+                    "INSERT INTO users (id, email, is_active, role) VALUES (:u, :e, true, 'user')",
                     u=who,
                     e=f"{who}@example.com",
                 )
@@ -1004,3 +1004,66 @@ class TestMigrations:
         finally:
             self._alembic("upgrade", "head")
         assert exists()
+
+    def test_platform_admin_role_migration_and_its_downgrade(self):
+        """Keelstone (#108, k0030): the admin role is the only source of platform administration.
+        An account had it with the role and the is_app_admin flag together; the upgrade keeps
+        the role of those, gives every other account the user role and drops the flag, with the
+        unused functions is_member and has_members. The downgrade derives the flag from the role,
+        readable and not writable by the application login, as before."""
+        from app.db.tenancy import TENANT_ROLE
+
+        accounts = {
+            ("admin", True): "admin",
+            ("admin", False): "user",
+            ("user", True): "user",
+            ("user", False): "user",
+        }
+        ids = {key: uuid.uuid4() for key in accounts}
+
+        def flag_column() -> bool:
+            return self._sql(
+                "SELECT count(*) FROM information_schema.columns WHERE table_name = 'users'"
+                " AND column_name = 'is_app_admin'"
+            )[0][0] == 1
+
+        def unused_functions() -> int:
+            return self._sql("SELECT count(*) FROM pg_proc WHERE proname IN ('is_member', 'has_members')")[0][0]
+
+        def roles() -> dict:
+            rows = self._sql("SELECT id, role FROM users WHERE id = ANY(:ids)", ids=list(ids.values()))
+            return {key: dict(rows)[ids[key]] for key in accounts}
+
+        self._alembic("upgrade", "head")
+        assert not flag_column() and unused_functions() == 0
+        try:
+            self._alembic("downgrade", "k0029_budget_warnings")
+            assert flag_column()
+            assert self._sql(
+                "SELECT has_column_privilege(:r, 'users', 'is_app_admin', 'SELECT'),"
+                " has_column_privilege(:r, 'users', 'is_app_admin', 'UPDATE')",
+                r=TENANT_ROLE,
+            ) == [(True, False)]
+            for (role, flag), user in ids.items():
+                self._sql(
+                    "INSERT INTO users (id, email, is_active, role, is_app_admin) VALUES (:u, :e, true, :r, :f)",
+                    u=user,
+                    e=f"{user}@example.com",
+                    r=role,
+                    f=flag,
+                )
+            self._alembic("upgrade", "head")
+            assert not flag_column() and unused_functions() == 0
+            assert roles() == accounts
+            self._alembic("downgrade", "k0029_budget_warnings")
+            flags = dict(self._sql("SELECT id, is_app_admin FROM users WHERE id = ANY(:ids)", ids=list(ids.values())))
+            assert {key: flags[ids[key]] for key in accounts} == {key: role == "admin" for key, role in accounts.items()}
+            assert self._sql(
+                "SELECT has_column_privilege(:r, 'users', 'is_app_admin', 'SELECT'),"
+                " has_column_privilege(:r, 'users', 'is_app_admin', 'UPDATE')",
+                r=TENANT_ROLE,
+            ) == [(True, False)]
+        finally:
+            self._sql("DELETE FROM users WHERE id = ANY(:ids)", ids=list(ids.values()))
+            self._alembic("upgrade", "head")
+        assert not flag_column()

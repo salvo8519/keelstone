@@ -24,7 +24,7 @@ from app.api.deps import CurrentAdmin, CurrentUser
 {%- endif %}
 {%- if enable_teams and use_jwt %}
 from app.services.stored_object import ObjectOwner
-from app.api.deps import ActiveOrg, KnowledgeBaseSvc, ReadsKnowledge
+from app.api.deps import ActiveOrg, KnowledgeBaseSvc, ReadsKnowledge, is_platform_admin
 {%- if use_postgresql %}
 from app.api.deps import AdminKnowledgeBaseSvc, AdminRAGDocumentSvc, AdminRAGSyncSvc, AdminSyncSourceSvc
 {%- endif %}
@@ -513,7 +513,7 @@ async def _writable_collections(
     organization (Keelstone). These routes run on the system session, which sees every
     organization, so the organization is checked here."""
     return await kb_svc.manageable_collections(
-        user_id=admin.id, organization_id=active_org.id, is_app_admin=admin.is_app_admin
+        user_id=admin.id, organization_id=active_org.id, is_app_admin=is_platform_admin(admin)
     )
 
 

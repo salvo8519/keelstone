@@ -156,7 +156,7 @@ async def test_a_password_reset_ends_the_sessions(client, database) -> None:
 
 async def test_a_password_set_by_an_administrator_ends_the_sessions(client, database) -> None:
     user = await _user(database, "ada@example.com")
-    await _user(database, "root@example.com", role="admin", is_app_admin=True)
+    await _user(database, "root@example.com", role="admin")
     before = await _sign_in(client, "ada@example.com")
     admin = await _sign_in(client, "root@example.com")
 
@@ -170,7 +170,7 @@ async def test_a_password_set_by_an_administrator_ends_the_sessions(client, data
 
 async def test_a_deactivated_account_does_not_get_its_old_sessions_back(client, database) -> None:
     user = await _user(database, "ada@example.com")
-    await _user(database, "root@example.com", role="admin", is_app_admin=True)
+    await _user(database, "root@example.com", role="admin")
     before = await _sign_in(client, "ada@example.com")
     admin = await _sign_in(client, "root@example.com")
 
@@ -354,7 +354,7 @@ async def _open_chat_still_current(database: SegregatedDatabase, token: dict[str
 
 async def _impersonation(client: AsyncClient, database: SegregatedDatabase) -> tuple[User, dict[str, str]]:
     target = await _user(database, IMPERSONATED)
-    root = await _user(database, "root@example.com", role="admin", is_app_admin=True)
+    root = await _user(database, "root@example.com", role="admin")
     admin = await _sign_in(client, "root@example.com")
     issued = await client.post(f"{API}/admin/users/{target.id}/impersonate", headers=_bearer(admin))
     assert issued.status_code == 200, issued.text
@@ -392,9 +392,7 @@ async def _impersonation_refused(client: AsyncClient, database: SegregatedDataba
     assert not await _open_chat_still_current(database, token)
 
 
-@pytest.mark.parametrize(
-    "demotion", [{"role": "user", "is_app_admin": False}, {"is_app_admin": False}, {"is_active": False}]
-)
+@pytest.mark.parametrize("demotion", [{"role": "user"}, {"is_active": False}])
 async def test_an_impersonation_ends_when_the_administrator_loses_the_role(
     client, database, demotion: dict[str, Any]
 ) -> None:

@@ -258,7 +258,7 @@ class UserService:
                 full_name=user.full_name,
                 role=user.role,
                 is_active=user.is_active,
-                is_app_admin=getattr(user, "is_app_admin", False),
+                is_app_admin=user.has_role(UserRole.ADMIN),
                 conversation_count=conv_count,
                 created_at=user.created_at,
             )
@@ -313,8 +313,6 @@ class UserService:
             hashed_password=hashed_password,
             full_name=user_in.full_name,
             role=UserRole.ADMIN.value if is_first_user else role.value,
-            # The role and the flag are written together (User.has_role needs both).
-            is_app_admin=is_first_user or role == UserRole.ADMIN,
         )
 {%- if enable_teams %}
         org_service = OrganizationService(self.db)
@@ -376,7 +374,6 @@ class UserService:
             full_name=full_name,
             external_user_id=external_user_id,
             role=UserRole.ADMIN.value if is_first_user else UserRole.USER.value,
-            is_app_admin=is_first_user,
         )
 {%- if enable_teams %}
         org_service = OrganizationService(self.db)
@@ -414,7 +411,7 @@ class UserService:
                 email_verified
                 and not await user_repo.get_password_hash(self.db, by_email.id)
                 and by_email.oauth_provider is None
-                and not getattr(by_email, "is_app_admin", False)
+                and not by_email.has_role(UserRole.ADMIN)
             )
             if not linkable:
                 raise SignInRefused("account_exists", "an account with this address exists")
@@ -487,13 +484,11 @@ class UserService:
             update_data["hashed_password"] = await run_in_threadpool(
                 get_password_hash, update_data.pop("password")
             )
-        if update_data.get("role") is not None:
-            if update_data["role"] == UserRole.ADMIN:
-                # Read again under the lock a deletion request takes (lock_user): a request in
-                # progress is seen, not overwritten by a promotion that read the row before it.
-                user = await user_repo.get_by_id_for_update(self.db, user_id) or user
-                ensure_can_be_promoted(user)
-            update_data["is_app_admin"] = update_data["role"] == UserRole.ADMIN
+        if update_data.get("role") == UserRole.ADMIN:
+            # Read again under the lock a deletion request takes (lock_user): a request in
+            # progress is seen, not overwritten by a promotion that read the row before it.
+            user = await user_repo.get_by_id_for_update(self.db, user_id) or user
+            ensure_can_be_promoted(user)
         # Keelstone: an address set by an administrator is not confirmed by its owner.
         if update_data.get("email") not in (None, user.email):
             update_data["email_verified"] = False

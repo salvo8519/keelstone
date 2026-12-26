@@ -97,15 +97,21 @@ EXCEPTIONS = (
 # in Python, so no test relies on the default. Every other default compares both ways: a role,
 # a scope or a flag whose default a migration changes would change who may do what.
 _UUID_IN_PYTHON = "the model generates the id (uuid4) in Python; the upstream migration adds gen_random_uuid()"
+{%- if enable_rag %}
 _COUNTER = "a counter the service always writes; the upstream migration adds 0"
+{%- endif %}
 ONE_WAY_DEFAULTS: tuple[tuple[str, str], ...] = (
     ("*.id", _UUID_IN_PYTHON),
+{%- if enable_rag %}
+    # The tables of RAG (absent without a vector database, where the check of unused patterns
+    # would refuse these).
     ("rag_documents.chunk_count", _COUNTER),
     ("sync_logs.total_files", _COUNTER),
     ("sync_logs.ingested", _COUNTER),
     ("sync_logs.updated", _COUNTER),
     ("sync_logs.skipped", _COUNTER),
     ("sync_logs.failed", _COUNTER),
+{%- endif %}
 )
 
 UNIQUE_INDEX = re.compile(r"^CREATE UNIQUE INDEX \S+ ON \S+ ")

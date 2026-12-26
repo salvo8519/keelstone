@@ -41,7 +41,6 @@ def _user(**fields: object) -> SimpleNamespace:
         "full_name": "Ada",
         "is_active": True,
         "role": "user",
-        "is_app_admin": False,
         "locale": None,
         "token_epoch": 0,
         "created_at": datetime.now(UTC),
@@ -214,7 +213,7 @@ async def test_the_refresh_limit_is_per_user(client: AsyncClient, users, user) -
 
 
 async def test_an_impersonation_token_names_the_administrator(client: AsyncClient, user) -> None:
-    admin = _user(email="root@example.com", role="admin", is_app_admin=True)
+    admin = _user(email="root@example.com", role="admin")
     # Keelstone (issue #13): the target is checked by impersonation_target (not scheduled for
     # deletion; tests/test_account_deletion_postgres.py).
     service = MagicMock(impersonation_target=AsyncMock(return_value=user))
@@ -255,7 +254,7 @@ async def test_actions_and_logs_under_impersonation_name_the_administrator(
     from app.core.logging import ContextFilter
     from app.core.security import create_access_token
 
-    admin = _user(email="root@example.com", role="admin", is_app_admin=True)
+    admin = _user(email="root@example.com", role="admin")
     admin_id = admin.id
     token = create_access_token(
         str(user.id), version=user.token_epoch, actor=admin, actor_session_id=str(uuid4())

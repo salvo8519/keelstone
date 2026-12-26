@@ -1,0 +1,56 @@
+{%- if enable_teams and use_postgresql %}
+"""the admin role is the only source of platform administration (Keelstone, #108)
+
+Revision ID: k0030_platform_admin_role
+Revises: k0029_budget_warnings
+Create Date: 2026-12-26T12:00:00+00:00
+
+A platform administrator had the admin role and the is_app_admin flag, written together
+(User.has_role required both). The role is now the only source: an account keeps the admin role
+only if it had the flag too, every other account gets the user role, and the flag is dropped. No
+account gains or loses platform administration. The column privileges of users are applied again
+(app/db/tenancy.py, FROZEN_COLUMNS).
+
+The functions is_member and has_members, which no rule reads, are dropped; the downgrade of k0021,
+which reads has_members, writes it again (decision on issue #108).
+
+The downgrade adds the flag back, derived from the role, readable and not writable by the
+application login, as k0029 left it.
+"""
+
+import sqlalchemy as sa
+from alembic import op
+
+from app.db.models.user import UserRole
+from app.db.tenancy import TENANT_ROLE, security_schema, segregation_statements
+
+revision = "k0030_platform_admin_role"
+down_revision = "k0029_budget_warnings"
+branch_labels = None
+depends_on = None
+
+USERS = "users"
+FLAG = "is_app_admin"
+UNUSED_FUNCTIONS = ("is_member(uuid)", "has_members(uuid)")
+
+
+def upgrade() -> None:
+    op.execute(
+        f"UPDATE {USERS} SET role = '{UserRole.USER.value}'"
+        f" WHERE role = '{UserRole.ADMIN.value}' AND NOT {FLAG}"
+    )
+    op.drop_column(USERS, FLAG)
+    security = security_schema("public")
+    for function in UNUSED_FUNCTIONS:
+        op.execute(f'DROP FUNCTION IF EXISTS "{security}".{function}')
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({USERS}):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    op.add_column(USERS, sa.Column(FLAG, sa.Boolean(), nullable=False, server_default=sa.false()))
+    op.execute(f"UPDATE {USERS} SET {FLAG} = (role = '{UserRole.ADMIN.value}')")
+    # The application login reads users by column (HIDDEN_COLUMNS) and never wrote the flag.
+    op.execute(f'GRANT SELECT ({FLAG}) ON "{USERS}" TO "{TENANT_ROLE}"')
+{%- endif %}
