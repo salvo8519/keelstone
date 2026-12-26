@@ -198,7 +198,7 @@ async def test_the_turn_rate_limit_counts_each_person_in_each_organization(monke
     monkeypatch.setitem(
         DEFAULT_RATE_LIMITS, RateLimitCategory.AGENT_INVOCATION, RateLimitRule(per_user=1, period_seconds=60)
     )
-    user = User(id=uuid.uuid4(), email="u@example.com", role="user", is_app_admin=False, is_active=True)
+    user = User(id=uuid.uuid4(), email="u@example.com", role="user", is_active=True)
     websocket: Any = SimpleNamespace(client=None)
     first, second = uuid.uuid4(), uuid.uuid4()
 
