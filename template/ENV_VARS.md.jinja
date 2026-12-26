@@ -223,6 +223,9 @@ Documents and chat files are stored objects (see `docs/en/concepts/document-stor
 | `S3_ADDRESSING_STYLE` | optional | `auto` | `path` for Garage, MinIO and Ceph |
 | `S3_PRESIGNED_DOWNLOADS` | optional | `false` | Redirect S3 downloads to a presigned URL after the database check |
 | `S3_PRESIGN_TTL_SECONDS` | optional | `300` | Lifetime of a presigned URL (30 to 3600 seconds) |
+{%- if use_jwt %}
+| `UPLOAD_PARSE_CONCURRENCY` | optional | `2` | Chat attachments parsed at once by one API process (1 to 32), in threads separate from storage I/O; further uploads wait for a free thread |
+{%- endif %}
 | `GARAGE_RPC_SECRET` | Compose production | — | Secret of the Garage service (`openssl rand -hex 32`); `cmd garage-bootstrap` refuses a weak one in staging and production |
 | `GARAGE_ADMIN_TOKEN` | Compose production | — | Administration token of Garage, used by `cmd garage-bootstrap`, which refuses a weak one in staging and production |
 {%- endif %}

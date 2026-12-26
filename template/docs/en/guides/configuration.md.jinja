@@ -123,7 +123,10 @@ docker compose --env-file backend/.env -f docker-compose.prod.yml exec db sh -c 
 | `MODELS_CACHE_DIR` | `./models_cache` | Directory for cached ML models |
 {%- endif %}
 | `MEDIA_DIR` | `./media` | Directory for uploaded files |
-| `MAX_UPLOAD_SIZE_MB` | `50` | Maximum file upload size in megabytes |
+| `MAX_UPLOAD_SIZE_MB` | `50` | Maximum size of a knowledge base document in megabytes (chat attachments: 10 MB, `MAX_UPLOAD_SIZE` in `app/services/file_storage.py`) |
+{%- if use_jwt %}
+| `UPLOAD_PARSE_CONCURRENCY` | `2` | Chat attachments parsed at once by one API process (1 to 32), in threads separate from storage I/O |
+{%- endif %}
 
 {%- if use_jwt %}
 

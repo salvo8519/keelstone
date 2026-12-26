@@ -18,7 +18,7 @@ When a user uploads a file in the chat interface, the following pipeline runs:
                |
 3. Classify    Determine file_type: "image", "pdf", "docx", "text"
                |
-4. Parse       Extract text content (images skip this step)
+4. Parse       Extract text content (images skip this step), in a thread pool of its own
                |
 5. Store       Stream the file into a stored object (local disk or S3)
                |
@@ -66,11 +66,21 @@ key and handles text extraction, table detection, and block-level parsing.
 
 {%- endif %}
 
+### Parsing
+
+Text extraction runs outside the event loop, in a thread pool that parses chat attachments
+only, so a large PDF does not hold other requests, chat streams or storage reads and writes.
+`UPLOAD_PARSE_CONCURRENCY` (default 2, 1 to 32) sets how many attachments one API process
+parses at once; further uploads wait for a free thread. An upload whose client disconnects
+while it waits is still parsed and stored.
+
 ### Size Limits
 
-- Maximum file size: `MAX_UPLOAD_SIZE_MB` environment variable (default: **50 MB**)
+- Maximum size of a chat attachment: **10 MB**, the constant `MAX_UPLOAD_SIZE` in
+  `app/services/file_storage.py`. `MAX_UPLOAD_SIZE_MB` (default 50 MB) limits knowledge base
+  documents, not chat attachments.
 - The limit is enforced server-side: the declared size is checked before the content is
-  read, and the content is counted again while it is stored.
+  read, again before it is parsed, and the content is counted again while it is stored.
 
 ### Storage
 
