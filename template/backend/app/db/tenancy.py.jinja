@@ -98,7 +98,7 @@ from app.core.turns import (
     TurnStatus,
 )
 from app.core.usage_limits import EXHAUSTED, window_start_sql
-from app.db.models.api_key import KEY_EXPIRY_CONSTRAINT
+from app.db.models.api_key import KEY_EXPIRY_CONSTRAINT, usable_key_sql
 from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION, SUBJECT_DETAIL
 from app.db.models.organization import ORG_MANAGER_ROLES, ORG_WRITER_ROLES, OrgRole
 {%- if use_pydantic_deep and use_jwt %}
@@ -1818,8 +1818,8 @@ def _turn_admission_statement(schema: str) -> str:
     # would otherwise start a quota of its own (security review of #127, defence in depth).
     usable_key = (
         f'{_key_holds(KeyScope.AGENT_RUN)} AND EXISTS (SELECT 1 FROM "{schema}".api_keys k'
-        " WHERE k.lineage_id = lineage AND k.organization_id = org AND k.revoked_at IS NULL"
-        f" AND (k.expires_at IS NULL OR k.expires_at > now()) AND '{KeyScope.AGENT_RUN.value}' = ANY (k.scopes))"
+        f" WHERE k.lineage_id = lineage AND k.organization_id = org AND {usable_key_sql('now()', 'k.')}"
+        f" AND '{KeyScope.AGENT_RUN.value}' = ANY (k.scopes))"
     )
     arguments = ", ".join(f"{name} {kind}" for name, kind in TURN_ADMISSION_ARGUMENTS.items())
     function = f"{S}.{TURN_ADMISSION_FUNCTION}"

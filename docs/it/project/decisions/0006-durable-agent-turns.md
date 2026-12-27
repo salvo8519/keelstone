@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: 55ff1999ab10
+source_hash: ca0b795cfee9
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -111,7 +111,11 @@ unico:
    di sicurezza di #127): un login applicativo compromesso è fuori dal modello di minaccia, come
    per tutta la row level security del template; in profondità, il mese e il giorno sono quelli
    dell'orologio del database, e la discendenza di una chiave è contata solo finché una delle
-   sue chiavi è utilizzabile nell'organizzazione. Sotto il lock dell'organizzazione applica le
+   sue chiavi è utilizzabile nell'organizzazione (non ancora revocata, compreso il periodo di
+   tolleranza di una rotazione, e non scaduta). I limiti della piattaforma sono argomenti
+   forniti dall'applicazione: un rischio accettato nello stesso modello di fiducia del
+   principal, perché sono configurazione dell'applicazione e non hanno una fonte nel database.
+   Sotto il lock dell'organizzazione applica le
    regole qui sotto, registra l'avvio del turno, inserisce il turno come `queued` con tentativo
    0 e senza lease, scrive le sue opzioni e chiama `pg_notify`.
 3. Il commit rende visibili insieme il prompt, l'avvio del turno, il turno e la notifica. Un

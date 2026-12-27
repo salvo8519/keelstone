@@ -95,7 +95,11 @@ Admission is one transaction on the request's session, and it is a one-way door:
    input cannot forge them. Precision (security review of #127): a compromised application
    login is outside the threat model, as for all row level security of the template; in depth,
    the month and the day are the database clock's, and a key lineage is counted only while one
-   of its keys is usable in the organization. Under the organization's lock it applies the rules below, records the turn
+   of its keys is usable in the organization (not yet revoked, the grace period of a rotation
+   included, and not expired). The platform limits are arguments supplied by the application:
+   an accepted risk under the same trust model as the principal, since they are configuration
+   of the application and have no source in the database. Under the organization's lock it
+   applies the rules below, records the turn
    start, inserts the turn as `queued` with attempt 0 and no lease, writes its options, and
    calls `pg_notify`.
 3. The commit makes the prompt, the turn start, the turn and the notification visible

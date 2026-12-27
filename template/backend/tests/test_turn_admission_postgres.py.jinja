@@ -15,14 +15,21 @@ from typing import Any
 
 import asyncpg
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 from app.core import usage_limits as limits
 from app.core.api_keys import Scope, effective_scopes
 from app.core.config import settings
 from app.core.turns import IDEMPOTENCY_KEY_HOURS, TURN_NOTIFY_CHANNEL, AdmissionRefusal, TurnStatus, WaitKind
-from app.db.tenancy import TURN_ADMISSION_ARGUMENTS, TURN_ADMISSION_FUNCTION, Principal, security_schema
+from app.db.models.api_key import ApiKey, usable_key_sql
+from app.db.tenancy import (
+    ROTATED_LINEAGE_SETTING,
+    TURN_ADMISSION_ARGUMENTS,
+    TURN_ADMISSION_FUNCTION,
+    Principal,
+    security_schema,
+)
 from app.repositories import agent_turn_repo, organization_repo
 from app.services import usage_limits
 from app.services.usage_limits import QUEUE_RETRY_AFTER_SECONDS, Admission
@@ -73,13 +80,17 @@ class World:
         """A stored API key of ``org`` that begins a lineage, as authentication binds it."""
         scopes = scopes or (Scope.AGENT_RUN, Scope.CONVERSATIONS_WRITE)
         async with self.db.system() as session:
+            if lineage := columns.get("lineage_id"):  # a rotation continues its lineage
+                await session.execute(text(f"SELECT set_config('{ROTATED_LINEAGE_SETTING}', :l, true)"), {"l": str(lineage)})
             key = await insert_row(
                 session, "api_keys", organization_id=org or self.org, name="erp", prefix=f"key_{uuid.uuid4().hex[:12]}",
                 secret_hash="0" * 64, scopes=list(scopes), **columns,
             )
             await session.commit()
         granted = effective_scopes(scopes)
-        return Principal(organization_id=self.org, service=True, scopes=granted, api_key=key, api_key_lineage=key)
+        return Principal(
+            organization_id=self.org, service=True, scopes=granted, api_key=key, api_key_lineage=lineage or key
+        )
 
     async def admit(
         self, principal: Principal | None, conversation: uuid.UUID | None = None, *, key: str | None = None,
@@ -264,6 +275,31 @@ async def test_a_key_lineage_starts_its_daily_turns_and_not_one_more(world: Worl
     assert (await world.admit(replace(key, api_key=uuid.uuid4()))).refusal == QUOTA
     assert (await world.admit(await world.key())).refusal is None
     assert (await world.admit(world.owner)).refusal is None
+
+
+async def test_a_usable_key_is_one_rule_in_sql_and_in_python_and_a_key_in_its_rotation_grace_is_one(world: World) -> None:
+    """A rotation revokes the old key at the end of a grace period: until then it authenticates
+    (``ApiKey.usable_at``) and starts turns, also once its replacement is revoked."""
+    now = datetime.now(UTC)
+    times = (None, now - timedelta(hours=1), now + timedelta(hours=1))
+    keys = [
+        (await world.key(revoked_at=revoked, expires_at=expires)).api_key
+        for revoked in times
+        for expires in times
+    ]
+    async with world.db.system() as session:
+        stored = (await session.execute(select(ApiKey).where(ApiKey.id.in_(keys)))).scalars().all()
+        usable = text(f"SELECT id FROM api_keys WHERE {usable_key_sql(':m')}").bindparams(m=now)
+        in_sql = set((await session.execute(usable)).scalars())
+    assert len(stored) == 9 and in_sql == {key.id for key in stored if key.usable_at(now)} and len(in_sql) == 4
+
+    old = await world.key(revoked_at=now + timedelta(hours=1))
+    new = await world.key(lineage_id=old.api_key_lineage, revoked_at=now)
+    assert new.api_key_lineage == old.api_key_lineage
+    assert (await world.admit(old)).refusal is None
+    await world.sql("UPDATE api_keys SET revoked_at = now() WHERE id = :k", k=old.api_key)
+    with pytest.raises(DBAPIError, match="agent turn: "):
+        await world.admit(old)
 
 
 async def test_queue_pressure_refuses_an_organization_with_429_and_the_platform_with_503(
