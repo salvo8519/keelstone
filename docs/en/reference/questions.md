@@ -28,8 +28,12 @@ releases. `openai_compatible` covers on-premise servers such as Ollama and vLLM.
 
 `pgvector` keeps the vectors in the project's PostgreSQL, run from the `pgvector/pgvector` image
 (an external PostgreSQL needs pgvector 0.5 or later). Its index holds at most 2000 dimensions:
-the OpenAI and Gemini embedding models, which produce 3072, are asked for 1536; Qdrant keeps
-their full dimension. With either database, an embedding model that the template does not know
+the OpenAI and Gemini embedding models, which produce 3072, are asked for 1536 with `openai`,
+`openrouter`, `all` and `google`; with `openai_compatible` the default embedding model is
+`text-embedding-3-small`, and a model over the limit is refused. Qdrant keeps their full
+dimension. Projects generated with 0.1.0 ran `postgres:16-alpine`: after the switch to the
+`pgvector/pgvector` image, their indexes are rebuilt with `REINDEX DATABASE` (the project's
+`MANUAL_STEPS.md`). With either database, an embedding model that the template does not know
 needs its dimension in the `EMBEDDING_DIMENSIONS` setting of the generated project.
 
 `all` installs every provider, and the model is chosen at run time, conversation by conversation,

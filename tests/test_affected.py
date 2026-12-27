@@ -154,6 +154,15 @@ def test_every_rule_matches_a_tracked_path() -> None:
     assert stale == []
 
 
+def test_the_type_checked_answers_cover_gemini_on_pgvector_and_no_vector_database() -> None:
+    """Gemini embeddings are reduced on pgvector (#121); a project without RAG renders none."""
+    assert any(
+        a.get("llm_provider") == "google" and a.get("vector_database") == "pgvector"
+        for a in TYPE_CHECKED_ANSWERS
+    )
+    assert any(a.get("vector_database") == "none" for a in TYPE_CHECKED_ANSWERS)
+
+
 def test_the_type_checked_answers_are_choices_of_copier() -> None:
     axes = answer_axes()
     for answers in TYPE_CHECKED_ANSWERS:

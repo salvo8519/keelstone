@@ -503,6 +503,11 @@ PGVECTOR_ANSWERS = {
     "openai": {"llm_provider": "openai", "vector_database": "pgvector"},
     "google": {"llm_provider": "google", "vector_database": "pgvector"},
     "anthropic": CASES["api-only-celery-langgraph"],
+    "openai_compatible": {
+        "llm_provider": "openai_compatible",
+        "ai_framework": "pydantic_ai",
+        "vector_database": "pgvector",
+    },
 }
 DATABASE_FILES = (
     "docker-compose.yml",
@@ -534,13 +539,55 @@ def test_pgvector_projects_run_pgvector_and_index_their_embeddings(
     for name in DATABASE_FILES:
         if (project / name).is_file():
             text = (project / name).read_text(encoding="utf-8")
-            assert "postgres:16-alpine" not in text, name
+            assert _template_default("postgres_image") not in text, name
             assert f"image: {image}" in text or f"name: {image}" in text, name
     rag = _rag_config(project)
     config = rag.EmbeddingsConfig()
     assert config.dim <= rag.PGVECTOR_INDEX_MAX_DIMENSIONS
-    native = rag.EMBEDDING_DIMENSIONS[config.model]
+    native = rag.KNOWN_EMBEDDING_DIMENSIONS[config.model]
     assert config.output_dim == (config.dim if native > rag.PGVECTOR_INDEX_MAX_DIMENSIONS else None)
+    # One source for the limits of pgvector: copier.yml.
+    limit = int(_template_default("pgvector_index_max_dimensions"))
+    assert limit == rag.PGVECTOR_INDEX_MAX_DIMENSIONS
+    guide = (project / "docs" / "en" / "guides" / "configuration.md").read_text(encoding="utf-8")
+    manual = (project / "MANUAL_STEPS.md").read_text(encoding="utf-8")
+    minimum = _template_default("pgvector_min_version")
+    assert f"pgvector {minimum} or later" in guide and f"pgvector {minimum} or later" in manual
+    # Projects of v0.1.0 ran the Alpine image: the indexes of their text columns follow musl's
+    # ordering and must be rebuilt on the Debian-based pgvector image (#121).
+    assert "REINDEX DATABASE" in guide and "REINDEX DATABASE" in manual
+
+
+def test_openai_compatible_pgvector_projects_reduce_no_dimension(render: Render) -> None:
+    """A compatible server is not asked for fewer dimensions: its default model fits the index,
+    and a model over the limit is refused, not reduced (#121)."""
+    project = render({"project_name": "acme_service", **PGVECTOR_ANSWERS["openai_compatible"]})
+    rag = _rag_config(project)
+    config = rag.EmbeddingsConfig()
+    assert (config.model, config.dim, config.output_dim) == ("text-embedding-3-small", 1536, None)
+    assert not hasattr(rag, "REDUCED_EMBEDDING_DIMENSIONS")
+    large = rag.EmbeddingsConfig(model="text-embedding-3-large")
+    assert (large.dim, large.output_dim) == (3072, None)
+
+
+def test_pgvector_limits_of_the_site_documentation_come_from_copier() -> None:
+    """The documentation site names the limits of pgvector that copier.yml defines (#121)."""
+    limit = _template_default("pgvector_index_max_dimensions")
+    reduced = _template_default("pgvector_reduced_dimensions")
+    minimum = _template_default("pgvector_min_version")
+    english = (ROOT / "docs" / "en" / "reference" / "questions.md").read_text(encoding="utf-8")
+    italian = (ROOT / "docs" / "it" / "reference" / "questions.md").read_text(encoding="utf-8")
+    assert f"pgvector {minimum} or later" in english
+    assert f"pgvector {minimum} o successivo" in italian
+    assert f"at most {limit} dimensions" in english and f"al massimo {limit} dimensioni" in italian
+    assert f"asked for {reduced}" in english and f"ne vengono chieste {reduced}" in italian
+    image = _template_default("postgres_image")
+    assert f"`{image}`" in english and f"`{image}`" in italian
+
+
+def test_the_upgrade_from_the_alpine_image_is_a_breaking_change() -> None:
+    fragment = (ROOT / "changes" / "121.breaking.md").read_text(encoding="utf-8")
+    assert "REINDEX DATABASE" in fragment and _template_default("postgres_image") in fragment
 
 
 RETIRED_GEMINI_EMBEDDING_MODEL = "gemini-embedding-exp-03-07"
@@ -581,7 +628,7 @@ def test_gemini_projects_embed_with_a_model_google_serves(
 def test_other_projects_keep_the_official_postgres_image(render: Render) -> None:
     project = render(answers("defaults"))
     compose = yaml.safe_load((project / "docker-compose.yml").read_text(encoding="utf-8"))
-    assert compose["services"]["db"]["image"] == "postgres:16-alpine"
+    assert compose["services"]["db"]["image"] == _template_default("postgres_image")
     rag = _rag_config(project)
     assert not hasattr(rag, "PGVECTOR_INDEX_MAX_DIMENSIONS")
     config = rag.EmbeddingsConfig()

@@ -388,17 +388,23 @@ lowered is held to the cap.
 {%- if use_pgvector %}
 
 pgvector uses the existing PostgreSQL connection. No additional configuration
-is needed. The database image is `{{ database_image }}`; a managed PostgreSQL needs pgvector 0.5
-or later.
+is needed. The database image is `{{ database_image }}`; a managed PostgreSQL needs
+pgvector {{ pgvector_min_version }} or later.
 
-The hnsw index of pgvector holds at most 2000 dimensions. A model that produces more and can
-return fewer (`text-embedding-3-large`, the Gemini embedding models) is asked for 1536
+The hnsw index of pgvector holds at most {{ pgvector_index_max_dimensions }} dimensions.
+{%- if embeddings_take_dimensions %} A model that produces more and can
+return fewer ({% if use_gemini_embeddings %}the Gemini embedding models{% else %}`text-embedding-3-large`{% endif %}) is asked for {{ pgvector_reduced_dimensions }}
 dimensions (`REDUCED_EMBEDDING_DIMENSIONS` in `app/services/rag/config.py`), unless
-`EMBEDDING_DIMENSIONS` is set; any other model over the limit is refused with a message that
-names it. A collection keeps the dimension it
-was created with: after a change of `EMBEDDING_MODEL` to a model of another dimension, its
-inserts and searches are refused (409) until it is deleted (`rag-drop`) and its documents are
-ingested again.
+`EMBEDDING_DIMENSIONS` is set; any other model over the limit is refused.
+{%- else %} The embedding provider is not asked for fewer dimensions, so a model
+that produces more is refused; the default model, `{% include "template/_includes/embedding_model_default.jinja" %}`, fits.
+{%- endif %} A collection keeps the dimension it was created with: after a change of
+`EMBEDDING_MODEL` to a model of another dimension, ingestion into it and searches of it are
+refused until it is deleted (`rag-drop`) and its documents are ingested again.
+
+#### Upgrading from Keelstone 0.1.0
+
+{% include "template/_includes/pgvector_reindex.jinja" %}
 {%- endif %}
 
 ### Embeddings
@@ -411,11 +417,16 @@ ingested again.
 | `VOYAGE_API_KEY` | (empty) | Voyage AI API key |
 {%- endif %}
 
-The dimension of the vectors comes from the table of known models (`EMBEDDING_DIMENSIONS` in
+The dimension of the vectors comes from the table of known models (`KNOWN_EMBEDDING_DIMENSIONS` in
 `app/services/rag/config.py`) or from the `EMBEDDING_DIMENSIONS` setting, which overrides it.
 A model the table does not list needs the setting: without it, ingestion and search are refused
-with a message that names it, instead of assuming a dimension. A model its provider no longer
-serves (`RETIRED_EMBEDDING_MODELS`) is refused with the name of its replacement.
+instead of assuming a dimension.{% if use_gemini_embeddings %} A model its provider no longer serves
+(`RETIRED_EMBEDDING_MODELS`) is refused too.{% endif %}
+
+Such a refusal is a configuration error for an administrator to fix. API users get a 503 with
+the code `KNOWLEDGE_BASE_MISCONFIGURED` and one generic message, an ingestion fails with the
+reason `knowledge_base_misconfigured`, and the log of the application says what to set (the
+model, its dimension, the setting or the replacement model).
 {%- if embeddings_take_dimensions %}
 
 The setting is sent to the provider ({% if use_gemini_embeddings %}`output_dimensionality`{% else %}`dimensions`{% endif %}): a model that returns fewer
@@ -424,9 +435,13 @@ dimensions on request is reduced to it, and a model that cannot is refused by th
 
 The setting is not sent to the server, since some compatible servers (vLLM) refuse the
 parameter for a model that cannot return fewer dimensions: set the model's own dimension.
+{%- elif use_voyage_embeddings %}
+
+The setting is not sent to Voyage AI: set the model's own dimension, at most {{ max_embedding_dimensions }}.
 {%- else %}
 
-The setting is not sent to the model, whose dimension is fixed: set the model's own dimension.
+The setting is not sent to the local model, whose dimension is fixed: set the model's own
+dimension.
 {%- endif %}
 {%- if use_openai_embeddings and use_all_providers %}
 

@@ -1,6 +1,6 @@
 ---
 source: reference/questions.md
-source_hash: 2d3dbe8cc032
+source_hash: ab92624c93fe
 ---
 # Domande
 
@@ -34,7 +34,11 @@ incompatibili. `openai_compatible` copre server on-premise come Ollama e vLLM.
 `pgvector` conserva i vettori nel PostgreSQL del progetto, avviato dall'immagine
 `pgvector/pgvector` (un PostgreSQL esterno richiede pgvector 0.5 o successivo). Il suo indice
 contiene al massimo 2000 dimensioni: ai modelli di embedding di OpenAI e Gemini, che ne
-producono 3072, ne vengono chieste 1536; Qdrant conserva la loro dimensione completa. Con
+producono 3072, ne vengono chieste 1536 con `openai`, `openrouter`, `all` e `google`; con
+`openai_compatible` il modello di embedding predefinito è `text-embedding-3-small`, e un modello
+oltre il limite viene rifiutato. Qdrant conserva la loro dimensione completa. I progetti generati
+con la 0.1.0 usavano `postgres:16-alpine`: dopo il passaggio all'immagine `pgvector/pgvector`,
+i loro indici si ricostruiscono con `REINDEX DATABASE` (il `MANUAL_STEPS.md` del progetto). Con
 entrambi i database, un modello di embedding che il template non conosce richiede la sua
 dimensione nell'impostazione `EMBEDDING_DIMENSIONS` del progetto generato.
 

@@ -60,7 +60,9 @@ def get_supported_formats(parser_name: str = "pymupdf") -> set[str]:
 
 # Known embedding models and their output dimensions.
 # Used to auto-set vector store dimension from model name.
-EMBEDDING_DIMENSIONS: dict[str, int] = {
+# Keelstone (#121): upstream's EMBEDDING_DIMENSIONS, renamed so it does not share the name of
+# the EMBEDDING_DIMENSIONS setting, which overrides it.
+KNOWN_EMBEDDING_DIMENSIONS: dict[str, int] = {
     "text-embedding-3-small": 1536,
     "text-embedding-3-large": 3072,
     "text-embedding-ada-002": 1536,
@@ -78,31 +80,43 @@ EMBEDDING_DIMENSIONS: dict[str, int] = {
 
 # Keelstone (#121): embedding models their provider no longer serves, with their replacement.
 # Upstream's Gemini default, gemini-embedding-exp-03-07, was shut down on 2025-10-30.
+# Only the models of the project's provider are named.
 RETIRED_EMBEDDING_MODELS: dict[str, str] = {
+{%- if use_gemini_embeddings %}
     "gemini-embedding-exp-03-07": "gemini-embedding-2",
+{%- endif %}
 }
+
+# Keelstone: the default model has one source, template/_includes/embedding_model_default.jinja.
+DEFAULT_EMBEDDING_MODEL = "{% include "template/_includes/embedding_model_default.jinja" %}"
 
 # Keelstone (#121): the largest EMBEDDING_DIMENSIONS of the project's embedding provider.
 MAX_EMBEDDING_DIMENSIONS = {{ max_embedding_dimensions }}
 {%- if use_pgvector %}
 
-# Keelstone (#121): pgvector's hnsw index holds at most 2000 dimensions of ``vector``. A model
-# that produces more is asked for fewer when it can return them (Matryoshka models: OpenAI
-# ``dimensions``, Gemini ``output_dimensionality``); the store refuses any other.
-PGVECTOR_INDEX_MAX_DIMENSIONS = 2000
+# Keelstone (#121): pgvector's hnsw index holds at most this many dimensions of ``vector``
+# (pgvector_index_max_dimensions in copier.yml).
+PGVECTOR_INDEX_MAX_DIMENSIONS = {{ pgvector_index_max_dimensions }}
+{%- if embeddings_take_dimensions %}
+# A model of the project's provider that produces more is asked for fewer, since it can return
+# them (Matryoshka models: OpenAI ``dimensions``, Gemini ``output_dimensionality``); the store
+# refuses any other model over the limit.
 REDUCED_EMBEDDING_DIMENSIONS: dict[str, int] = {
-    "text-embedding-3-large": 1536,
-    "gemini-embedding-2": 1536,
-    "gemini-embedding-001": 1536,
+{%- if use_gemini_embeddings %}
+    "gemini-embedding-2": {{ pgvector_reduced_dimensions }},
+    "gemini-embedding-001": {{ pgvector_reduced_dimensions }},
+{%- else %}
+    "text-embedding-3-large": {{ pgvector_reduced_dimensions }},
+{%- endif %}
 }
+{%- endif %}
 {%- endif %}
 
 
 class EmbeddingsConfig(BaseModel):
     """Embeddings configuration. Dimension is auto-derived from model name."""
 
-    # Keelstone: the default model has one source, template/_includes/embedding_model_default.jinja.
-    model: str = "{% include "template/_includes/embedding_model_default.jinja" %}"
+    model: str = DEFAULT_EMBEDDING_MODEL
 {%- if use_openai_embeddings %}
     dim: int = 3072
 {%- elif use_voyage_embeddings %}
@@ -134,9 +148,9 @@ class EmbeddingsConfig(BaseModel):
             # setting declares the model's own.
             self.dim = self.dimensions
 {%- endif %}
-        elif self.model in EMBEDDING_DIMENSIONS:
-            self.dim = EMBEDDING_DIMENSIONS[self.model]
-{%- if use_pgvector %}
+        elif self.model in KNOWN_EMBEDDING_DIMENSIONS:
+            self.dim = KNOWN_EMBEDDING_DIMENSIONS[self.model]
+{%- if use_pgvector and embeddings_take_dimensions %}
             # A model over the limit that cannot be reduced is refused by the store (PgVectorStore).
             if self.dim > PGVECTOR_INDEX_MAX_DIMENSIONS and self.model in REDUCED_EMBEDDING_DIMENSIONS:
                 self.dim = self.output_dim = REDUCED_EMBEDDING_DIMENSIONS[self.model]
@@ -147,7 +161,7 @@ class EmbeddingsConfig(BaseModel):
 def dimensions_refusal(config: EmbeddingsConfig) -> str | None:
     """Keelstone (#121): why the vectors of ``config`` cannot be stored or searched, or None.
 
-    A model its provider shut down, or one absent from EMBEDDING_DIMENSIONS without the setting
+    A model its provider shut down, or one absent from KNOWN_EMBEDDING_DIMENSIONS without the setting
     (upstream assumed 3072 for it). Checked when an ingestion or a search starts, not when the
     settings load, so the chat and the commands of such a project keep working.
     """
@@ -156,7 +170,7 @@ def dimensions_refusal(config: EmbeddingsConfig) -> str | None:
             f"The embedding model {config.model} is no longer served by its provider: set "
             f"EMBEDDING_MODEL to {RETIRED_EMBEDDING_MODELS[config.model]} and ingest the documents again"
         )
-    if config.dimensions is None and config.model not in EMBEDDING_DIMENSIONS:
+    if config.dimensions is None and config.model not in KNOWN_EMBEDDING_DIMENSIONS:
         return (
             f"The dimension of the embedding model {config.model} is not known: set "
             f"EMBEDDING_DIMENSIONS to the dimension of its vectors (at most {MAX_EMBEDDING_DIMENSIONS})"

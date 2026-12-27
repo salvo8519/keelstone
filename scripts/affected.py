@@ -78,9 +78,9 @@ TYPE_CHECKED_ANSWERS: list[dict[str, object]] = [
         "task_backend": "arq",
         "ai_framework": "langchain",
         "llm_provider": "google",
-        "vector_database": "none",
+        "vector_database": "pgvector",
     },
-    {"ai_framework": "deepagents", "llm_provider": "all"},
+    {"ai_framework": "deepagents", "llm_provider": "all", "vector_database": "none"},
     {"ai_framework": "pydantic_deep", "llm_provider": "openrouter"},
     {"llm_provider": "openai_compatible", "vector_database": "pgvector"},
 ]

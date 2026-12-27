@@ -1,1 +1,1 @@
-{%- if use_voyage_embeddings -%}voyage-3{%- elif use_gemini_embeddings -%}gemini-embedding-2{%- elif use_sentence_transformers -%}all-MiniLM-L6-v2{%- else -%}text-embedding-3-large{%- endif -%}
+{%- if use_voyage_embeddings -%}voyage-3{%- elif use_gemini_embeddings -%}gemini-embedding-2{%- elif use_sentence_transformers -%}all-MiniLM-L6-v2{%- elif use_openai_compatible -%}text-embedding-3-small{%- else -%}text-embedding-3-large{%- endif -%}

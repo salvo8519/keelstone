@@ -115,6 +115,9 @@ class IngestionFailure(StrEnum):
     SYNC_TIMED_OUT = "sync_timed_out"
     # Keelstone (#88): the organization used its monthly budget while the sync ran.
     SYNC_BUDGET_EXHAUSTED = "sync_budget_exhausted"
+    # Keelstone (#121): the embedding configuration cannot index the document; the reason is in
+    # the log, for an administrator.
+    KNOWLEDGE_BASE_MISCONFIGURED = "knowledge_base_misconfigured"
 
 
 INGESTION_FAILURE_MESSAGES: dict[IngestionFailure, str] = {
@@ -141,6 +144,10 @@ INGESTION_FAILURE_MESSAGES: dict[IngestionFailure, str] = {
     ),
     IngestionFailure.SYNC_TIMED_OUT: N_(
         "The sync took longer than its time limit. Start it again, or sync fewer files at a time."
+    ),
+    IngestionFailure.KNOWLEDGE_BASE_MISCONFIGURED: N_(
+        "The document could not be indexed: the knowledge base is not available until an administrator fixes its"
+        " configuration."
     ),
     IngestionFailure.SYNC_BUDGET_EXHAUSTED: N_(
         "The sync stopped because the organization has used its monthly token budget. The next sync takes the"
