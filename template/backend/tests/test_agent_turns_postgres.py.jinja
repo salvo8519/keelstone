@@ -1,0 +1,307 @@
+{%- if enable_teams and use_postgresql %}
+"""The state machine of durable agent turns, against a real PostgreSQL (Keelstone, record 0006).
+
+Every change of status is a fenced write (app/repositories/agent_turn.py): the pairs of the
+record's table and no other, refused by the database too; a stale attempt changes no row; leases
+and expiries follow the database's clock. Who reads a turn is in test_segregation_postgres.py.
+"""
+
+import itertools
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.turns import TERMINAL_STATUSES, TRANSITIONS, MessageStatus, TurnErrorCode, TurnStatus, WaitKind
+from app.db.tenancy import Principal
+from app.repositories import agent_turn_repo
+from app.repositories.agent_turn import InvalidTransition, Wait
+from app.services import agent as agent_service
+from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
+
+pytestmark = pytest.mark.anyio
+
+QUEUED, RUNNING, WAITING = TurnStatus.QUEUED, TurnStatus.RUNNING, TurnStatus.WAITING_FOR_USER
+COMPLETED, FAILED, CANCELLED = TurnStatus.COMPLETED, TurnStatus.FAILED, TurnStatus.CANCELLED
+# The table of decision record 0006, written out: the constant of the code must say the same.
+RECORD = {
+    ("queued", "running"), ("queued", "failed"), ("queued", "cancelled"),
+    ("running", "completed"), ("running", "waiting_for_user"), ("running", "failed"), ("running", "cancelled"),
+    ("waiting_for_user", "queued"), ("waiting_for_user", "cancelled"),
+}
+# How a new turn reaches each status.
+PATHS: dict[TurnStatus, tuple[TurnStatus, ...]] = {
+    QUEUED: (), RUNNING: (RUNNING,), WAITING: (RUNNING, WAITING), COMPLETED: (RUNNING, COMPLETED),
+    FAILED: (RUNNING, FAILED), CANCELLED: (CANCELLED,),
+}
+LEASE_SECONDS, WAIT_SECONDS = 30, 600
+
+
+@dataclass
+class Turns:
+    db: SegregatedDatabase
+    user: uuid.UUID
+    organization: uuid.UUID
+
+    async def sql(self, statement: str, **params: object) -> list[Any]:
+        async with self.db.system() as session:
+            result = await session.execute(text(statement), params)
+            rows = list(result) if result.returns_rows else []
+            await session.commit()
+        return rows
+
+    async def conversation(self) -> uuid.UUID:
+        async with self.db.system() as session:
+            created = await insert_row(session, "conversations", user_id=self.user, organization_id=self.organization)
+            await session.commit()
+        return created
+
+    async def new(self, status: TurnStatus = QUEUED, conversation: uuid.UUID | None = None) -> uuid.UUID:
+        """A turn admitted as the record says (queued, attempt 0), then moved to ``status``."""
+        async with self.db.system() as session:
+            turn = await insert_row(
+                session, "agent_turns", organization_id=self.organization, user_id=self.user,
+                conversation_id=conversation or await self.conversation(),
+            )
+            await session.commit()
+        await self.sql("INSERT INTO agent_turn_data (turn_id) VALUES (:t)", t=turn)
+        source = QUEUED
+        for target in PATHS[status]:
+            assert await self.move(turn, source, target)
+            source = target
+        return turn
+
+    async def state(self, turn: uuid.UUID) -> Any:
+        return (await self.sql("SELECT * FROM agent_turns WHERE id = :t", t=turn))[0]
+
+    async def move(self, turn: uuid.UUID, source: TurnStatus, target: TurnStatus, **given: Any) -> bool:
+        """The fenced write, with the turn's current attempt and what ``target`` needs."""
+        needs: dict[str, Any] = {} if "attempt" in given else {"attempt": (await self.state(turn)).attempt}
+        if target is RUNNING:
+            needs["lease_seconds"] = LEASE_SECONDS
+        if target is WAITING:
+            needs["wait"] = Wait(uuid.uuid4(), WaitKind.QUESTION, WAIT_SECONDS)
+        if target is FAILED:
+            needs["error_code"] = TurnErrorCode.TURN_FAILED
+        async with self.db.system() as session:
+            moved = await agent_turn_repo.transition(session, turn, source=source, target=target, **{**needs, **given})
+            await session.commit()
+        return moved
+
+
+@pytest.fixture
+async def turns() -> AsyncIterator[Turns]:
+    await require_postgres("agent turn")
+    async with segregated_database() as db:
+        async with db.system() as session:
+            user = await insert_row(session, "users", email="a@example.com", hashed_password="x")
+            organization = await insert_row(session, "organizations", name="A", slug="a", created_by_user_id=user)
+            await insert_row(session, "organization_members", organization_id=organization, user_id=user, role="owner")
+            await session.commit()
+        yield Turns(db, user, organization)
+
+
+async def test_every_transition_of_the_record_is_accepted_and_every_other_pair_is_refused(turns: Turns) -> None:
+    assert {(source.value, target.value) for source, target in TRANSITIONS} == RECORD
+    for source, target in itertools.product(TurnStatus, repeat=2):
+        turn = await turns.new(source)
+        if (source.value, target.value) in RECORD:
+            assert await turns.move(turn, source, target), f"{source} to {target}"
+            assert (await turns.state(turn)).status == target
+            continue
+        with pytest.raises(InvalidTransition):
+            await turns.move(turn, source, target)
+        if source is not target:
+            # The database refuses it too, whatever code writes the row and with whatever login.
+            with pytest.raises(DBAPIError, match="is not a transition"):
+                await turns.sql("UPDATE agent_turns SET status = :s WHERE id = :t", s=target.value, t=turn)
+        assert (await turns.state(turn)).status == source, f"{source} to {target}"
+
+
+async def test_a_write_with_a_stale_attempt_or_from_another_status_changes_no_row(turns: Turns) -> None:
+    turn = await turns.new(RUNNING)
+    claimed = await turns.state(turn)
+    assert claimed.attempt == 1
+
+    assert not await turns.move(turn, RUNNING, COMPLETED, attempt=0), "the attempt before the claim"
+    assert not await turns.move(turn, WAITING, CANCELLED), "the turn is not waiting"
+    # The sequence only grows: a lower number with the current attempt is an error of the caller,
+    # refused by the database, not a lost turn.
+    await turns.sql("UPDATE agent_turns SET last_seq = 9 WHERE id = :t", t=turn)
+    with pytest.raises(DBAPIError, match="cannot decrease"):
+        await turns.move(turn, RUNNING, COMPLETED, last_seq=8)
+    claimed = await turns.state(turn)
+    assert not await turns.move(uuid.uuid4(), RUNNING, COMPLETED, attempt=1), "another turn"
+    assert await turns.state(turn) == claimed
+    assert await turns.sql("SELECT count(*) FROM agent_turn_data WHERE turn_id = :t", t=turn) == [(1,)]
+
+    assert await turns.move(turn, RUNNING, COMPLETED)
+    assert not await turns.move(turn, RUNNING, FAILED, attempt=1), "a second ending of the same attempt"
+    assert (await turns.state(turn)).status == COMPLETED
+
+
+async def test_a_turn_counts_claims_segments_and_running_time_by_the_database_clock(turns: Turns) -> None:
+    turn = await turns.new(RUNNING)
+    lease = (
+        "SELECT lease_expires_at - claimed_at, claimed_at BETWEEN now() - interval '1 minute' AND now()"
+        " FROM agent_turns WHERE id = :t"
+    )
+    seconds, claimed_now = (await turns.sql(lease, t=turn))[0]
+    assert seconds.total_seconds() == LEASE_SECONDS and claimed_now
+
+    await turns.sql("UPDATE agent_turns SET claimed_at = now() - interval '5 seconds' WHERE id = :t", t=turn)
+    assert await turns.move(turn, RUNNING, WAITING)
+    waiting = await turns.state(turn)
+    assert (waiting.attempt, waiting.segment, waiting.lease_expires_at) == (1, 0, None)
+    assert 5 <= waiting.running_seconds < 6 and waiting.wait_kind == WaitKind.QUESTION
+    assert (await turns.sql("SELECT wait_expires_at > now() FROM agent_turns WHERE id = :t", t=turn)) == [(True,)]
+
+    assert await turns.move(turn, WAITING, QUEUED)
+    assert await turns.move(turn, QUEUED, RUNNING)
+    resumed = await turns.state(turn)
+    assert (resumed.attempt, resumed.segment, resumed.finished_at) == (2, 1, None)
+
+    # The terminal write as the event log does it: the row locked, the event appended, then the
+    # state committed with the number of the final event.
+    async with turns.db.system() as session:
+        await session.execute(text("SELECT 1 FROM agent_turns WHERE id = :t FOR UPDATE"), {"t": turn})
+        assert await agent_turn_repo.transition(
+            session, turn, attempt=2, source=RUNNING, target=COMPLETED, last_seq=41
+        )
+        await session.commit()
+    done = await turns.state(turn)
+    assert done.finished_at is not None and done.error_code is None and done.running_seconds >= 5
+    assert done.last_seq == 41
+    assert await turns.sql("SELECT count(*) FROM agent_turn_data WHERE turn_id = :t", t=turn) == [(0,)]
+    with pytest.raises(DBAPIError, match="cannot decrease"):
+        await turns.sql("UPDATE agent_turns SET attempt = 1 WHERE id = :t", t=turn)
+
+
+async def test_an_expiry_ends_a_turn_only_once_the_database_clock_has_passed_it(turns: Turns) -> None:
+    for status, target, code, column in (
+        (RUNNING, FAILED, TurnErrorCode.TURN_INTERRUPTED, "lease_expires_at"),
+        (WAITING, CANCELLED, TurnErrorCode.ASK_USER_TIMEOUT, "wait_expires_at"),
+    ):
+        turn = await turns.new(status)
+        assert not await turns.move(turn, status, target, error_code=code), f"{column} is in the future"
+        await turns.sql(f"UPDATE agent_turns SET {column} = now() - interval '1 second' WHERE id = :t", t=turn)
+        assert await turns.move(turn, status, target, error_code=code)
+        assert (await turns.state(turn)).error_code == code
+
+
+async def test_a_conversation_has_one_turn_that_is_not_terminal(turns: Turns) -> None:
+    conversation = await turns.conversation()
+    first = await turns.new(conversation=conversation)
+    with pytest.raises(IntegrityError, match="agent_turns_open_conversation_idx"):
+        await turns.new(conversation=conversation)
+    assert await turns.move(first, QUEUED, CANCELLED)
+    assert (await turns.state(first)).status in TERMINAL_STATUSES
+    await turns.new(conversation=conversation)
+
+
+async def test_a_turn_is_admitted_queued_at_attempt_zero_with_counters_that_are_not_negative(turns: Turns) -> None:
+    """What ``admit_turn`` will write, and nothing else: a turn does not begin claimed or ended."""
+    for forged in ({"status": "running", "lease_expires_at": text("now()")}, {"attempt": 1}, {"segment": 1}, {"last_seq": 7}):
+        with pytest.raises(DBAPIError, match="is admitted queued"):
+            async with turns.db.system() as session:
+                await insert_row(
+                    session, "agent_turns", organization_id=turns.organization, user_id=turns.user,
+                    conversation_id=await turns.conversation(), **forged,
+                )
+    turn = await turns.new(RUNNING)
+    with pytest.raises(IntegrityError, match="agent_turns_counters_not_negative_check"):
+        await turns.sql("UPDATE agent_turns SET running_seconds = -1 WHERE id = :t", t=turn)
+
+
+async def test_the_rules_of_a_turn_hold_for_a_session_in_replica_mode(turns: Turns) -> None:
+    """``session_replication_role = replica`` skips ordinary triggers: those of a turn always fire,
+    also for the owner login."""
+    turn = await turns.new(RUNNING)
+    for statement, refusal in (
+        ("UPDATE agent_turns SET status = 'queued', lease_expires_at = NULL WHERE id = :t", "is not a transition"),
+        ("UPDATE agent_turns SET attempt = 0 WHERE id = :t", "cannot decrease"),
+        ("UPDATE agent_turns SET segment = -1 WHERE id = :t", "cannot decrease"),
+        ("UPDATE agent_turns SET last_seq = -1 WHERE id = :t", "cannot decrease"),
+    ):
+        async with turns.db.system() as session:
+            await session.execute(text("SET LOCAL session_replication_role = replica"))
+            with pytest.raises(DBAPIError, match=refusal):
+                await session.execute(text(statement), {"t": turn})
+
+
+async def test_a_turn_and_its_messages_stay_in_one_conversation_and_organization(turns: Turns) -> None:
+    """The structure refuses, also to a system session, a turn in another organization than its
+    conversation's and a message that names a turn of another conversation."""
+    async with turns.db.system() as session:
+        other = await insert_row(session, "organizations", name="B", slug="b", created_by_user_id=turns.user)
+        elsewhere = await insert_row(session, "conversations", user_id=turns.user, organization_id=other)
+        await session.commit()
+    conversation = await turns.conversation()
+    with pytest.raises(IntegrityError, match="agent_turns_conversation_id_fkey"):
+        async with turns.db.system() as session:
+            await insert_row(
+                session, "agent_turns", organization_id=other, user_id=turns.user, conversation_id=conversation
+            )
+    turn = await turns.new(conversation=conversation)
+    for foreign in (await turns.conversation(), elsewhere):
+        with pytest.raises(IntegrityError, match="messages_turn_id_fkey"):
+            async with turns.db.system() as session:
+                await insert_row(session, "messages", conversation_id=foreign, role="assistant", content="x", turn_id=turn)
+    async with turns.db.system() as session:
+        await insert_row(session, "messages", conversation_id=conversation, role="assistant", content="x", turn_id=turn)
+        await session.commit()
+
+
+async def test_an_incomplete_message_is_stored_and_left_out_of_the_model_history(turns: Turns) -> None:
+    """The text of a failed or stopped turn stays in the conversation for its reader and never
+    reaches a prompt: the history loaded for the model has the complete messages only."""
+    conversation = await turns.conversation()
+    turn = await turns.new(FAILED, conversation=conversation)
+    cut = "The answer was cut he"
+    async with turns.db.system() as session:
+        for offset, (role, content, status) in enumerate(
+            (
+                ("user", "first question", MessageStatus.COMPLETE),
+                ("assistant", cut, MessageStatus.INCOMPLETE),
+                ("user", "second question", MessageStatus.COMPLETE),
+                ("assistant", "second answer", MessageStatus.COMPLETE),
+            )
+        ):
+            await insert_row(
+                session, "messages", conversation_id=conversation, role=role, content=content, status=status.value,
+                turn_id=turn if status is MessageStatus.INCOMPLETE else None,
+                created_at=text(f"now() + interval '{offset} seconds'"),
+            )
+        await session.commit()
+
+    @asynccontextmanager
+    async def request_session() -> AsyncIterator[AsyncSession]:
+        async with turns.db.app() as session:
+            yield session
+
+    with (
+        acting_as(Principal(user_id=turns.user, organization_id=turns.organization)),
+        patch.object(agent_service, "get_db_context", request_session),
+    ):
+        history = await agent_service.load_conversation_history(str(conversation), current_prompt="third question")
+        async with turns.db.app() as session:
+            shown = list((await session.execute(text("SELECT content, status FROM messages ORDER BY created_at"))).all())
+
+    assert [message["content"] for message in history] == ["first question", "second question", "second answer"]
+    assert cut not in str(history)
+    assert (cut, "incomplete") in shown and len(shown) == 4, "the reader still sees the incomplete message"
+    # Deleting the turn keeps its message.
+    await turns.sql("DELETE FROM agent_turns WHERE id = :t", t=turn)
+    assert await turns.sql("SELECT turn_id, conversation_id FROM messages WHERE content = :c", c=cut) == [
+        (None, conversation)
+    ]
+    with pytest.raises(IntegrityError, match="messages_status_check"):
+        await turns.sql("UPDATE messages SET status = 'partial' WHERE content = :c", c=cut)
+{%- endif %}

@@ -155,7 +155,8 @@ async def _db():
 async def _load(messages: list[MagicMock], current_prompt: str) -> list[dict[str, str]]:
     service = MagicMock()
 
-    async def list_messages(_conversation_id, *, skip: int = 0, limit: int = 100):
+    async def list_messages(_conversation_id, *, skip: int = 0, limit: int = 100, complete_only: bool):
+        assert complete_only, "the model history leaves incomplete messages out"
         return messages[skip : skip + limit], len(messages)
 
     service.list_messages = list_messages
