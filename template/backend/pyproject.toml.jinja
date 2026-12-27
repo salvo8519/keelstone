@@ -52,6 +52,9 @@ dependencies = [
 {%- endif %}
 {%- if enable_redis %}
     "redis>=5.2.0",
+    # Keelstone: the event types of agent turns (decision records 0002 and 0006). Pinned: a
+    # protocol upgrade is a reviewed change with a release note.
+    "ag-ui-protocol==1.0.0",
 {%- endif %}
 {%- if enable_caching %}
     "fastapi-cache2>=0.2.2",
@@ -327,6 +330,8 @@ dev = [
 {%- if enable_file_storage %}
     # Keelstone: an in-process S3 for the object storage tests (no server needed).
     "moto[s3]>=5.1.0",
+    # Keelstone: property tests (the batching of turn events).
+    "hypothesis>=6.150.0",
 {%- endif %}
 {%- if enable_precommit %}
     "pre-commit>=4.0.0",
