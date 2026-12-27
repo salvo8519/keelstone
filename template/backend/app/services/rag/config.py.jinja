@@ -67,16 +67,23 @@ EMBEDDING_DIMENSIONS: dict[str, int] = {
     "voyage-3": 1024,
     "voyage-3-lite": 512,
     "voyage-code-3": 1024,
-    "gemini-embedding-exp-03-07": 3072,
-{%- if use_gemini_embeddings %}
+    "gemini-embedding-2": 3072,
     "gemini-embedding-001": 3072,
-{%- endif %}
     "all-MiniLM-L6-v2": 384,
     "all-mpnet-base-v2": 768,
     "bge-small-en-v1.5": 384,
     "bge-base-en-v1.5": 768,
     "bge-large-en-v1.5": 1024,
 }
+
+# Keelstone (#121): embedding models their provider no longer serves, with their replacement.
+# Upstream's Gemini default, gemini-embedding-exp-03-07, was shut down on 2025-10-30.
+RETIRED_EMBEDDING_MODELS: dict[str, str] = {
+    "gemini-embedding-exp-03-07": "gemini-embedding-2",
+}
+
+# Keelstone (#121): the largest EMBEDDING_DIMENSIONS of the project's embedding provider.
+MAX_EMBEDDING_DIMENSIONS = {{ max_embedding_dimensions }}
 {%- if use_pgvector %}
 
 # Keelstone (#121): pgvector's hnsw index holds at most 2000 dimensions of ``vector``. A model
@@ -85,7 +92,7 @@ EMBEDDING_DIMENSIONS: dict[str, int] = {
 PGVECTOR_INDEX_MAX_DIMENSIONS = 2000
 REDUCED_EMBEDDING_DIMENSIONS: dict[str, int] = {
     "text-embedding-3-large": 1536,
-    "gemini-embedding-exp-03-07": 1536,
+    "gemini-embedding-2": 1536,
     "gemini-embedding-001": 1536,
 }
 {%- endif %}
@@ -105,10 +112,11 @@ class EmbeddingsConfig(BaseModel):
 {%- elif use_sentence_transformers %}
     dim: int = 384
 {%- endif %}
-{%- if use_pgvector %}
+    # Keelstone (#121): EMBEDDING_DIMENSIONS, which overrides the table above: the dimension of a
+    # model it does not list, or fewer dimensions asked of a model that can return them.
+    dimensions: int | None = Field(default=None, ge=1, le=MAX_EMBEDDING_DIMENSIONS)
     # Keelstone (#121): the dimension asked of the provider; None: the model's own.
     output_dim: int | None = None
-{%- endif %}
 
     @model_validator(mode="after")
     def set_dim_from_model(self) -> "EmbeddingsConfig":
@@ -118,14 +126,42 @@ class EmbeddingsConfig(BaseModel):
         if self.model.lower().startswith("openai/"):
             self.model = self.model[len("openai/") :]
 {%- endif %}
-        if self.model in EMBEDDING_DIMENSIONS:
+        if self.dimensions is not None:
+{%- if embeddings_take_dimensions %}
+            self.dim = self.output_dim = self.dimensions
+{%- else %}
+            # The provider takes no dimension (copier.yml, embeddings_take_dimensions): the
+            # setting declares the model's own.
+            self.dim = self.dimensions
+{%- endif %}
+        elif self.model in EMBEDDING_DIMENSIONS:
             self.dim = EMBEDDING_DIMENSIONS[self.model]
 {%- if use_pgvector %}
-        # A model over the limit that cannot be reduced is refused by the store (PgVectorStore).
-        if self.dim > PGVECTOR_INDEX_MAX_DIMENSIONS and self.model in REDUCED_EMBEDDING_DIMENSIONS:
-            self.dim = self.output_dim = REDUCED_EMBEDDING_DIMENSIONS[self.model]
+            # A model over the limit that cannot be reduced is refused by the store (PgVectorStore).
+            if self.dim > PGVECTOR_INDEX_MAX_DIMENSIONS and self.model in REDUCED_EMBEDDING_DIMENSIONS:
+                self.dim = self.output_dim = REDUCED_EMBEDDING_DIMENSIONS[self.model]
 {%- endif %}
         return self
+
+
+def dimensions_refusal(config: EmbeddingsConfig) -> str | None:
+    """Keelstone (#121): why the vectors of ``config`` cannot be stored or searched, or None.
+
+    A model its provider shut down, or one absent from EMBEDDING_DIMENSIONS without the setting
+    (upstream assumed 3072 for it). Checked when an ingestion or a search starts, not when the
+    settings load, so the chat and the commands of such a project keep working.
+    """
+    if config.model in RETIRED_EMBEDDING_MODELS:
+        return (
+            f"The embedding model {config.model} is no longer served by its provider: set "
+            f"EMBEDDING_MODEL to {RETIRED_EMBEDDING_MODELS[config.model]} and ingest the documents again"
+        )
+    if config.dimensions is None and config.model not in EMBEDDING_DIMENSIONS:
+        return (
+            f"The dimension of the embedding model {config.model} is not known: set "
+            f"EMBEDDING_DIMENSIONS to the dimension of its vectors (at most {MAX_EMBEDDING_DIMENSIONS})"
+        )
+    return None
 
 
 {%- if enable_reranker %}

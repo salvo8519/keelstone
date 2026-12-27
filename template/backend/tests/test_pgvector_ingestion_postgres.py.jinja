@@ -7,14 +7,8 @@ have the dimension a real provider returns for the request (its own, or the one 
 database is real.
 """
 
-import json
-import struct
-import threading
 import uuid
-import zlib
-from base64 import b64encode
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -29,132 +23,14 @@ from app.services.rag.ingestion import IngestionService
 from app.services.rag.models import IngestionStatus
 from app.services.rag.tenancy import TenantFilter, organization_tenant
 from app.services.rag.vectorstore import PgVectorStore
-{%- if enable_teams and use_postgresql %}
-from app.services import usage_metering
-{%- endif %}
+from tests.embedding_providers import Providers, metered, serve_providers
 from tests.postgres import require_postgres
-
-# What the providers return, stated here and not read from the application, so the test checks
-# the application against the providers: the dimension of each model, and the models that return
-# fewer dimensions on request (OpenAI ``dimensions``, Gemini ``outputDimensionality``).
-NATIVE_DIMENSIONS = {
-    "text-embedding-3-large": 3072,
-    "text-embedding-3-small": 1536,
-    "gemini-embedding-001": 3072,
-    "gemini-embedding-exp-03-07": 3072,
-    "voyage-3": 1024,
-}
-REDUCIBLE = {"text-embedding-3-large", "text-embedding-3-small", "gemini-embedding-001", "gemini-embedding-exp-03-07"}
-
-
-def _vector(content: str, dimensions: int) -> list[float]:
-    """One axis per word: texts that share words are close."""
-    vector = [0.0] * dimensions
-    for word in content.lower().split():
-        vector[zlib.crc32(word.encode()) % dimensions] += 1.0
-    return vector
-
-
-def _model(name: str) -> str:
-    return name.rsplit("/", 1)[-1].split(":", 1)[0]
-
-
-def _dimensions(model: str, requested: int | None) -> int:
-    if requested is None:
-        return NATIVE_DIMENSIONS[model]
-    if model not in REDUCIBLE:
-        raise ValueError(f"{model} does not take a dimension")
-    return requested
-
-
-def _gemini_text(request: dict[str, Any]) -> str:
-    return " ".join(part.get("text", "") for part in request["content"]["parts"])
-
-
-class _Providers(BaseHTTPRequestHandler):
-    """The embedding endpoints of OpenAI (and the servers compatible with it), Voyage AI and Gemini."""
-
-    requests: list[dict[str, Any]] = []
-
-    def log_message(self, format: str, *args: Any) -> None:
-        return None
-
-    def do_POST(self) -> None:
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.requests.append(body)
-        try:
-            if self.path.endswith(":batchEmbedContents"):
-                model = _model(self.path)
-                answer: dict[str, Any] = {
-                    "embeddings": [
-                        {"values": _vector(_gemini_text(r), _dimensions(model, r.get("outputDimensionality")))}
-                        for r in body["requests"]
-                    ]
-                }
-            elif self.path.endswith(":embedContent"):
-                model = _model(self.path)
-                answer = {"embedding": {"values": _vector(_gemini_text(body), _dimensions(model, body.get("outputDimensionality")))}}
-            else:
-                model = _model(body["model"])
-                texts = body["input"] if isinstance(body["input"], list) else [body["input"]]
-                size = _dimensions(model, body.get("dimensions", body.get("output_dimension")))
-                data = []
-                for index, content in enumerate(texts):
-                    vector: Any = _vector(content, size)
-                    if body.get("encoding_format") == "base64":
-                        vector = b64encode(struct.pack(f"<{size}f", *vector)).decode()
-                    data.append({"object": "embedding", "index": index, "embedding": vector})
-                tokens = sum(len(content.split()) for content in texts)
-                answer = {
-                    "object": "list", "model": model, "data": data,
-                    "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
-                }
-        except ValueError as error:
-            self._send(400, {"error": {"message": str(error)}})
-            return
-        self._send(200, answer)
-
-    def _send(self, status: int, answer: dict[str, Any]) -> None:
-        payload = json.dumps(answer).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
 
 
 @pytest.fixture
-def providers(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[_Providers]]:
-    """The embedding provider of the project answers from a local server."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Providers)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{server.server_port}"
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
-    _Providers.requests = []
-{%- if use_openai_embeddings %}
-{%- if use_openrouter %}
-    monkeypatch.setattr("app.services.rag.embeddings.OPENROUTER_BASE_URL", f"{url}/v1")
-    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "test-openrouter")
-{%- endif %}
-{%- if use_openai_compatible %}
-    monkeypatch.setattr(settings, "OPENAI_COMPATIBLE_BASE_URL", f"{url}/v1")
-    monkeypatch.setattr(settings, "OPENAI_COMPATIBLE_API_KEY", "test-compatible")
-{%- elif not use_openrouter or use_all_providers %}
-    monkeypatch.setenv("OPENAI_BASE_URL", f"{url}/v1")
-    monkeypatch.setattr(settings, "OPENAI_API_KEY", "test-openai")
-{%- endif %}
-{%- elif use_voyage_embeddings %}
-    monkeypatch.setattr("voyageai._base.get_default_base_url", lambda api_key: f"{url}/v1")
-    monkeypatch.setattr(settings, "VOYAGE_API_KEY", "test-voyage")
-{%- elif use_gemini_embeddings %}
-    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", url)
-    monkeypatch.setattr(settings, "GOOGLE_API_KEY", "test-google")
-{%- endif %}
-    try:
-        yield _Providers
-    finally:
-        server.shutdown()
-        server.server_close()
+def providers(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[Providers]]:
+    with serve_providers(monkeypatch) as served:
+        yield served
 
 
 @pytest.fixture
@@ -183,35 +59,18 @@ async def _stored_dimensions(store: PgVectorStore, name: str) -> int:
             {"table": store._table(name)},
         )
         return int(result.scalar_one())
-{%- if enable_teams and use_postgresql %}
-
-
-def _metered() -> Any:
-    return usage_metering.metered_work(usage_metering.APPLICATION)
-{%- else %}
-
-
-def _metered() -> Any:
-    from contextlib import asynccontextmanager
-
-    @asynccontextmanager
-    async def nothing() -> Any:
-        yield
-
-    return nothing()
-{%- endif %}
 
 
 @pytest.mark.anyio
 async def test_a_document_is_ingested_and_found_with_the_default_embedding_model(
-    providers: type[_Providers], collection: str, tmp_path: Path
+    providers: type[Providers], collection: str, tmp_path: Path
 ) -> None:
     tenant = organization_tenant(uuid.uuid4())
     service = IngestionService.from_settings()
     store = service.store
     assert isinstance(store, PgVectorStore)
     try:
-        async with _metered():
+        async with metered():
             for name, content in {"alpha.txt": "alpha budget forecast", "beta.txt": "beta hiring plan"}.items():
                 (tmp_path / name).write_text(content, encoding="utf-8")
                 result = await service.ingest_file(tmp_path / name, collection, tenant=tenant)
@@ -228,7 +87,7 @@ async def test_a_document_is_ingested_and_found_with_the_default_embedding_model
 
 @pytest.mark.anyio
 async def test_a_collection_of_another_dimension_is_refused_with_a_clear_message(
-    providers: type[_Providers], collection: str
+    providers: type[Providers], collection: str
 ) -> None:
     """A collection built with another model is not mixed with new vectors: the refusal names
     both dimensions, before any embedding is paid for."""
@@ -263,19 +122,69 @@ async def test_a_model_over_the_limit_is_refused_before_any_table(collection: st
     """A model the application cannot ask for fewer dimensions: the store names it and the limit,
     and the settings still load (the commands and the chat need no collection)."""
     rag = settings.rag.model_copy(
-        update={"embeddings_config": EmbeddingsConfig(model="an-unknown-model", dim=4096)}
+        update={"embeddings_config": EmbeddingsConfig(model="an-unknown-model", dimensions=2500)}
     )
     store = PgVectorStore(rag, EmbeddingService(rag, provider=_Unused()))
     try:
-        with pytest.raises(ValueError, match=r"an-unknown-model produces 4096 dimensions .* at most 2000"):
+        with pytest.raises(ValueError, match=r"an-unknown-model produces 2500 dimensions .* at most 2000"):
             await store._ensure_collection(collection)
         assert not await store._collection_exists(collection)
     finally:
         await store.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("model", "named"),
+    [("an-unknown-model", "EMBEDDING_DIMENSIONS"), ("gemini-embedding-exp-03-07", "gemini-embedding-2")],
+)
+async def test_a_model_of_unknown_dimension_is_refused_before_any_table_or_call(
+    collection: str, model: str, named: str
+) -> None:
+    """A model absent from the table without EMBEDDING_DIMENSIONS, or one its provider shut down:
+    no dimension is assumed, and the refusal says what to set."""
+    rag = settings.rag.model_copy(update={"embeddings_config": EmbeddingsConfig(model=model)})
+    store = PgVectorStore(rag, EmbeddingService(rag, provider=_Unused()))
+    try:
+        with pytest.raises(ValueError, match=named):
+            await store._ensure_collection(collection)
+        with pytest.raises(ValueError, match=named):
+            await store.search(collection, "alpha", tenants=TenantFilter.everything())
+        assert not await store._collection_exists(collection)
+    finally:
+        await store.aclose()
+{%- if use_openai_compatible %}
+
+
+@pytest.mark.anyio
+async def test_a_model_the_application_does_not_know_is_indexed_with_its_declared_dimension(
+    providers: type[Providers], collection: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EMBEDDING_DIMENSIONS states the dimension of a model served by an OpenAI-compatible server;
+    the server is not asked for it, since some refuse the parameter (vLLM)."""
+    monkeypatch.setattr(settings, "EMBEDDING_MODEL", "multilingual-e5-base")
+    monkeypatch.setattr(settings, "EMBEDDING_DIMENSIONS", 768)
+    service = IngestionService.from_settings()
+    store = service.store
+    assert isinstance(store, PgVectorStore)
+    tenant = organization_tenant(uuid.uuid4())
+    try:
+        async with metered():
+            for name, content in {"alpha.txt": "alpha budget forecast", "beta.txt": "beta hiring plan"}.items():
+                (tmp_path / name).write_text(content, encoding="utf-8")
+                result = await service.ingest_file(tmp_path / name, collection, tenant=tenant)
+                assert result.status == IngestionStatus.DONE, result.error_message
+            found = await store.search(collection, "alpha forecast", tenants=TenantFilter.everything(), limit=2)
+        assert found[0].content == "alpha budget forecast"
+        assert await _stored_dimensions(store, collection) == 768
+        assert providers.requests and all("dimensions" not in request for request in providers.requests)
+    finally:
+        await store.aclose()
+{%- endif %}
 {%- if use_gemini_embeddings %}
 
 
-def test_an_image_is_embedded_with_the_dimension_of_the_collection(providers: type[_Providers]) -> None:
+def test_an_image_is_embedded_with_the_dimension_of_the_collection(providers: type[Providers]) -> None:
     from app.services.rag.embeddings import GeminiEmbeddingProvider
 
     service = EmbeddingService(settings.rag)

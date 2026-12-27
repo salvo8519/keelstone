@@ -28,7 +28,7 @@ from app.core.exceptions import NotFoundError
 from app.db.session import system_session
 from app.repositories import knowledge_base_repo
 from app.schemas.sync_source import SyncSourceCreate
-from app.services.rag.config import DocumentExtensions, RAGSettings
+from app.services.rag.config import DocumentExtensions, RAGSettings, dimensions_refusal
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.evaluation import (
     EVALUATION_DIR,
@@ -611,7 +611,9 @@ async def stats_async(settings: RAGSettings, vector_store: BaseVectorStore) -> N
 
     click.echo("\nConfiguration:")
     click.echo(f"  Embedding model: {settings.embeddings_config.model}")
-    click.echo(f"  Embedding dimension: {settings.embeddings_config.dim}")
+    # Keelstone (#121): not the assumed dimension of a model the table does not know.
+    refusal = dimensions_refusal(settings.embeddings_config)
+    click.echo(f"  Embedding dimension: {refusal or settings.embeddings_config.dim}")
     click.echo(f"  Chunk size: {settings.chunk_size}")
     click.echo(f"  Chunk overlap: {settings.chunk_overlap}")
     click.echo(f"  Parser method: {settings.pdf_parser.method}")

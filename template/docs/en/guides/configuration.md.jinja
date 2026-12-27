@@ -393,8 +393,9 @@ or later.
 
 The hnsw index of pgvector holds at most 2000 dimensions. A model that produces more and can
 return fewer (`text-embedding-3-large`, the Gemini embedding models) is asked for 1536
-dimensions (`REDUCED_EMBEDDING_DIMENSIONS` in `app/services/rag/config.py`); any other model
-over the limit is refused with a message that names it. A collection keeps the dimension it
+dimensions (`REDUCED_EMBEDDING_DIMENSIONS` in `app/services/rag/config.py`), unless
+`EMBEDDING_DIMENSIONS` is set; any other model over the limit is refused with a message that
+names it. A collection keeps the dimension it
 was created with: after a change of `EMBEDDING_MODEL` to a model of another dimension, its
 inserts and searches are refused (409) until it is deleted (`rag-drop`) and its documents are
 ingested again.
@@ -405,8 +406,27 @@ ingested again.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `EMBEDDING_MODEL` | `{% include "template/_includes/embedding_model_default.jinja" %}` | {% if use_openai_embeddings %}OpenAI embedding model{% elif use_voyage_embeddings %}Voyage AI embedding model{% elif use_gemini_embeddings %}Google Gemini embedding model{% elif use_sentence_transformers %}Sentence Transformers model (runs locally){% else %}Embedding model{% endif %} |
+| `EMBEDDING_DIMENSIONS` | (empty) | Dimension of the embeddings, 1 to {{ max_embedding_dimensions }}; overrides the table of known models |
 {%- if use_voyage_embeddings %}
 | `VOYAGE_API_KEY` | (empty) | Voyage AI API key |
+{%- endif %}
+
+The dimension of the vectors comes from the table of known models (`EMBEDDING_DIMENSIONS` in
+`app/services/rag/config.py`) or from the `EMBEDDING_DIMENSIONS` setting, which overrides it.
+A model the table does not list needs the setting: without it, ingestion and search are refused
+with a message that names it, instead of assuming a dimension. A model its provider no longer
+serves (`RETIRED_EMBEDDING_MODELS`) is refused with the name of its replacement.
+{%- if embeddings_take_dimensions %}
+
+The setting is sent to the provider ({% if use_gemini_embeddings %}`output_dimensionality`{% else %}`dimensions`{% endif %}): a model that returns fewer
+dimensions on request is reduced to it, and a model that cannot is refused by the provider.
+{%- elif use_openai_compatible %}
+
+The setting is not sent to the server, since some compatible servers (vLLM) refuse the
+parameter for a model that cannot return fewer dimensions: set the model's own dimension.
+{%- else %}
+
+The setting is not sent to the model, whose dimension is fixed: set the model's own dimension.
 {%- endif %}
 {%- if use_openai_embeddings and use_all_providers %}
 

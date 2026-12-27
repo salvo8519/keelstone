@@ -543,13 +543,49 @@ def test_pgvector_projects_run_pgvector_and_index_their_embeddings(
     assert config.output_dim == (config.dim if native > rag.PGVECTOR_INDEX_MAX_DIMENSIONS else None)
 
 
+RETIRED_GEMINI_EMBEDDING_MODEL = "gemini-embedding-exp-03-07"
+
+
+@pytest.mark.parametrize("vector_database", ["pgvector", "qdrant"])
+def test_gemini_projects_embed_with_a_model_google_serves(
+    render: Render, vector_database: str
+) -> None:
+    """Upstream's default Gemini embedding model was shut down on 2025-10-30; its replacement
+    is gemini-embedding-2, which pgvector projects ask for 1536 dimensions (#121)."""
+    answers = {"llm_provider": "google", "vector_database": vector_database}
+    project = render({"project_name": "acme_service", **answers})
+    rag = _rag_config(project)
+    config = rag.EmbeddingsConfig()
+    assert config.model == "gemini-embedding-2"
+    expected = (1536, 1536) if vector_database == "pgvector" else (3072, None)
+    assert (config.dim, config.output_dim) == expected
+    refusal = rag.dimensions_refusal(rag.EmbeddingsConfig(model=RETIRED_GEMINI_EMBEDDING_MODEL))
+    assert refusal and "gemini-embedding-2" in refusal
+    # The retired model is named only where it is refused, and by the tests of the refusal.
+    allowed = {
+        project / "backend" / "app" / "services" / "rag" / "config.py",
+        project / "backend" / "tests" / "test_embedding_dimensions.py",
+        project / "backend" / "tests" / "test_pgvector_ingestion_postgres.py",
+    }
+    named = [
+        path.relative_to(project)
+        for path in project.rglob("*")
+        if path.is_file()
+        and path not in allowed
+        and "__pycache__" not in path.parts
+        and RETIRED_GEMINI_EMBEDDING_MODEL in path.read_text(encoding="utf-8", errors="ignore")
+    ]
+    assert named == []
+
+
 def test_other_projects_keep_the_official_postgres_image(render: Render) -> None:
     project = render(answers("defaults"))
     compose = yaml.safe_load((project / "docker-compose.yml").read_text(encoding="utf-8"))
     assert compose["services"]["db"]["image"] == "postgres:16-alpine"
     rag = _rag_config(project)
     assert not hasattr(rag, "PGVECTOR_INDEX_MAX_DIMENSIONS")
-    assert rag.EmbeddingsConfig().dim == 3072, "Qdrant keeps the model's own dimension"
+    config = rag.EmbeddingsConfig()
+    assert (config.dim, config.output_dim) == (3072, None), "Qdrant keeps the model's own dimension"
 
 
 @pytest.mark.parametrize("case", list(CASES))

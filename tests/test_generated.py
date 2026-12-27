@@ -77,6 +77,9 @@ def test_other_answers_pass_lint_and_type_checks(
     # Every setting rendered with these answers has an effect (issue 84), and every agent
     # framework says who its turns run for (block C): seconds, no database but for pgvector.
     quick = ["tests/test_settings.py", "tests/test_agent_principal.py"]
+    if answers.get("vector_database", "qdrant") != "none":
+        # The dimension of the embeddings, from the model or the setting, never guessed (#121).
+        quick.append("tests/test_embedding_dimensions.py")
     if answers.get("vector_database") == "pgvector":
         # A document ingested and found with the answer's embedding provider (#121).
         quick.append("tests/test_pgvector_ingestion_postgres.py")

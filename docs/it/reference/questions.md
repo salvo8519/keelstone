@@ -1,6 +1,6 @@
 ---
 source: reference/questions.md
-source_hash: 5cd30e5ea612
+source_hash: 2d3dbe8cc032
 ---
 # Domande
 
@@ -34,7 +34,9 @@ incompatibili. `openai_compatible` copre server on-premise come Ollama e vLLM.
 `pgvector` conserva i vettori nel PostgreSQL del progetto, avviato dall'immagine
 `pgvector/pgvector` (un PostgreSQL esterno richiede pgvector 0.5 o successivo). Il suo indice
 contiene al massimo 2000 dimensioni: ai modelli di embedding di OpenAI e Gemini, che ne
-producono 3072, ne vengono chieste 1536; Qdrant conserva la loro dimensione completa.
+producono 3072, ne vengono chieste 1536; Qdrant conserva la loro dimensione completa. Con
+entrambi i database, un modello di embedding che il template non conosce richiede la sua
+dimensione nell'impostazione `EMBEDDING_DIMENSIONS` del progetto generato.
 
 `all` installa tutti i provider, e il modello si sceglie durante l'esecuzione, conversazione per
 conversazione, con ogni framework per agenti. I modelli si indicano come `<provider>/<model>`

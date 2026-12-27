@@ -2,9 +2,10 @@ import logging
 import re
 from abc import ABC, abstractmethod
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, NoReturn, Self
 
 from app.core.exceptions import BadRequestError
+from app.services.rag.config import EmbeddingsConfig, dimensions_refusal
 from app.services.rag.models import CollectionInfo, Document, DocumentPageChunk, SearchResult, DocumentInfo
 from app.schemas.rag import RAGDocumentItem, RAGDocumentList
 from app.services.rag.tenancy import TENANT_FIELD, TenantFilter
@@ -126,6 +127,20 @@ class BaseVectorStore(ABC):
     ) -> None:
         await self.aclose()
 
+    @staticmethod
+    def _refuse(refusal: str) -> NoReturn:
+        """Keelstone (#121): a configuration whose vectors cannot be stored or searched. Logged
+        too: the ingestion logs errors without their message."""
+        logger.error(refusal)
+        raise ValueError(refusal)
+
+    def _require_known_dimensions(self, config: EmbeddingsConfig) -> None:
+        """Keelstone (#121): refuse a retired model, or one of unknown dimension, before a
+        collection is created or a provider is called (app/services/rag/config.py)."""
+        refusal = dimensions_refusal(config)
+        if refusal is not None:
+            self._refuse(refusal)
+
     async def get_document_list(self, collection_name: str) -> RAGDocumentList:
         docs = await self.get_documents(collection_name)
         return RAGDocumentList(
@@ -246,6 +261,7 @@ class QdrantVectorStore(BaseVectorStore):
         await self.client.close()
 
     async def _ensure_collection(self, name: str) -> None:
+        self._require_known_dimensions(self.settings.embeddings_config)
         collections = await self.client.get_collections()
         if name not in [c.name for c in collections.collections]:
             await self.client.create_collection(
@@ -291,6 +307,7 @@ class QdrantVectorStore(BaseVectorStore):
         limit: int = 4,
         filter_expr: str = "",
     ) -> list[SearchResult]:
+        self._require_known_dimensions(self.settings.embeddings_config)
         if not tenants.unrestricted and not tenants.tenants:
             return []
         query_vector = self.embedder.embed_query(query)
@@ -373,7 +390,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.config import settings as app_settings
 from app.core.exceptions import ConflictError
 from app.services.rag.config import (
-    EMBEDDING_DIMENSIONS,
     PGVECTOR_INDEX_MAX_DIMENSIONS,
     REDUCED_EMBEDDING_DIMENSIONS,
     RAGSettings,
@@ -428,6 +444,7 @@ class PgVectorStore(BaseVectorStore):
     async def _ensure_collection(self, name: str) -> None:
         """Create table for collection if not exists."""
         table = self._table(name)
+        self._require_known_dimensions(self.settings.embeddings_config)
         if self.dim > PGVECTOR_INDEX_MAX_DIMENSIONS:
             self._refuse_dimensions()
         async with self.async_session() as session:
@@ -452,18 +469,18 @@ class PgVectorStore(BaseVectorStore):
             """))
             await session.commit()
 
-    def _refuse_dimensions(self) -> None:
+    def _refuse_dimensions(self) -> NoReturn:
         """Keelstone (#121): a model over the limit of the hnsw index, which cannot be asked for
-        fewer dimensions. Logged too: the ingestion logs errors without their message."""
+        fewer dimensions."""
         model = self.settings.embeddings_config.model
-        assumed = "" if model in EMBEDDING_DIMENSIONS else " (assumed: the model is not in EMBEDDING_DIMENSIONS)"
-        refusal = (
-            f"The embedding model {model} produces {self.dim} dimensions{assumed} and pgvector indexes "
+        self._refuse(
+            f"The embedding model {model} produces {self.dim} dimensions and pgvector indexes "
             f"at most {PGVECTOR_INDEX_MAX_DIMENSIONS} dimensions: set EMBEDDING_MODEL to a model of at most "
             f"{PGVECTOR_INDEX_MAX_DIMENSIONS} dimensions or to one of {', '.join(sorted(REDUCED_EMBEDDING_DIMENSIONS))}"
+{%- if embeddings_take_dimensions %}
+            f", or EMBEDDING_DIMENSIONS to at most {PGVECTOR_INDEX_MAX_DIMENSIONS} for a model that returns fewer on request"
+{%- endif %}
         )
-        logger.error(refusal)
-        raise ValueError(refusal)
 
     async def _require_dimensions(self, session: AsyncSession, table: str) -> None:
         """Keelstone (#121): refuse a collection built with a model of another dimension, which
@@ -540,6 +557,7 @@ class PgVectorStore(BaseVectorStore):
         limit: int = 4,
         filter_expr: str = "",
     ) -> list[SearchResult]:
+        self._require_known_dimensions(self.settings.embeddings_config)
         if not tenants.unrestricted and not tenants.tenants:
             return []
         table = self._table(collection_name)

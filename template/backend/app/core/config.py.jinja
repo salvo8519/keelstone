@@ -18,7 +18,7 @@ from pydantic import {% if use_pydantic_ai %}PositiveFloat, {% endif %}field_val
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 {%- if enable_mcp_client %}
 from pydantic import BaseModel, Field
-{%- elif enable_file_storage %}
+{%- elif enable_file_storage or enable_rag %}
 from pydantic import Field
 {%- endif %}
 {%- if enable_oauth %}
@@ -67,6 +67,9 @@ from app.core.secret_rules import (  # noqa: F401 - re-exported, the settings' r
 from app.worker.limits import PARSER_TIMEOUT
 {%- endif %}
 from app.core.workload_identity import WorkloadTrust
+{%- if enable_rag %}
+from app.services.rag.config import MAX_EMBEDDING_DIMENSIONS
+{%- endif %}
 
 
 {%- if enable_mcp_client %}
@@ -832,6 +835,14 @@ class Settings(BaseSettings):
 
     # Keelstone: the default model has one source, template/_includes/embedding_model_default.jinja.
     EMBEDDING_MODEL: str = "{% include "template/_includes/embedding_model_default.jinja" %}"
+    # Keelstone (#121): the dimension of the embeddings, which overrides the table of known models
+    # (app/services/rag/config.py): required for a model the table does not list, and
+{%- if embeddings_take_dimensions %}
+    # asked of the provider; None: the table's.
+{%- else %}
+    # declared, not asked of the provider, which takes none; None: the table's.
+{%- endif %}
+    EMBEDDING_DIMENSIONS: int | None = Field(default=None, ge=1, le=MAX_EMBEDDING_DIMENSIONS)
     {%- if use_voyage_embeddings %}
     VOYAGE_API_KEY: str = ""
     {%- endif %}
@@ -1069,7 +1080,7 @@ class Settings(BaseSettings):
 {%- if rag_ocr %}
             enable_ocr=self.RAG_ENABLE_OCR,
 {%- endif %}
-            embeddings_config=EmbeddingsConfig(model=self.EMBEDDING_MODEL),
+            embeddings_config=EmbeddingsConfig(model=self.EMBEDDING_MODEL, dimensions=self.EMBEDDING_DIMENSIONS),
             pdf_parser=pdf_parser,
 {%- if enable_rag_image_description %}
             enable_image_description=self.RAG_ENABLE_IMAGE_DESCRIPTION,

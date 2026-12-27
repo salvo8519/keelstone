@@ -1,0 +1,164 @@
+{%- if enable_rag %}
+{%- set indexes_unknown_model = use_qdrant and use_openai_compatible %}
+"""The dimension of the embeddings comes from the model or from EMBEDDING_DIMENSIONS, never from a
+guess (Keelstone, #121).
+
+A model absent from the table of known dimensions, or one its provider shut down, is refused when
+an ingestion or a search starts, with a message that says what to set; the settings still load, so
+the chat and the commands keep working.
+"""
+{% if indexes_unknown_model %}
+import uuid
+{%- endif %}
+from collections.abc import {% if use_qdrant %}AsyncIterator, {% endif %}Iterator
+{%- if indexes_unknown_model %}
+from pathlib import Path
+{%- endif %}
+
+import pytest
+from pydantic import ValidationError
+{%- if use_qdrant %}
+from qdrant_client import AsyncQdrantClient
+{%- endif %}
+
+from app.core.config import Settings, settings
+from app.services.rag.config import (
+    EMBEDDING_DIMENSIONS,
+    MAX_EMBEDDING_DIMENSIONS,
+    RETIRED_EMBEDDING_MODELS,
+    EmbeddingsConfig,
+    dimensions_refusal,
+)
+from app.services.rag.embeddings import EmbeddingService
+{%- if indexes_unknown_model %}
+from app.services.rag.ingestion import IngestionService
+from app.services.rag.models import IngestionStatus
+{%- endif %}
+{%- if use_qdrant %}
+from app.services.rag.tenancy import TenantFilter{% if indexes_unknown_model %}, organization_tenant{% endif %}
+from app.services.rag.vectorstore import QdrantVectorStore
+{%- endif %}
+from tests.embedding_providers import Providers, metered, serve_providers
+
+
+@pytest.fixture
+def providers(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[Providers]]:
+    with serve_providers(monkeypatch) as served:
+        yield served
+
+
+def test_the_default_model_is_served_and_its_dimension_known() -> None:
+    config = EmbeddingsConfig()
+    assert config.model in EMBEDDING_DIMENSIONS
+    assert config.model not in RETIRED_EMBEDDING_MODELS
+    assert dimensions_refusal(config) is None
+
+
+def test_a_retired_model_is_refused_with_its_replacement() -> None:
+    for model, replacement in RETIRED_EMBEDDING_MODELS.items():
+        assert model not in EMBEDDING_DIMENSIONS
+        refusal = dimensions_refusal(EmbeddingsConfig(model=model, dimensions=768))
+        assert refusal is not None and replacement in refusal and "EMBEDDING_MODEL" in refusal
+    assert "gemini-embedding-exp-03-07" in RETIRED_EMBEDDING_MODELS
+
+
+def test_a_model_absent_from_the_table_needs_its_dimension() -> None:
+    refusal = dimensions_refusal(EmbeddingsConfig(model="an-unknown-model"))
+    assert refusal is not None and "an-unknown-model" in refusal and "EMBEDDING_DIMENSIONS" in refusal
+    declared = EmbeddingsConfig(model="an-unknown-model", dimensions=768)
+    assert dimensions_refusal(declared) is None
+    assert declared.dim == 768
+
+
+def test_the_setting_overrides_the_table() -> None:
+    config = Settings(_env_file=None, EMBEDDING_DIMENSIONS=512).rag.embeddings_config  # type: ignore[call-arg]
+    assert config.dim == 512
+{%- if embeddings_take_dimensions %}
+    assert config.output_dim == 512, "the provider is asked for the declared dimension"
+{%- else %}
+    assert config.output_dim is None, "the provider takes no dimension: the setting declares it"
+{%- endif %}
+
+
+@pytest.mark.parametrize("value", [0, MAX_EMBEDDING_DIMENSIONS + 1])
+def test_the_setting_is_bounded_by_the_provider(value: int) -> None:
+    with pytest.raises(ValidationError, match="EMBEDDING_DIMENSIONS"):
+        Settings(_env_file=None, EMBEDDING_DIMENSIONS=value)  # type: ignore[call-arg]
+{%- if embeddings_take_dimensions %}
+
+
+@pytest.mark.anyio
+async def test_the_provider_is_asked_for_the_declared_dimension(
+    providers: type[Providers], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "EMBEDDING_DIMENSIONS", 256)
+    service = EmbeddingService(settings.rag)
+    async with metered():
+        assert len(service.embed_query("alpha")) == 256
+{%- if use_gemini_embeddings %}
+    assert providers.requests[-1]["requests"][0]["outputDimensionality"] == 256
+{%- else %}
+    assert providers.requests[-1]["dimensions"] == 256
+{%- endif %}
+{%- endif %}
+{%- if use_qdrant %}
+
+
+@pytest.fixture
+async def qdrant(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AsyncQdrantClient]:
+    """Qdrant in memory, with the same client: the store's checks and the collection it creates
+    are real."""
+    client = AsyncQdrantClient(location=":memory:")
+    monkeypatch.setattr("app.services.rag.vectorstore.AsyncQdrantClient", lambda **_: client)
+    yield client
+    await client.close()
+
+
+class _Unused:
+    system = model = "unused"
+
+    def embed_texts(self, texts: list[str], *, document: bool = False) -> object:
+        raise AssertionError("no embedding expected")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("model", "named"),
+    [("an-unknown-model", "EMBEDDING_DIMENSIONS"), ("gemini-embedding-exp-03-07", "gemini-embedding-2")],
+)
+async def test_qdrant_refuses_a_model_of_unknown_dimension_before_any_collection_or_call(
+    qdrant: AsyncQdrantClient, model: str, named: str
+) -> None:
+    rag = settings.rag.model_copy(update={"embeddings_config": EmbeddingsConfig(model=model)})
+    store = QdrantVectorStore(rag, EmbeddingService(rag, provider=_Unused()))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=named):
+        await store._ensure_collection("documents")
+    with pytest.raises(ValueError, match=named):
+        await store.search("documents", "alpha", tenants=TenantFilter.everything())
+    assert not await qdrant.collection_exists("documents")
+{%- if indexes_unknown_model %}
+
+
+@pytest.mark.anyio
+async def test_qdrant_indexes_a_model_the_application_does_not_know_with_its_declared_dimension(
+    providers: type[Providers], qdrant: AsyncQdrantClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EMBEDDING_DIMENSIONS states the dimension of a model served by an OpenAI-compatible server;
+    the server is not asked for it, since some refuse the parameter (vLLM)."""
+    monkeypatch.setattr(settings, "EMBEDDING_MODEL", "multilingual-e5-base")
+    monkeypatch.setattr(settings, "EMBEDDING_DIMENSIONS", 768)
+    service = IngestionService.from_settings()
+    tenant = organization_tenant(uuid.uuid4())
+    async with metered():
+        for name, content in {"alpha.txt": "alpha budget forecast", "beta.txt": "beta hiring plan"}.items():
+            (tmp_path / name).write_text(content, encoding="utf-8")
+            result = await service.ingest_file(tmp_path / name, "documents", tenant=tenant)
+            assert result.status == IngestionStatus.DONE, result.error_message
+        found = await service.store.search("documents", "alpha forecast", tenants=TenantFilter.everything(), limit=2)
+    assert found[0].content == "alpha budget forecast"
+    vectors = (await qdrant.get_collection("documents")).config.params.vectors
+    assert getattr(vectors, "size", None) == 768
+    assert providers.requests and all("dimensions" not in request for request in providers.requests)
+{%- endif %}
+{%- endif %}
+{%- endif %}

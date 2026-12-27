@@ -222,7 +222,7 @@ Set `EMBEDDING_MODEL` to change the model.
 Embeddings are generated using **Voyage AI** (`voyage-3` by default).
 Set `VOYAGE_API_KEY` and `EMBEDDING_MODEL` to configure.
 {%- elif use_gemini_embeddings %}
-Embeddings are generated using **Google Gemini** (`gemini-embedding-exp-03-07`
+Embeddings are generated using **Google Gemini** (`{% include "template/_includes/embedding_model_default.jinja" %}`
 by default). Supports multimodal embeddings (text + images).
 {%- elif use_sentence_transformers %}
 Embeddings are generated locally using **Sentence Transformers**

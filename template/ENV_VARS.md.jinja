@@ -106,6 +106,8 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 | `CHROMA_HOST` | optional | `localhost` | Chroma server host |
 | `CHROMA_PORT` | optional | `8000` | Chroma server port |
 {%- endif %}
+| `EMBEDDING_MODEL` | optional | `{% include "template/_includes/embedding_model_default.jinja" %}` | Embedding model; a change needs the collections ingested again |
+| `EMBEDDING_DIMENSIONS` | required for a model not in the table of `app/services/rag/config.py` | — | Dimension of the embeddings, 1 to {{ max_embedding_dimensions }}; overrides the table. {% if embeddings_take_dimensions %}Asked of the provider, so a model that returns fewer dimensions on request is reduced{% else %}Not asked of the provider: set the model's own dimension{% endif %}. Without it, a model the table does not list is refused when an ingestion or a search starts |
 {%- if use_voyage_embeddings %}
 | `VOYAGE_API_KEY` | **required** | — | From voyageai.com |
 {%- endif %}

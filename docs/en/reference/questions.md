@@ -29,7 +29,8 @@ releases. `openai_compatible` covers on-premise servers such as Ollama and vLLM.
 `pgvector` keeps the vectors in the project's PostgreSQL, run from the `pgvector/pgvector` image
 (an external PostgreSQL needs pgvector 0.5 or later). Its index holds at most 2000 dimensions:
 the OpenAI and Gemini embedding models, which produce 3072, are asked for 1536; Qdrant keeps
-their full dimension.
+their full dimension. With either database, an embedding model that the template does not know
+needs its dimension in the `EMBEDDING_DIMENSIONS` setting of the generated project.
 
 `all` installs every provider, and the model is chosen at run time, conversation by conversation,
 with every agent framework. Models are named `<provider>/<model>` (`openai/gpt-5.5`,
