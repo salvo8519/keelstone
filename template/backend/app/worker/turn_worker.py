@@ -1,0 +1,319 @@
+"""The turn worker: one asyncio process that runs durable agent turns (Keelstone, record 0006).
+
+    python -m app.worker.turn_worker
+
+It is independent of the task backend (Taskiq, Celery, ARQ) and started as its own service.
+
+- **Claim.** It claims queued turns from PostgreSQL (``agent_turn_repo.claim``), woken by
+  ``LISTEN`` on ``TURN_NOTIFY_CHANNEL`` and by a poll every second: the poll alone is enough,
+  with up to one second of delay (``LISTEN`` does not work behind PgBouncer in transaction mode).
+  It runs ``AGENT_TURN_WORKER_CONCURRENCY`` turns at once at most.
+- **A turn** runs in its own asyncio task, which binds the principal of its row, read again at
+  every claim, so its sessions are under the row level security of a request and two turns never
+  share a principal. It holds a lease, renewed every ``TURN_LEASE_RENEW_SECONDS``; the renewal
+  also reads the stop flag. Every write names the attempt of the claim: one that changes no row
+  means the turn belongs to someone else, and the worker stops and writes nothing more.
+- **The end** is the terminal write of app/services/turns.py. The running time of a turn is
+  bounded by ``AGENT_TURN_TIME_BUDGET_SECONDS``, summed over its segments.
+- **The sweep** (``end_expired``) runs every ``TURN_SWEEP_SECONDS``. A claimed turn is never run
+  again: a worker that dies leaves a lease that expires, and the sweep ends the turn.
+- **Shutdown.** A termination signal stops the claims; the turns that run finish.
+
+No framework runs on the worker yet: each moves to it in a slice of its own, and replaces
+``no_agent``. Logs carry the turn, the attempt, the segment and codes, never content.
+"""
+
+import asyncio
+import logging
+import signal
+import time
+import uuid
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing, suppress
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
+
+import asyncpg
+from ag_ui.core import BaseEvent, TextMessageContentEvent
+from redis import asyncio as aioredis
+from sqlalchemy import Row
+
+from app.core.config import settings
+from app.core.turns import (
+    TURN_LEASE_RENEW_SECONDS,
+    TURN_LEASE_SECONDS,
+    TURN_NOTIFY_CHANNEL,
+    TURN_POLL_SECONDS,
+    TURN_REDIS_TIMEOUT_SECONDS,
+    TURN_SWEEP_SECONDS,
+    TurnErrorCode,
+    TurnStatus,
+)
+from app.db.migration_state import ensure_migrated
+from app.db.session import (
+    SessionFactory,
+    close_db,
+    declare_home_loop,
+    get_db_context,
+    owner_dsn,
+    system_session,
+    worker_sessions,
+)
+from app.repositories import agent_turn_repo
+from app.services.turn_events import TurnEventWriter, WriteRefusal, turn_keys
+from app.services.turns import bind_turn_principal, end_expired, end_turn
+from app.worker.telemetry import setup_worker, shutdown_worker
+
+logger = logging.getLogger(__name__)
+
+# How a segment ends: the status and its error code.
+Ending = tuple[TurnStatus, TurnErrorCode | None]
+
+
+@dataclass(frozen=True)
+class TurnContext:
+    """What an agent receives to run one segment of a turn."""
+
+    id: UUID
+    organization_id: UUID
+    conversation_id: UUID
+    segment: int
+    run_id: str  # the AG-UI run of this segment
+    budget_seconds: float  # what is left of the turn's time budget
+    sessions: SessionFactory  # of the application login, as the principal of the turn
+
+
+# An agent yields the events of one segment, ``RUN_STARTED`` included, and not its end: the
+# worker writes the end with the terminal write.
+TurnAgent = Callable[[TurnContext], AsyncGenerator[BaseEvent]]
+
+
+async def no_agent(turn: TurnContext) -> AsyncGenerator[BaseEvent]:
+    """Until a framework runs on the worker, a turn claimed by it fails with ``turn_failed``."""
+    raise RuntimeError("no agent framework runs on the turn worker yet")
+    yield  # an async generator, as every agent is
+
+
+class TurnWorker:
+    """Claims and runs turns until ``stop``. ``housekeeping`` opens the owner sessions of the
+    claim, the lease renewals and the sweep; ``system`` those of the principal check and the
+    terminal write; ``requests`` the sessions of the application login an agent works with.
+    Without ``listen_dsn`` the worker only polls."""
+
+    def __init__(
+        self,
+        *,
+        agent: TurnAgent,
+        redis: aioredis.Redis,
+        housekeeping: SessionFactory,
+        system: SessionFactory,
+        requests: SessionFactory,
+        listen_dsn: str | None = None,
+        concurrency: int = settings.AGENT_TURN_WORKER_CONCURRENCY,
+        organization_limit: int = settings.AGENT_TURN_ORGANIZATION_CONCURRENCY,
+        time_budget: float = settings.AGENT_TURN_TIME_BUDGET_SECONDS,
+        queue_timeout: int = settings.AGENT_TURN_QUEUE_TIMEOUT_SECONDS,
+        lease_seconds: int = TURN_LEASE_SECONDS,
+        renew_seconds: float = TURN_LEASE_RENEW_SECONDS,
+        poll_seconds: float = TURN_POLL_SECONDS,
+        sweep_seconds: float = TURN_SWEEP_SECONDS,
+    ) -> None:
+        self.agent, self.redis = agent, redis
+        self.housekeeping, self.system, self.requests = housekeeping, system, requests
+        self.listen_dsn = listen_dsn
+        self.concurrency, self.organization_limit = concurrency, organization_limit
+        self.time_budget, self.queue_timeout = time_budget, queue_timeout
+        self.lease_seconds, self.renew_seconds = lease_seconds, renew_seconds
+        self.poll_seconds, self.sweep_seconds = poll_seconds, sweep_seconds
+        self._wake = asyncio.Event()
+        self._stopping = False
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._listener: asyncpg.Connection | None = None
+        self._sweep_at = time.monotonic() + sweep_seconds
+
+    @property
+    def listening(self) -> bool:
+        return self._listener is not None and not self._listener.is_closed()
+
+    @property
+    def idle(self) -> bool:
+        return not self._tasks
+
+    def stop(self) -> None:
+        """Stop claiming; ``run`` returns once the running turns have finished."""
+        self._stopping = True
+        self._wake.set()
+
+    async def run(self) -> None:
+        try:
+            while not self._stopping:
+                self._wake.clear()
+                await self._listen()
+                try:
+                    await self._claim()
+                    if time.monotonic() >= self._sweep_at:
+                        self._sweep_at = time.monotonic() + self.sweep_seconds
+                        await end_expired(self.housekeeping, self.redis, queue_timeout_seconds=self.queue_timeout)
+                except Exception as error:
+                    # The database does not answer: the next poll tries again.
+                    logger.warning("turn_worker_poll_failed", extra={"error_type": type(error).__name__})
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._wake.wait(), self.poll_seconds)
+            while self._tasks:
+                await asyncio.wait(self._tasks)
+        finally:
+            if self._listener is not None:
+                await self._listener.close()
+
+    async def _listen(self) -> None:
+        """Hold the connection that listens to the notifications; without it the poll goes on."""
+        if self.listen_dsn is None or self.listening:
+            return
+        try:
+            self._listener = await asyncpg.connect(self.listen_dsn, timeout=self.poll_seconds + 5)
+            await self._listener.add_listener(TURN_NOTIFY_CHANNEL, lambda *_: self._wake.set())
+        except (OSError, TimeoutError, asyncpg.PostgresError) as error:
+            self._listener = None
+            logger.warning("turn_worker_listen_unavailable", extra={"error_type": type(error).__name__})
+
+    async def _claim(self) -> None:
+        # The count of its tasks is the bound of the process: one loop claims, so nothing races.
+        while not self._stopping and len(self._tasks) < self.concurrency:
+            async with self.housekeeping() as db:
+                turn = await agent_turn_repo.claim(
+                    db, lease_seconds=self.lease_seconds, organization_limit=self.organization_limit
+                )
+            if turn is None:
+                return
+            task = asyncio.create_task(self._run(turn))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    async def _run(self, turn: Row[Any]) -> None:
+        """One claimed turn, in its own task: its segment, then its terminal write."""
+        details = {"turn_id": str(turn.id), "attempt": turn.attempt, "segment": turn.segment}
+        logger.info("turn_claimed", extra=details)
+        writer = TurnEventWriter(self.redis, turn_keys(turn.organization_id, turn.id), turn.attempt)
+        left = self.time_budget - turn.running_seconds
+        text: list[str] = []
+        run_id = str(uuid.uuid4())
+        try:
+            await writer.start(turn.last_seq, max(left, 0.0))
+            ending = await self._segment(turn, writer, text, run_id, left)
+            if ending is not None:
+                async with self.system() as db:
+                    locked = await agent_turn_repo.lock(db, turn.id, attempt=turn.attempt)
+                    if locked is not None:
+                        await end_turn(
+                            db, self.redis, locked, *ending, writer=writer, text="".join(text), run_id=run_id
+                        )
+                        return
+            logger.info("turn_lost", extra=details)
+        except Exception as error:
+            # Nothing more is written: the lease expires and the sweep ends the turn.
+            logger.error("turn_abandoned", extra={**details, "error_type": type(error).__name__})
+        finally:
+            await writer.aclose()
+            self._wake.set()
+
+    async def _segment(
+        self, turn: Row[Any], writer: TurnEventWriter, text: list[str], run_id: str, left: float
+    ) -> Ending | None:
+        """Run the agent for one segment. How the turn ends, or None when it is no longer ours."""
+        async with self.system() as db:
+            if not await bind_turn_principal(db, turn):
+                return TurnStatus.CANCELLED, TurnErrorCode.PRINCIPAL_REVOKED
+        if left <= 0:
+            return TurnStatus.FAILED, TurnErrorCode.TURN_TIMEOUT
+        context = TurnContext(
+            turn.id, turn.organization_id, turn.conversation_id, turn.segment, run_id, left, self.requests
+        )
+        stopped: list[Ending | None] = []  # set by the renewal when it stops the run
+        run = asyncio.create_task(self._events(context, writer, text))
+        renewal = asyncio.create_task(self._renew(turn, run, stopped))
+        deadline = asyncio.timeout(left)
+        try:
+            async with deadline:
+                return await run
+        except TimeoutError:
+            code = TurnErrorCode.TURN_TIMEOUT if deadline.expired() else TurnErrorCode.TURN_FAILED
+            return TurnStatus.FAILED, code
+        except asyncio.CancelledError:
+            if not stopped:
+                raise
+            return stopped[0]
+        except Exception as error:
+            logger.warning("turn_agent_failed", extra={"turn_id": str(turn.id), "error_type": type(error).__name__})
+            return TurnStatus.FAILED, TurnErrorCode.TURN_FAILED
+        finally:
+            renewal.cancel()
+
+    async def _events(self, context: TurnContext, writer: TurnEventWriter, text: list[str]) -> Ending | None:
+        async with aclosing(self.agent(context)) as events:
+            async for event in events:
+                if isinstance(event, TextMessageContentEvent):
+                    text.append(event.delta)
+                refusal = await writer.emit(event)
+                if refusal is WriteRefusal.NOT_OWNER:
+                    return None
+                if refusal is WriteRefusal.CANCELLED:
+                    return TurnStatus.CANCELLED, None
+        return TurnStatus.COMPLETED, None
+
+    async def _renew(self, turn: Row[Any], run: asyncio.Task[Ending | None], stopped: list[Ending | None]) -> None:
+        """Renew the lease while the segment runs. A renewal that changes no row (the turn is no
+        longer ours) or that reads the stop flag cancels the run."""
+        while True:
+            await asyncio.sleep(self.renew_seconds)
+            try:
+                async with self.housekeeping() as db:
+                    stop = await agent_turn_repo.renew_lease(
+                        db, turn.id, attempt=turn.attempt, lease_seconds=self.lease_seconds
+                    )
+            except Exception as error:
+                # The next renewal tries again; a lease that expires meanwhile is the sweep's.
+                logger.warning("turn_lease_not_renewed", extra={"turn_id": str(turn.id), "error_type": type(error).__name__})
+                continue
+            if stop is not False:
+                stopped.append(None if stop is None else (TurnStatus.CANCELLED, None))
+                run.cancel()
+                return
+
+
+async def serve(agent: TurnAgent = no_agent) -> None:
+    """The process: its event loop keeps the database pools, and a termination signal stops it."""
+    declare_home_loop()
+    await ensure_migrated()
+    setup_worker()
+    redis = aioredis.from_url(
+        settings.REDIS_URL,
+        decode_responses=True,
+        socket_timeout=TURN_REDIS_TIMEOUT_SECONDS,
+        socket_connect_timeout=TURN_REDIS_TIMEOUT_SECONDS,
+    )
+    try:
+        # One reused owner connection for the short statements of the loop; the terminal writes
+        # use the pool of the process, and each is logged with its reason.
+        async with worker_sessions() as housekeeping:
+            worker = TurnWorker(
+                agent=agent,
+                redis=redis,
+                housekeeping=housekeeping,
+                system=lambda: system_session("turn worker: principal and end of a turn"),
+                requests=get_db_context,
+                listen_dsn=owner_dsn(),
+            )
+            for name in (signal.SIGTERM, signal.SIGINT):
+                asyncio.get_running_loop().add_signal_handler(name, worker.stop)
+            logger.info("turn_worker_started", extra={"concurrency": worker.concurrency})
+            await worker.run()
+            logger.info("turn_worker_stopped")
+    finally:
+        await redis.aclose()
+        shutdown_worker()
+        await close_db()
+
+
+if __name__ == "__main__":
+    asyncio.run(serve())

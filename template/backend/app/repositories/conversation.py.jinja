@@ -463,8 +463,12 @@ async def create_message(
     thinking: str | None = None,
     model_name: str | None = None,
     tokens_used: int | None = None,
+    turn_id: UUID | None = None,
+    status: MessageStatus = MessageStatus.COMPLETE,
 ) -> Message:
-    """Create a new message."""
+    """Create a new message. Keelstone (0006): ``turn_id`` and ``status`` are those of the answer
+    of a durable turn, written by the turn worker in a system session (the application login
+    inserts complete messages of no turn only)."""
     message = Message(
         conversation_id=conversation_id,
         role=role,
@@ -472,6 +476,8 @@ async def create_message(
         thinking=thinking,
         model_name=model_name,
         tokens_used=tokens_used,
+        turn_id=turn_id,
+        status=status.value,
     )
     db.add(message)
     await db.flush()

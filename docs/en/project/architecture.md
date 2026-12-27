@@ -52,12 +52,38 @@ flowchart TB
 | Core | `app/core/` | Settings, security primitives, logging, telemetry, problems, i18n | The standard library and third-party libraries | Services, routes |
 
 Block F adds one process to this map, the turn worker (decision record
-[0006](decisions/0006-durable-agent-turns.md), accepted, not yet in the template). It is
-independent of the task backend: it claims agent turns from PostgreSQL, runs the agent with
-the principal of the turn bound per task, and appends the events to one Redis Stream per turn.
-It calls services and the agents, as the workers above do. The API no longer runs a turn: it
-admits one, and its WebSocket and SSE routes subscribe to the stream. A hand-off between
-agents stays inside the turn worker, in the segment that delegates, and crosses no queue.
+[0006](decisions/0006-durable-agent-turns.md)). It is independent of the task backend: it
+claims agent turns from PostgreSQL, runs the agent with the principal of the turn bound per
+task, and appends the events to one Redis Stream per turn. It calls services and the agents,
+as the workers above do. The API no longer runs a turn: it admits one, and its WebSocket and
+SSE routes subscribe to the stream. A hand-off between agents stays inside the turn worker, in
+the segment that delegates, and crosses no queue.
+
+#### The turn worker
+
+In the template since #129: `app/worker/turn_worker.py` (`python -m app.worker.turn_worker`)
+and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a claimed turn with
+`turn_failed`); the Compose services and the Kubernetes manifests come with #131.
+
+- **Claim.** `LISTEN` on the channel `keelstone_turns` and a poll every second; the poll alone
+  is enough. A process runs `AGENT_TURN_WORKER_CONCURRENCY` turns at once (a count of its
+  tasks). The limit of `AGENT_TURN_ORGANIZATION_CONCURRENCY` running turns per organization is
+  read at the claim without a lock: it protects fairness, and workers that claim at the same
+  instant can exceed it by the number of workers minus one for a moment.
+- **Fencing.** The lease lasts 30 seconds and is renewed every 10; every write names the
+  attempt of the claim, and one that changes no row stops the turn. A claimed turn is never run
+  again.
+- **Principal.** Read again at every claim and bound in the task of the turn. One that is no
+  longer in force ends the turn as `cancelled` with `principal_revoked`, with no call to the
+  agent.
+- **Sweep.** Every five seconds, and exposed for the API (`end_expired`): expired leases
+  (`turn_interrupted`), expired waits, and turns never claimed within
+  `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` (`turn_not_started`, the turn start withdrawn). The partial
+  text of a turn whose worker is gone is rebuilt from its Redis Stream and stored as an
+  incomplete message; when the stream is gone too, no message is stored. A continuation queued
+  again after a wait has no queue timeout yet (#134).
+- **Shutdown.** A termination signal stops the claims; the running turns finish and the process
+  exits.
 
 ### Layer violations measured
 

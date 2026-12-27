@@ -14,10 +14,10 @@ import os
 
 import asyncpg
 import click
-from sqlalchemy.engine import make_url
 
 from app.commands import command, error, info, success
 from app.core.config import WEAK_SECRET_RULE, database_password_problem, is_weak_secret, settings
+from app.db.session import owner_dsn
 from app.db.tenancy import password_statement
 
 
@@ -34,11 +34,6 @@ async def rotate_passwords(dsn: str, passwords: dict[str, str]) -> list[str]:
     finally:
         await connection.close()
     return list(passwords)
-
-
-def _owner_dsn() -> str:
-    """The current owner login, as asyncpg takes it."""
-    return make_url(settings.DATABASE_URL).set(drivername="postgresql").render_as_string(hide_password=False)
 
 
 # The new passwords come from the environment or from a prompt that does not echo them, never
@@ -82,7 +77,7 @@ def rotate_database_passwords() -> None:
         raise SystemExit(1)
     roles = {settings.POSTGRES_USER: new["POSTGRES_PASSWORD"], settings.POSTGRES_APP_USER: new["POSTGRES_APP_PASSWORD"]}
     try:
-        changed = asyncio.run(rotate_passwords(_owner_dsn(), roles))
+        changed = asyncio.run(rotate_passwords(owner_dsn(), roles))
     except (OSError, asyncpg.PostgresError, ValueError) as failure:
         error(f"Not changed: {type(failure).__name__}: {failure}")
         raise SystemExit(1) from None

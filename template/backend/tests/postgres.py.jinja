@@ -8,15 +8,14 @@ template's end-to-end suite fails on any skip, so CI always runs them.
 
 import asyncpg
 import pytest
-from sqlalchemy.engine import make_url
 
 from app.core.config import settings
+from app.db.session import owner_dsn
 
 
 def dsn() -> str:
     """The test database as an asyncpg DSN."""
-    url = make_url(settings.DATABASE_URL).set(drivername="postgresql")
-    return url.render_as_string(hide_password=False)
+    return owner_dsn()
 
 
 async def reachable() -> bool:

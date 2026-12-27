@@ -411,6 +411,24 @@ async def request_cancel(client: aioredis.Redis, keys: TurnKeys) -> bool:
     return True
 
 
+async def streamed_text(client: aioredis.Redis, keys: TurnKeys) -> str:
+    """The text of the last run in the stream, as its readers received it: what the sweep
+    stores as an incomplete message for a turn whose worker is gone. Empty when the stream is
+    missing or cannot be read. Read after ``start`` took the keys, so nothing is appended later."""
+    try:
+        entries: Any = await client.xrange(keys.events)  # [(id, {field: value})]
+    except (redis.exceptions.RedisError, OSError):
+        return ""
+    pieces: list[str] = []
+    for _, fields in entries:
+        event = json.loads(fields.get(_EVENT_FIELD, fields.get(_EVENT_FIELD.encode())))
+        if event.get("type") == EventType.RUN_STARTED.value:
+            pieces = []
+        elif event.get("type") == EventType.TEXT_MESSAGE_CONTENT.value:
+            pieces.append(event.get("delta", ""))
+    return "".join(pieces)
+
+
 class TurnPhase(Enum):
     """The state of a turn as a subscriber needs it, read from PostgreSQL by the caller."""
 

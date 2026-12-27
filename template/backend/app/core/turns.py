@@ -2,7 +2,8 @@
 
 The one definition: the model and its checks (app/db/models/agent_turn.py), the trigger that
 refuses any other change of status (app/db/tenancy.py), the fenced writes
-(app/repositories/agent_turn.py) and the events of the agent read them here.
+(app/repositories/agent_turn.py), the turn worker (app/worker/turn_worker.py) and the events of
+the agent read them here.
 """
 
 from enum import StrEnum
@@ -61,6 +62,20 @@ class MessageStatus(StrEnum):
 
     COMPLETE = "complete"
     INCOMPLETE = "incomplete"
+
+
+# The channel of ``pg_notify`` that wakes the turn workers. Its payload is the turn id only.
+TURN_NOTIFY_CHANNEL = "keelstone_turns"
+# The lease of a running turn, and how often its worker renews it (maintainer decision, 0006).
+TURN_LEASE_SECONDS = 30
+TURN_LEASE_RENEW_SECONDS = 10
+# The poll of a turn worker, its fallback when no notification arrives (``LISTEN`` does not work
+# behind PgBouncer in transaction mode), and how often it sweeps the expired turns.
+TURN_POLL_SECONDS = 1.0
+TURN_SWEEP_SECONDS = 5.0
+# How long the turn worker waits for Redis: beyond it a write is refused as unavailable, so a
+# Redis that does not answer never holds the lock of a turn row.
+TURN_REDIS_TIMEOUT_SECONDS = 5.0
 
 
 def sql_list(values: type[StrEnum] | frozenset[StrEnum]) -> str:

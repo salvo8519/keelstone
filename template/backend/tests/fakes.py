@@ -138,3 +138,31 @@ class FakeVectorStore:
     async def delete_document(self, collection: str, document: str) -> None:
         self._held.get(collection, set()).discard(document)
         self.documents.append((collection, document))
+
+
+class ScriptedAgent:
+    """A fake agent of the turn worker (app/worker/turn_worker.py): it starts the run, then
+    follows its script. An event is emitted, an ``asyncio.Event`` is waited for (the test decides
+    when the turn goes on), an exception is raised, anything else is awaited with the turn.
+    ``calls`` names the turns it ran, in order."""
+
+    def __init__(self, *script: Any) -> None:
+        self.script = script
+        self.calls: list[Any] = []
+
+    async def __call__(self, turn: Any) -> Any:
+        import asyncio
+
+        from ag_ui.core import BaseEvent, RunStartedEvent
+
+        self.calls.append(turn.id)
+        yield RunStartedEvent(thread_id=str(turn.conversation_id), run_id=turn.run_id)
+        for step in self.script:
+            if isinstance(step, BaseEvent):
+                yield step
+            elif isinstance(step, asyncio.Event):
+                await step.wait()
+            elif isinstance(step, BaseException):
+                raise step
+            else:
+                await step(turn)

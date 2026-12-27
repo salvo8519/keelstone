@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: acb6acad2f62
+source_hash: d348d82d18ae
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -57,13 +57,41 @@ flowchart TB
 | Core | `app/core/` | Impostazioni, primitive di sicurezza, log, telemetria, problemi, i18n | La libreria standard e le librerie di terze parti | Servizi, route |
 
 Il blocco F aggiunge a questa mappa un processo, il worker dei turni (decision record
-[0006](decisions/0006-durable-agent-turns.md), accettato, non ancora nel template). È
-indipendente dal backend di task: prende in carico i turni dell'agente da PostgreSQL, esegue
-l'agente con il principal del turno associato per singolo task, e aggiunge gli eventi a un
-Redis Stream per turno. Chiama i servizi e gli agenti, come i worker qui sopra. L'API non
-esegue più un turno: lo ammette, e le sue route WebSocket e SSE si sottoscrivono al flusso. Un
-passaggio tra agenti resta dentro il worker dei turni, nel segmento che delega, e non
-attraversa alcuna coda.
+[0006](decisions/0006-durable-agent-turns.md)). È indipendente dal backend di task: prende in
+carico i turni dell'agente da PostgreSQL, esegue l'agente con il principal del turno associato
+per singolo task, e aggiunge gli eventi a un Redis Stream per turno. Chiama i servizi e gli
+agenti, come i worker qui sopra. L'API non esegue più un turno: lo ammette, e le sue route
+WebSocket e SSE si sottoscrivono al flusso. Un passaggio tra agenti resta dentro il worker dei
+turni, nel segmento che delega, e non attraversa alcuna coda.
+
+#### Il worker dei turni
+
+Nel template dalla #129: `app/worker/turn_worker.py` (`python -m app.worker.turn_worker`) e
+`app/services/turns.py`. Nessun framework gira ancora sul worker (`no_agent` fa fallire un
+turno preso in carico con `turn_failed`); i servizi Compose e i manifest Kubernetes arrivano
+con la #131.
+
+- **Presa in carico.** `LISTEN` sul canale `keelstone_turns` e un poll ogni secondo; il poll da
+  solo basta. Un processo esegue al più `AGENT_TURN_WORKER_CONCURRENCY` turni insieme (un
+  conteggio dei suoi task). Il limite di `AGENT_TURN_ORGANIZATION_CONCURRENCY` turni in
+  esecuzione per organizzazione è letto alla presa in carico senza lock: protegge l'equità, e
+  worker che prendono in carico nello stesso istante possono superarlo, per un momento, del
+  numero di worker meno uno.
+- **Fencing.** Il lease dura 30 secondi ed è rinnovato ogni 10; ogni scrittura nomina il
+  tentativo della presa in carico, e una scrittura che non cambia alcuna riga ferma il turno.
+  Un turno preso in carico non viene mai eseguito di nuovo.
+- **Principal.** Riletto a ogni presa in carico e associato nel task del turno. Se non è più
+  in vigore, il turno finisce `cancelled` con `principal_revoked`, senza alcuna chiamata
+  all'agente.
+- **Sweep.** Ogni cinque secondi, ed esposto per l'API (`end_expired`): lease scaduti
+  (`turn_interrupted`), attese scadute e turni mai presi in carico entro
+  `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` (`turn_not_started`, con l'avvio del turno ritirato). Il
+  testo parziale di un turno il cui worker non c'è più è ricostruito dal suo Redis Stream e
+  salvato come messaggio incompleto; se anche lo stream non c'è più, non viene salvato alcun
+  messaggio. Una continuazione rimessa in coda dopo un'attesa non ha ancora un timeout di coda
+  (#134).
+- **Arresto.** Un segnale di terminazione ferma le prese in carico; i turni in esecuzione
+  finiscono e il processo esce.
 
 ### Violazioni dei livelli misurate
 
