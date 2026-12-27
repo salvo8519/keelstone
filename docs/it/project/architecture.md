@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: d348d82d18ae
+source_hash: 0730b5fe23cc
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -71,15 +71,20 @@ Nel template dalla #129: `app/worker/turn_worker.py` (`python -m app.worker.turn
 turno preso in carico con `turn_failed`); i servizi Compose e i manifest Kubernetes arrivano
 con la #131.
 
-- **Presa in carico.** `LISTEN` sul canale `keelstone_turns` e un poll ogni secondo; il poll da
-  solo basta. Un processo esegue al più `AGENT_TURN_WORKER_CONCURRENCY` turni insieme (un
+- **Presa in carico.** `LISTEN` sul canale `keelstone_turns`, su una connessione del login
+  applicativo, e un poll ogni secondo; il poll da solo basta. Un processo esegue al più `AGENT_TURN_WORKER_CONCURRENCY` turni insieme (un
   conteggio dei suoi task). Il limite di `AGENT_TURN_ORGANIZATION_CONCURRENCY` turni in
   esecuzione per organizzazione è letto alla presa in carico senza lock: protegge l'equità, e
   worker che prendono in carico nello stesso istante possono superarlo, per un momento, del
   numero di worker meno uno.
 - **Fencing.** Il lease dura 30 secondi ed è rinnovato ogni 10; ogni scrittura nomina il
   tentativo della presa in carico, e una scrittura che non cambia alcuna riga ferma il turno.
-  Un turno preso in carico non viene mai eseguito di nuovo.
+  Un turno preso in carico non viene mai eseguito di nuovo. Uno stop richiesto prima della
+  presa in carico, o chiavi già tenute da un altro scrittore, chiudono o lasciano il turno
+  senza alcuna chiamata all'agente.
+- **Budget di tempo.** A `AGENT_TURN_TIME_BUDGET_SECONDS`, sommato sui segmenti, l'esecuzione
+  viene annullata e il turno finisce con `turn_timeout`. Un agente che ignora l'annullamento
+  viene abbandonato dopo cinque secondi, e ciò che scrive in seguito è rifiutato.
 - **Principal.** Riletto a ogni presa in carico e associato nel task del turno. Se non è più
   in vigore, il turno finisce `cancelled` con `principal_revoked`, senza alcuna chiamata
   all'agente.
@@ -87,8 +92,10 @@ con la #131.
   (`turn_interrupted`), attese scadute e turni mai presi in carico entro
   `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` (`turn_not_started`, con l'avvio del turno ritirato). Il
   testo parziale di un turno il cui worker non c'è più è ricostruito dal suo Redis Stream e
-  salvato come messaggio incompleto; se anche lo stream non c'è più, non viene salvato alcun
-  messaggio. Una continuazione rimessa in coda dopo un'attesa non ha ancora un timeout di coda
+  salvato come messaggio incompleto, intero o per niente: se lo stream non c'è più, non è
+  leggibile o contiene più di 200.000 caratteri, non viene salvato alcun messaggio. Un turno
+  che non si riesce a chiudere viene registrato nei log (`turn_sweep_failed`) e non ferma gli
+  altri. Una continuazione rimessa in coda dopo un'attesa non ha ancora un timeout di coda
   (#134).
 - **Arresto.** Un segnale di terminazione ferma le prese in carico; i turni in esecuzione
   finiscono e il processo esce.
@@ -117,7 +124,7 @@ tabella. Diventano errori quando esiste il test del contratto dei livelli della 
 | Passi di conservazione | `app/services/usage_metering.py` (`maintain` `:372`, `_retain` `:437`: partizioni dei consumi, totali giornalieri, sessioni concluse, conversazioni di lineage di chiavi concluse), `app/services/outbox.py` (potatura), `app/services/account_deletion.py` (purge), `app/worker/tasks/storage_tasks.py` (pulizia dello storage), `app/services/rag/stale_jobs.py` (job rimasti a metà) | Tabella di lease `retention_runs`, chiusa | `tests/test_usage_postgres.py`, `test_pruning_counts_the_retention_from_when_an_event_finished`, `tests/test_rag_stale_jobs_postgres.py`, `tests/test_account_deletion_postgres.py` |
 | Registrazione dei task e limiti | Un modulo per famiglia di task sotto `app/worker/tasks/`, ciascuno scritto tre volte (Taskiq, Celery, ARQ); pianificazioni in `app/worker/tasks/schedules.py` (Taskiq), `app/worker/celery_app.py:53` (`beat_schedule`), `app/worker/arq_app.py` (`functions`, `cron_jobs`); limiti in `app/worker/limits.py` | Nessuno | `tests/test_worker_taskiq.py`, `tests/test_task_dispatch.py`, `tests/test_rag_time_limits.py`, `tests/test_schedule_timezone.py` |
 | Misura dei consumi | `app/services/usage_metering.py` (conteggio per turno e per chiamata, scritture in sessioni di sistema), `app/agents/usage.py`, `app/repositories/usage_events.py`, `app/services/usage_report.py`, `app/services/usage_limits.py` (budget e quota dei nuovi turni, avvii dei turni, avvisi sul budget) | `usage_events`, `usage_daily`, `turn_starts`, `budget_warnings` in sola lettura per il login applicativo | `tests/test_usage_postgres.py`, `tests/test_usage_reads_postgres.py`, `tests/test_budget_warnings_postgres.py` |
-| Turni dell'agente e loro eventi (pianificato: blocco F, decision record 0006) | Oggi `app/services/agent_session.py` e `app/api/routes/v1/agent.py` eseguono un turno dentro l'handler del WebSocket. Pianificato: un servizio dei turni che ammette, annulla e risponde; il worker dei turni (presa in carico, lease, scansione, budget di tempo); il registro degli eventi (un solo script di scrittura, proprietario, sequenza, raggruppamento, conservazione); WebSocket e SSE come sottoscrittori | Nel template da `k0050` (#126): `agent_turns` in sola lettura per il login applicativo, `agent_turn_data` chiusa, `messages.turn_id` e `messages.status` (i messaggi incompleti restano fuori dalla cronologia inviata al modello), stati, transizioni e codici di errore in `app/core/turns.py`, le scritture con fencing in `app/repositories/agent_turn.py`. Pianificato, fino a `k0059`: la funzione definer `app_security.admit_turn`, che contiene la regola di budget e quota applicata oggi da `app/services/usage_limits.py` | `tests/test_agent_turns_postgres.py` e i test dei turni di `tests/test_segregation_postgres.py`; poi i test indicati dalle slice del decision record 0006 |
+| Turni dell'agente e loro eventi (pianificato: blocco F, decision record 0006) | Oggi `app/services/agent_session.py` e `app/api/routes/v1/agent.py` eseguono un turno dentro l'handler del WebSocket. Nel template: il registro degli eventi (`app/services/turn_events.py`, #128) e il worker dei turni (`app/worker/turn_worker.py`, `app/services/turns.py`, #129: presa in carico, lease, scansione, budget di tempo, il principal di ogni turno), ancora senza alcun framework. Pianificato: un servizio dei turni che ammette, annulla e risponde; i framework sul worker; WebSocket e SSE come sottoscrittori | Nel template da `k0050` (#126): `agent_turns` in sola lettura per il login applicativo, `agent_turn_data` chiusa, `messages.turn_id` e `messages.status` (i messaggi incompleti restano fuori dalla cronologia inviata al modello), stati, transizioni e codici di errore in `app/core/turns.py`, le scritture con fencing in `app/repositories/agent_turn.py`. Pianificato, fino a `k0059`: la funzione definer `app_security.admit_turn`, che contiene la regola di budget e quota applicata oggi da `app/services/usage_limits.py` | `tests/test_agent_turns_postgres.py`, `tests/test_turn_events.py`, `tests/test_turn_worker_postgres.py` e i test dei turni di `tests/test_segregation_postgres.py`; poi i test indicati dalle slice del decision record 0006 |
 | Riservatezza dei log | `app/core/log_privacy.py`, `app/core/logging.py` (oscuramento, record JSON), `app/core/telemetry_context.py`, `app/core/audit.py`, `app/worker/telemetry.py` | Tabella di audit in sola aggiunta | `tests/test_log_trap.py`, `tests/test_file_names_out_of_logs.py`, `tests/test_audit_secrets.py`, `tests/test_model_repr.py` |
 | Impostazioni | `app/core/config.py` (96 impostazioni nel render predefinito), `app/core/secret_rules.py`, `.env.example`, decision record 0005 | Nessuno | `tests/test_settings.py`, `tests/test_production_settings.py` |
 

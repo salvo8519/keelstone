@@ -10,11 +10,12 @@ It is independent of the task backend (Taskiq, Celery, ARQ) and started as its o
   It runs ``AGENT_TURN_WORKER_CONCURRENCY`` turns at once at most.
 - **A turn** runs in its own asyncio task, which binds the principal of its row, read again at
   every claim, so its sessions are under the row level security of a request and two turns never
-  share a principal. It holds a lease, renewed every ``TURN_LEASE_RENEW_SECONDS``; the renewal
-  also reads the stop flag. Every write names the attempt of the claim: one that changes no row
+  share a principal. It holds a lease, renewed every ``TURN_LEASE_RENEW_SECONDS`` while the
+  segment is within its budget; the renewal also reads the stop flag. Every write names the attempt of the claim: one that changes no row
   means the turn belongs to someone else, and the worker stops and writes nothing more.
 - **The end** is the terminal write of app/services/turns.py. The running time of a turn is
-  bounded by ``AGENT_TURN_TIME_BUDGET_SECONDS``, summed over its segments.
+  bounded by ``AGENT_TURN_TIME_BUDGET_SECONDS``, summed over its segments: at the budget the run
+  is cancelled and the turn ends, also when the agent ignores its cancellation.
 - **The sweep** (``end_expired``) runs every ``TURN_SWEEP_SECONDS``. A claimed turn is never run
   again: a worker that dies leaves a lease that expires, and the sweep ends the turn.
 - **Shutdown.** A termination signal stops the claims; the turns that run finish.
@@ -41,8 +42,10 @@ from sqlalchemy import Row
 
 from app.core.config import settings
 from app.core.turns import (
+    TURN_CANCEL_GRACE_SECONDS,
     TURN_LEASE_RENEW_SECONDS,
     TURN_LEASE_SECONDS,
+    TURN_LISTEN_RETRY_SECONDS,
     TURN_NOTIFY_CHANNEL,
     TURN_POLL_SECONDS,
     TURN_REDIS_TIMEOUT_SECONDS,
@@ -53,10 +56,10 @@ from app.core.turns import (
 from app.db.migration_state import ensure_migrated
 from app.db.session import (
     SessionFactory,
+    application_dsn,
     close_db,
     declare_home_loop,
     get_db_context,
-    owner_dsn,
     system_session,
     worker_sessions,
 )
@@ -118,6 +121,7 @@ class TurnWorker:
         renew_seconds: float = TURN_LEASE_RENEW_SECONDS,
         poll_seconds: float = TURN_POLL_SECONDS,
         sweep_seconds: float = TURN_SWEEP_SECONDS,
+        cancel_grace: float = TURN_CANCEL_GRACE_SECONDS,
     ) -> None:
         self.agent, self.redis = agent, redis
         self.housekeeping, self.system, self.requests = housekeeping, system, requests
@@ -125,12 +129,13 @@ class TurnWorker:
         self.concurrency, self.organization_limit = concurrency, organization_limit
         self.time_budget, self.queue_timeout = time_budget, queue_timeout
         self.lease_seconds, self.renew_seconds = lease_seconds, renew_seconds
-        self.poll_seconds, self.sweep_seconds = poll_seconds, sweep_seconds
+        self.poll_seconds, self.sweep_seconds, self.cancel_grace = poll_seconds, sweep_seconds, cancel_grace
         self._wake = asyncio.Event()
         self._stopping = False
         self._tasks: set[asyncio.Task[None]] = set()
         self._listener: asyncpg.Connection | None = None
         self._sweep_at = time.monotonic() + sweep_seconds
+        self._listen_at = 0.0  # when to try to listen again
 
     @property
     def listening(self) -> bool:
@@ -168,8 +173,9 @@ class TurnWorker:
 
     async def _listen(self) -> None:
         """Hold the connection that listens to the notifications; without it the poll goes on."""
-        if self.listen_dsn is None or self.listening:
+        if self.listen_dsn is None or self.listening or time.monotonic() < self._listen_at:
             return
+        self._listen_at = time.monotonic() + TURN_LISTEN_RETRY_SECONDS
         try:
             self._listener = await asyncpg.connect(self.listen_dsn, timeout=self.poll_seconds + 5)
             await self._listener.add_listener(TURN_NOTIFY_CHANNEL, lambda *_: self._wake.set())
@@ -199,8 +205,10 @@ class TurnWorker:
         text: list[str] = []
         run_id = str(uuid.uuid4())
         try:
-            await writer.start(turn.last_seq, max(left, 0.0))
-            ending = await self._segment(turn, writer, text, run_id, left)
+            ending = None
+            # Keys held by a higher token: another writer is ending this turn. No agent runs.
+            if await writer.start(turn.last_seq, max(left, 0.0)) is not WriteRefusal.NOT_OWNER:
+                ending = await self._segment(turn, writer, text, run_id, left)
             if ending is not None:
                 async with self.system() as db:
                     locked = await agent_turn_repo.lock(db, turn.id, attempt=turn.attempt)
@@ -221,6 +229,9 @@ class TurnWorker:
         self, turn: Row[Any], writer: TurnEventWriter, text: list[str], run_id: str, left: float
     ) -> Ending | None:
         """Run the agent for one segment. How the turn ends, or None when it is no longer ours."""
+        if turn.cancel_requested_at is not None:
+            # A stop that arrived before the claim: nothing to run.
+            return TurnStatus.CANCELLED, None
         async with self.system() as db:
             if not await bind_turn_principal(db, turn):
                 return TurnStatus.CANCELLED, TurnErrorCode.PRINCIPAL_REVOKED
@@ -231,23 +242,27 @@ class TurnWorker:
         )
         stopped: list[Ending | None] = []  # set by the renewal when it stops the run
         run = asyncio.create_task(self._events(context, writer, text))
-        renewal = asyncio.create_task(self._renew(turn, run, stopped))
-        deadline = asyncio.timeout(left)
+        run.add_done_callback(lambda task: task.cancelled() or task.exception())  # never unread
+        renewal = asyncio.create_task(self._renew(turn, stopped))
         try:
-            async with deadline:
-                return await run
-        except TimeoutError:
-            code = TurnErrorCode.TURN_TIMEOUT if deadline.expired() else TurnErrorCode.TURN_FAILED
-            return TurnStatus.FAILED, code
-        except asyncio.CancelledError:
-            if not stopped:
-                raise
-            return stopped[0]
-        except Exception as error:
-            logger.warning("turn_agent_failed", extra={"turn_id": str(turn.id), "error_type": type(error).__name__})
-            return TurnStatus.FAILED, TurnErrorCode.TURN_FAILED
+            # The run ends, the renewal stops it (a stop, a lost turn), or the budget is spent.
+            await asyncio.wait({run, renewal}, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+            if not run.done():
+                # The agent gets a moment to end; one that ignores its cancellation is left
+                # behind, and the end of the segment refuses whatever it writes later.
+                run.cancel()
+                await asyncio.wait({run}, timeout=self.cancel_grace)
+                return stopped[0] if stopped else (TurnStatus.FAILED, TurnErrorCode.TURN_TIMEOUT)
+            if run.cancelled():
+                raise asyncio.CancelledError
+            if (error := run.exception()) is not None:
+                details = {"turn_id": str(turn.id), "error_type": type(error).__name__}
+                logger.warning("turn_agent_failed", extra=details)
+                return TurnStatus.FAILED, TurnErrorCode.TURN_FAILED
+            return run.result()
         finally:
             renewal.cancel()
+            run.cancel()
 
     async def _events(self, context: TurnContext, writer: TurnEventWriter, text: list[str]) -> Ending | None:
         async with aclosing(self.agent(context)) as events:
@@ -261,9 +276,9 @@ class TurnWorker:
                     return TurnStatus.CANCELLED, None
         return TurnStatus.COMPLETED, None
 
-    async def _renew(self, turn: Row[Any], run: asyncio.Task[Ending | None], stopped: list[Ending | None]) -> None:
-        """Renew the lease while the segment runs. A renewal that changes no row (the turn is no
-        longer ours) or that reads the stop flag cancels the run."""
+    async def _renew(self, turn: Row[Any], stopped: list[Ending | None]) -> None:
+        """Renew the lease while the segment runs, and return to stop the run: when a renewal
+        changes no row (the turn is no longer ours) or reads the stop flag."""
         while True:
             await asyncio.sleep(self.renew_seconds)
             try:
@@ -273,16 +288,17 @@ class TurnWorker:
                     )
             except Exception as error:
                 # The next renewal tries again; a lease that expires meanwhile is the sweep's.
-                logger.warning("turn_lease_not_renewed", extra={"turn_id": str(turn.id), "error_type": type(error).__name__})
+                details = {"turn_id": str(turn.id), "error_type": type(error).__name__}
+                logger.warning("turn_lease_not_renewed", extra=details)
                 continue
             if stop is not False:
                 stopped.append(None if stop is None else (TurnStatus.CANCELLED, None))
-                run.cancel()
                 return
 
 
-async def serve(agent: TurnAgent = no_agent) -> None:
-    """The process: its event loop keeps the database pools, and a termination signal stops it."""
+async def serve(agent: TurnAgent = no_agent, listen_dsn: Callable[[], str] = application_dsn) -> None:
+    """The process: its event loop keeps the database pools, and a termination signal stops it.
+    It listens with the application login: ``LISTEN`` needs no right of the owner."""
     declare_home_loop()
     await ensure_migrated()
     setup_worker()
@@ -302,7 +318,7 @@ async def serve(agent: TurnAgent = no_agent) -> None:
                 housekeeping=housekeeping,
                 system=lambda: system_session("turn worker: principal and end of a turn"),
                 requests=get_db_context,
-                listen_dsn=owner_dsn(),
+                listen_dsn=listen_dsn(),
             )
             for name in (signal.SIGTERM, signal.SIGINT):
                 asyncio.get_running_loop().add_signal_handler(name, worker.stop)

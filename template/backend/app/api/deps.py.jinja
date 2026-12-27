@@ -932,8 +932,7 @@ async def actor_still_current(claims: SessionClaims) -> bool:
     device signed out, a reused refresh token) ends the impersonations they started. A token
     naming no session is refused.
     """
-    from app.repositories import user_repo
-    from app.services.session import uuid_or_none
+    from app.services.session import impersonator_in_force, uuid_or_none
 
     try:
         actor_id = UUID(str(claims.actor_id))
@@ -945,13 +944,8 @@ async def actor_still_current(claims: SessionClaims) -> bool:
     # The administrator need not share an organization with the user: a declared system read,
     # the administrator with their session in one statement (as get_current_user reads a user).
     async with system_session("impersonation: administrator still current") as db:
-        actor = await user_repo.get_in_session(db, actor_id, actor_session_id)
-    return (
-        actor is not None
-        and bool(actor.is_active)
-        and actor.has_role(UserRole.ADMIN)
-        and actor.token_epoch == claims.actor_version
-    )
+        actor = await impersonator_in_force(db, actor_id, actor_session_id)
+    return actor is not None and actor.token_epoch == claims.actor_version
 {%- endif %}
 {%- endif %}
 

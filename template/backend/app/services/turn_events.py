@@ -71,6 +71,9 @@ SUBSCRIBE_BLOCK_SECONDS = 5.0
 # Entries returned by one read at most.
 READ_COUNT = 100
 RESYNC_EVENT_NAME = "keelstone.resync"
+# The partial text the sweep rebuilds from a stream is stored whole or not at all: above this
+# length none is stored.
+PARTIAL_TEXT_MAX_CHARACTERS = 200_000
 # The metadata field of an event that carries its sequence number.
 SEQ_METADATA_KEY = "seq"
 # The field of a stream entry that holds the event.
@@ -413,19 +416,34 @@ async def request_cancel(client: aioredis.Redis, keys: TurnKeys) -> bool:
 
 async def streamed_text(client: aioredis.Redis, keys: TurnKeys) -> str:
     """The text of the last run in the stream, as its readers received it: what the sweep
-    stores as an incomplete message for a turn whose worker is gone. Empty when the stream is
-    missing or cannot be read. Read after ``start`` took the keys, so nothing is appended later."""
-    try:
-        entries: Any = await client.xrange(keys.events)  # [(id, {field: value})]
-    except (redis.exceptions.RedisError, OSError):
-        return ""
+    stores as an incomplete message for a turn whose worker is gone. Read after ``start`` took
+    the keys, so nothing is appended later, in pages of ``READ_COUNT`` entries.
+
+    Whole or nothing: it is empty when the stream is missing, when it or one of its entries
+    cannot be read, and when the text is longer than ``PARTIAL_TEXT_MAX_CHARACTERS`` (logged as
+    ``turn_partial_text_dropped``). A cut text is never returned."""
     pieces: list[str] = []
-    for _, fields in entries:
-        event = json.loads(fields.get(_EVENT_FIELD, fields.get(_EVENT_FIELD.encode())))
-        if event.get("type") == EventType.RUN_STARTED.value:
-            pieces = []
-        elif event.get("type") == EventType.TEXT_MESSAGE_CONTENT.value:
-            pieces.append(event.get("delta", ""))
+    size, first = 0, "-"
+    try:
+        while True:
+            entries: Any = await client.xrange(keys.events, min=first, count=READ_COUNT)
+            if not entries:
+                break
+            for _, fields in entries:
+                event = json.loads(fields.get(_EVENT_FIELD, fields.get(_EVENT_FIELD.encode())))
+                if event["type"] == EventType.RUN_STARTED.value:
+                    pieces, size = [], 0
+                elif event["type"] == EventType.TEXT_MESSAGE_CONTENT.value:
+                    pieces.append(event["delta"])
+                    size += len(event["delta"])
+            if size > PARTIAL_TEXT_MAX_CHARACTERS:
+                logger.warning("turn_partial_text_dropped", extra={"key": keys.events, "reason": "too_long"})
+                return ""
+            milliseconds, _, sequence = _text(entries[-1][0]).partition("-")
+            first = f"{milliseconds}-{int(sequence) + 1}"
+    except (redis.exceptions.RedisError, OSError, ValueError, TypeError, AttributeError, LookupError) as error:
+        logger.warning("turn_partial_text_dropped", extra={"key": keys.events, "reason": type(error).__name__})
+        return ""
     return "".join(pieces)
 
 

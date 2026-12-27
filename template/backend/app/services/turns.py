@@ -28,8 +28,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.api_keys import Scope, effective_scopes
 from app.core.config import settings
+from app.core.security import sign_in_refusal
 from app.core.turns import MessageStatus, TurnErrorCode, TurnStatus
-from app.db.models.user import UserRole
 from app.db.session import SessionFactory
 from app.db.tenancy import bind_organization, bind_service, bind_user
 from app.repositories import (
@@ -41,6 +41,7 @@ from app.repositories import (
     usage_event_repo,
     user_repo,
 )
+from app.services.session import impersonator_in_force
 from app.services.turn_events import TurnEventWriter, streamed_text, turn_keys
 
 logger = logging.getLogger(__name__)
@@ -57,8 +58,9 @@ async def bind_turn_principal(db: AsyncSession, turn: Row[Any]) -> bool:
     """Bind, in the running task, the principal ``turn`` runs as, read again from the database;
     False when it is no longer in force, and nothing is bound.
 
-    A person must be active with a membership in force, and the administrator of an impersonated
-    turn still an active administrator in the session the turn names. A key lineage must have a
+    A person must be allowed to sign in (``sign_in_refusal``) with a membership in force, and the
+    administrator of an impersonated turn must still be one in the session the turn names
+    (``impersonator_in_force``, the rule of an impersonated request). A key lineage must have a
     usable key whose current scopes still allow a run; the turn acts with those scopes.
     """
     organization_id: UUID = turn.organization_id
@@ -72,14 +74,15 @@ async def bind_turn_principal(db: AsyncSession, turn: Row[Any]) -> bool:
         await bind_service(None, organization_id, scopes, key.id, key.lineage_id)
         return True
     user = await user_repo.get_by_id(db, turn.user_id) if turn.user_id is not None else None
-    if user is None or not user.is_active:
+    if user is None or sign_in_refusal(user) is not None:
         return False
     if await member_repo.get(db, organization_id=organization_id, user_id=user.id) is None:
         return False
     if turn.actor_session_id is not None:
+        # The session ends with the administrator's session version (a trigger), so a session in
+        # force is one of the version the impersonation was started in.
         actor_id = await session_repo.user_in_force(db, turn.actor_session_id)
-        actor = await user_repo.get_by_id(db, actor_id) if actor_id is not None else None
-        if actor is None or not actor.is_active or not actor.has_role(UserRole.ADMIN):
+        if actor_id is None or await impersonator_in_force(db, actor_id, turn.actor_session_id) is None:
             return False
     await bind_user(None, user.id)
     await bind_organization(None, organization_id)
@@ -116,17 +119,19 @@ async def end_turn(
         await conversation_repo.create_message(
             db, conversation_id=turn.conversation_id, role="assistant", content=text, turn_id=turn.id, status=status
         )
-    if source is TurnStatus.QUEUED:
-        # The turn never ran: it does not count toward the daily quota.
+    if source is TurnStatus.QUEUED and turn.attempt == 0:
+        # The turn never ran: it does not count toward the daily quota. A continuation did.
         await usage_event_repo.withdraw_turn_start(db, turn.id)
     reason = (code or target).value
     final: BaseEvent = RunErrorEvent(message=reason, code=reason)
     if target is TurnStatus.COMPLETED and run_id is not None:
         final = RunFinishedEvent(thread_id=str(turn.conversation_id), run_id=run_id)
     seq = await writer.finish(final)
+    # The row keeps its number when the stream gives none, or a lower one (a Redis restored from
+    # an older snapshot): the sequence of a turn never decreases, and the turn still ends.
+    last_seq = seq if isinstance(seq, int) and seq > turn.last_seq else None
     ended = await agent_turn_repo.transition(
-        db, turn.id, attempt=turn.attempt, source=source, target=target, error_code=code,
-        last_seq=seq if isinstance(seq, int) else None,
+        db, turn.id, attempt=turn.attempt, source=source, target=target, error_code=code, last_seq=last_seq
     )
     details = {"turn_id": str(turn.id), "attempt": turn.attempt, "segment": turn.segment, "code": reason}
     logger.info("turn_ended" if ended else "turn_end_refused", extra=details)
@@ -144,14 +149,22 @@ async def end_expired(
     the database, or only ``turn_id`` if it is one of them. The number of turns ended.
 
     Each turn ends in a transaction of its own, its row locked while its final event is written;
-    a row another transaction holds is left to it."""
+    a row another transaction holds is left to it, and a turn that fails is logged
+    (``turn_sweep_failed``) and left to the next sweep, so it stops no other."""
     timeout = queue_timeout_seconds or settings.AGENT_TURN_QUEUE_TIMEOUT_SECONDS
     async with sessions() as db:
         found = await agent_turn_repo.expired(db, queue_timeout_seconds=timeout, turn_id=turn_id)
     ended = 0
     for candidate in found:
-        async with sessions() as db:
-            locked = await agent_turn_repo.expired(db, queue_timeout_seconds=timeout, turn_id=candidate.id, lock=True)
-            if locked and await end_turn(db, redis, locked[0], *_EXPIRY_ENDINGS[TurnStatus(locked[0].status)]):
-                ended += 1
+        try:
+            async with sessions() as db:
+                locked = await agent_turn_repo.expired(
+                    db, queue_timeout_seconds=timeout, turn_id=candidate.id, lock=True
+                )
+                if locked and await end_turn(db, redis, locked[0], *_EXPIRY_ENDINGS[TurnStatus(locked[0].status)]):
+                    ended += 1
+        except Exception as error:
+            # One turn that cannot be ended stops no other: the next sweep tries it again.
+            details = {"turn_id": str(candidate.id), "error_type": type(error).__name__}
+            logger.error("turn_sweep_failed", extra=details)
     return ended
