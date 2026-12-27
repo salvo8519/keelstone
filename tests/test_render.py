@@ -564,8 +564,12 @@ def test_pgvector_projects_run_pgvector_and_index_their_embeddings(
         assert f"\t$(call _reindex_db,{stack})" in block, target
         assert target in guide and target in manual
     macro = makefile.split("define _reindex_db", 1)[1].split("endef", 1)[0]
-    assert "$(1) up -d db" in macro and "_wait_for_db,$(1)" in macro
-    assert "REINDEX DATABASE" in macro and "REFRESH COLLATION VERSION" in macro
+    # The stack stops first (volumes kept), so nothing serves on the old indexes; the collation
+    # version is written, since REFRESH refuses the NULL that the Alpine image left.
+    steps = [line.strip() for line in macro.strip().splitlines()]
+    assert steps[0] == "$(1) stop" and steps[1] == "$(1) up -d db"
+    assert "_wait_for_db,$(1)" in macro and "REINDEX DATABASE" in macro
+    assert "SET datcollversion = pg_database_collation_actual_version(oid)" in macro
     assert "docker compose exec" not in guide + manual
 
 
@@ -647,6 +651,8 @@ def test_other_projects_keep_the_official_postgres_image(render: Render) -> None
     assert not hasattr(rag, "PGVECTOR_INDEX_MAX_DIMENSIONS")
     config = rag.EmbeddingsConfig()
     assert (config.dim, config.output_dim) == (3072, None), "Qdrant keeps the model's own dimension"
+    makefile = (project / "Makefile").read_text(encoding="utf-8")
+    assert "dev-db-reindex" not in makefile and "prod-db-reindex" not in makefile
 
 
 @pytest.mark.parametrize("case", list(CASES))

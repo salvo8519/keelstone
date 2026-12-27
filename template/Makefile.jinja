@@ -52,15 +52,19 @@ endef
 
 {%- if use_pgvector %}
 
-# Keelstone (#121): rebuild the indexes of the database of the stack run by $(1), started alone,
-# with its own user and database, and record the collation version of the image. Run once after
-# moving from postgres:16-alpine (byte order) to the pgvector image (locale order), before the
-# stack migrates (MANUAL_STEPS.md).
+# Keelstone (#121): stop the stack run by $(1) (volumes kept), so nothing serves on the old
+# indexes, start its database alone, rebuild the indexes with the stack's own user and database
+# and record the collation version of the image. Run once after moving from postgres:16-alpine
+# (byte order) to the pgvector image (locale order), before the stack migrates (MANUAL_STEPS.md).
+# The version is written, not refreshed: the Alpine image stored none, and ALTER DATABASE ...
+# REFRESH COLLATION VERSION refuses a change from no version ("invalid collation version change").
 define _reindex_db
+	$(1) stop
 	$(1) up -d db
 	$(call _wait_for_db,$(1))
 	$(1) exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" \
-		-c "REINDEX DATABASE \"$$POSTGRES_DB\"" -c "ALTER DATABASE \"$$POSTGRES_DB\" REFRESH COLLATION VERSION"'
+		-c "REINDEX DATABASE \"$$POSTGRES_DB\"" \
+		-c "UPDATE pg_database SET datcollversion = pg_database_collation_actual_version(oid) WHERE datname = current_database()"'
 endef
 {%- endif %}
 
@@ -141,7 +145,7 @@ dev-down: ## Stop the development stack
 	$(DEV) down
 {%- if use_pgvector %}
 
-dev-db-reindex: backend/.env ## Rebuild the database indexes of the stopped development stack (upgrade from 0.1.0)
+dev-db-reindex: backend/.env ## Stop the development stack and rebuild its database indexes (upgrade from 0.1.0)
 	$(call _reindex_db,$(DEV))
 {%- endif %}
 
@@ -234,7 +238,7 @@ prod-down: ## Stop the production stack
 	$(PROD) down
 {%- if use_pgvector %}
 
-prod-db-reindex: ## Rebuild the database indexes of the stopped production stack (upgrade from 0.1.0)
+prod-db-reindex: ## Stop the production stack and rebuild its database indexes (upgrade from 0.1.0)
 	@test -f backend/.env || (echo "backend/.env is missing" && exit 1)
 	$(call _reindex_db,$(PROD))
 {%- endif %}
