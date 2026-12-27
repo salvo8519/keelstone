@@ -68,12 +68,27 @@ EMBEDDING_DIMENSIONS: dict[str, int] = {
     "voyage-3-lite": 512,
     "voyage-code-3": 1024,
     "gemini-embedding-exp-03-07": 3072,
+{%- if use_gemini_embeddings %}
+    "gemini-embedding-001": 3072,
+{%- endif %}
     "all-MiniLM-L6-v2": 384,
     "all-mpnet-base-v2": 768,
     "bge-small-en-v1.5": 384,
     "bge-base-en-v1.5": 768,
     "bge-large-en-v1.5": 1024,
 }
+{%- if use_pgvector %}
+
+# Keelstone (#121): pgvector's hnsw index holds at most 2000 dimensions of ``vector``. A model
+# that produces more is asked for fewer when it can return them (Matryoshka models: OpenAI
+# ``dimensions``, Gemini ``output_dimensionality``); the store refuses any other.
+PGVECTOR_INDEX_MAX_DIMENSIONS = 2000
+REDUCED_EMBEDDING_DIMENSIONS: dict[str, int] = {
+    "text-embedding-3-large": 1536,
+    "gemini-embedding-exp-03-07": 1536,
+    "gemini-embedding-001": 1536,
+}
+{%- endif %}
 
 
 class EmbeddingsConfig(BaseModel):
@@ -90,6 +105,10 @@ class EmbeddingsConfig(BaseModel):
 {%- elif use_sentence_transformers %}
     dim: int = 384
 {%- endif %}
+{%- if use_pgvector %}
+    # Keelstone (#121): the dimension asked of the provider; None: the model's own.
+    output_dim: int | None = None
+{%- endif %}
 
     @model_validator(mode="after")
     def set_dim_from_model(self) -> "EmbeddingsConfig":
@@ -101,6 +120,11 @@ class EmbeddingsConfig(BaseModel):
 {%- endif %}
         if self.model in EMBEDDING_DIMENSIONS:
             self.dim = EMBEDDING_DIMENSIONS[self.model]
+{%- if use_pgvector %}
+        # A model over the limit that cannot be reduced is refused by the store (PgVectorStore).
+        if self.dim > PGVECTOR_INDEX_MAX_DIMENSIONS and self.model in REDUCED_EMBEDDING_DIMENSIONS:
+            self.dim = self.output_dim = REDUCED_EMBEDDING_DIMENSIONS[self.model]
+{%- endif %}
         return self
 
 

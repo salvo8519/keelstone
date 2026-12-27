@@ -368,10 +368,16 @@ class QdrantVectorStore(BaseVectorStore):
 import json
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import settings as app_settings
-from app.services.rag.config import RAGSettings
+from app.core.exceptions import ConflictError
+from app.services.rag.config import (
+    EMBEDDING_DIMENSIONS,
+    PGVECTOR_INDEX_MAX_DIMENSIONS,
+    REDUCED_EMBEDDING_DIMENSIONS,
+    RAGSettings,
+)
 from app.services.rag.embeddings import EmbeddingService
 
 
@@ -399,6 +405,8 @@ class PgVectorStore(BaseVectorStore):
         self.settings = settings
         self.embedder = embedding_service
         self.dim = settings.embeddings_config.dim
+        # Keelstone (#121): the tables whose vectors were found of this dimension.
+        self._checked_tables: set[str] = set()
         self.engine = create_async_engine(
             app_settings.DATABASE_URL, echo=False, hide_parameters=not app_settings.DEBUG
         )
@@ -420,6 +428,8 @@ class PgVectorStore(BaseVectorStore):
     async def _ensure_collection(self, name: str) -> None:
         """Create table for collection if not exists."""
         table = self._table(name)
+        if self.dim > PGVECTOR_INDEX_MAX_DIMENSIONS:
+            self._refuse_dimensions()
         async with self.async_session() as session:
             await session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
             await session.execute(text(f"""
@@ -432,6 +442,7 @@ class PgVectorStore(BaseVectorStore):
                     {TENANT_FIELD} VARCHAR(80)
                 )
             """))
+            await self._require_dimensions(session, table)
             await session.execute(text(f"""
                 CREATE INDEX IF NOT EXISTS {table}_{TENANT_FIELD}_idx ON {table} ({TENANT_FIELD})
             """))
@@ -440,6 +451,45 @@ class PgVectorStore(BaseVectorStore):
                 ON {table} USING hnsw (embedding vector_cosine_ops)
             """))
             await session.commit()
+
+    def _refuse_dimensions(self) -> None:
+        """Keelstone (#121): a model over the limit of the hnsw index, which cannot be asked for
+        fewer dimensions. Logged too: the ingestion logs errors without their message."""
+        model = self.settings.embeddings_config.model
+        assumed = "" if model in EMBEDDING_DIMENSIONS else " (assumed: the model is not in EMBEDDING_DIMENSIONS)"
+        refusal = (
+            f"The embedding model {model} produces {self.dim} dimensions{assumed} and pgvector indexes "
+            f"at most {PGVECTOR_INDEX_MAX_DIMENSIONS} dimensions: set EMBEDDING_MODEL to a model of at most "
+            f"{PGVECTOR_INDEX_MAX_DIMENSIONS} dimensions or to one of {', '.join(sorted(REDUCED_EMBEDDING_DIMENSIONS))}"
+        )
+        logger.error(refusal)
+        raise ValueError(refusal)
+
+    async def _require_dimensions(self, session: AsyncSession, table: str) -> None:
+        """Keelstone (#121): refuse a collection built with a model of another dimension, which
+        pgvector would refuse at every insert and search with an error that names no model."""
+        if table in self._checked_tables:
+            return
+        result = await session.execute(
+            text(
+                "SELECT atttypmod FROM pg_attribute "
+                "WHERE attrelid = to_regclass(:table) AND attname = 'embedding' AND NOT attisdropped"
+            ),
+            {"table": table},
+        )
+        stored = result.scalar()
+        if stored is None:
+            return
+        if stored != self.dim:
+            raise ConflictError(
+                message="The collection holds vectors of another embedding model: delete it and ingest its documents again",
+                details={
+                    "collection_name": table.removeprefix(self.TABLE_PREFIX),
+                    "stored_dimensions": stored,
+                    "model_dimensions": self.dim,
+                },
+            )
+        self._checked_tables.add(table)
 
     async def _collection_exists(self, name: str) -> bool:
         """Return True if the backing table for a collection exists."""
@@ -493,6 +543,8 @@ class PgVectorStore(BaseVectorStore):
         if not tenants.unrestricted and not tenants.tenants:
             return []
         table = self._table(collection_name)
+        async with self.async_session() as session:
+            await self._require_dimensions(session, table)
         query_vector = self.embedder.embed_query(query)
 
         # Parse the shared `parent_doc_id == "<value>"` filter format and apply
@@ -549,6 +601,7 @@ class PgVectorStore(BaseVectorStore):
         async with self.async_session() as session:
             await session.execute(text(f"DROP TABLE IF EXISTS {table}"))
             await session.commit()
+        self._checked_tables.discard(table)
 
     async def delete_document(self, collection_name: str, document_id: str) -> None:
         table = self._table(collection_name)

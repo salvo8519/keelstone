@@ -243,7 +243,8 @@ Vectors are stored in **ChromaDB**. By default uses embedded/persistent mode
 (data in `CHROMA_PERSIST_DIR`). Set `CHROMA_HOST` for client-server mode.
 {%- elif use_pgvector %}
 Vectors are stored in **pgvector** using the existing PostgreSQL database.
-No additional services needed.
+No additional services needed. Models over 2000 dimensions are asked for 1536
+(see the configuration guide, Vector database).
 {%- endif %}
 
 {%- if enable_teams %}

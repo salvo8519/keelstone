@@ -26,6 +26,11 @@ The questions Copier asks, with their default. Answers are recorded in `.copier-
 other combinations. `pydantic_deep` does not run with `arq`: they need incompatible redis
 releases. `openai_compatible` covers on-premise servers such as Ollama and vLLM.
 
+`pgvector` keeps the vectors in the project's PostgreSQL, run from the `pgvector/pgvector` image
+(an external PostgreSQL needs pgvector 0.5 or later). Its index holds at most 2000 dimensions:
+the OpenAI and Gemini embedding models, which produce 3072, are asked for 1536; Qdrant keeps
+their full dimension.
+
 `all` installs every provider, and the model is chosen at run time, conversation by conversation,
 with every agent framework. Models are named `<provider>/<model>` (`openai/gpt-5.5`,
 `anthropic/claude-opus-4-7`, `google/gemini-2.5-flash`, `openrouter/deepseek/deepseek-r1`) in

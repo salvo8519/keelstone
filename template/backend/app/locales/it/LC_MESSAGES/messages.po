@@ -551,6 +551,13 @@ msgstr ""
 msgid "The request conflicts with the current state"
 msgstr "La richiesta è in conflitto con lo stato attuale"
 
+msgid ""
+"The collection holds vectors of another embedding model: delete it and "
+"ingest its documents again"
+msgstr ""
+"La raccolta contiene vettori di un altro modello di embedding: eliminala e "
+"indicizza di nuovo i suoi documenti"
+
 msgid "A deactivated account cannot be scheduled for deletion: reactivate it first"
 msgstr ""
 "Non si può programmare l'eliminazione di un account disattivato: prima "

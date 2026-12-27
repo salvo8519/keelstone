@@ -93,12 +93,13 @@ jobs:
     # the frontend, contract, documentation and deployment checks its paths call for
     # (scripts/affected.py; the plan is in the job summary). Shared infrastructure, or a path
     # no rule knows, runs everything. The release gate runs every check, the other answers
-    # included. PostgreSQL is a service container: the row level security tests run, never skip.
+    # included. PostgreSQL is a service container: the row level security tests run, never skip;
+    # its image has pgvector (pgvector_image in copier.yml), for the pgvector answers.
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.full && 60 || 30 }}
     services:
       postgres:
-        image: postgres:16-alpine
+        image: pgvector/pgvector:0.8.7-pg16
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: acme_service

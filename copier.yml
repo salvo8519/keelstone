@@ -208,6 +208,20 @@ logfire:
   default: false
 
 # --- Tool versions ---------------------------------------------------------------
+pgvector_image:
+  type: str
+  when: false
+  # Single source of the PostgreSQL image with pgvector (PostgreSQL 16, as postgres:16-alpine),
+  # also the database of the repository's CI, which tests the pgvector answers (issue #121).
+  default: pgvector/pgvector:0.8.7-pg16
+
+database_image:
+  type: str
+  when: false
+  # The PostgreSQL image of the generated project: Compose files and CI services. The official
+  # image has no pgvector, so the pgvector answer could create no collection.
+  default: "{% if vector_database == 'pgvector' %}{{ pgvector_image }}{% else %}postgres:16-alpine{% endif %}"
+
 uv_version:
   type: str
   when: false

@@ -75,8 +75,11 @@ def test_other_answers_pass_lint_and_type_checks(
     _run(RUFF_FORMAT_CHECK, backend.parent)
     _run(["uv", "run", "ty", "check"], backend)
     # Every setting rendered with these answers has an effect (issue 84), and every agent
-    # framework says who its turns run for (block C): seconds, no database.
+    # framework says who its turns run for (block C): seconds, no database but for pgvector.
     quick = ["tests/test_settings.py", "tests/test_agent_principal.py"]
+    if answers.get("vector_database") == "pgvector":
+        # A document ingested and found with the answer's embedding provider (#121).
+        quick.append("tests/test_pgvector_ingestion_postgres.py")
     _run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *quick], backend)
 
 

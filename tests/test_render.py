@@ -6,6 +6,7 @@ must have, plus the files each answer adds or removes.
 
 from __future__ import annotations
 
+import importlib.util
 import ipaddress
 import json
 import py_compile
@@ -485,6 +486,70 @@ def test_repository_ci_uses_the_tool_versions_of_the_template() -> None:
                 assert env[name] == version, (path.name, name)
                 seen.add((path.name, name))
     assert {("ci.yml", name) for name in expected} <= seen
+
+
+def test_repository_ci_database_has_the_pgvector_of_the_template() -> None:
+    """The generated tests of the pgvector answers run in the repository's CI (#121)."""
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    images = {
+        service["image"]
+        for job in ci["jobs"].values()
+        for service in (job.get("services") or {}).values()
+    }
+    assert _template_default("pgvector_image") in images
+
+
+PGVECTOR_ANSWERS = {
+    "openai": {"llm_provider": "openai", "vector_database": "pgvector"},
+    "google": {"llm_provider": "google", "vector_database": "pgvector"},
+    "anthropic": CASES["api-only-celery-langgraph"],
+}
+DATABASE_FILES = (
+    "docker-compose.yml",
+    "docker-compose.dev.yml",
+    "docker-compose.prod.yml",
+    ".github/workflows/ci.yml",
+    ".gitlab-ci.yml",
+)
+
+
+def _rag_config(project: Path) -> Any:
+    """The rendered app/services/rag/config.py, loaded on its own (it imports Pydantic only)."""
+    path = project / "backend" / "app" / "services" / "rag" / "config.py"
+    spec = importlib.util.spec_from_file_location(f"rag_config_{abs(hash(path))}", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("provider", list(PGVECTOR_ANSWERS))
+def test_pgvector_projects_run_pgvector_and_index_their_embeddings(
+    render: Render, provider: str
+) -> None:
+    """The official PostgreSQL image has no pgvector, and the hnsw index of pgvector holds at
+    most 2000 dimensions: the 3072 of the OpenAI and Gemini models are asked down (#121)."""
+    project = render({"project_name": "acme_service", **PGVECTOR_ANSWERS[provider]})
+    image = _template_default("pgvector_image")
+    for name in DATABASE_FILES:
+        if (project / name).is_file():
+            text = (project / name).read_text(encoding="utf-8")
+            assert "postgres:16-alpine" not in text, name
+            assert f"image: {image}" in text or f"name: {image}" in text, name
+    rag = _rag_config(project)
+    config = rag.EmbeddingsConfig()
+    assert config.dim <= rag.PGVECTOR_INDEX_MAX_DIMENSIONS
+    native = rag.EMBEDDING_DIMENSIONS[config.model]
+    assert config.output_dim == (config.dim if native > rag.PGVECTOR_INDEX_MAX_DIMENSIONS else None)
+
+
+def test_other_projects_keep_the_official_postgres_image(render: Render) -> None:
+    project = render(answers("defaults"))
+    compose = yaml.safe_load((project / "docker-compose.yml").read_text(encoding="utf-8"))
+    assert compose["services"]["db"]["image"] == "postgres:16-alpine"
+    rag = _rag_config(project)
+    assert not hasattr(rag, "PGVECTOR_INDEX_MAX_DIMENSIONS")
+    assert rag.EmbeddingsConfig().dim == 3072, "Qdrant keeps the model's own dimension"
 
 
 @pytest.mark.parametrize("case", list(CASES))

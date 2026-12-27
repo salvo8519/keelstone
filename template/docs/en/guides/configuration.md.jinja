@@ -388,7 +388,16 @@ lowered is held to the cap.
 {%- if use_pgvector %}
 
 pgvector uses the existing PostgreSQL connection. No additional configuration
-is needed.
+is needed. The database image is `{{ database_image }}`; a managed PostgreSQL needs pgvector 0.5
+or later.
+
+The hnsw index of pgvector holds at most 2000 dimensions. A model that produces more and can
+return fewer (`text-embedding-3-large`, the Gemini embedding models) is asked for 1536
+dimensions (`REDUCED_EMBEDDING_DIMENSIONS` in `app/services/rag/config.py`); any other model
+over the limit is refused with a message that names it. A collection keeps the dimension it
+was created with: after a change of `EMBEDDING_MODEL` to a model of another dimension, its
+inserts and searches are refused (409) until it is deleted (`rag-drop`) and its documents are
+ingested again.
 {%- endif %}
 
 ### Embeddings
