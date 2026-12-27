@@ -94,15 +94,20 @@ async def transition(
     error_code: TurnErrorCode | None = None,
     lease_seconds: int | None = None,
     wait: Wait | None = None,
+    last_seq: int | None = None,
 ) -> bool:
     """Move the turn from ``source`` to ``target`` if it is at ``attempt`` and in ``source``.
 
     True when the turn changed; False when the caller no longer owns it (a stale attempt, another
     status, or an expiry that has not passed), and nothing was written. A claim (to ``running``)
     takes ``lease_seconds`` and raises the attempt by one; a wait takes ``wait``; a terminal state
-    deletes the turn's data. Raises ``InvalidTransition`` for any other pair of statuses.
+    deletes the turn's data. ``last_seq`` stores the last number of the event stream in the same
+    write: whoever ends a turn locks its row, appends the terminal event, then commits the state
+    with that event's number. Raises ``InvalidTransition`` for any other pair of statuses.
     """
     values = _changes(source, target, error_code, lease_seconds, wait)
+    if last_seq is not None:
+        values["last_seq"] = last_seq
     statement = update(AgentTurn).where(
         AgentTurn.id == turn_id, AgentTurn.attempt == attempt, AgentTurn.status == source.value
     )

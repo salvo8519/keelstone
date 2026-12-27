@@ -974,6 +974,63 @@ class TestMigrations:
             self._alembic("upgrade", "head")
         assert state()[0] == 2
 
+    def test_agent_turns_migration_and_its_downgrade(self):
+        """Keelstone (block F, 0006, k0050): the downgrade removes everything the migration
+        introduced, the trigger function included, and keeps the messages.
+
+        The schema equivalence test compares a downgrade with a fresh upgrade of this branch to the
+        revision before, so it cannot see a function that ``_functions`` creates in every revision.
+        The function of the turn trigger is created with its table for that reason, and this test
+        names what must be gone."""
+        from app.db.tenancy import TENANT_ROLE
+
+        def state() -> tuple:
+            return self._sql(
+                "SELECT to_regclass('agent_turns') IS NOT NULL, to_regclass('agent_turn_data') IS NOT NULL,"
+                " to_regprocedure('app_security.refuse_turn_transition()') IS NOT NULL,"
+                " to_regclass('conversations_id_organization_idx') IS NOT NULL,"
+                " (SELECT count(*) FROM information_schema.columns WHERE table_name = 'messages'"
+                "  AND column_name IN ('turn_id', 'status'))"
+            )[0]
+
+        self._alembic("upgrade", "head")
+        assert state() == (True, True, True, True, 2)
+        assert self._sql(
+            "SELECT has_any_column_privilege(:r, 'agent_turns', 'SELECT'), has_table_privilege(:r, 'agent_turns', 'INSERT'),"
+            " has_column_privilege(:r, 'agent_turns', 'actor_session_id', 'SELECT'),"
+            " has_table_privilege(:r, 'agent_turn_data', 'SELECT'),"
+            " has_column_privilege(:r, 'messages', 'content', 'UPDATE'), has_column_privilege(:r, 'messages', 'status', 'UPDATE'),"
+            " has_column_privilege(:r, 'messages', 'turn_id', 'UPDATE')",
+            r=TENANT_ROLE,
+        ) == [(True, False, False, False, True, False, False)]
+        insert_rule = "SELECT with_check FROM pg_policies WHERE tablename = 'messages' AND cmd = 'INSERT'"
+        assert "turn_id IS NULL" in self._sql(insert_rule)[0][0]
+        user, org, conversation, message = (uuid.uuid4() for _ in range(4))
+        try:
+            self._sql(
+                "INSERT INTO users (id, email, is_active, role) VALUES (:u, :e, true, 'user')", u=user, e=f"{user}@example.com"
+            )
+            self._sql("INSERT INTO organizations (id, name, slug, is_personal) VALUES (:o, 'o', :s, false)", o=org, s=str(org))
+            self._sql(
+                "INSERT INTO conversations (id, user_id, organization_id, is_archived, is_demo) VALUES (:c, :u, :o, false, false)",
+                c=conversation, u=user, o=org,
+            )
+            self._sql(
+                "INSERT INTO messages (id, conversation_id, role, content, status) VALUES (:m, :c, 'assistant', 'cut', 'incomplete')",
+                m=message, c=conversation,
+            )
+            self._alembic("downgrade", "k0031_organization_creations")
+            assert state() == (False, False, False, False, 0)
+            assert self._sql("SELECT content FROM messages WHERE id = :m", m=message) == [("cut",)]
+            # The application login still writes messages, under the rule of before.
+            rules = self._sql(insert_rule)
+            assert len(rules) == 1 and "turn_id" not in rules[0][0] and "conversation_access" in rules[0][0]
+        finally:
+            self._alembic("upgrade", "head")
+            self._sql("DELETE FROM organizations WHERE id = :o", o=org)
+            self._sql("DELETE FROM users WHERE id = :u", u=user)
+        assert self._sql("SELECT status FROM messages WHERE id = :m", m=message) == []
+
     def test_budget_warnings_migration_and_its_downgrade(self):
         """Keelstone (block B, #69, k0029): the budget warnings are read-only for the application
         login, one row per organization and month, with a threshold of

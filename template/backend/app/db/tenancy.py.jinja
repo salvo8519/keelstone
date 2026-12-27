@@ -86,7 +86,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.api_keys import ISSUE_CLOCK_TOLERANCE, MAX_KEY_LIFETIME_DAYS
 from app.core.api_keys import Scope as KeyScope
-from app.core.turns import TRANSITIONS
+from app.core.turns import TRANSITIONS, MessageStatus, TurnStatus
 from app.db.models.api_key import KEY_EXPIRY_CONSTRAINT
 from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION, SUBJECT_DETAIL
 from app.db.models.organization import ORG_MANAGER_ROLES, ORG_WRITER_ROLES, OrgRole
@@ -243,6 +243,9 @@ class Policy:
     # Columns the rule reads that a later migration adds: the migrations that run before it
     # skip the policy, and the one that adds the columns applies it (k0012 for author_deleted).
     requires: tuple[str, ...] = ()
+    # Keelstone (0006): the check while ``requires`` does not exist yet, instead of no policy: what
+    # the migrations before the columns apply, and the downgrade of the one that adds them.
+    check_before: str | None = None
 
 
 def _all(rule: str) -> list[Policy]:
@@ -338,6 +341,8 @@ def _never_populated(alias: str = "") -> str:
     return ORGANIZATION_NEVER_POPULATED.format(alias=alias)
 
 
+# Keelstone (0006): the columns of a message that the platform alone writes (k0050 adds them).
+FROZEN_MESSAGE_COLUMNS = ("turn_id", "status")
 _MESSAGE_VISIBLE = "EXISTS (SELECT 1 FROM messages m WHERE m.id = message_id)"
 _CONVERSATION_WRITERS = f"{S}.conversation_access(conversation_id) IN ('owner', 'edit')"
 # Keelstone (block B, organization segregation): a share is written by the conversation's owner,
@@ -662,7 +667,14 @@ POLICIES: dict[str, list[Policy]] = {
     ],
     "messages": [
         Policy("SELECT", using=f"{S}.conversation_access(conversation_id) IS NOT NULL"),
-        Policy("INSERT", check=_CONVERSATION_WRITERS),
+        # Keelstone (0006): a message a request writes is complete and of no turn; the messages of a
+        # turn are written by the platform (the two columns are frozen for updates as well).
+        Policy(
+            "INSERT",
+            check=f"{_CONVERSATION_WRITERS} AND turn_id IS NULL AND status = '{MessageStatus.COMPLETE}'",
+            requires=FROZEN_MESSAGE_COLUMNS,
+            check_before=_CONVERSATION_WRITERS,
+        ),
         Policy("UPDATE", using=_CONVERSATION_WRITERS, check=_CONVERSATION_WRITERS),
         Policy("DELETE", using=f"{S}.conversation_access(conversation_id) = 'owner'"),
     ],
@@ -833,6 +845,8 @@ READ_ONLY_TABLES = frozenset({"usage_events", "usage_daily", "turn_starts", "bud
 # loads do not select it.
 HIDDEN_COLUMNS: dict[str, tuple[str, ...]] = {
     "users": ("hashed_password",),
+    # Keelstone (0006, maintainer decision): the administrator's session of an impersonation.
+    "agent_turns": ("actor_session_id",),
 }
 
 # Columns the application login cannot change (column privileges: a policy sees the new row
@@ -861,6 +875,8 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     # Keelstone (#70, k0026): and its expiry, set at its issue: no one extends or removes the
     # expiry of a key; a rotation issues a new one.
     "api_keys": ("organization_id", "lineage_id", "expiry_reminder_days", "expires_at", "created_at"),
+    # Keelstone (0006): the turn and the status of a message are written by the platform.
+    "messages": FROZEN_MESSAGE_COLUMNS,
     # Keelstone (#114): and the hash of a public link's token, set at its creation.
     "conversation_shares": ("shared_by", "share_token_hash"),
     # Keelstone (#88): where a chat file lives is set at its upload.
@@ -916,6 +932,7 @@ SESSION_VERSION_TRIGGER = f"{POLICY_PREFIX}token_epoch_ends_sessions"
 # Keelstone (0006): the trigger on agent_turns that refuses, for every login, a change of status
 # that is not a transition of the state machine (app/core/turns.py).
 TURN_TRANSITION_TRIGGER = f"{POLICY_PREFIX}turn_status_follows_the_state_machine"
+TURN_TRANSITION_FUNCTION = "refuse_turn_transition()"
 # Keelstone (block B, k0021): triggers on organization_members (the end of a membership drops the
 # shares it leaves granting nothing; the first one marks its organization populated).
 MEMBERSHIP_END_TRIGGER = f"{POLICY_PREFIX}membership_end_drops_shares"
@@ -1485,15 +1502,6 @@ def _functions(schema: str) -> list[str]:
                 END IF;
                 RETURN NEW;
             END $$""",
-        # Trigger of TURN_TRANSITION_TRIGGER; the pairs are those of TRANSITIONS.
-        f"""CREATE OR REPLACE FUNCTION {S}.refuse_turn_transition() RETURNS trigger LANGUAGE plpgsql AS
-            $$ BEGIN
-                IF (OLD.status, NEW.status) NOT IN ({", ".join(f"('{a}', '{b}')" for a, b in sorted(TRANSITIONS))}) THEN
-                    RAISE EXCEPTION 'agent turn: % to % is not a transition', OLD.status, NEW.status
-                        USING ERRCODE = 'check_violation';
-                END IF;
-                RETURN NEW;
-            END $$""",
         # Trigger of SESSION_VERSION. It runs as the owner, so it ends every row of the user
         # whatever the login that raised the version and the policies that login is under.
         f"""CREATE OR REPLACE FUNCTION {S}.end_user_sessions() RETURNS trigger LANGUAGE plpgsql
@@ -1688,9 +1696,14 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
         clause += f'FOR {policy.command} TO "{TENANT_ROLE}"'
         if policy.using:
             clause += f" USING ({policy.using})"
+        before = f"{clause} WITH CHECK ({policy.check_before})" if policy.check_before else None
         if policy.check:
             clause += f" WITH CHECK ({policy.check})"
-        statements.append(_when_columns_exist(table, policy.requires, _resolve(clause, schema), schema))
+        statements.append(
+            _when_columns_exist(
+                table, policy.requires, _resolve(clause, schema), schema, before and _resolve(before, schema)
+            )
+        )
     if frozen := FROZEN_COLUMNS.get(table):
         statements += _column_statements(table, frozen, schema)
     if hidden := HIDDEN_COLUMNS.get(table):
@@ -1709,15 +1722,47 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
     if table == "organizations":
         statements.append(_key_max_age_trigger_statement(schema))
     if table == "agent_turns":
-        statements.append(
-            _resolve(
-                f'CREATE OR REPLACE TRIGGER {TURN_TRANSITION_TRIGGER} BEFORE UPDATE OF status ON "{table}"'
-                f" FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status)"
-                f" EXECUTE FUNCTION {S}.refuse_turn_transition()",
-                schema,
-            )
-        )
+        statements += _turn_trigger_statements(schema)
     return statements
+
+
+def _turn_trigger_statements(schema: str) -> list[str]:
+    """Keelstone (0006): the trigger of ``TURN_TRANSITION_TRIGGER`` with its function, and the
+    triggers of agent_turns made to fire always.
+
+    The function is created here and not in ``_functions``, so that it exists only where the table
+    does: the downgrade of k0050 drops it, and a database downgraded below k0050 has what one
+    that never ran it has. A turn is admitted queued at attempt 0 (what ``admit_turn`` writes);
+    afterwards its status changes only along ``TRANSITIONS``. ``ENABLE ALWAYS``: a session with
+    ``session_replication_role = replica`` skips ordinary triggers, these included otherwise.
+    """
+    pairs = ", ".join(f"('{source}', '{target}')" for source, target in sorted(TRANSITIONS))
+    function = f"{S}.{TURN_TRANSITION_FUNCTION}"
+    always = (TURN_TRANSITION_TRIGGER, *(_never_decreases(c) for c in NON_DECREASING_COLUMNS["agent_turns"]))
+    return [
+        _resolve(statement, schema)
+        for statement in (
+            f"""CREATE OR REPLACE FUNCTION {function} RETURNS trigger LANGUAGE plpgsql AS
+            $$ BEGIN
+                IF TG_OP = 'INSERT' THEN
+                    IF NEW.status <> '{TurnStatus.QUEUED}' OR NEW.attempt <> 0 THEN
+                        RAISE EXCEPTION 'agent turn: a turn is admitted queued at attempt 0'
+                            USING ERRCODE = 'check_violation';
+                    END IF;
+                ELSIF OLD.status IS DISTINCT FROM NEW.status AND (OLD.status, NEW.status) NOT IN ({pairs}) THEN
+                    RAISE EXCEPTION 'agent turn: % to % is not a transition', OLD.status, NEW.status
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NEW;
+            END $$""",
+            # As segregation_statements does for the functions of _functions.
+            f"REVOKE EXECUTE ON FUNCTION {function} FROM PUBLIC",
+            f'GRANT EXECUTE ON FUNCTION {function} TO "{TENANT_ROLE}"',
+            f'CREATE OR REPLACE TRIGGER {TURN_TRANSITION_TRIGGER} BEFORE INSERT OR UPDATE OF status ON "agent_turns"'
+            f" FOR EACH ROW EXECUTE FUNCTION {function}",
+            *(f'ALTER TABLE "agent_turns" ENABLE ALWAYS TRIGGER {trigger}' for trigger in always),
+        )
+    ]
 
 
 def _membership_triggers_statement(schema: str) -> str:
@@ -1852,26 +1897,34 @@ def _session_version_statement(schema: str) -> str:
     )
 
 
-def _when_columns_exist(table: str, columns: tuple[str, ...], statement: str, schema: str) -> str:
+def _when_columns_exist(
+    table: str, columns: tuple[str, ...], statement: str, schema: str, otherwise: str | None = None
+) -> str:
     """``statement``, run only once ``columns`` of ``table`` exist (a policy that reads a column a
-    later migration adds)."""
+    later migration adds); until then ``otherwise``, if any."""
     if not columns:
         return statement
+    earlier = f"ELSE EXECUTE $statement${otherwise}$statement$;" if otherwise else ""
     names = ", ".join(f"'{column}'" for column in columns)
     return f"""
         DO $$ BEGIN
             IF (SELECT count(*) FROM information_schema.columns WHERE table_schema = '{schema}'
                 AND table_name = '{table}' AND column_name IN ({names})) = {len(columns)} THEN
                 EXECUTE $statement${statement}$statement$;
+            {earlier}
             END IF;
         END $$
         """
 
 
+def _never_decreases(column: str) -> str:
+    return f"{POLICY_PREFIX}{column}_never_decreases"
+
+
 def _non_decreasing_statement(table: str, column: str, schema: str) -> str:
     """The trigger that refuses to lower ``column``, once the column exists (earlier
     migrations apply the policies before it is added)."""
-    trigger = f"{POLICY_PREFIX}{column}_never_decreases"
+    trigger = _never_decreases(column)
     return _resolve(
         f"""
         DO $$ BEGIN

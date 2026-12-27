@@ -8,6 +8,7 @@ their members, an outsider, an API key, and a request with no principal at all.
 """
 
 import asyncio
+import itertools
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1261,11 +1262,30 @@ async def test_a_turn_is_read_with_its_conversation_and_its_data_by_no_request(w
     assert await _ids(world, _user(world, world.b1, world.org_b), "agent_turns") == {foreign}
     for nobody in (None, _user(world, world.c), _user(world, world.a1, world.personal_a1), _user(world, world.b1, world.org_a)):
         assert await _ids(world, nobody, "agent_turns") == set()
-    for principal in (author, reader):
+    # Nor the administrator's session of an impersonation (maintainer decision).
+    for principal, hidden in itertools.product((author, reader), ("* FROM agent_turn_data", "actor_session_id FROM agent_turns")):
         with acting_as(principal):
             async with world.db.app() as session:
                 with pytest.raises(DBAPIError, match="permission denied"):
-                    await session.execute(text("SELECT * FROM agent_turn_data"))
+                    await session.execute(text(f"SELECT {hidden}"))
+
+
+async def test_a_writer_of_a_conversation_sets_neither_the_turn_nor_the_status_of_a_message(world: World) -> None:
+    """Keelstone (0006): the messages of a turn are written by the platform. A member with an edit
+    share writes messages, complete and of no turn, and changes neither column afterwards."""
+    turn = await _turn(world, world.conv_a2, world.org_a, user_id=world.a2)
+    await _seed(world, "conversation_shares", conversation_id=world.conv_a2, shared_by=world.a2, shared_with=world.a1, permission="edit")
+    writer = _user(world, world.a1, world.org_a)
+    message = await _allowed_insert(world, writer, "messages", conversation_id=world.conv_a2, role="user", content="mine")
+    await _allowed(world, writer, "UPDATE messages SET content = 'edited' WHERE id = :m", m=message)
+    for forged in ({"turn_id": turn}, {"status": "incomplete"}):
+        await _refused_insert(world, writer, "messages", conversation_id=world.conv_a2, role="user", content="x", **forged)
+    for change in ("turn_id = :t", "status = 'incomplete'"):
+        with acting_as(writer):
+            async with world.db.app() as session:
+                with pytest.raises(DBAPIError, match="permission denied"):
+                    await session.execute(text(f"UPDATE messages SET {change} WHERE id = :m"), {"t": turn, "m": message})
+    assert await _system(world, "SELECT turn_id, status FROM messages WHERE id = :m", m=message) == [(None, "complete")]
 
 
 async def test_the_application_login_writes_no_turn(world: World) -> None:
@@ -1309,7 +1329,10 @@ async def test_read_only_and_closed_tables_grant_the_application_login_no_more(w
     """Generated over ``READ_ONLY_TABLES`` and ``CLOSED_TABLES``: SELECT and nothing else on the
     first, with policies for SELECT only; no privilege at all on the second."""
     assert "agent_turns" in READ_ONLY_TABLES and "agent_turn_data" in CLOSED_TABLES
-    privileges = "SELECT p FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) p WHERE has_table_privilege(:role, :table, p)"
+    privileges = (
+        "SELECT p FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) p WHERE has_table_privilege(:role, :table, p)"
+        " OR (p <> 'DELETE' AND p <> 'TRUNCATE' AND has_any_column_privilege(:role, :table, p))"
+    )
     for table in sorted((READ_ONLY_TABLES | set(CLOSED_TABLES)) & set(Base.metadata.tables)):
         granted = {row[0] for row in await _system(world, privileges, role=TENANT_ROLE, table=table)}
         commands = {row[0] for row in await _system(

@@ -18,6 +18,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
@@ -40,6 +41,7 @@ TURN_CHECKS = {
     "wait_kind": f"wait_kind IN {sql_list(WaitKind)}",
     # A turn belongs to a person or to the lineage of an API key, never to both.
     "one_principal": "user_id IS NULL OR api_key_lineage_id IS NULL",
+    "counters_not_negative": "attempt >= 0 AND segment >= 0 AND last_seq >= 0 AND running_seconds >= 0",
     "lease_while_running": f"(status = '{TurnStatus.RUNNING}') = (lease_expires_at IS NOT NULL)",
     # The last wait stays on the row after its answer, so a repeated answer can name it.
     "wait_while_waiting": (
@@ -57,6 +59,15 @@ MESSAGE_STATUS_CONSTRAINT = "status"
 MESSAGE_STATUS_CHECK = f"status IN {sql_list(MessageStatus)}"
 # One turn per conversation that is not terminal: the index refuses a second one.
 OPEN_TURN_INDEX = "agent_turns_open_conversation_idx"
+# What the composite references name, so that the structure refuses, to every login, a turn in
+# another organization than its conversation's and a message of another conversation than its
+# turn's: (conversations.id, organization_id) and (agent_turns.id, conversation_id), both unique.
+CONVERSATION_ORGANIZATION_INDEX = "conversations_id_organization_idx"
+TURN_CONVERSATION_INDEX = "agent_turns_id_conversation_idx"
+TURN_CONVERSATION = (["conversation_id", "organization_id"], ["conversations.id", "conversations.organization_id"])
+MESSAGE_TURN = (["turn_id", "conversation_id"], ["agent_turns.id", "agent_turns.conversation_id"])
+# Deleting a turn keeps its messages, in their conversation (PostgreSQL 15 or later).
+MESSAGE_TURN_ON_DELETE = "SET NULL (turn_id)"
 
 
 class AgentTurn(Base):
@@ -65,6 +76,8 @@ class AgentTurn(Base):
     __tablename__ = "agent_turns"
     __table_args__ = (
         *(CheckConstraint(rule, name=name) for name, rule in TURN_CHECKS.items()),
+        ForeignKeyConstraint(*TURN_CONVERSATION, ondelete="CASCADE"),
+        Index(TURN_CONVERSATION_INDEX, "id", "conversation_id", unique=True),
         Index(OPEN_TURN_INDEX, "conversation_id", unique=True, postgresql_where=text(OPEN_TURNS)),
         # What the claim and the sweep read: the turns that are not terminal, oldest first.
         Index("agent_turns_open_idx", "status", "created_at", postgresql_where=text(OPEN_TURNS)),
@@ -77,9 +90,7 @@ class AgentTurn(Base):
     organization_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
     )
-    conversation_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
-    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     # The principal: a person, or the lineage of an API key (``api_keys.lineage_id``). The turns of
     # a deleted person on a conversation that is kept stay without the person, as its messages do.
     user_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -87,8 +98,9 @@ class AgentTurn(Base):
     )
     api_key_lineage_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     # The administrator's session of an impersonation (``user_sessions.id``), read again at every
-    # claim. No foreign key: a session that no longer exists is not in force.
-    actor_session_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    # claim. No foreign key: a session that no longer exists is not in force. Hidden from the
+    # application login (HIDDEN_COLUMNS), so ordinary loads do not select it.
+    actor_session_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, deferred=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default=TurnStatus.QUEUED.value)
     # The fencing token: one more at every claim. Every write of a worker names it.
     attempt: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")

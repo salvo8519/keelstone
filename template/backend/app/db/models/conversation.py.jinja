@@ -5,14 +5,32 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, false, text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    Text,
+    false,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
 {%- if enable_teams and use_postgresql %}
 from app.core.turns import MessageStatus
-from app.db.models.agent_turn import MESSAGE_STATUS_CHECK, MESSAGE_STATUS_CONSTRAINT
+from app.db.models.agent_turn import (
+    CONVERSATION_ORGANIZATION_INDEX,
+    MESSAGE_STATUS_CHECK,
+    MESSAGE_STATUS_CONSTRAINT,
+    MESSAGE_TURN,
+    MESSAGE_TURN_ON_DELETE,
+)
 {%- endif %}
 
 if TYPE_CHECKING:
@@ -46,6 +64,8 @@ class Conversation(Base, TimestampMixin):
         # The few conversations kept after their author's deletion, read by the cleanup that
         # deletes them with their last reader (app/db/tenancy.py).
         Index("conversations_author_deleted_idx", "id", postgresql_where=text("author_deleted")),
+        # Keelstone (0006): what a turn references, so that it stays in its conversation's organization.
+        Index(CONVERSATION_ORGANIZATION_INDEX, "id", "organization_id", unique=True),
     )
 {%- endif %}
 
@@ -150,7 +170,10 @@ class Message(Base, TimestampMixin):
 
     __tablename__ = "messages"
 {%- if enable_teams and use_postgresql %}
-    __table_args__ = (CheckConstraint(MESSAGE_STATUS_CHECK, name=MESSAGE_STATUS_CONSTRAINT),)
+    __table_args__ = (
+        CheckConstraint(MESSAGE_STATUS_CHECK, name=MESSAGE_STATUS_CONSTRAINT),
+        ForeignKeyConstraint(*MESSAGE_TURN, ondelete=MESSAGE_TURN_ON_DELETE),
+    )
 {%- endif %}
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -172,10 +195,10 @@ class Message(Base, TimestampMixin):
 {%- if enable_teams and use_postgresql %}
     # Keelstone (decision record 0006): the turn that wrote the message (kept when the turn is
     # deleted), and whether it is the whole answer. ``incomplete`` is the text of a failed or
-    # stopped turn: shown to the user, never sent to the model as history (in_model_history).
-    turn_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("agent_turns.id", ondelete="SET NULL"), nullable=True, index=True
-    )
+    # stopped turn: shown to the user, never sent to the model as history (``complete_only``).
+    # Both are written by the platform only (app/db/tenancy.py), and a message names a turn of
+    # its own conversation (MESSAGE_TURN).
+    turn_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default=MessageStatus.COMPLETE.value)
 {%- endif %}
 

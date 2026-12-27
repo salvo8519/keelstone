@@ -9,14 +9,18 @@ Creates agent_turns, the state of a turn of the agent without any content, and a
 what a turn runs with and continues from (app/db/models/agent_turn.py). The application login
 only reads agent_turns, for the conversations it may read, and reaches nothing in
 agent_turn_data (READ_ONLY_TABLES and CLOSED_TABLES in app/db/tenancy.py); a trigger refuses, for
-every login, a change of status that is not a transition of the state machine
-(app/core/turns.py), and attempt, segment and last_seq never decrease.
+every login, a turn not admitted queued at attempt 0 and a change of status that is not a
+transition of the state machine (app/core/turns.py); attempt, segment and last_seq never
+decrease; the triggers fire always, also in a session in replica mode. A turn references its
+conversation with the conversation's organization (unique index on conversations).
 
 Adds messages.turn_id and messages.status: every existing message is complete and belongs to no
-turn. Nothing is backfilled and no row is rewritten beyond the default of the new column.
+turn. A message references a turn of its own conversation; the application login inserts
+complete messages of no turn only and changes neither column. Nothing is backfilled.
 
-The downgrade drops the two columns and the two tables with the turns they hold; the messages
-stay, an incomplete one included, as ordinary messages.
+The downgrade drops the two columns, the two tables with the turns they hold, the index on
+conversations and the trigger function; the messages stay, an incomplete one included, as
+ordinary messages, and the insert rule of messages is written again as it was.
 """
 
 import sqlalchemy as sa
@@ -25,13 +29,18 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from app.core.turns import MessageStatus, TurnStatus
 from app.db.models.agent_turn import (
+    CONVERSATION_ORGANIZATION_INDEX,
     MESSAGE_STATUS_CHECK,
     MESSAGE_STATUS_CONSTRAINT,
+    MESSAGE_TURN,
+    MESSAGE_TURN_ON_DELETE,
     OPEN_TURN_INDEX,
     OPEN_TURNS,
     TURN_CHECKS,
+    TURN_CONVERSATION,
+    TURN_CONVERSATION_INDEX,
 )
-from app.db.tenancy import segregation_statements
+from app.db.tenancy import TURN_TRANSITION_FUNCTION, security_schema, segregation_statements
 
 revision = "k0050_agent_turns"
 down_revision = "k0031_organization_creations"
@@ -42,6 +51,7 @@ TURNS = "agent_turns"
 TURN_DATA = "agent_turn_data"
 MESSAGES = "messages"
 MESSAGE_TURN_INDEX = "messages_turn_id_idx"
+MESSAGE_TURN_KEY = "messages_turn_id_fkey"
 OPEN = sa.text(OPEN_TURNS)
 
 
@@ -60,11 +70,12 @@ def _time(name: str, **options: object) -> sa.Column:
 
 
 def upgrade() -> None:
+    op.create_index(CONVERSATION_ORGANIZATION_INDEX, "conversations", ["id", "organization_id"], unique=True)
     op.create_table(
         TURNS,
         sa.Column("id", UUID(as_uuid=True), primary_key=True),
         _uuid("organization_id", nullable=False, organizations="CASCADE"),
-        _uuid("conversation_id", nullable=False, conversations="CASCADE"),
+        _uuid("conversation_id", nullable=False),
         _uuid("user_id", users="SET NULL"),
         _uuid("api_key_lineage_id"),
         _uuid("actor_session_id"),
@@ -83,7 +94,9 @@ def upgrade() -> None:
         _time("claimed_at"),
         _time("finished_at"),
         *(sa.CheckConstraint(rule, name=op.f(f"{TURNS}_{name}_check")) for name, rule in TURN_CHECKS.items()),
+        sa.ForeignKeyConstraint(*TURN_CONVERSATION, ondelete="CASCADE", name=op.f(f"{TURNS}_conversation_id_fkey")),
     )
+    op.create_index(TURN_CONVERSATION_INDEX, TURNS, ["id", "conversation_id"], unique=True)
     op.create_index(OPEN_TURN_INDEX, TURNS, ["conversation_id"], unique=True, postgresql_where=OPEN)
     op.create_index("agent_turns_open_idx", TURNS, ["status", "created_at"], postgresql_where=OPEN)
     op.create_index("agent_turns_conversation_idx", TURNS, ["conversation_id"])
@@ -99,23 +112,33 @@ def upgrade() -> None:
         sa.Column("answers", JSONB(), nullable=True),
         sa.Column("state", sa.LargeBinary(), nullable=True),
     )
-    op.add_column(MESSAGES, _uuid("turn_id", **{TURNS: "SET NULL"}))
+    op.add_column(MESSAGES, _uuid("turn_id"))
     op.create_index(MESSAGE_TURN_INDEX, MESSAGES, ["turn_id"])
+    op.create_foreign_key(
+        op.f(MESSAGE_TURN_KEY), MESSAGES, TURNS, MESSAGE_TURN[0], ["id", "conversation_id"], ondelete=MESSAGE_TURN_ON_DELETE
+    )
     op.add_column(
         MESSAGES,
         sa.Column("status", sa.String(length=20), server_default=MessageStatus.COMPLETE.value, nullable=False),
     )
     op.create_check_constraint(_message_status(), MESSAGES, MESSAGE_STATUS_CHECK)
     op.execute("SET LOCAL check_function_bodies = off")
-    for statement in segregation_statements({TURNS, TURN_DATA}):
+    # The rules of messages again: the application login neither sets nor changes the new columns.
+    for statement in segregation_statements({TURNS, TURN_DATA, MESSAGES}):
         op.execute(statement)
 
 
 def downgrade() -> None:
-    op.drop_constraint(_message_status(), MESSAGES, type_="check")
-    op.drop_column(MESSAGES, "status")
-    op.drop_index(MESSAGE_TURN_INDEX, table_name=MESSAGES)
-    op.drop_column(MESSAGES, "turn_id")
+    # The insert rule of messages reads the two columns and goes with them (CASCADE); the rules
+    # of messages applied again write it as it was before them (``check_before``).
+    for column in ("status", "turn_id"):
+        op.execute(f'ALTER TABLE "{MESSAGES}" DROP COLUMN {column} CASCADE')
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({MESSAGES}):
+        op.execute(statement)
     op.drop_table(TURN_DATA)
     op.drop_table(TURNS)
+    op.drop_index(CONVERSATION_ORGANIZATION_INDEX, table_name="conversations")
+    # The function this migration introduced (created with the table, app/db/tenancy.py).
+    op.execute(f'DROP FUNCTION IF EXISTS "{security_schema("public")}".{TURN_TRANSITION_FUNCTION}')
 {%- endif %}
