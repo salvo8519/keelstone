@@ -1,6 +1,6 @@
 # 0006. Durable agent turns
 
-Status: Proposed. Issue: #73.
+Status: Accepted on 2026-12-27. Issue: #73.
 
 ## Context
 
@@ -109,7 +109,9 @@ Rules of the function, in order:
   transaction. Another principal gets `turn_in_progress`. A forgotten question therefore never
   blocks a conversation.
 - **Budget and quota**, as today, with a daily turn quota per API key lineage added, since keys
-  had none.
+  had none. The rule moves from Python (`usage_limits.admit_turn`) to this function and has
+  one source, in `app/db/tenancy.py`. The limits are settings, read in one place and passed to
+  the function; tests compare what the function admits and refuses with the configured values.
 - **Queue pressure.** More queued turns than the organization's threshold refuses with `429`;
   more than the platform's threshold refuses with `503`. Both carry `Retry-After`.
 
@@ -187,9 +189,11 @@ security, which today refuses a turn the database refuses).
 - **Retention.** A stream is never trimmed. Its keys expire as a whole 15 minutes after the
   turn enters a wait or a terminal state, and the expiry is removed when a continuation starts.
   A continuation whose keys have expired starts `seq` from the last number of the turn row.
-- **Memory.** Valkey must have a memory limit. If its policy evicts a stream, subscribers
-  receive `keelstone.resync`; if it refuses writes, the turn completes without a live view.
-  Either way the answer is in PostgreSQL. The operations page states the sizing.
+- **Memory.** Valkey runs with a memory limit and the `noeviction` policy. A full instance
+  refuses new writes and evicts nothing, so sessions and rate limit counters are kept and a
+  turn completes without a live view; its answer is in PostgreSQL. A stream that is missing
+  for any other reason (an expiry, a restart without persistence) gives subscribers
+  `keelstone.resync`. The operations page states the sizing.
 - **Persisted or streamed.** PostgreSQL holds the prompt, the turn, the final or incomplete
   answer with its tool calls, thinking and citations, the wait data and the usage events.
   Deltas and lifecycle events are only streamed.
@@ -244,7 +248,8 @@ identical answer returns the first result. A wait expires after `AGENT_WAIT_EXPI
 | Pydantic AI | Questions and approvals | Deferred tools of the library: `ask_user` raises `CallDeferred(kind="question")`, a guarded tool raises `ApprovalRequired`, the run ends with `DeferredToolRequests`. The message history (`ModelMessagesTypeAdapter`) and the pending calls are stored; the continuation passes `message_history` and `deferred_tool_results` |
 | Deep Agents | Approvals (`interrupt_on`) | The last `CheckpointTuple` of the turn's `MemorySaver` (checkpoint and `pending_writes`) is serialized with the library's `serde` and stored. The continuation builds a new `MemorySaver`, restores the tuple with `aput` and `aput_writes`, and resumes with `Command(resume=...)`. The thread is the turn |
 | LangGraph | No wait | Runs on the turn worker and streams. It has no question tool today |
-| LangChain, Pydantic Deep (experimental) | No wait | See the open questions |
+| LangChain (experimental) | No wait | Moves to the turn worker with the LangGraph adapter in a slice after the sixteen below. Until then it keeps today's path and events |
+| Pydantic Deep (experimental) | No wait | Its project chat is bound to a container and stays on its connection in 0.2.0; the documentation says so |
 
 - **No new driver.** `langgraph-checkpoint-postgres` was rejected: it needs psycopg 3, a third
   driver next to asyncpg and psycopg2, and tables owned by a library. Its use is reconsidered
@@ -373,21 +378,20 @@ Slices 1 and 3 run in parallel. After 4: 5, 6 and 12. After 5: 7, 8 and 10.
   without waits in 0.2.0.
 - Time values: 300 seconds of running time per turn, 24 hours for a wait, 60 seconds in the
   queue, 15 minutes of stream retention.
+- Admission as the definer function `app_security.admit_turn`. The budget and quota rule moves
+  from Python to SQL, with one source for the rule and for the limits, and tests that compare
+  the function with the configured values. It is the one-way door of this record.
+- The new limits, each a setting with this default: 20 turns per worker process, 5 running
+  turns per organization, 200 turns a day per API key lineage, queue thresholds of 20 per
+  organization and 200 for the platform, 30 days of retention for terminal turns. The values
+  are estimates, to be tuned on real use.
+- Valkey with a memory limit and `noeviction`: a full instance refuses new writes, and a turn
+  loses only its live view.
+- Experimental frameworks: LangChain moves to the turn worker with the LangGraph adapter in a
+  later slice, without waits; the Pydantic Deep project chat stays bound to its connection in
+  0.2.0, and the documentation says so.
 
-## Open questions for the maintainer
-
-1. **Admission as a definer function.** It moves the budget and quota rule from Python to SQL
-   (one source, in `app/db/tenancy.py`). Recommended, for the reasons under Admission; it is
-   the one-way door of this record.
-2. **Defaults of the new limits.** Recommended: 20 turns per worker process, 5 running turns
-   per organization, 200 turns a day per key lineage, queue thresholds of 20 per organization
-   and 200 for the platform, 30 days of retention for terminal turns.
-3. **Valkey eviction policy.** Recommended: a memory limit with `noeviction`, so a full
-   instance refuses writes and a turn loses only its live view, rather than evicting sessions
-   or rate limit counters.
-4. **Experimental frameworks.** Recommended: LangChain moves to the turn worker with the
-   LangGraph adapter in a later slice, without waits; Pydantic Deep, whose project chat is
-   bound to a container, stays on its connection in 0.2.0 and the documentation says so.
+No question of this record is open.
 
 ## Consequences
 
@@ -403,4 +407,4 @@ Slices 1 and 3 run in parallel. After 4: 5, 6 and 12. After 5: 7, 8 and 10.
 - Every transport is a subscriber of the same stream, so a new one adds no agent code.
 - 0001 gains two tables, two message columns and a migration range; 0002 gains the run per
   segment and the retention rule; 0003 gains the threats above. The roadmap and the
-  architecture map are updated when this record is accepted.
+  architecture map were updated with its acceptance.

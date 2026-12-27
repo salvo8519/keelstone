@@ -51,6 +51,14 @@ flowchart TB
 | Agents and tools | `app/agents/` (one assistant per framework, `tools/`, `usage.py`) | Agent turns, tools with the caller's scopes, metering hooks | Services | Repositories, SQL |
 | Core | `app/core/` | Settings, security primitives, logging, telemetry, problems, i18n | The standard library and third-party libraries | Services, routes |
 
+Block F adds one process to this map, the turn worker (decision record
+[0006](decisions/0006-durable-agent-turns.md), accepted, not yet in the template). It is
+independent of the task backend: it claims agent turns from PostgreSQL, runs the agent with
+the principal of the turn bound per task, and appends the events to one Redis Stream per turn.
+It calls services and the agents, as the workers above do. The API no longer runs a turn: it
+admits one, and its WebSocket and SSE routes subscribe to the stream. A hand-off between
+agents stays inside the turn worker, in the segment that delegates, and crosses no queue.
+
 ### Layer violations measured
 
 An AST scan of the default render found ten imports, in three groups, against the table
@@ -75,6 +83,7 @@ above. They become errors once the layer contract test of slice 3 exists.
 | Retention steps | `app/services/usage_metering.py` (`maintain` `:372`, `_retain` `:437`: usage partitions, daily totals, ended sessions, conversations of ended key lineages), `app/services/outbox.py` (prune), `app/services/account_deletion.py` (purge), `app/worker/tasks/storage_tasks.py` (storage cleanup), `app/services/rag/stale_jobs.py` (stale jobs) | `retention_runs` lease table, closed | `tests/test_usage_postgres.py`, `test_pruning_counts_the_retention_from_when_an_event_finished`, `tests/test_rag_stale_jobs_postgres.py`, `tests/test_account_deletion_postgres.py` |
 | Task registration and limits | One module per task family under `app/worker/tasks/`, each written three times (Taskiq, Celery, ARQ); schedules in `app/worker/tasks/schedules.py` (Taskiq), `app/worker/celery_app.py:53` (`beat_schedule`), `app/worker/arq_app.py` (`functions`, `cron_jobs`); limits in `app/worker/limits.py` | None | `tests/test_worker_taskiq.py`, `tests/test_task_dispatch.py`, `tests/test_rag_time_limits.py`, `tests/test_schedule_timezone.py` |
 | Metering | `app/services/usage_metering.py` (turn and call accounting, writes in system sessions), `app/agents/usage.py`, `app/repositories/usage_events.py`, `app/services/usage_report.py`, `app/services/usage_limits.py` (budget and quota of new turns, turn starts, budget warnings) | `usage_events`, `usage_daily`, `turn_starts`, `budget_warnings` read-only for the application login | `tests/test_usage_postgres.py`, `tests/test_usage_reads_postgres.py`, `tests/test_budget_warnings_postgres.py` |
+| Agent turns and their events (planned: block F, decision record 0006) | Today `app/services/agent_session.py` and `app/api/routes/v1/agent.py` run a turn inside the WebSocket handler. Planned: a turn service that admits, cancels and answers; the turn worker (claim, lease, sweep, time budget); the event log (one append script, owner, sequence, batching, retention); WebSocket and SSE as subscribers | Planned, migrations `k0050` to `k0059`: `agent_turns` read-only for the application login, `agent_turn_data` closed, `messages.turn_id` and `messages.status`, the definer function `app_security.admit_turn`, which holds the budget and quota rule that `app/services/usage_limits.py` applies today | The tests named by the slices of decision record 0006 |
 | Logging privacy | `app/core/log_privacy.py`, `app/core/logging.py` (redaction, JSON records), `app/core/telemetry_context.py`, `app/core/audit.py`, `app/worker/telemetry.py` | Audit table append-only | `tests/test_log_trap.py`, `tests/test_file_names_out_of_logs.py`, `tests/test_audit_secrets.py`, `tests/test_model_repr.py` |
 | Settings | `app/core/config.py` (96 settings in the default render), `app/core/secret_rules.py`, `.env.example`, decision record 0005 | None | `tests/test_settings.py`, `tests/test_production_settings.py` |
 

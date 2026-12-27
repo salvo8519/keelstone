@@ -64,18 +64,37 @@ API guidelines.
 
 ### Chat and agent hand-offs
 
-- **Hand-offs run in process.** Within a chat turn, the main agent delegates to a specialist
-  agent as it would call a tool, and the specialist's events flow into the same stream. A queue
-  between agents would add latency and break streaming. Token usage is summed on the turn, so
-  per-tenant measurement stays exact. Independent specialists run concurrently.
-- **One event protocol, two transports.** WebSocket for the browser, which needs a return
-  channel (stop, answers to clarifying questions); Server-Sent Events for integrations with an
-  API key, because it is a plain HTTP request that passes corporate proxies. Both read the same
-  internal stream. The open AG-UI protocol is evaluated before a custom format is defined.
-- **A time budget per turn.** A tool that can exceed it starts an asynchronous job and returns
-  its identifier; the chat shows progress and the result when it arrives.
+- **A turn is durable, its answer is a stream.** Decision record
+  [0006](decisions/0006-durable-agent-turns.md) separates the two. The turn is a row in
+  PostgreSQL, admitted in one transaction with its prompt and its quota, and run by a dedicated
+  turn worker that is independent of the task backend. What the person reads is still a stream
+  of events, token by token. A reload, a network change or a restart of the API therefore loses
+  no answer; a turn whose worker dies ends in a stated error with its partial text kept, and is
+  never run a second time.
+- **Hand-offs run in process, inside the turn worker.** Within a turn, the main agent delegates
+  to a specialist agent as it would call a tool: the specialist runs in the same process and
+  the same segment of the turn, and its events are appended to the turn's stream with the same
+  sequence. The queue is in front of the turn, never between agents. A queue between agents
+  would put a claim, and its latency, before every delegation, and would split one answer over
+  several streams, each with its own owner and sequence, which the resume by sequence number
+  cannot follow. Token usage is summed on the turn, so per-tenant measurement stays exact.
+  Independent specialists run concurrently, and none outlives its segment.
+- **One event protocol, two transports.** The events are AG-UI (decision record 0002),
+  written by the turn worker to one Redis
+  Stream per turn; a segment of a turn is one AG-UI run. WebSocket serves the browser, which
+  needs a return channel (stop, answers to clarifying questions, tool decisions); Server-Sent
+  Events serve integrations with an API key, because it is a plain HTTP request that passes
+  corporate proxies. Both are subscribers of the same stream, so any API replica serves any
+  turn.
+- **A time budget per turn.** It bounds the running time summed over the segments of a turn;
+  waiting for the person does not count. A tool that can exceed it starts an asynchronous job
+  and returns its identifier; the chat shows progress and the result when it arrives.
 - **Resumable streams.** Events of a turn carry a sequence number, so a client that reconnects
-  resumes from the last event it received.
+  resumes from the last event it received, with `Last-Event-ID` over SSE and a `subscribe`
+  frame over WebSocket. A client that cannot be resumed is told to reload the conversation.
+- **Questions and approvals hold nothing.** A clarifying question or a tool approval ends the
+  segment and stores its state. No worker and no connection is held, the answer can come hours
+  later from another device, and a new prompt supersedes a forgotten question.
 - **Long workflows are jobs, not chats.** Flows that last hours or wait for human approval keep
   their state in the database and resume.
 
@@ -107,7 +126,7 @@ operator sees cost and errors per customer.
 | C. Integrations: API, jobs, adapters ([#70](https://github.com/salvo8519/keelstone/issues/70)) | API keys on the conversation, knowledge base and retrieval routes; agent tools authorized by the scopes of the calling key; the generic job resource; signed outbound webhooks; the connector contract with a reference connector; rate limits on reads and uploads; the enterprise API contract: problem details declared in OpenAPI, uniform validation errors, an error code catalog, `Deprecation` and `Sunset` headers with a written policy, an API changelog, ETags, `RateLimit` headers, one pagination format | A | L |
 | D. Application shell ([#71](https://github.com/salvo8519/keelstone/issues/71)) | Reusable components, built when the knowledge base and chat screens need them: a data table with sorting, filters, selection and bulk actions; a detail panel; breadcrumbs; a command palette; a sidebar grouped by module; a dashboard with indicators; a notification center for asynchronous jobs. Complete member and invitation management. WCAG 2.2 AA conformance checked with axe in the end-to-end tests | A | M-L |
 | E. Knowledge bases ([#72](https://github.com/salvo8519/keelstone/issues/72)) | Parsing and chunking settings per knowledge base, recorded on each document; reindexing as a job; a chunk preview before embedding; true hybrid search; a size limit for heading-based chunking; screens for knowledge bases, uploads and ingestion status. Every retrieval change measured on the evaluation set; answer faithfulness added to it, measured by a judge model (moved from A: it costs model calls and is not deterministic, and it matters when retrieval changes) | A, D, jobs from C | M-L |
-| F. Chat ([#73](https://github.com/salvo8519/keelstone/issues/73)) | Chat screens ported from the upstream template; in-process agent hand-offs; one event protocol over WebSocket and SSE; an SSE endpoint for the agent with API keys; a time budget per turn; resumable streams; structured citations, clarifying questions and model selection. Tests with recorded model responses and a small suite against a real model | B, C, D, E | L |
+| F. Chat ([#73](https://github.com/salvo8519/keelstone/issues/73)) | Chat screens ported from the upstream template; durable turns run by a dedicated turn worker (decision record 0006, sixteen slices); agent hand-offs in process inside the turn worker; one event protocol over WebSocket and SSE; an SSE endpoint for the agent with API keys; a time budget per turn; resumable streams; questions and approvals that survive a restart; structured citations, clarifying questions and model selection. Tests with recorded model responses and a small suite against a real model | B, C, D, E | L |
 | G. Release gate ([#74](https://github.com/salvo8519/keelstone/issues/74)) | A real use of the platform as a user; end-to-end tests extended to chat, documents and jobs; green CI on generated projects; README and documentation updated | All | S |
 
 ```mermaid

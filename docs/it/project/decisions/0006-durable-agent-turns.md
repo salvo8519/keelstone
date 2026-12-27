@@ -1,10 +1,10 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: 584fc8fc82a0
+source_hash: a660f2af3878
 ---
 # 0006. Turni dell'agente durevoli
 
-Stato: Proposta. Issue: #73.
+Stato: Accettata il 2026-12-27. Issue: #73.
 
 ## Contesto
 
@@ -124,7 +124,10 @@ Regole della funzione, nell'ordine:
   Un altro principal riceve `turn_in_progress`. Una domanda dimenticata quindi non blocca mai
   una conversazione.
 - **Budget e quota**, come oggi, con l'aggiunta di una quota giornaliera di turni per
-  discendenza di chiave API, dato che le chiavi non ne avevano.
+  discendenza di chiave API, dato che le chiavi non ne avevano. La regola passa da Python
+  (`usage_limits.admit_turn`) a questa funzione e ha una sola fonte, in `app/db/tenancy.py`. I
+  limiti sono impostazioni, lette in un solo punto e passate alla funzione; i test confrontano
+  ciò che la funzione ammette e rifiuta con i valori configurati.
 - **Pressione sulla coda.** Più turni in coda della soglia dell'organizzazione portano a un
   rifiuto con `429`; più della soglia della piattaforma a un rifiuto con `503`. Entrambi
   portano `Retry-After`.
@@ -211,10 +214,11 @@ scritto sotto row level security, che oggi rifiuta un turno che il database rifi
   minuti dopo che il turno entra in un'attesa o in uno stato terminale, e la scadenza è rimossa
   quando parte una continuazione. Una continuazione le cui chiavi sono scadute fa ripartire
   `seq` dall'ultimo numero della riga del turno.
-- **Memoria.** Valkey deve avere un limite di memoria. Se la sua policy elimina un flusso, i
-  sottoscrittori ricevono `keelstone.resync`; se rifiuta le scritture, il turno si completa
-  senza vista dal vivo. In entrambi i casi la risposta è in PostgreSQL. La pagina operativa
-  indica il dimensionamento.
+- **Memoria.** Valkey gira con un limite di memoria e la policy `noeviction`. Un'istanza piena
+  rifiuta le nuove scritture e non elimina nulla: sessioni e contatori dei limiti di frequenza
+  restano, e un turno si completa senza vista dal vivo; la sua risposta è in PostgreSQL. Un
+  flusso che manca per un altro motivo (una scadenza, un riavvio senza persistenza) dà ai
+  sottoscrittori `keelstone.resync`. La pagina operativa indica il dimensionamento.
 - **Salvato o solo trasmesso.** PostgreSQL tiene il prompt, il turno, la risposta finale o
   incompleta con le sue chiamate a strumenti, il ragionamento e le citazioni, i dati
   dell'attesa e gli eventi di utilizzo. I delta e gli eventi del ciclo di vita sono solo
@@ -272,7 +276,8 @@ dopo `AGENT_WAIT_EXPIRES_SECONDS`.
 | Pydantic AI | Domande e approvazioni | Strumenti differiti della libreria: `ask_user` solleva `CallDeferred(kind="question")`, uno strumento protetto solleva `ApprovalRequired`, l'esecuzione termina con `DeferredToolRequests`. La cronologia dei messaggi (`ModelMessagesTypeAdapter`) e le chiamate in sospeso sono salvate; la continuazione passa `message_history` e `deferred_tool_results` |
 | Deep Agents | Approvazioni (`interrupt_on`) | L'ultima `CheckpointTuple` del `MemorySaver` del turno (checkpoint e `pending_writes`) è serializzata con il `serde` della libreria e salvata. La continuazione costruisce un nuovo `MemorySaver`, ripristina la tupla con `aput` e `aput_writes`, e riprende con `Command(resume=...)`. Il thread è il turno |
 | LangGraph | Nessuna attesa | Gira sul worker dei turni e trasmette il flusso. Oggi non ha uno strumento per le domande |
-| LangChain, Pydantic Deep (sperimentali) | Nessuna attesa | Vedi le domande aperte |
+| LangChain (sperimentale) | Nessuna attesa | Passa al worker dei turni con l'adattatore di LangGraph in una slice successiva alle sedici qui sotto. Fino ad allora mantiene il percorso e gli eventi di oggi |
+| Pydantic Deep (sperimentale) | Nessuna attesa | La sua chat di progetto è legata a un container e resta sulla propria connessione nella 0.2.0; la documentazione lo dice |
 
 - **Nessun nuovo driver.** `langgraph-checkpoint-postgres` è stato scartato: richiede psycopg 3,
   un terzo driver accanto ad asyncpg e psycopg2, e tabelle di proprietà di una libreria. Il suo
@@ -409,22 +414,21 @@ Le slice 1 e 3 procedono in parallelo. Dopo la 4: 5, 6 e 12. Dopo la 5: 7, 8 e 1
 - Valori di tempo: 300 secondi di esecuzione per turno, 24 ore per un'attesa, 60 secondi in
   coda, 15 minuti di conservazione del flusso.
 
-## Domande aperte per il maintainer
+- L'ammissione come funzione definer `app_security.admit_turn`. La regola di budget e quota
+  passa da Python a SQL, con una sola fonte per la regola e per i limiti, e test che
+  confrontano la funzione con i valori configurati. È la porta a senso unico di questa
+  decisione.
+- I nuovi limiti, ciascuno un'impostazione con questo valore predefinito: 20 turni per processo
+  worker, 5 turni in esecuzione per organizzazione, 200 turni al giorno per discendenza di
+  chiave API, soglie di coda di 20 per organizzazione e 200 per la piattaforma, 30 giorni di
+  conservazione dei turni terminali. I valori sono stime, da tarare sull'uso reale.
+- Valkey con un limite di memoria e `noeviction`: un'istanza piena rifiuta le nuove scritture,
+  e un turno perde solo la vista dal vivo.
+- Framework sperimentali: LangChain passa al worker dei turni con l'adattatore di LangGraph in
+  una slice successiva, senza attese; la chat di progetto di Pydantic Deep resta legata alla
+  propria connessione nella 0.2.0, e la documentazione lo dice.
 
-1. **L'ammissione come funzione definer.** Sposta la regola di budget e quota da Python a SQL
-   (una sola fonte, in `app/db/tenancy.py`). Raccomandata, per le ragioni date in Ammissione; è
-   la porta a senso unico di questa decisione.
-2. **Valori predefiniti dei nuovi limiti.** Raccomandati: 20 turni per processo worker, 5 turni
-   in esecuzione per organizzazione, 200 turni al giorno per discendenza di chiave, soglie di
-   coda di 20 per organizzazione e 200 per la piattaforma, 30 giorni di conservazione dei turni
-   terminali.
-3. **Policy di eliminazione di Valkey.** Raccomandata: un limite di memoria con `noeviction`,
-   così un'istanza piena rifiuta le scritture e un turno perde solo la vista dal vivo, invece
-   di eliminare sessioni o contatori dei limiti di frequenza.
-4. **Framework sperimentali.** Raccomandato: LangChain passa al worker dei turni con
-   l'adattatore di LangGraph in una slice successiva, senza attese; Pydantic Deep, la cui chat
-   di progetto è legata a un container, resta sulla propria connessione nella 0.2.0 e la
-   documentazione lo dice.
+Nessuna domanda di questa decisione è aperta.
 
 ## Conseguenze
 
@@ -443,5 +447,5 @@ Le slice 1 e 3 procedono in parallelo. Dopo la 4: 5, 6 e 12. Dopo la 5: 7, 8 e 1
   dell'agente.
 - La 0001 guadagna due tabelle, due colonne dei messaggi e un intervallo di migrazioni; la 0002
   guadagna la run per segmento e la regola di conservazione; la 0003 guadagna le minacce qui
-  sopra. La roadmap e la mappa dell'architettura sono aggiornate quando questa decisione è
-  accettata.
+  sopra. La roadmap e la mappa dell'architettura sono state aggiornate con la sua
+  accettazione.
