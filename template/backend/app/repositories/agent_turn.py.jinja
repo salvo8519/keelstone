@@ -5,19 +5,21 @@ Every change of a turn's status goes through ``transition``: one UPDATE conditio
 turn's id, its ``attempt`` (the fencing token) and the status the caller believes it has. An
 update that changes no row means the caller no longer owns the turn: it stops and writes nothing
 more. Leases and expiries are computed with PostgreSQL's ``now()``, never with a caller's clock.
-Run in a system session: the application login only reads turns (app/db/tenancy.py).
+Run in a system session: the application login only reads turns (app/db/tenancy.py). A turn
+begins in ``admit``, the one write a request's session makes, through the definer function.
 """
 
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, update
+from sqlalchemy import Row, delete, func, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.turns import TERMINAL_STATUSES, TRANSITIONS, TurnErrorCode, TurnStatus, WaitKind
 from app.db.models.agent_turn import AgentTurn, AgentTurnData
 from app.db.results import affected_rows
+from app.db.tenancy import TURN_ADMISSION_ARGUMENTS, TURN_ADMISSION_FUNCTION, security_schema
 
 # What a status may carry as its error code: required, optional or none.
 _CODE_REQUIRED = frozenset({TurnStatus.FAILED})
@@ -82,6 +84,19 @@ def _changes(
     if target in TERMINAL_STATUSES:
         values["finished_at"] = func.now()
     return values
+
+
+async def admit(db: AsyncSession, **arguments: Any) -> Row[Any]:
+    """Call ``admit_turn`` on the request's session with every argument of
+    ``TURN_ADMISSION_ARGUMENTS``, by name: the turn admitted (``turn``, none for a turn bound to
+    its connection), why it was refused (``refusal``, an ``AdmissionRefusal``) or that the turn is
+    the one its idempotency key already created (``replayed``), and the database clock of the
+    decision (``decided_at``). Nothing is committed here."""
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    named = ", ".join(f"{name} => CAST(:{name} AS {kind})" for name, kind in TURN_ADMISSION_ARGUMENTS.items())
+    # Constant names and the security schema's name; every value is bound.
+    call = f'SELECT turn, refusal, replayed, decided_at FROM "{schema}".{TURN_ADMISSION_FUNCTION}({named})'  # noqa: S608 - constant names
+    return (await db.execute(text(call), arguments)).one()
 
 
 async def transition(

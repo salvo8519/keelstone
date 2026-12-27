@@ -301,9 +301,15 @@ defaults and the platform caps. See `docs/en/concepts/data-lifecycle.md` (Budget
 | `USAGE_DAILY_TURNS_PER_USER` | `200` | Turns per person per day of an organization that has not set its own quota |
 | `USAGE_MONTHLY_BUDGET_CAP` | `1000000000000` | Largest budget owners and admins may set; from the default to the technical maximum (the default value) |
 | `USAGE_DAILY_TURNS_PER_USER_CAP` | `100000` | Largest quota owners and admins may set; from the default to the technical maximum (the default value) |
+| `USAGE_DAILY_TURNS_PER_LINEAGE` | `200` | Turns the lineage of an API key may start per day in its organization |
+| `AGENT_TURN_QUEUE_PER_ORGANIZATION` | `20` | Queued turns of one organization at which a new turn is refused with 429 |
+| `AGENT_TURN_QUEUE_PLATFORM` | `200` | Queued turns of the platform at which a new turn is refused with 503 |
 
 A cap below the default is refused at start. A value an organization stored before the cap was
-lowered is held to the cap.
+lowered is held to the cap. Both queue refusals carry `Retry-After` of 10 seconds, the constant
+`QUEUE_RETRY_AFTER_SECONDS` beside the limits in `app/services/usage_limits.py`; it is not a setting.
+The platform threshold is approximate: admissions are serialised per organization, so
+organizations that admit at the same instant may exceed it by their number.
 {%- endif %}
 
 {%- if enable_logfire %}

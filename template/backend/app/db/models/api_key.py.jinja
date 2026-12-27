@@ -16,6 +16,18 @@ KEY_EXPIRY_CONSTRAINT = "expires_at_finite"
 KEY_EXPIRY_CHECK = "expires_at IS NULL OR isfinite(expires_at)"
 
 
+def usable_key_sql(moment: str, alias: str = "") -> str:
+    """Whether a key authenticates at ``moment``, as SQL over the columns of api_keys (``alias``,
+    with its dot): ``ApiKey.usable_at`` for the database. A rotation revokes the old key at the
+    end of its grace period, so a ``revoked_at`` in the future still authenticates. The one
+    expression of ``admit_turn`` (app/db/tenancy.py) and of the retention of a lineage's
+    conversations (app/repositories/api_key.py); a test compares it with ``usable_at``."""
+    return (
+        f"({alias}revoked_at IS NULL OR {alias}revoked_at > {moment})"
+        f" AND ({alias}expires_at IS NULL OR {alias}expires_at > {moment})"
+    )
+
+
 class ApiKey(Base, TimestampMixin):
     """A key that lets a system act on one organization within its scopes."""
 
@@ -56,7 +68,8 @@ class ApiKey(Base, TimestampMixin):
     expiry_reminder_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     def usable_at(self, moment: datetime) -> bool:
-        """Whether the key authenticates at ``moment``: not revoked, not expired."""
+        """Whether the key authenticates at ``moment``: not revoked, not expired (in SQL:
+        ``usable_key_sql``)."""
         if self.revoked_at is not None and self.revoked_at <= moment:
             return False
         return self.expires_at is None or self.expires_at > moment

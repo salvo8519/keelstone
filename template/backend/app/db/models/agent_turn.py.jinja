@@ -29,7 +29,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.turns import TERMINAL_STATUSES, MessageStatus, TurnErrorCode, TurnStatus, WaitKind, sql_list
+from app.core.turns import IDEMPOTENCY_KEY_LENGTH, TERMINAL_STATUSES, MessageStatus, TurnErrorCode, TurnStatus, WaitKind, sql_list
 from app.db.base import Base
 
 # The turns that are not terminal, as a condition of the partial indexes and the checks.
@@ -54,6 +54,11 @@ TURN_CHECKS = {
         f" WHEN '{TurnStatus.CANCELLED}' THEN true ELSE error_code IS NULL END"
     ),
 }
+# What k0051 adds for the admission (``admit_turn``): the idempotency key of the request that
+# created the turn, with the hash of its body; both or neither.
+IDEMPOTENCY_CONSTRAINT = "idempotency"
+IDEMPOTENCY_CHECK = "(idempotency_key IS NULL) = (request_hash IS NULL)"
+IDEMPOTENCY_INDEX = "agent_turns_idempotency_idx"
 # The check of messages.status, shared by the model and the migration.
 MESSAGE_STATUS_CONSTRAINT = "status"
 MESSAGE_STATUS_CHECK = f"status IN {sql_list(MessageStatus)}"
@@ -78,6 +83,10 @@ class AgentTurn(Base):
     __tablename__ = "agent_turns"
     __table_args__ = (
         *(CheckConstraint(rule, name=name) for name, rule in TURN_CHECKS.items()),
+        CheckConstraint(IDEMPOTENCY_CHECK, name=IDEMPOTENCY_CONSTRAINT),
+        Index(
+            IDEMPOTENCY_INDEX, "organization_id", "idempotency_key", postgresql_where=text("idempotency_key IS NOT NULL")
+        ),
         ForeignKeyConstraint(*TURN_CONVERSATION, ondelete="CASCADE"),
         Index(TURN_CONVERSATION_INDEX, "id", "conversation_id", unique=True),
         Index(OPEN_TURN_INDEX, "conversation_id", unique=True, postgresql_where=text(OPEN_TURNS)),
@@ -103,6 +112,9 @@ class AgentTurn(Base):
     # claim. No foreign key: a session that no longer exists is not in force. Hidden from the
     # application login (HIDDEN_COLUMNS), so ordinary loads do not select it.
     actor_session_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, deferred=True)
+    # Hidden from the application login like the session above: only ``admit_turn`` compares them.
+    idempotency_key: Mapped[str | None] = mapped_column(String(IDEMPOTENCY_KEY_LENGTH), nullable=True, deferred=True)
+    request_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, deferred=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default=TurnStatus.QUEUED.value)
     # The fencing token: one more at every claim. Every write of a worker names it.
     attempt: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")

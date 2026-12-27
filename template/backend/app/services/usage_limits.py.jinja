@@ -6,22 +6,25 @@ after each run and logs a low balance; it refuses nothing before a turn and coun
 person. They are new, on Keelstone's usage metering (``usage_daily``, decision record 0001) and
 the turn starts (``turn_starts``), with the bounds and thresholds of app/core/usage_limits.py.
 
-``admit_turn`` is the check a new turn passes (``persist_user_turn`` in app/services/agent.py,
-the last step before the turn's conversation and prompt are committed): the organization's token
-budget of the month, then the turns the person started today; an admitted turn is recorded as
-started in the same transaction, under a lock per person and organization (waited for at most
-``ADMISSION_LOCK_TIMEOUT``), so turns started at once are counted one after the other. A turn
-whose conversation or prompt is then not committed withdraws its start (``withdraw_turn``). The budget counts the
-tokens of model calls already recorded: turns started before the calls of earlier turns end may
-pass a budget those calls use up, and a turn running when the budget is reached finishes
-(maintainer decisions). It runs in a system session: members read no usage, and only the
-platform writes turn starts.
+``admit_turn`` is the check a new turn passes, the last step before its conversation and prompt
+are committed (``persist_user_turn`` in app/services/agent.py). The rule is not here: it is the
+definer function ``admit_turn`` of app/db/tenancy.py (decision record 0006), called on the
+request's session, so the turn start, the turn and its notification commit or roll back with the
+prompt. Under the lock of the organization it counts the tokens of the month, then the turns the
+person or the API key lineage started today, and for a durable turn (one with a conversation) the
+idempotency key, the turn in progress and the queue. This module reads the platform limits
+(``admission_limits``, the one place) and says when a limit renews. The budget counts the tokens of
+model calls already recorded: turns started before the calls of earlier turns end may pass a
+budget those calls use up, and a turn running when the budget is reached finishes (maintainer
+decisions).
 """
 
+import json
 import logging
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 {% if use_jwt %}
 from fastapi import BackgroundTasks
@@ -32,10 +35,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import usage_limits
 from app.core.audit import record_audit
 from app.core.config import settings
-from app.core.exceptions import BudgetExhaustedError, NotFoundError, ValidationError
+from app.core.exceptions import (
+    AppException,
+    BudgetExhaustedError,
+    ConflictError,
+    ExternalServiceError,
+    NotFoundError,
+    RateLimitError,
+    ValidationError,
+)
+from app.core.i18n import N_
+from app.core.turns import AdmissionRefusal
 from app.db.models.organization import Organization
 from app.db.session import system_session
-from app.repositories import organization_repo, usage_event_repo
+from app.repositories import agent_turn_repo, organization_repo, usage_event_repo
 {%- if enable_email %}
 from app.services import outbox
 {%- endif %}
@@ -46,19 +59,38 @@ from app.schemas.usage import UsageLimits, UsageLimitsUpdate
 
 logger = logging.getLogger(__name__)
 
-# How long an admission waits for the lock of the person's turns (the admission of another of
-# their turns) before it fails, which refuses the turn.
-ADMISSION_LOCK_TIMEOUT = "3s"
+# When the limit a refusal names renews.
+_RENEWS = {
+    AdmissionRefusal.BUDGET_EXHAUSTED: usage_limits.budget_resets_at,
+    AdmissionRefusal.TURN_QUOTA_EXHAUSTED: usage_limits.quota_resets_at,
+}
+# The Retry-After, in seconds, of a turn refused for queue pressure, beside the thresholds
+# ``admission_limits`` reads: a queued turn is claimed or fails within the queue timeout.
+QUEUE_RETRY_AFTER_SECONDS = 10
+# The error of each refusal for an HTTP client: 409, 429 or 503, with its message (None: the
+# class's own).
+_ERRORS: dict[AdmissionRefusal, tuple[type[AppException], str | None]] = {
+    AdmissionRefusal.IDEMPOTENCY_KEY_REUSED: (ConflictError, N_("This idempotency key was used with another request")),
+    AdmissionRefusal.TURN_IN_PROGRESS: (ConflictError, N_("This conversation has a turn in progress")),
+    AdmissionRefusal.BUDGET_EXHAUSTED: (BudgetExhaustedError, None),
+    AdmissionRefusal.TURN_QUOTA_EXHAUSTED: (RateLimitError, N_("The agent turns allowed per day are used up")),
+    AdmissionRefusal.ORGANIZATION_QUEUE_FULL: (RateLimitError, N_("Too many turns are waiting to start")),
+    AdmissionRefusal.PLATFORM_QUEUE_FULL: (ExternalServiceError, N_("Too many turns are waiting to start")),
+}
 
 
 @dataclass(frozen=True)
 class Admission:
-    """What a new turn found: when the limit it reached renews (the budget or the quota), or
-    neither when it was admitted and recorded as started (``start_id``)."""
+    """What a new turn found. Admitted: ``turn_id`` (None for a turn bound to its connection, which
+    has no turn row), ``replayed`` when it is the turn its idempotency key already created (the
+    caller then stores nothing again). Refused: ``refusal``, with when its limit renews
+    (``resets_at``, budget and quota) and the seconds a client waits before it tries again."""
 
-    budget_resets_at: datetime | None = None
-    quota_resets_at: datetime | None = None
-    start_id: UUID | None = None
+    turn_id: UUID | None = None
+    replayed: bool = False
+    refusal: AdmissionRefusal | None = None
+    resets_at: datetime | None = None
+    retry_after: int | None = None
 
 
 def budget_in_force(organization: Organization) -> int:
@@ -77,37 +109,64 @@ def daily_turns_in_force(organization: Organization) -> int:
     )
 
 
+def admission_limits() -> dict[str, int]:
+    """The platform limits of an admission, as ``admit_turn`` takes them: read from the settings
+    here and nowhere else."""
+    return {
+        "default_budget": settings.USAGE_MONTHLY_BUDGET,
+        "budget_cap": settings.USAGE_MONTHLY_BUDGET_CAP,
+        "default_turns": settings.USAGE_DAILY_TURNS_PER_USER,
+        "turns_cap": settings.USAGE_DAILY_TURNS_PER_USER_CAP,
+        "key_turns": settings.USAGE_DAILY_TURNS_PER_LINEAGE,
+        "organization_queue": settings.AGENT_TURN_QUEUE_PER_ORGANIZATION,
+        "platform_queue": settings.AGENT_TURN_QUEUE_PLATFORM,
+    }
+
+
 async def admit_turn(
-    organization_id: UUID | str, user_id: UUID, *, turn_id: UUID | None, now: datetime | None = None
+    db: AsyncSession,
+    *,
+    conversation_id: UUID | None = None,
+    idempotency_key: str | None = None,
+    request_hash: str | None = None,
+    options: dict[str, Any] | None = None,
 ) -> Admission:
-    """Admit a new turn of ``user_id`` in the organization and record its start, or say which
-    limit refuses it."""
-    now = now or datetime.now(UTC)
-    organization_id = UUID(str(organization_id))
-    async with system_session("agent turn: budget and quota") as db:
-        await db.execute(text(f"SET LOCAL lock_timeout = '{ADMISSION_LOCK_TIMEOUT}'"))
-        organization = await organization_repo.get_by_id(db, organization_id)
-        if organization is None:
-            # The turn's organization was checked a moment ago: a failure, which refuses the turn.
-            raise LookupError("the organization of the turn was not found")
-        if budget_resets := await _budget_used_up(db, organization, now):
-            return Admission(budget_resets_at=budget_resets)
-        await usage_event_repo.lock_turns(db, organization_id, user_id)
-        turns = await usage_event_repo.turns_since(db, organization_id, user_id, usage_limits.day_start(now))
-        if turns >= daily_turns_in_force(organization):
-            return Admission(quota_resets_at=usage_limits.quota_resets_at(now))
-        start_id = await usage_event_repo.record_turn_start(
-            db, organization_id=organization_id, user_id=user_id, turn_id=turn_id
-        )
-    return Admission(start_id=start_id)
+    """Admit a new turn of the principal of ``db``, the request's session, in its organization, or
+    say why not. With ``conversation_id`` the turn is durable: queued for the turn worker, once per
+    ``idempotency_key``. Without, it is bound to its connection: the budget and the quota admit it
+    and its start is recorded. Nothing is committed here; a caller that gets a refusal or a
+    replayed turn rolls back what it wrote before. The month and the day are the database
+    clock's (``window_start_sql``); when a refused limit renews is told from the same instant."""
+    row = await agent_turn_repo.admit(
+        db,
+        conversation=conversation_id,
+        idempotency=idempotency_key,
+        body_hash=request_hash,
+        turn_options=json.dumps(options or {}),
+        **admission_limits(),
+    )
+    if row.refusal is None:
+        return Admission(turn_id=row.turn, replayed=row.replayed)
+    refusal = AdmissionRefusal(row.refusal)
+    now = row.decided_at
+    resets_at = _RENEWS[refusal](now) if refusal in _RENEWS else None
+    retry_after = QUEUE_RETRY_AFTER_SECONDS if _ERRORS[refusal][0] is not ConflictError else None
+    if resets_at is not None:
+        retry_after = max(1, math.ceil((resets_at - now).total_seconds()))
+    return Admission(refusal=refusal, resets_at=resets_at, retry_after=retry_after)
 
 
-async def _budget_used_up(db: AsyncSession, organization: Organization, now: datetime) -> datetime | None:
-    """When the budget in force renews, if the organization has used it this month; else None."""
-    used = await usage_event_repo.tokens_since(db, organization.id, usage_limits.month_start(now).date())
-    if usage_limits.threshold_reached(used, budget_in_force(organization)) == usage_limits.EXHAUSTED:
-        return usage_limits.budget_resets_at(now)
-    return None
+def admission_error(admission: Admission) -> AppException:
+    """The error of a refused admission for an HTTP client (``_ERRORS``): 429 and 503 carry
+    ``Retry-After``, the budget and the quota also when they renew."""
+    refusal = AdmissionRefusal(admission.refusal)
+    kind, message = _ERRORS[refusal]
+    return kind(
+        message=message,
+        code=refusal.upper(),
+        details={"resets_at": admission.resets_at.isoformat()} if admission.resets_at else None,
+        headers={"Retry-After": str(admission.retry_after)} if admission.retry_after else None,
+    )
 
 
 async def budget_renewal(organization_id: UUID | str, *, now: datetime | None = None) -> datetime | None:
@@ -203,16 +262,6 @@ async def recheck_budget(organization_id: UUID | str) -> None:
         await warn_on_budget(organization_id)
     except Exception:
         logger.warning("budget_warning_failed", exc_info=True)
-
-
-async def withdraw_turn(start_id: UUID) -> None:
-    """Delete the start of an admitted turn whose conversation or prompt was not committed: the
-    turn did not run. A failure is logged; the start then counts until the day ends."""
-    try:
-        async with system_session("agent turn: withdraw a turn start") as db:
-            await usage_event_repo.delete_turn_start(db, start_id)
-    except Exception:
-        logger.warning("turn_start_not_withdrawn", exc_info=True)
 {%- if use_jwt %}
 
 

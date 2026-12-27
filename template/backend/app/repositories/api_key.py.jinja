@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import aggregate_order_by, insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.core.api_keys import EXPIRY_REMINDER_DAYS, EXPIRY_REMINDER_KIND
-from app.db.models.api_key import ApiKey
+from app.db.models.api_key import ApiKey, usable_key_sql
 from app.db.models.conversation import Conversation
 from app.db.models.organization import ORG_MANAGER_ROLES, OrganizationMember
 from app.db.models.outbox_event import OutboxEvent
@@ -92,8 +92,7 @@ async def delete_conversations_unheld_since(db: AsyncSession | AsyncConnection, 
     held = select(ApiKey.id).where(
         ApiKey.lineage_id == Conversation.api_key_lineage_id,
         ApiKey.organization_id == Conversation.organization_id,
-        (ApiKey.revoked_at.is_(None)) | (ApiKey.revoked_at > before),
-        (ApiKey.expires_at.is_(None)) | (ApiKey.expires_at > before),
+        text(usable_key_sql(":before", f"{ApiKey.__tablename__}.")).bindparams(before=before),
     )
     result = await db.execute(
         delete(Conversation).where(Conversation.api_key_lineage_id.is_not(None), ~held.exists())

@@ -804,3 +804,15 @@ msgstr "Il periodo inizia prima dei consumi più vecchi conservati"
 
 msgid "The limit is above the maximum the platform allows"
 msgstr "Il limite supera il massimo consentito dalla piattaforma"
+
+msgid "This idempotency key was used with another request"
+msgstr "Questa chiave di idempotenza è già stata usata con un'altra richiesta"
+
+msgid "This conversation has a turn in progress"
+msgstr "Questa conversazione ha un turno in corso"
+
+msgid "The agent turns allowed per day are used up"
+msgstr "I turni con l'agente consentiti al giorno sono esauriti"
+
+msgid "Too many turns are waiting to start"
+msgstr "Troppi turni sono in attesa di partire"

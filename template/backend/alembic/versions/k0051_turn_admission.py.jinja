@@ -1,0 +1,63 @@
+{%- if enable_teams and use_postgresql %}
+"""admission of an agent turn in one transaction (Keelstone, block F, decision record 0006, #127)
+
+Revision ID: k0051_turn_admission
+Revises: k0050_agent_turns
+Create Date: 2026-12-27T18:00:00+00:00
+
+Adds what the definer function admit_turn (app/db/tenancy.py) needs and creates it: on
+agent_turns the idempotency key of the request that created the turn with the hash of its body
+(both or neither, hidden from the application login), on turn_starts the key lineage of a turn
+started by an API key, counted by its daily quota. The application login may execute the
+function and still writes neither table. The budget and quota rule moves here from Python: a
+one-way door of the record. Nothing is backfilled: existing turn starts belong to people.
+
+The downgrade drops the function, the three columns and their indexes. The turn starts of API
+keys stay, without their lineage: no quota of a person counts them. The code of the revision
+before admits turns in Python again.
+"""
+
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects.postgresql import UUID
+
+from app.core.turns import IDEMPOTENCY_KEY_LENGTH
+from app.db.models.agent_turn import IDEMPOTENCY_CHECK, IDEMPOTENCY_CONSTRAINT, IDEMPOTENCY_INDEX
+from app.db.models.usage_event import KEY_LINEAGE, TURN_START_LINEAGE_INDEX
+from app.db.tenancy import TURN_ADMISSION_COLUMNS, TURN_ADMISSION_FUNCTION, security_schema, segregation_statements
+
+revision = "k0051_turn_admission"
+down_revision = "k0050_agent_turns"
+branch_labels = None
+depends_on = None
+
+TURNS = "agent_turns"
+STARTS = "turn_starts"
+KEY, HASH = TURN_ADMISSION_COLUMNS
+
+
+def upgrade() -> None:
+    op.add_column(TURNS, sa.Column(KEY, sa.String(length=IDEMPOTENCY_KEY_LENGTH), nullable=True))
+    op.add_column(TURNS, sa.Column(HASH, sa.String(length=64), nullable=True))
+    op.create_check_constraint(op.f(f"{TURNS}_{IDEMPOTENCY_CONSTRAINT}_check"), TURNS, IDEMPOTENCY_CHECK)
+    op.create_index(IDEMPOTENCY_INDEX, TURNS, ["organization_id", KEY], postgresql_where=sa.text(f"{KEY} IS NOT NULL"))
+    op.add_column(STARTS, sa.Column(KEY_LINEAGE, UUID(as_uuid=True), nullable=True))
+    op.create_index(
+        TURN_START_LINEAGE_INDEX, STARTS, ["organization_id", KEY_LINEAGE, "started_at"],
+        postgresql_where=sa.text(f"{KEY_LINEAGE} IS NOT NULL"),
+    )
+    op.execute("SET LOCAL check_function_bodies = off")
+    # The rules of both tables again: the function is created and the new columns are granted
+    # (turn_starts) or withheld (agent_turns) as the lists of app/db/tenancy.py say.
+    for statement in segregation_statements({TURNS, STARTS}):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    op.execute(f'DROP FUNCTION IF EXISTS "{security_schema("public")}".{TURN_ADMISSION_FUNCTION}')
+    op.drop_index(TURN_START_LINEAGE_INDEX, table_name=STARTS)
+    op.drop_column(STARTS, KEY_LINEAGE)
+    op.drop_index(IDEMPOTENCY_INDEX, table_name=TURNS)
+    for column in (HASH, KEY):
+        op.drop_column(TURNS, column)
+{%- endif %}
