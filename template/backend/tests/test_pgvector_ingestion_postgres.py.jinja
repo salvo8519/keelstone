@@ -1,7 +1,7 @@
 {%- if use_pgvector %}
 """Every embedding provider of the project ingests a document into pgvector and finds it (Keelstone, #121).
 
-pgvector's hnsw index holds at most 2000 dimensions of ``vector``; the default models of OpenAI and
+pgvector's hnsw index holds at most {{ pgvector_index_max_dimensions }} dimensions of ``vector``; the default models of OpenAI and
 Gemini produce 3072, so every ingestion failed. The provider is faked at its HTTP edge, the vectors
 have the dimension a real provider returns for the request (its own, or the one asked for), and the
 database is real.

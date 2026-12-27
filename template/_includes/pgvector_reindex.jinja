@@ -3,15 +3,10 @@ C library sorts text in byte order. `{{ database_image }}` is built on Debian, w
 sorts text by the rules of the database's locale. The data volume is reused as it is, so the
 indexes of text columns (the unique email of the users among them) keep the old order: on the
 new image a lookup through them can miss a row, and a unique index can accept a duplicate,
-without an error. PostgreSQL does not warn, since the Alpine image records no collation
-version. After the first start on the new image, before the application serves requests,
-rebuild the indexes and record the new collation version:
-
-```bash
-docker compose up -d db
-docker compose exec db sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "REINDEX DATABASE \"$POSTGRES_DB\"" -c "ALTER DATABASE \"$POSTGRES_DB\" REFRESH COLLATION VERSION"'
-```
-
-A duplicate key reported by `REINDEX DATABASE` is a row the old index let in: resolve it and run
-the command again. Alternatively, dump the database with `pg_dump` before the change and restore
-it into a new volume.
+without an error, since the Alpine image records no collation version. Rebuild them once,
+before the stack migrates or serves requests: stop the stack (`make dev-down` or
+`make prod-down`), run `make dev-db-reindex` or `make prod-db-reindex`, which starts only the
+database of that stack and runs `REINDEX DATABASE` and `REFRESH COLLATION VERSION` with its user
+and database, then start the stack (`make dev` or `make prod`). A duplicate key reported by the
+reindex is a row the old index let in: resolve it and run the target again. Alternatively, dump
+the database with `pg_dump` before the change and restore it into a new volume.

@@ -533,7 +533,8 @@ def test_pgvector_projects_run_pgvector_and_index_their_embeddings(
     render: Render, provider: str
 ) -> None:
     """The official PostgreSQL image has no pgvector, and the hnsw index of pgvector holds at
-    most 2000 dimensions: the 3072 of the OpenAI and Gemini models are asked down (#121)."""
+    most pgvector_index_max_dimensions: the 3072 of the OpenAI and Gemini models are asked down
+    (#121)."""
     project = render({"project_name": "acme_service", **PGVECTOR_ANSWERS[provider]})
     image = _template_default("pgvector_image")
     for name in DATABASE_FILES:
@@ -555,7 +556,17 @@ def test_pgvector_projects_run_pgvector_and_index_their_embeddings(
     assert f"pgvector {minimum} or later" in guide and f"pgvector {minimum} or later" in manual
     # Projects of v0.1.0 ran the Alpine image: the indexes of their text columns follow musl's
     # ordering and must be rebuilt on the Debian-based pgvector image (#121).
-    assert "REINDEX DATABASE" in guide and "REINDEX DATABASE" in manual
+    # One procedure per stack, in the Makefile: the stack's own compose invocation starts db
+    # alone, before `make dev` or `make prod` migrates; the documents name the targets only.
+    makefile = (project / "Makefile").read_text(encoding="utf-8")
+    for target, stack in (("dev-db-reindex", "$(DEV)"), ("prod-db-reindex", "$(PROD)")):
+        block = makefile.split(f"\n{target}:", 1)[1].split("\n\n", 1)[0]
+        assert f"\t$(call _reindex_db,{stack})" in block, target
+        assert target in guide and target in manual
+    macro = makefile.split("define _reindex_db", 1)[1].split("endef", 1)[0]
+    assert "$(1) up -d db" in macro and "_wait_for_db,$(1)" in macro
+    assert "REINDEX DATABASE" in macro and "REFRESH COLLATION VERSION" in macro
+    assert "docker compose exec" not in guide + manual
 
 
 def test_openai_compatible_pgvector_projects_reduce_no_dimension(render: Render) -> None:
@@ -586,8 +597,10 @@ def test_pgvector_limits_of_the_site_documentation_come_from_copier() -> None:
 
 
 def test_the_upgrade_from_the_alpine_image_is_a_breaking_change() -> None:
-    fragment = (ROOT / "changes" / "121.breaking.md").read_text(encoding="utf-8")
-    assert "REINDEX DATABASE" in fragment and _template_default("postgres_image") in fragment
+    fragment = " ".join((ROOT / "changes" / "121.breaking.md").read_text(encoding="utf-8").split())
+    assert _template_default("postgres_image") in fragment
+    assert "make dev-db-reindex" in fragment and "make prod-db-reindex" in fragment
+    assert "not reproduced" in fragment and "409" not in fragment
 
 
 RETIRED_GEMINI_EMBEDDING_MODEL = "gemini-embedding-exp-03-07"
@@ -598,13 +611,14 @@ def test_gemini_projects_embed_with_a_model_google_serves(
     render: Render, vector_database: str
 ) -> None:
     """Upstream's default Gemini embedding model was shut down on 2025-10-30; its replacement
-    is gemini-embedding-2, which pgvector projects ask for 1536 dimensions (#121)."""
+    is gemini-embedding-2, which pgvector projects ask for fewer dimensions (#121)."""
     answers = {"llm_provider": "google", "vector_database": vector_database}
     project = render({"project_name": "acme_service", **answers})
     rag = _rag_config(project)
     config = rag.EmbeddingsConfig()
     assert config.model == "gemini-embedding-2"
-    expected = (1536, 1536) if vector_database == "pgvector" else (3072, None)
+    reduced = int(_template_default("pgvector_reduced_dimensions"))
+    expected = (reduced, reduced) if vector_database == "pgvector" else (3072, None)
     assert (config.dim, config.output_dim) == expected
     refusal = rag.dimensions_refusal(rag.EmbeddingsConfig(model=RETIRED_GEMINI_EMBEDDING_MODEL))
     assert refusal and "gemini-embedding-2" in refusal
