@@ -454,6 +454,8 @@ class AgentInvocationService:
             conversation_id=conversation_id,
             skip=0,
             limit=200,
+            # Keelstone (decision record 0006): never the text of a failed or stopped turn.
+            complete_only=True,
         )
         return [{"role": m.role, "content": m.content} for m in messages]
 

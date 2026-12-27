@@ -144,5 +144,9 @@ Catches missing required env vars early. See `ENV_VARS.md` for the full list.
   which has the migrations to undo (`docker compose --env-file backend/.env -f
   docker-compose.prod.yml run --rm --no-deps app {{ project_slug }} db downgrade --revision <revision of the
   previous release>`), then deploy the previous image. Test on staging first.
+- **Objects of your own on migrated columns:** a downgrade that drops a column drops what you
+  built on it. The downgrade of `k0050_agent_turns` drops `messages.status` and
+  `messages.turn_id` with `CASCADE`, so a view or another object that reads them goes too:
+  recreate it afterwards.
 - **Code:** pin tags (`v1.2.3`), never deploy `latest` to prod.
 - **Data:** restore from your most recent backup; verify `alembic current` matches the data version.

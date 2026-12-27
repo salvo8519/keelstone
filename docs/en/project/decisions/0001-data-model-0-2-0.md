@@ -43,6 +43,9 @@ names the administrator of an impersonation, so a report per person can set thos
 | `job_errors` | C | New | `job_id`, `organization_id`, `row_ref`, `code`, `detail` | Per-row outcome. Bulk inserted, deleted with the job at expiry. |
 | `webhook_endpoints`, `webhook_deliveries` | C | Upstream `webhooks`, `webhook_deliveries`, adapted | Endpoint: `organization_id`, `url`, `secret` (encrypted), `event_types`, `active`. Delivery: `endpoint_id`, `event_id`, `attempt`, `status_code`, `next_attempt_at` | Delivered through the outbox. Default retention of deliveries: 30 days. |
 | `connector_credentials` | C | New, replaces the credential part of `sync_sources.config` | `organization_id`, `connector_type`, `name`, `secret` (encrypted with `DATA_ENCRYPTION_KEYS`), `created_by`, `rotated_at` | One credential serves several connectors and sync sources; cloning a source references the credential instead of copying it. |
+| `agent_turns` | F | New (decision record 0006, #126) | `organization_id`, `conversation_id`, `user_id` or `api_key_lineage_id`, `actor_session_id`, `status`, `attempt`, `segment`, `lease_expires_at`, `last_seq`, `running_seconds`, `wait_id`, `wait_kind`, `wait_expires_at`, `cancel_requested_at`, `error_code`, `created_at`, `claimed_at`, `finished_at` | The state of a durable turn, without content. Read with its conversation, written by the platform only through writes conditioned on (`id`, `attempt`, `status`); a trigger refuses any change of status outside the state machine; one turn per conversation that is not terminal (partial unique index). Statuses and error codes have one source, `app/core/turns.py`. Migration `k0050`. |
+| `agent_turn_data` | F | New (0006, #126) | `turn_id`, `options`, `questions`, `answers`, `state` | One row per turn: what it runs with and continues from. Closed to the application login; deleted when the turn is terminal. Migration `k0050`. |
+| `messages.turn_id`, `messages.status` | F | Upstream `messages`, two new columns (0006, #126) | `turn_id` (`ON DELETE SET NULL`), `status` (`complete`, `incomplete`) | An incomplete message is the text of a failed or stopped turn: readers see it, the history sent to the model leaves it out. Migration `k0050`. |
 | `knowledge_bases.ingestion_settings` | E | New column | JSONB validated by a Pydantic schema: strategy, chunk size, overlap, parser, OCR | `embedding_model` and its dimension are fixed at creation. Each document stores the settings it was ingested with (`rag_documents.ingestion_settings`). |
 
 ### Usage attribution
@@ -89,9 +92,9 @@ user who belongs to two organizations is a separate user in each. For usage this
 ### Migration ranges
 
 Each block writes its migrations in its own range and rebases the chain on merge: block A
-`k0016`-`k0019`, block B `k0020`-`k0029`, block C `k0030`-`k0039`, block E `k0040`-`k0049`. A
-range is a naming reservation; Alembic order still follows `down_revision`, which the second
-branch to merge updates.
+`k0016`-`k0019`, block B `k0020`-`k0029`, block C `k0030`-`k0039`, block E `k0040`-`k0049`,
+block F `k0050`-`k0059` (decision record 0006). A range is a naming reservation; Alembic order
+still follows `down_revision`, which the second branch to merge updates.
 
 ## Consequences
 

@@ -61,6 +61,8 @@ from app.db.models.stored_object import StoredObject
 from app.db.models.outbox_event import OutboxEvent
 {%- set _ = models.extend(["BudgetWarning", "RetentionRun", "TurnStart", "UsageDaily", "UsageEvent"]) %}
 from app.db.models.usage_event import BudgetWarning, RetentionRun, TurnStart, UsageDaily, UsageEvent
+{%- set _ = models.extend(["AgentTurn", "AgentTurnData"]) %}
+from app.db.models.agent_turn import AgentTurn, AgentTurnData
 {%- endif %}
 {%- if enable_teams and enable_rag and use_jwt %}
 {%- set _ = models.append("KnowledgeBase") %}
