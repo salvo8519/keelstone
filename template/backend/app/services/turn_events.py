@@ -4,20 +4,26 @@ One stream per turn holds the AG-UI events of its segments, so any process can r
 and a client resumes from the last sequence number it received. PostgreSQL holds the state and
 the result; the stream is a view of it, and a turn completes without it.
 
-- **Keys.** Every key of a turn is under ``agent:<organization>:turn:<turn>:`` (``turn_keys``):
+- **Keys.** Every key of a turn is under ``agent:{<organization>:turn:<turn>}:`` (``turn_keys``):
   ``events`` (the stream), ``owner`` (the token of the writer), ``seq`` (the last number) and
-  ``cancel`` (the stop control). The server builds them; a client never names one.
-- **One script writes** (``_SCRIPT``). An append is refused unless ``owner`` holds the writer's
-  token and ``cancel`` does not exist; the entry id is ``<seq>-0``, so the numbers have one
-  source and two writers never share one. The terminal or wait event is written by whoever won
-  the transition in PostgreSQL, unconditionally; it releases ``owner``, so a writer that lost
-  the turn is refused afterwards, and sets the expiry of the keys.
-- **Batching.** Consecutive deltas of one part are joined (``DeltaBatcher``), never dropped or
-  cut.
+  ``cancel`` (the stop control). The braces are a hash tag: the four keys share one slot, so the
+  script, which names all of them, also runs on a Redis Cluster. The server builds the keys; a
+  client never names one.
+- **One script writes** (``_SCRIPT``). Every write is refused unless ``owner`` holds the
+  writer's token; an append is also refused once ``cancel`` exists. The entry id is ``<seq>-0``,
+  so the numbers have one source and two writers never share one. The worker takes the keys
+  with ``start`` right after its claim; whoever wins a terminal transition in PostgreSQL (the
+  sweep, the API) takes them the same way and writes the terminal event, so a writer that lost
+  the turn writes nothing more.
+- **Expiry.** A running segment gives the keys a safety expiry (the time budget left, a margin
+  and the retention), renewed by each write; the wait or terminal event sets the retention.
+- **Batching.** Deltas are joined per part (``DeltaBatcher``), never dropped or cut.
 - **Failures.** A server that refuses a write (``noeviction`` on a full instance) or cannot be
-  reached never raises into the turn: the writer reports ``WriteRefusal.UNAVAILABLE`` and stops
-  writing for the segment. If it dropped events, its terminal event skips one number, so a
-  reader sees a gap and resyncs instead of showing a text with a hole in it.
+  reached, or any other error, never raises into the turn: the writer reports
+  ``WriteRefusal.UNAVAILABLE`` and stops writing for the segment. If it dropped events, its
+  terminal event skips one number, so a reader sees a gap and resyncs instead of showing a text
+  with a hole in it.
+- **Clients.** Works with decoded responses (the application's client) and with bytes.
 """
 
 import asyncio
@@ -26,7 +32,7 @@ import logging
 import math
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import Any
 from uuid import UUID
@@ -37,14 +43,18 @@ from redis import asyncio as aioredis
 
 logger = logging.getLogger(__name__)
 
-KEY_PREFIX = "agent:{organization}:turn:{turn}:"
+KEY_PREFIX = "agent:{{{organization}:turn:{turn}}}:"
 # The keys expire as a whole this long after a wait or a terminal state (0006, Retention).
 EVENTS_RETENTION_SECONDS = 15 * 60
-# At most this many delta events a second; the batching interval follows from it.
-DELTA_EVENTS_PER_SECOND = 20
-DELTA_FLUSH_SECONDS = 1 / DELTA_EVENTS_PER_SECOND
-# A batch is written once it holds this many characters (a single longer delta stays whole).
+# Added to the time budget in the safety expiry of a running segment (lease and sweep delays).
+KEYS_EXPIRY_MARGIN_SECONDS = 120
+# At most this many delta flushes a second; the batching interval follows from it.
+DELTA_FLUSH_PER_SECOND = 20
+DELTA_FLUSH_SECONDS = 1 / DELTA_FLUSH_PER_SECOND
+# Buffered deltas are flushed at this size as soon as the rate allows (a delta stays whole).
 DELTA_FLUSH_CHARACTERS = 2_000
+# Events refused by a stop and kept for the terminal event; beyond it they are dropped (a gap).
+MAX_HELD_EVENTS = 1_000
 # One blocking read of a subscriber; the state of the turn is read between two of them.
 SUBSCRIBE_BLOCK_SECONDS = 5.0
 # Entries returned by one read at most.
@@ -64,38 +74,32 @@ _DELTA_PARTS = {
 # A subscription ends after the end of a run: a segment that ended, waits or failed.
 ENDING_EVENT_TYPES = frozenset({EventType.RUN_FINISHED.value, EventType.RUN_ERROR.value})
 
-# KEYS: owner, cancel, seq, events. ARGV: mode, token, payload, skip, retention, first number.
-# start: take the turn for a segment, keep the numbers (or begin at the given one after an
-# expiry) and remove the expiry. append: checked by owner and cancel. force: unchecked, for the
-# winner of a transition. final: unchecked, then releases owner and sets the expiry.
-# No shebang: on a full instance only the commands that need memory fail, so a final write
-# still releases owner and sets the expiry. XADD runs before seq moves, so a refused entry
-# consumes no number.
+# KEYS: owner, cancel, seq, events. ARGV: mode, token, payload, skip, expiry, first number.
+# start: take the keys (owner, the numbers, or the given number after an expiry); returns the
+# last number. append: refused after a stop. force: not refused by a stop. final: also releases
+# owner. Every write renews the expiry. No shebang: on a full instance only the commands that
+# need memory fail, so a final write still releases owner and sets the retention. XADD runs
+# before seq moves, so a refused entry consumes no number.
 _SCRIPT = """
-local mode = ARGV[1]
+local mode, token, expiry = ARGV[1], ARGV[2], ARGV[5]
 if mode == 'start' then
-  redis.call('SET', KEYS[1], ARGV[2])
+  redis.call('SET', KEYS[1], token, 'EX', expiry)
   if redis.call('EXISTS', KEYS[3]) == 0 then redis.call('SET', KEYS[3], ARGV[6]) end
-  redis.call('PERSIST', KEYS[3])
-  redis.call('PERSIST', KEYS[4])
-  return 0
+  redis.call('EXPIRE', KEYS[3], expiry)
+  redis.call('EXPIRE', KEYS[4], expiry)
+  return tonumber(redis.call('GET', KEYS[3]))
 end
-if mode == 'append' then
-  if redis.call('GET', KEYS[1]) ~= ARGV[2] then return -1 end
-  if redis.call('EXISTS', KEYS[2]) == 1 then return -2 end
-end
+if redis.call('GET', KEYS[1]) ~= token then return -1 end
+if mode == 'append' and redis.call('EXISTS', KEYS[2]) == 1 then return -2 end
 local seq = tonumber(redis.call('GET', KEYS[3]) or '0') + 1 + tonumber(ARGV[4])
 local added = redis.pcall('XADD', KEYS[4], seq .. '-0', 'EVENT_FIELD', ARGV[3])
 local stored = type(added) ~= 'table'
-if stored then redis.pcall('SET', KEYS[3], seq, 'KEEPTTL') end
-if mode == 'final' then
-  redis.call('DEL', KEYS[1])
-  for i = 2, 4 do redis.call('EXPIRE', KEYS[i], ARGV[5]) end
-end
+if stored then redis.pcall('SET', KEYS[3], seq) end
+if mode == 'final' then redis.call('DEL', KEYS[1]) end
+for i = 1, 4 do redis.call('EXPIRE', KEYS[i], expiry) end
 if not stored then return -3 end
 return seq
 """.replace("EVENT_FIELD", _EVENT_FIELD)
-_REFUSALS = {-1: "not_owner", -2: "cancelled", -3: "unavailable"}
 
 
 @dataclass(frozen=True)
@@ -107,7 +111,7 @@ class TurnKeys:
 
 
 def turn_keys(organization_id: UUID, turn_id: UUID) -> TurnKeys:
-    """The keys of a turn, namespaced by its organization."""
+    """The keys of a turn, namespaced by its organization, in one slot."""
     prefix = KEY_PREFIX.format(organization=organization_id, turn=turn_id)
     return TurnKeys(prefix + "events", prefix + "owner", prefix + "seq", prefix + "cancel")
 
@@ -118,65 +122,81 @@ class WriteRefusal(StrEnum):
     UNAVAILABLE = "unavailable"  # no live view for the segment; the turn goes on
 
 
+_REFUSALS = {-1: WriteRefusal.NOT_OWNER, -2: WriteRefusal.CANCELLED, -3: WriteRefusal.UNAVAILABLE}
+
+
 def _part(event: BaseEvent) -> tuple[str, str, str | None] | None:
-    field = _DELTA_PARTS.get(EventType(event.type))
-    if field is None:
+    name = _DELTA_PARTS.get(EventType(event.type))
+    if name is None:
         return None
-    return event.type, getattr(event, field), getattr(event, "subagent_run_id", None)
+    return event.type, getattr(event, name), getattr(event, "subagent_run_id", None)
+
+
+@dataclass
+class _Buffer:
+    first: BaseEvent
+    pieces: list[str] = field(default_factory=list)
 
 
 class DeltaBatcher:
-    """Joins consecutive deltas of one part. Pure: the caller gives the time.
+    """Joins the deltas of each part. Pure: the caller gives the time.
 
-    A batch is written when ``DELTA_FLUSH_SECONDS`` have passed since the last delta event (the
-    first delta after a pause goes at once), when it reaches ``DELTA_FLUSH_CHARACTERS``, and
-    before any other event or a delta of another part. The text is never cut or dropped.
+    Each part has its own buffer, and the buffers are flushed together: once
+    ``DELTA_FLUSH_SECONDS`` have passed since the first buffered delta, or once they hold
+    ``DELTA_FLUSH_CHARACTERS``, and never sooner than ``DELTA_FLUSH_SECONDS`` after the last
+    flush. Before any other event they are flushed whatever the time. The text of a part is never
+    cut or dropped.
     """
 
     def __init__(self) -> None:
-        self._first: BaseEvent | None = None
-        self._pieces: list[str] = []
+        self._buffers: dict[tuple[str, str, str | None], _Buffer] = {}
+        self._first_at = 0.0
         self._size = 0
         self._last_flush = -math.inf
 
     @property
     def deadline(self) -> float | None:
-        """When the pending batch is due, or None without one."""
-        return self._last_flush + DELTA_FLUSH_SECONDS if self._first is not None else None
+        """When the buffered deltas are due, or None without any."""
+        if not self._buffers:
+            return None
+        allowed = self._last_flush + DELTA_FLUSH_SECONDS
+        wanted = (
+            allowed
+            if self._size >= DELTA_FLUSH_CHARACTERS
+            else self._first_at + DELTA_FLUSH_SECONDS
+        )
+        return max(allowed, wanted)
 
     def add(self, event: BaseEvent, now: float) -> list[BaseEvent]:
         """The events to write now, in order."""
         part = _part(event)
         if part is None:
             return [*self._flush(now), event]
-        out = self._flush(now) if self._first is not None and _part(self._first) != part else []
-        if self._first is None:
-            self._first = event
+        if not self._buffers:
+            self._first_at = now
         delta: str = getattr(event, "delta", "")
-        self._pieces.append(delta)
+        self._buffers.setdefault(part, _Buffer(event)).pieces.append(delta)
         self._size += len(delta)
-        deadline = self._last_flush + DELTA_FLUSH_SECONDS
-        if self._size >= DELTA_FLUSH_CHARACTERS or now >= deadline:
-            out += self._flush(now)
-        return out
+        return self.due(now)
 
     def due(self, now: float) -> list[BaseEvent]:
-        """The pending batch, if its time has come."""
+        """The buffered deltas, if their time has come."""
         deadline = self.deadline
         return self._flush(now) if deadline is not None and now >= deadline else []
 
     def drain(self) -> list[BaseEvent]:
-        """The pending batch, whatever the time (the end of a segment)."""
+        """The buffered deltas, whatever the time (the end of a segment)."""
         return self._flush(None)
 
     def _flush(self, now: float | None) -> list[BaseEvent]:
-        if self._first is None:
-            return []
-        batch = self._first.model_copy(update={"delta": "".join(self._pieces)})
-        self._first, self._pieces, self._size = None, [], 0
-        if now is not None:
+        batches = [
+            buffer.first.model_copy(update={"delta": "".join(buffer.pieces)})
+            for buffer in self._buffers.values()
+        ]
+        self._buffers, self._size = {}, 0
+        if batches and now is not None:
             self._last_flush = now
-        return [batch]
+        return batches
 
 
 def _payload(event: BaseEvent) -> str:
@@ -186,10 +206,10 @@ def _payload(event: BaseEvent) -> str:
 class TurnEventWriter:
     """Writes the events of one segment through the script, with batching.
 
-    ``start`` takes the turn when a worker claims it or continues it; ``emit`` appends, checked
-    by the owner token and the cancel key; ``finish`` writes the wait or terminal event and is
-    called only by the winner of that transition in PostgreSQL (the worker, the sweep, the API).
-    Each call returns the refusal that stopped the writer, or None. Nothing raises into the turn.
+    ``start`` takes the keys: the worker right after its claim and at each continuation, and
+    whoever wins a terminal transition before ``finish``. ``emit`` appends; ``finish`` writes what
+    is pending and the wait or terminal event, and returns its number. Each call returns the
+    refusal that stopped the writer when there is one. Nothing raises into the turn.
     """
 
     def __init__(
@@ -200,15 +220,16 @@ class TurnEventWriter:
         *,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._client = client
         self._script = client.register_script(_SCRIPT)
         self._keys = keys
         self._token = token
         self._clock = clock
+        self._expiry = KEYS_EXPIRY_MARGIN_SECONDS + EVENTS_RETENTION_SECONDS
         self._batcher = DeltaBatcher()
         self._lock = asyncio.Lock()
         self._timer: asyncio.Task[None] | None = None
         self._refusal: WriteRefusal | None = None
+        self._last_seq: int | None = None
         self._held: list[BaseEvent] = []  # refused by a stop: written with the terminal event
         self._lost = False  # events dropped: the terminal event leaves a gap
 
@@ -216,52 +237,94 @@ class TurnEventWriter:
     def refusal(self) -> WriteRefusal | None:
         return self._refusal
 
-    async def start(self, last_seq: int) -> WriteRefusal | None:
-        """Take the turn for a segment; after an expiry the numbers continue from ``last_seq``."""
+    @property
+    def last_seq(self) -> int | None:
+        """The last number this writer wrote or found at its start."""
+        return self._last_seq
+
+    async def start(self, last_seq: int, budget_seconds: float) -> WriteRefusal | None:
+        """Take the keys for a segment that may run ``budget_seconds``; after an expiry the
+        numbers continue from ``last_seq``, the last number of the turn row."""
+        self._expiry = (
+            math.ceil(budget_seconds) + KEYS_EXPIRY_MARGIN_SECONDS + EVENTS_RETENTION_SECONDS
+        )
         async with self._lock:
-            self._refusal = await self._run("start", "", first=last_seq)
+            try:
+                self._record(await self._run("start", "", first=last_seq))
+            except Exception:
+                self._fail()
         return self._refusal
 
     async def emit(self, event: BaseEvent) -> WriteRefusal | None:
         async with self._lock:
-            await self._write(self._batcher.add(event, self._clock()))
-            self._arm()
+            try:
+                await self._write(self._batcher.add(event, self._clock()))
+                self._arm()
+            except Exception:
+                self._fail()
         return self._refusal
 
-    async def finish(self, event: BaseEvent) -> WriteRefusal | None:
+    async def finish(self, event: BaseEvent) -> int | WriteRefusal:
         """Write what is pending and the wait or terminal event, release the turn and let its
-        keys expire after ``EVENTS_RETENTION_SECONDS``."""
-        await self.aclose()
+        keys expire after ``EVENTS_RETENTION_SECONDS``. Returns the number of that event."""
         async with self._lock:
-            if self._refusal is WriteRefusal.NOT_OWNER:
-                return self._refusal
-            pending = [*self._held, *self._batcher.drain()]
-            self._held = []
-            if self._refusal is WriteRefusal.UNAVAILABLE:
-                self._lost = self._lost or bool(pending)
-            else:
-                for item in pending:
-                    if await self._run("force", _payload(item)) is not None:
-                        # Nothing after a lost event: the gap must come right where it is.
-                        self._lost = True
-                        break
-            self._refusal = await self._run("final", _payload(event), skip=int(self._lost))
-        return self._refusal
+            await self._stop_timer()
+            try:
+                result = await self._finish(event)
+            except Exception:
+                self._fail()
+                return WriteRefusal.UNAVAILABLE
+        self._record(result)
+        return result
 
     async def aclose(self) -> None:
-        """Stop the flush timer (``finish`` calls it)."""
-        if self._timer is not None and self._timer is not asyncio.current_task():
-            self._timer.cancel()
-            await asyncio.gather(self._timer, return_exceptions=True)
-        self._timer = None
+        """Stop the flush timer, after a write it has in flight."""
+        async with self._lock:
+            await self._stop_timer()
+
+    async def _finish(self, event: BaseEvent) -> int | WriteRefusal:
+        if self._refusal is WriteRefusal.NOT_OWNER:
+            return self._refusal
+        pending = [*self._held, *self._batcher.drain()]
+        self._held = []
+        if self._refusal is WriteRefusal.UNAVAILABLE:
+            self._lost = self._lost or bool(pending)
+        else:
+            for item in pending:
+                result = await self._run("force", _payload(item))
+                if result is WriteRefusal.NOT_OWNER:
+                    return result
+                if isinstance(result, WriteRefusal):
+                    self._lost = True  # nothing after a lost event: the gap comes where it is
+                    break
+                self._last_seq = result
+        return await self._run("final", _payload(event), skip=int(self._lost))
+
+    def _record(self, result: int | WriteRefusal) -> None:
+        if isinstance(result, WriteRefusal):
+            self._refusal = result
+        else:
+            self._last_seq = result
+            if self._refusal is not WriteRefusal.NOT_OWNER:
+                self._refusal = None
+
+    def _fail(self) -> None:
+        logger.exception("turn_event_write_error", extra={"key": self._keys.events})
+        if self._refusal is not WriteRefusal.NOT_OWNER:
+            self._refusal = WriteRefusal.UNAVAILABLE
+        self._lost = True
 
     async def _write(self, events: list[BaseEvent]) -> None:
         for event in events:
             if self._refusal is None:
-                self._refusal = await self._run("append", _payload(event))
-            if self._refusal is WriteRefusal.CANCELLED:
+                result = await self._run("append", _payload(event))
+                if not isinstance(result, WriteRefusal):
+                    self._last_seq = result
+                    continue
+                self._refusal = result
+            if self._refusal is WriteRefusal.CANCELLED and len(self._held) < MAX_HELD_EVENTS:
                 self._held.append(event)
-            elif self._refusal is WriteRefusal.UNAVAILABLE:
+            elif self._refusal is not WriteRefusal.NOT_OWNER:
                 self._lost = True
 
     def _arm(self) -> None:
@@ -269,20 +332,32 @@ class TurnEventWriter:
             self._timer = asyncio.create_task(self._tick())
 
     async def _tick(self) -> None:
-        while (deadline := self._batcher.deadline) is not None:
-            await asyncio.sleep(max(0.0, deadline - self._clock()))
-            async with self._lock:
-                await self._write(self._batcher.due(self._clock()))
-        self._timer = None
+        try:
+            while (deadline := self._batcher.deadline) is not None:
+                await asyncio.sleep(max(0.0, deadline - self._clock()))
+                async with self._lock:
+                    await self._write(self._batcher.due(self._clock()))
+        except Exception:
+            self._fail()
+        finally:
+            self._timer = None
+
+    async def _stop_timer(self) -> None:
+        # Called with the lock held, so the timer is not in the middle of a write.
+        timer, self._timer = self._timer, None
+        if timer is not None and timer is not asyncio.current_task():
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
 
     async def _run(
         self, mode: str, payload: str, *, skip: int = 0, first: int = 0
-    ) -> WriteRefusal | None:
+    ) -> int | WriteRefusal:
         keys = self._keys
+        expiry = EVENTS_RETENTION_SECONDS if mode == "final" else self._expiry
         try:
             result = await self._script(
                 keys=[keys.owner, keys.cancel, keys.seq, keys.events],
-                args=[mode, self._token, payload, skip, EVENTS_RETENTION_SECONDS, first],
+                args=[mode, self._token, payload, skip, expiry, first],
             )
         except (redis.exceptions.RedisError, OSError) as error:
             logger.warning(
@@ -296,8 +371,8 @@ class TurnEventWriter:
                 "turn_event_write_refused",
                 extra={"key": keys.events, "mode": mode, "reason": refusal},
             )
-            return WriteRefusal(refusal)
-        return None
+            return refusal
+        return int(result)
 
 
 async def request_cancel(client: aioredis.Redis, keys: TurnKeys) -> bool:
@@ -313,9 +388,23 @@ async def request_cancel(client: aioredis.Redis, keys: TurnKeys) -> bool:
 class TurnPhase(Enum):
     """The state of a turn as a subscriber needs it, read from PostgreSQL by the caller."""
 
-    QUEUED = "queued"  # not claimed yet: its stream does not exist yet
-    ACTIVE = "active"  # running or waiting: its stream must exist
+    QUEUED = "queued"  # not claimed yet: its keys may not exist yet
+    ACTIVE = "active"  # running: the worker took its keys right after the claim
+    WAITING = "waiting"  # waiting for the user: the client reads the question from the turn
     ENDED = "ended"  # terminal
+
+
+@dataclass(frozen=True)
+class TurnView:
+    phase: TurnPhase
+    last_seq: int  # the last number of the turn row
+
+
+class ResyncReason(StrEnum):
+    AHEAD = "ahead"  # the client has a number the turn never gave
+    MISSING = "missing"  # the stream of a running turn is gone
+    GAP = "gap"  # an entry is not the last plus one
+    INCOMPLETE = "incomplete"  # the turn ended and its end cannot be read
 
 
 @dataclass(frozen=True)
@@ -326,22 +415,22 @@ class StreamEvent:
 
 @dataclass(frozen=True)
 class Resync:
-    """The subscription cannot continue: the client reloads the conversation.
+    """The subscription cannot continue: the client reloads the conversation."""
 
-    ``ahead``: the client has a number the stream never gave; ``missing``: the stream of a live
-    turn is gone; ``gap``: an entry is not the last plus one.
-    """
-
-    reason: str
+    reason: ResyncReason
 
     def as_event(self) -> dict[str, Any]:
-        resync = CustomEvent(name=RESYNC_EVENT_NAME, value={"reason": self.reason})
+        resync = CustomEvent(name=RESYNC_EVENT_NAME, value={"reason": self.reason.value})
         return resync.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
+def _text(value: str | bytes) -> str:
+    return value.decode() if isinstance(value, bytes) else value
 
 
 async def _last_number(client: aioredis.Redis, keys: TurnKeys) -> int | None:
     # ``seq`` moves with every entry in the script: it is the stream's last generated id, and it
-    # exists from the claim on, before the first entry.
+    # exists from the start of a segment, before the first entry.
     value = await client.get(keys.seq)
     return None if value is None else int(value)
 
@@ -350,41 +439,50 @@ async def read_events(
     client: aioredis.Redis,
     keys: TurnKeys,
     after: int,
-    phase: Callable[[], Awaitable[TurnPhase]],
+    state: Callable[[], Awaitable[TurnView]],
     *,
     block_seconds: float = SUBSCRIBE_BLOCK_SECONDS,
 ) -> AsyncGenerator[StreamEvent | Resync]:
     """The events after number ``after``: the backlog, then the live entries, with no window
-    between them, until the end of a run. ``phase`` is read between two blocking reads.
+    between them, until the end of a run. ``state`` is read between two blocking reads.
 
-    A client ahead of the stream, the missing stream of a live turn and a gap end with a
-    ``Resync``. The caller checks the authorization of the subscriber.
+    It ends with a ``Resync`` when the client is ahead, when the stream of a running turn is
+    still missing after one more block, at a gap, and when the turn ended without its end event.
+    It ends without one when a waiting or ended turn has nothing more. The caller checks the
+    authorization of the subscriber.
     """
-    last = after
+    if after < 0:
+        raise ValueError("after must be zero or more")
     newest = await _last_number(client, keys)
-    if newest is None:
-        current = await phase()
-        if current is TurnPhase.ENDED:
+    if newest is None or after == newest:
+        view = await state()
+        if newest is None and after > view.last_seq:
+            yield Resync(ResyncReason.AHEAD)
             return
-        if current is TurnPhase.ACTIVE:
-            yield Resync("missing")
+        if view.phase is TurnPhase.ENDED:
+            if after < view.last_seq:
+                yield Resync(ResyncReason.INCOMPLETE)
+            if after <= view.last_seq:
+                return
+        if view.phase is TurnPhase.WAITING:
             return
     elif after > newest:
-        yield Resync("ahead")
+        yield Resync(ResyncReason.AHEAD)
         return
-    ending = False
+    last, missing_once, ending = after, False, False
     while True:
-        # Decoded responses: [[key, [(id, {field: value})]]], or nothing after the block.
+        # [[key, [(id, {field: value})]]], or nothing after the block; bytes without decoding.
         reply: Any = await client.xread(
             {keys.events: f"{last}-0"}, count=READ_COUNT, block=int(block_seconds * 1000)
         )
-        entries: list[tuple[str, dict[str, str]]] = reply[0][1] if reply else []
+        entries: list[tuple[Any, dict[Any, Any]]] = reply[0][1] if reply else []
         for entry_id, fields in entries:
-            seq = int(entry_id.split("-")[0])
+            seq = int(_text(entry_id).split("-")[0])
             if seq != last + 1:
-                yield Resync("gap")
+                yield Resync(ResyncReason.GAP)
                 return
-            event = json.loads(fields[_EVENT_FIELD])
+            raw = fields.get(_EVENT_FIELD, fields.get(_EVENT_FIELD.encode()))
+            event = json.loads(raw)
             event["metadata"] = {**(event.get("metadata") or {}), SEQ_METADATA_KEY: seq}
             last = seq
             yield StreamEvent(seq, event)
@@ -392,11 +490,16 @@ async def read_events(
                 return
         if entries:
             continue
-        if ending:
+        view = await state()
+        if view.phase is TurnPhase.WAITING:
             return
-        current = await phase()
-        if current is TurnPhase.ENDED:
-            ending = True  # one more read: the end is written after the commit
-        elif current is TurnPhase.ACTIVE and await _last_number(client, keys) is None:
-            yield Resync("missing")
-            return
+        if view.phase is TurnPhase.ENDED:
+            if ending:  # one more read was given to an end written after the commit
+                yield Resync(ResyncReason.INCOMPLETE)
+                return
+            ending = True
+        elif view.phase is TurnPhase.ACTIVE and await _last_number(client, keys) is None:
+            if missing_once:
+                yield Resync(ResyncReason.MISSING)
+                return
+            missing_once = True

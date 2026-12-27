@@ -1,9 +1,9 @@
 """A live Redis (or Valkey) for the tests that need one (Keelstone).
 
 The event log of agent turns is tested against a real server: its script, streams and expiries
-cannot be faked faithfully. Those tests call ``require_redis()``: without a reachable server they
-are skipped locally, while the template's end-to-end suite fails on any skip, so CI always runs
-them.
+cannot be faked faithfully. Those tests use ``live_redis()``: without a reachable server they are
+skipped locally, while the checks of a generated project in Keelstone's pipeline fail on any skip.
+Both pipelines, Keelstone's and the generated project's, run a Valkey service for them.
 """
 
 import uuid
@@ -17,9 +17,9 @@ from redis import asyncio as aioredis
 from app.core.config import settings
 
 
-def client() -> aioredis.Redis:
-    """A client as the application builds it (decoded responses)."""
-    return aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+def client(*, decode: bool = True) -> aioredis.Redis:
+    """A client as the application builds it (decoded responses), or one that returns bytes."""
+    return aioredis.from_url(settings.REDIS_URL, decode_responses=decode)
 
 
 async def reachable() -> bool:

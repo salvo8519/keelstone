@@ -174,8 +174,9 @@ security, which today refuses a turn the database refuses).
   its `parentRunId` is the run of the previous segment, `threadId` is the conversation, and the
   turn id, the segment and the sequence number are in the event metadata. This amends 0002,
   where the run was the turn.
-- **Keys**, all under `agent:<organization>:turn:<turn>:`: `events` (the stream), `owner`,
-  `seq` and `cancel`.
+- **Keys**, all under `agent:{<organization>:turn:<turn>}:`: `events` (the stream), `owner`,
+  `seq` and `cancel`. The braces are a hash tag: the keys of a turn share one slot, so the
+  script also runs on a Redis Cluster.
 - **One script writes.** Every append is a Lua script that checks that `owner` holds the
   caller's token and that `cancel` does not exist, increments `seq`, and adds the entry with
   the id `<seq>-0`. The token of a worker is its attempt. Whoever wins a terminal transition in
@@ -185,10 +186,16 @@ security, which today refuses a turn the database refuses).
 - **Delta batching.** Consecutive text, thinking and tool argument deltas of the same part are
   joined into one event, flushed every 50 milliseconds, at 2,000 characters, or before any
   other event. Batching joins and never drops or cuts: the concatenation of the deltas equals
-  the stored text. A turn writes at most 20 delta events a second.
+  the stored text. A turn writes at most 20 delta events a second. Precision: each part has
+  its own buffer, and the buffers are flushed together, at most 20 times a second; 2,000
+  characters flush only when that rate allows.
 - **Retention.** A stream is never trimmed. Its keys expire as a whole 15 minutes after the
   turn enters a wait or a terminal state, and the expiry is removed when a continuation starts.
   A continuation whose keys have expired starts `seq` from the last number of the turn row.
+  Precision: instead of no expiry, a running segment gives its keys a safety expiry (the time
+  budget left, a margin and the retention), renewed by each write, so the keys of a turn whose
+  terminal event was never written still expire. The worker takes the keys right after its
+  claim.
 - **Memory.** Valkey runs with a memory limit and the `noeviction` policy. A full instance
   refuses new writes and evicts nothing, so sessions and rate limit counters are kept and a
   turn completes without a live view; its answer is in PostgreSQL. A stream that is missing

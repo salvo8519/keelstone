@@ -5,16 +5,19 @@ expiries and the resume read are tested against a live Redis or Valkey (``tests/
 """
 
 import asyncio
+import itertools
 import json
-from collections.abc import AsyncIterator, Sequence
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any
 
 import pytest
-import redis.exceptions
 from ag_ui.core import (
     BaseEvent,
     CustomEvent,
+    EventType,
     ReasoningMessageContentEvent,
+    RunErrorEvent,
     RunFinishedEvent,
     RunStartedEvent,
     TextMessageContentEvent,
@@ -25,27 +28,33 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from redis import asyncio as aioredis
 
+from app.services import turn_events
 from app.services.turn_events import (
     DELTA_FLUSH_CHARACTERS,
     DELTA_FLUSH_SECONDS,
     EVENTS_RETENTION_SECONDS,
+    KEYS_EXPIRY_MARGIN_SECONDS,
     RESYNC_EVENT_NAME,
     DeltaBatcher,
     Resync,
+    ResyncReason,
     StreamEvent,
     TurnEventWriter,
     TurnKeys,
     TurnPhase,
+    TurnView,
     WriteRefusal,
     read_events,
     request_cancel,
     turn_keys,
 )
-from tests.redis_server import full_instance, live_redis, namespace
+from tests.redis_server import client, full_instance, live_redis, namespace
 
 pytestmark = pytest.mark.anyio
 
 BLOCK = 0.1  # seconds of one blocking read in these tests
+BUDGET = 300  # seconds of running time left to a segment in these tests
+END = RunFinishedEvent(thread_id="t", run_id="r")
 
 
 # --- Batching, without a server ----------------------------------------------------------
@@ -55,15 +64,19 @@ def text(part: str, delta: str) -> TextMessageContentEvent:
     return TextMessageContentEvent(message_id=part, delta=delta)
 
 
+def args(part: str, delta: str) -> ToolCallArgsEvent:
+    return ToolCallArgsEvent(tool_call_id=part, delta=delta)
+
+
 def other(name: str = "step") -> BaseEvent:
     return ToolCallStartEvent(tool_call_id=name, tool_call_name=name)
 
 
 def delta_of(event: BaseEvent) -> tuple[str, str] | None:
     if isinstance(event, TextMessageContentEvent | ReasoningMessageContentEvent):
-        return f"{event.type}:{event.message_id}", event.delta
+        return f"{EventType(event.type).value}:{event.message_id}", event.delta
     if isinstance(event, ToolCallArgsEvent):
-        return f"{event.type}:{event.tool_call_id}", event.delta
+        return f"{EventType(event.type).value}:{event.tool_call_id}", event.delta
     return None
 
 
@@ -71,21 +84,18 @@ def deltas(events: Sequence[BaseEvent]) -> list[str]:
     return [delta[1] for event in events if (delta := delta_of(event)) is not None]
 
 
-def seqs(items: Sequence[StreamEvent | Resync]) -> list[int]:
-    return [item.seq for item in items if isinstance(item, StreamEvent)]
-
-
-def joined(events: list[BaseEvent]) -> list[tuple[str, str] | BaseEvent]:
-    """Consecutive deltas of the same part merged: the stream a reader reconstructs."""
-    out: list[tuple[str, str] | BaseEvent] = []
+def shape(events: Sequence[BaseEvent]) -> list[dict[str, str] | BaseEvent]:
+    """What a reader rebuilds: between two other events, the text of each part."""
+    out: list[dict[str, str] | BaseEvent] = []
     for event in events:
         delta = delta_of(event)
         if delta is None:
             out.append(event)
-        elif out and isinstance(out[-1], tuple) and out[-1][0] == delta[0]:
-            out[-1] = (delta[0], out[-1][1] + delta[1])
-        else:
-            out.append(delta)
+            continue
+        texts = out[-1] if out and isinstance(out[-1], dict) else {}
+        if texts is not (out[-1] if out else None):
+            out.append(texts)
+        texts[delta[0]] = texts.get(delta[0], "") + delta[1]
     return out
 
 
@@ -95,11 +105,11 @@ _delta = st.builds(
         if kind == 0
         else ReasoningMessageContentEvent(message_id=part, delta=value)
         if kind == 1
-        else ToolCallArgsEvent(tool_call_id=part, delta=value)
+        else args(part, value)
     ),
     st.integers(0, 2),
     st.sampled_from(["a", "b"]),
-    st.text(min_size=1, max_size=900),
+    st.text(min_size=1, max_size=1500),
 )
 _step = st.one_of(
     _delta.map(lambda event: ("add", event)),
@@ -111,52 +121,69 @@ _step = st.one_of(
 @settings(max_examples=300, deadline=None)
 @given(st.lists(_step, max_size=60))
 def test_batched_deltas_join_to_the_full_text(steps: list[tuple[str, Any]]) -> None:
-    """Acceptance: for any deltas and flush points, the batched events carry the same text,
-    in the same order, with every other event in its place."""
+    """Acceptance: for any deltas and flush points, the batched events carry the same text of
+    every part, with every other event in its place, and delta flushes keep the rate."""
     batcher = DeltaBatcher()
-    now, given_events, written = 0.0, [], []
+    now, given_events, written, flushed_at = 0.0, [], [], []
     for action, value in steps:
         if action == "tick":
             now += value
-            written += batcher.due(now)
+            out = batcher.due(now)
         else:
             given_events.append(value)
-            written += batcher.add(value, now)
+            out = batcher.add(value, now)
+        written += out
+        if out and delta_of(out[-1]) is not None:  # a flush not forced by another event
+            flushed_at.append(now)
     written += batcher.drain()
-    assert joined(written) == joined(given_events)
-    for event in written:  # never cut: only whole deltas are joined
-        delta = delta_of(event)
-        assert delta is None or delta[1]
+    assert shape(written) == shape(given_events)
+    assert all(deltas(written))  # never an empty or cut piece
+    gaps = [later - earlier for earlier, later in itertools.pairwise(flushed_at)]
+    assert all(gap >= DELTA_FLUSH_SECONDS - 1e-9 for gap in gaps)
 
 
-def test_a_batch_is_flushed_at_the_character_limit_and_never_cut() -> None:
+def test_a_large_batch_waits_for_the_rate_and_is_never_cut() -> None:
     batcher = DeltaBatcher()
-    assert len(batcher.add(text("m", "first"), 0.0)) == 1  # after a pause a delta goes at once
-    assert batcher.add(text("m", "x" * (DELTA_FLUSH_CHARACTERS - 1)), 0.0) == []
-    flushed = batcher.add(text("m", "yy"), 0.0)
-    assert deltas(flushed) == ["x" * (DELTA_FLUSH_CHARACTERS - 1) + "yy"]
-    huge = "z" * (3 * DELTA_FLUSH_CHARACTERS)
-    assert deltas(batcher.add(text("m", huge), 0.0)) == [huge]
+    huge = "z" * (DELTA_FLUSH_CHARACTERS + 500)
+    assert deltas(batcher.add(text("m", huge), 0.0)) == [huge]  # the rate allows: at once
+    assert batcher.add(text("m", huge), 0.01) == []  # over the size, but not before the rate
+    assert batcher.due(DELTA_FLUSH_SECONDS - 0.001) == []
+    assert deltas(batcher.due(DELTA_FLUSH_SECONDS)) == [huge]
 
 
-def test_deltas_are_flushed_on_the_interval_and_before_any_other_event() -> None:
+def test_small_deltas_wait_for_the_interval() -> None:
     batcher = DeltaBatcher()
-    assert len(batcher.add(text("m", "a"), 0.0)) == 1  # the first delta goes at once
-    assert batcher.add(text("m", "b"), 0.01) == []
-    assert batcher.due(DELTA_FLUSH_SECONDS / 2) == []
+    assert batcher.add(text("m", "a"), 0.0) == []
     assert batcher.deadline == pytest.approx(DELTA_FLUSH_SECONDS)
-    assert deltas(batcher.due(DELTA_FLUSH_SECONDS)) == ["b"]
-    batcher.add(text("m", "c"), DELTA_FLUSH_SECONDS + 0.01)
-    flushed = batcher.add(other(), DELTA_FLUSH_SECONDS + 0.02)
-    assert [type(event) for event in flushed] == [TextMessageContentEvent, ToolCallStartEvent]
+    assert batcher.add(text("m", "b"), 0.02) == []
+    assert deltas(batcher.due(DELTA_FLUSH_SECONDS)) == ["ab"]
 
 
-def test_timed_flushes_stay_within_twenty_a_second() -> None:
-    batcher, now, flushes = DeltaBatcher(), 0.0, 0
-    while now < 1.0:
-        flushes += len(batcher.add(text("m", "t"), now)) + len(batcher.due(now))
-        now += 0.001
+def test_alternating_parts_are_flushed_together_within_the_rate() -> None:
+    batcher, flushes, written = DeltaBatcher(), 0, []
+    for step in range(1000):
+        now = step / 1000
+        for out in (batcher.add(args("ab"[step % 2], "x" * 300), now), batcher.due(now)):
+            flushes += bool(out)
+            written += out
+    written += batcher.drain()
     assert flushes <= round(1 / DELTA_FLUSH_SECONDS) + 1
+    assert shape(written) == [
+        {"TOOL_CALL_ARGS:a": "x" * 150_000, "TOOL_CALL_ARGS:b": "x" * 150_000}
+    ]
+
+
+def test_every_buffer_is_flushed_before_another_event() -> None:
+    batcher = DeltaBatcher()
+    batcher.add(args("a", "1"), 0.0)
+    batcher.add(text("m", "2"), 0.0)
+    batcher.add(args("a", "3"), 0.0)
+    flushed = batcher.add(other(), 0.01)
+    assert [delta_of(event) for event in flushed[:2]] == [
+        ("TOOL_CALL_ARGS:a", "13"),
+        ("TEXT_MESSAGE_CONTENT:m", "2"),
+    ]
+    assert isinstance(flushed[2], ToolCallStartEvent)
 
 
 # --- The log on a live server ------------------------------------------------------------
@@ -175,10 +202,10 @@ async def keys(server: aioredis.Redis) -> AsyncIterator[TurnKeys]:
     await server.delete(made.events, made.owner, made.seq, made.cancel)
 
 
-def test_keys_are_namespaced_by_organization() -> None:
+def test_keys_are_namespaced_by_organization_in_one_slot() -> None:
     organization, turn = namespace(), namespace()
     made = turn_keys(organization, turn)
-    prefix = f"agent:{organization}:turn:{turn}:"
+    prefix = f"agent:{{{organization}:turn:{turn}}}:"
     assert (made.events, made.owner, made.seq, made.cancel) == (
         prefix + "events",
         prefix + "owner",
@@ -187,21 +214,35 @@ def test_keys_are_namespaced_by_organization() -> None:
     )
 
 
-async def started(server: aioredis.Redis, keys: TurnKeys, token: str = "1") -> TurnEventWriter:
+async def started(
+    server: aioredis.Redis, keys: TurnKeys, token: str = "1", last: int = 0
+) -> TurnEventWriter:
     writer = TurnEventWriter(server, keys, token)
-    assert await writer.start(last_seq=0) is None
+    assert await writer.start(last_seq=last, budget_seconds=BUDGET) is None
     return writer
 
 
+def view(phase: TurnPhase, last_seq: int = 0) -> Callable[[], Awaitable[TurnView]]:
+    async def current() -> TurnView:
+        return TurnView(phase, last_seq)
+
+    return current
+
+
 async def collect(
-    server: aioredis.Redis, keys: TurnKeys, after: int, phase: TurnPhase = TurnPhase.ENDED
+    server: aioredis.Redis,
+    keys: TurnKeys,
+    after: int,
+    phase: TurnPhase = TurnPhase.ENDED,
+    last_seq: int = 0,
 ) -> list[StreamEvent | Resync]:
     """Every item a subscriber reads, by default from a turn that has ended."""
+    stream = read_events(server, keys, after, view(phase, last_seq), block_seconds=BLOCK)
+    return [item async for item in stream]
 
-    async def current() -> TurnPhase:
-        return phase
 
-    return [item async for item in read_events(server, keys, after, current, block_seconds=BLOCK)]
+def seqs(items: Sequence[StreamEvent | Resync]) -> list[int]:
+    return [item.seq for item in items if isinstance(item, StreamEvent)]
 
 
 async def test_a_writer_without_the_owner_token_writes_nothing(
@@ -211,9 +252,23 @@ async def test_a_writer_without_the_owner_token_writes_nothing(
     stale = TurnEventWriter(server, keys, "1")
     assert await stale.emit(other()) is WriteRefusal.NOT_OWNER
     assert await stale.emit(other()) is WriteRefusal.NOT_OWNER
-    assert await stale.finish(RunFinishedEvent(thread_id="t", run_id="r")) is WriteRefusal.NOT_OWNER
+    assert await stale.finish(END) is WriteRefusal.NOT_OWNER
     assert await server.xlen(keys.events) == 0
     assert await server.get(keys.seq) == "0"
+
+
+async def test_the_winner_of_a_terminal_transition_takes_the_turn(
+    server: aioredis.Redis, keys: TurnKeys
+) -> None:
+    worker = await started(server, keys, token="1")
+    await worker.emit(other())
+    sweep = await started(server, keys, token="sweep-1", last=1)
+    assert await sweep.finish(RunErrorEvent(message="interrupted", code="turn_interrupted")) == 2
+    await worker.emit(text("m", "late"))  # buffered: the loser learns of it at its finish
+    assert await worker.finish(END) is WriteRefusal.NOT_OWNER
+    assert await worker.emit(other()) is WriteRefusal.NOT_OWNER
+    assert seqs(await collect(server, keys, 0, last_seq=2)) == [1, 2]
+    assert await server.xlen(keys.events) == 2
 
 
 async def test_a_cancel_stops_the_writer_and_its_terminal_event_keeps_the_text(
@@ -224,10 +279,10 @@ async def test_a_cancel_stops_the_writer_and_its_terminal_event_keeps_the_text(
     await request_cancel(server, keys)
     assert await writer.emit(other()) is WriteRefusal.CANCELLED
     assert await server.xlen(keys.events) == 1
-    # The deltas refused after the stop are written with the terminal event, not lost.
+    # What is refused after the stop is written with the terminal event, not lost.
     assert await writer.emit(text("m", "partial")) is WriteRefusal.CANCELLED
-    assert await writer.finish(RunFinishedEvent(thread_id="t", run_id="r")) is None
-    items = await collect(server, keys, 0)
+    assert await writer.finish(END) == 4
+    items = await collect(server, keys, 0, last_seq=4)
     assert [item.event["type"] for item in items if isinstance(item, StreamEvent)] == [
         "TOOL_CALL_START",
         "TOOL_CALL_START",
@@ -236,13 +291,25 @@ async def test_a_cancel_stops_the_writer_and_its_terminal_event_keeps_the_text(
     ]
 
 
+async def test_events_held_after_a_stop_are_bounded(
+    server: aioredis.Redis, keys: TurnKeys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(turn_events, "MAX_HELD_EVENTS", 2)
+    writer = await started(server, keys)
+    await request_cancel(server, keys)
+    for _ in range(5):
+        await writer.emit(other())
+    assert await writer.finish(END) == 4  # two held, one number skipped for the rest
+    assert (await collect(server, keys, 0, last_seq=4))[-1] == Resync(ResyncReason.GAP)
+
+
 async def test_sequence_numbers_are_contiguous_across_writers(
     server: aioredis.Redis, keys: TurnKeys
 ) -> None:
     first, second = await started(server, keys), TurnEventWriter(server, keys, "1")
     await asyncio.gather(*(writer.emit(other()) for writer in (first, second) for _ in range(50)))
-    items = await collect(server, keys, 0)
-    assert seqs(items) == list(range(1, 101))
+    assert seqs(await collect(server, keys, 0, last_seq=100)) == list(range(1, 101))
+    assert max(first.last_seq or 0, second.last_seq or 0) == 100
 
 
 async def test_deltas_through_the_log_equal_the_full_text(
@@ -253,8 +320,9 @@ async def test_deltas_through_the_log_equal_the_full_text(
     for piece in pieces:
         await writer.emit(text("m", piece))
         await asyncio.sleep(0)
-    await writer.finish(RunFinishedEvent(thread_id="t", run_id="r"))
-    items = await collect(server, keys, 0)
+    last = await writer.finish(END)
+    assert isinstance(last, int)
+    items = await collect(server, keys, 0, last_seq=last)
     written = [
         item.event["delta"]
         for item in items
@@ -264,20 +332,85 @@ async def test_deltas_through_the_log_equal_the_full_text(
     assert len(written) < len(pieces)  # joined, not one event per token
 
 
+async def test_closing_while_the_timer_writes_loses_nothing(
+    server: aioredis.Redis, keys: TurnKeys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = await started(server, keys)
+    run = writer._run
+    in_flight = asyncio.Event()
+
+    async def slow(mode: str, payload: str, **options: int) -> int | WriteRefusal:
+        if mode == "append":
+            in_flight.set()
+            await asyncio.sleep(0.2)
+        return await run(mode, payload, **options)
+
+    monkeypatch.setattr(writer, "_run", slow)
+    await writer.emit(text("m", "kept by the timer"))
+    await asyncio.wait_for(in_flight.wait(), 1)  # the timer has taken the batch
+    assert await writer.finish(END) == 2
+    items = await collect(server, keys, 0, last_seq=2)
+    assert [item.event.get("delta") for item in items if isinstance(item, StreamEvent)] == [
+        "kept by the timer",
+        None,
+    ]
+
+
+async def test_an_unexpected_error_does_not_raise_and_leaves_a_gap(
+    server: aioredis.Redis, keys: TurnKeys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = await started(server, keys)
+    await writer.emit(other())
+    run = writer._run
+
+    async def broken(mode: str, payload: str, **options: int) -> int | WriteRefusal:
+        if mode == "append":
+            raise ValueError("unexpected")
+        return await run(mode, payload, **options)
+
+    monkeypatch.setattr(writer, "_run", broken)
+    assert await writer.emit(other()) is WriteRefusal.UNAVAILABLE
+    assert await writer.finish(END) == 3
+    assert (await collect(server, keys, 0, last_seq=3))[-1] == Resync(ResyncReason.GAP)
+
+
+async def test_an_unexpected_error_of_the_timer_does_not_raise(
+    server: aioredis.Redis, keys: TurnKeys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = await started(server, keys)
+
+    async def broken(mode: str, payload: str, **options: int) -> int | WriteRefusal:
+        raise ValueError("unexpected")
+
+    monkeypatch.setattr(writer, "_run", broken)
+    assert await writer.emit(text("m", "by the timer")) is None
+    await asyncio.sleep(3 * DELTA_FLUSH_SECONDS)
+    assert writer.refusal is WriteRefusal.UNAVAILABLE
+
+
 async def test_resume_from_any_number_returns_exactly_the_rest(
     server: aioredis.Redis, keys: TurnKeys
 ) -> None:
     writer = await started(server, keys)
     for index in range(9):
         await writer.emit(CustomEvent(name="keelstone.test", value=index))
-    await writer.finish(RunFinishedEvent(thread_id="t", run_id="r"))
-    for after in range(11):
-        items = await collect(server, keys, after)
+    await writer.finish(END)
+    for after in range(10):
+        items = await collect(server, keys, after, last_seq=10)
         events = [item for item in items if isinstance(item, StreamEvent)]
         assert events == items
         assert seqs(events) == list(range(after + 1, 11))
-        if events:
-            assert events[-1].event["metadata"]["seq"] == 10
+        assert events[-1].event["metadata"]["seq"] == 10
+
+
+async def test_an_ended_turn_read_from_its_last_number_closes_at_once(
+    server: aioredis.Redis, keys: TurnKeys
+) -> None:
+    writer = await started(server, keys)
+    await writer.finish(END)
+    began = time.monotonic()
+    assert await collect(server, keys, 1, last_seq=1) == []
+    assert time.monotonic() - began < BLOCK
 
 
 async def test_no_entry_is_missed_or_repeated_while_the_subscriber_reconnects(
@@ -290,15 +423,13 @@ async def test_no_entry_is_missed_or_repeated_while_the_subscriber_reconnects(
         for index in range(total - 1):
             await writer.emit(CustomEvent(name="keelstone.test", value=index))
             await asyncio.sleep(0.001)
-        await writer.finish(RunFinishedEvent(thread_id="t", run_id="r"))
-
-    async def current() -> TurnPhase:
-        return TurnPhase.ACTIVE
+        await writer.finish(END)
 
     producer = asyncio.create_task(produce())
     seen: list[int] = []
     while not seen or seen[-1] < total:
-        stream = read_events(server, keys, seen[-1] if seen else 0, current, block_seconds=BLOCK)
+        after = seen[-1] if seen else 0
+        stream = read_events(server, keys, after, view(TurnPhase.ACTIVE), block_seconds=BLOCK)
         async for item in stream:  # disconnect after a few events, then resume
             assert isinstance(item, StreamEvent)
             seen.append(item.seq)
@@ -314,20 +445,50 @@ async def test_a_client_ahead_of_the_stream_gets_resync(
 ) -> None:
     writer = await started(server, keys)
     await writer.emit(other())
-    items = await collect(server, keys, 5, TurnPhase.ACTIVE)
-    assert items == [Resync("ahead")]
-    assert Resync("ahead").as_event() == {
+    assert await collect(server, keys, 5, TurnPhase.ACTIVE) == [Resync(ResyncReason.AHEAD)]
+    assert Resync(ResyncReason.AHEAD).as_event() == {
         "type": "CUSTOM",
         "name": RESYNC_EVENT_NAME,
         "value": {"reason": "ahead"},
     }
 
 
-async def test_a_missing_stream_gets_resync_only_while_the_turn_is_live(
+async def test_a_client_ahead_of_the_turn_row_gets_resync_without_a_stream(
     server: aioredis.Redis, keys: TurnKeys
 ) -> None:
-    assert await collect(server, keys, 3, TurnPhase.ACTIVE) == [Resync("missing")]
-    assert await collect(server, keys, 3, TurnPhase.ENDED) == []
+    assert await collect(server, keys, 4, TurnPhase.QUEUED, last_seq=3) == [
+        Resync(ResyncReason.AHEAD)
+    ]
+
+
+async def test_a_missing_stream(server: aioredis.Redis, keys: TurnKeys) -> None:
+    # A live turn: resync after one more block (the worker takes the keys right after its claim).
+    began = time.monotonic()
+    assert await collect(server, keys, 3, TurnPhase.ACTIVE, last_seq=3) == [
+        Resync(ResyncReason.MISSING)
+    ]
+    assert time.monotonic() - began >= BLOCK
+    # A waiting turn: the client reads the question from the turn, not a resync.
+    assert await collect(server, keys, 3, TurnPhase.WAITING, last_seq=3) == []
+    # An ended turn: nothing more to read, or a reload when the client has not got the end.
+    assert await collect(server, keys, 3, TurnPhase.ENDED, last_seq=3) == []
+    assert await collect(server, keys, 2, TurnPhase.ENDED, last_seq=3) == [
+        Resync(ResyncReason.INCOMPLETE)
+    ]
+
+
+async def test_a_live_turn_whose_keys_appear_within_a_block_is_read(
+    server: aioredis.Redis, keys: TurnKeys
+) -> None:
+    async def claim() -> None:
+        await asyncio.sleep(BLOCK / 2)
+        writer = await started(server, keys)
+        await writer.finish(END)
+
+    task = asyncio.create_task(claim())
+    items = await collect(server, keys, 0, TurnPhase.ACTIVE)
+    await task
+    assert seqs(items) == [1]
 
 
 async def test_a_queued_turn_is_read_once_its_writer_starts(
@@ -336,7 +497,7 @@ async def test_a_queued_turn_is_read_once_its_writer_starts(
     async def later() -> None:
         await asyncio.sleep(2 * BLOCK)
         writer = await started(server, keys)
-        await writer.finish(RunFinishedEvent(thread_id="t", run_id="r"))
+        await writer.finish(END)
 
     task = asyncio.create_task(later())
     items = await collect(server, keys, 0, TurnPhase.QUEUED)
@@ -349,43 +510,77 @@ async def test_a_gap_is_refused(server: aioredis.Redis, keys: TurnKeys) -> None:
     await writer.emit(other())
     await server.xadd(keys.events, {"event": json.dumps({"type": "RAW"})}, id="3-0")
     await server.set(keys.seq, 3)
-    items = await collect(server, keys, 0)
+    items = await collect(server, keys, 0, last_seq=3)
     assert [type(item) for item in items] == [StreamEvent, Resync]
-    assert items[-1] == Resync("gap")
+    assert items[-1] == Resync(ResyncReason.GAP)
 
 
-async def test_the_state_is_read_between_blocks_and_an_ended_turn_ends_the_read(
+async def test_an_ended_turn_without_its_end_event_gets_resync(
     server: aioredis.Redis, keys: TurnKeys
 ) -> None:
     writer = await started(server, keys)
     await writer.emit(other())
-    phases = iter([TurnPhase.ACTIVE, TurnPhase.ENDED])
+    phases = iter([TurnPhase.ACTIVE, TurnPhase.ENDED, TurnPhase.ENDED])
 
-    async def current() -> TurnPhase:
-        return next(phases)
+    async def current() -> TurnView:
+        return TurnView(next(phases), 1)
 
     items = [item async for item in read_events(server, keys, 0, current, block_seconds=BLOCK)]
+    assert items[-1] == Resync(ResyncReason.INCOMPLETE)
     assert seqs(items) == [1]
 
 
-async def test_keys_expire_after_the_end_and_a_continuation_removes_the_expiry(
+async def test_a_waiting_turn_ends_the_read_when_nothing_is_new(
     server: aioredis.Redis, keys: TurnKeys
 ) -> None:
     writer = await started(server, keys)
+    await writer.emit(other())
+    assert seqs(await collect(server, keys, 0, TurnPhase.WAITING, last_seq=1)) == [1]
+
+
+async def test_a_negative_number_is_refused(server: aioredis.Redis, keys: TurnKeys) -> None:
+    with pytest.raises(ValueError, match="after"):
+        await collect(server, keys, -1)
+
+
+async def test_a_client_without_decoded_responses_reads_the_same(
+    server: aioredis.Redis, keys: TurnKeys
+) -> None:
+    writer = await started(server, keys)
+    await writer.emit(text("m", "accents: perch\u00e9"))
+    await writer.finish(END)
+    raw = client(decode=False)
+    try:
+        stream = read_events(raw, keys, 0, view(TurnPhase.ENDED, 2), block_seconds=BLOCK)
+        assert [item async for item in stream] == await collect(server, keys, 0, last_seq=2)
+    finally:
+        await raw.aclose()
+
+
+async def test_keys_carry_a_safety_expiry_while_running_and_the_retention_after_the_end(
+    server: aioredis.Redis, keys: TurnKeys
+) -> None:
+    safety = BUDGET + KEYS_EXPIRY_MARGIN_SECONDS + EVENTS_RETENTION_SECONDS
+    writer = await started(server, keys)
     await writer.emit(RunStartedEvent(thread_id="t", run_id="r"))
+    for key in (keys.events, keys.seq, keys.owner):
+        assert safety - 5 <= await server.ttl(key) <= safety
+    await server.expire(keys.events, 10)
+    await writer.emit(other())  # each write renews it
+    assert await server.ttl(keys.events) > safety - 5
+
     await request_cancel(server, keys)
-    assert await writer.finish(RunFinishedEvent(thread_id="t", run_id="r")) is None
+    assert await writer.finish(END) == 3
     for key in (keys.events, keys.seq, keys.cancel):
         assert EVENTS_RETENTION_SECONDS - 5 <= await server.ttl(key) <= EVENTS_RETENTION_SECONDS
     assert not await server.exists(keys.owner)  # nobody writes after the end
     await server.delete(keys.cancel)
 
-    continuation = TurnEventWriter(server, keys, "2")
-    assert await continuation.start(last_seq=2) is None
-    assert await server.ttl(keys.events) == -1
-    assert await server.ttl(keys.seq) == -1
+    continuation = await started(server, keys, token="2", last=3)
+    assert continuation.last_seq == 3
+    assert await server.ttl(keys.events) > EVENTS_RETENTION_SECONDS
     assert await continuation.emit(other()) is None
-    assert await server.get(keys.seq) == "3"
+    assert continuation.last_seq == 4
 
 
 async def test_a_continuation_after_the_expiry_continues_the_sequence(
@@ -393,17 +588,25 @@ async def test_a_continuation_after_the_expiry_continues_the_sequence(
 ) -> None:
     writer = await started(server, keys)
     await writer.emit(other())
-    await writer.finish(RunFinishedEvent(thread_id="t", run_id="r"))
+    wait_event = await writer.finish(END)
+    assert wait_event == 2
     for key in (keys.events, keys.seq):
         await server.pexpire(key, 1)
     await asyncio.sleep(0.05)
     assert not await server.exists(keys.events, keys.seq)
 
-    continuation = TurnEventWriter(server, keys, "2")
-    assert await continuation.start(last_seq=2) is None
-    await continuation.emit(other())
-    items = await collect(server, keys, 2)
-    assert seqs(items) == [3]
+    async def continue_later() -> None:
+        await asyncio.sleep(BLOCK / 2)
+        continuation = await started(server, keys, token="2", last=2)
+        await continuation.emit(RunStartedEvent(thread_id="t", run_id="r2"))
+        await continuation.finish(END)
+
+    task = asyncio.create_task(continue_later())
+    items = await collect(server, keys, 2, TurnPhase.QUEUED, last_seq=2)
+    await task
+    assert seqs(items) == [3, 4]
+    assert isinstance(items[0], StreamEvent)
+    assert items[0].event["type"] == "RUN_STARTED"
 
 
 async def test_a_full_instance_refuses_the_write_without_raising(
@@ -414,11 +617,8 @@ async def test_a_full_instance_refuses_the_write_without_raising(
     async with full_instance(server):
         assert await writer.emit(other()) is WriteRefusal.UNAVAILABLE
         assert await writer.emit(other()) is WriteRefusal.UNAVAILABLE  # dark for the segment
-        # The terminal event cannot be stored, but the keys still get their expiry.
-        assert (
-            await writer.finish(RunFinishedEvent(thread_id="t", run_id="r"))
-            is WriteRefusal.UNAVAILABLE
-        )
+        # The terminal event cannot be stored, but the keys still get their retention.
+        assert await writer.finish(END) is WriteRefusal.UNAVAILABLE
     assert await server.xlen(keys.events) == 1
     assert 0 < await server.ttl(keys.events) <= EVENTS_RETENTION_SECONDS
 
@@ -430,22 +630,18 @@ async def test_lost_events_leave_a_gap_that_readers_refuse(
     await writer.emit(other())
     async with full_instance(server):
         assert await writer.emit(other()) is WriteRefusal.UNAVAILABLE
-    assert await writer.finish(RunFinishedEvent(thread_id="t", run_id="r")) is None
-    items = await collect(server, keys, 0)
-    assert items[-1] == Resync("gap")
+    assert await writer.finish(END) == 3
+    assert (await collect(server, keys, 0, last_seq=3))[-1] == Resync(ResyncReason.GAP)
 
 
-async def test_an_unreachable_server_does_not_raise_into_the_turn(keys: TurnKeys) -> None:
+async def test_an_unreachable_server_does_not_raise_into_the_turn() -> None:
     unreachable = aioredis.from_url("redis://127.0.0.1:9/0", decode_responses=True)
+    keys = turn_keys(namespace(), namespace())
     try:
         writer = TurnEventWriter(unreachable, keys, "1")
-        assert await writer.start(last_seq=0) is WriteRefusal.UNAVAILABLE
+        assert await writer.start(last_seq=0, budget_seconds=BUDGET) is WriteRefusal.UNAVAILABLE
         assert await writer.emit(other()) is WriteRefusal.UNAVAILABLE
-        assert (
-            await writer.finish(RunFinishedEvent(thread_id="t", run_id="r"))
-            is WriteRefusal.UNAVAILABLE
-        )
+        assert await writer.finish(END) is WriteRefusal.UNAVAILABLE
+        assert await request_cancel(unreachable, keys) is False
     finally:
         await unreachable.aclose()
-    with pytest.raises(redis.exceptions.ConnectionError):
-        await unreachable.ping()

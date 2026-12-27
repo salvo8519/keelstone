@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: a660f2af3878
+source_hash: 5c778547ef11
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -197,8 +197,9 @@ scritto sotto row level security, che oggi rifiuta un turno che il database rifi
   `runId` è nuovo, il suo `parentRunId` è la run del segmento precedente, `threadId` è la
   conversazione, e l'id del turno, il segmento e il numero di sequenza sono nei metadati
   dell'evento. Questo modifica la 0002, dove la run era il turno.
-- **Chiavi**, tutte sotto `agent:<organization>:turn:<turn>:`: `events` (il flusso), `owner`,
-  `seq` e `cancel`.
+- **Chiavi**, tutte sotto `agent:{<organization>:turn:<turn>}:`: `events` (il flusso), `owner`,
+  `seq` e `cancel`. Le parentesi graffe sono un hash tag: le chiavi di un turno stanno in un solo
+  slot, quindi lo script gira anche su un Redis Cluster.
 - **Scrive un solo script.** Ogni aggiunta è uno script Lua che verifica che `owner` contenga
   il token del chiamante e che `cancel` non esista, incrementa `seq` e aggiunge la voce con
   l'id `<seq>-0`. Il token di un worker è il suo tentativo. Chi vince una transizione terminale
@@ -209,11 +210,17 @@ scritto sotto row level security, che oggi rifiuta un turno che il database rifi
   strumento della stessa parte sono uniti in un solo evento, emesso ogni 50 millisecondi, a
   2.000 caratteri, o prima di qualunque altro evento. Il raggruppamento unisce e non scarta né
   taglia mai: la concatenazione dei delta è uguale al testo salvato. Un turno scrive al più 20
-  eventi delta al secondo.
+  eventi delta al secondo. Precisazione: ogni parte ha il suo buffer, e i buffer sono emessi
+  insieme, al più 20 volte al secondo; i 2.000 caratteri fanno emettere solo quando quel ritmo
+  lo consente.
 - **Conservazione.** Un flusso non viene mai sfoltito. Le sue chiavi scadono per intero 15
   minuti dopo che il turno entra in un'attesa o in uno stato terminale, e la scadenza è rimossa
   quando parte una continuazione. Una continuazione le cui chiavi sono scadute fa ripartire
-  `seq` dall'ultimo numero della riga del turno.
+  `seq` dall'ultimo numero della riga del turno. Precisazione: invece di nessuna scadenza, un
+  segmento in esecuzione dà alle sue chiavi una scadenza di sicurezza (il tempo di budget
+  rimasto, un margine e la conservazione), rinnovata a ogni scrittura, così le chiavi di un turno
+  il cui evento terminale non è mai stato scritto scadono comunque. Il worker prende le chiavi
+  subito dopo la presa in carico.
 - **Memoria.** Valkey gira con un limite di memoria e la policy `noeviction`. Un'istanza piena
   rifiuta le nuove scritture e non elimina nulla: sessioni e contatori dei limiti di frequenza
   restano, e un turno si completa senza vista dal vivo; la sua risposta è in PostgreSQL. Un
