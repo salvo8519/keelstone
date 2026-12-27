@@ -59,9 +59,11 @@ MESSAGE_STATUS_CONSTRAINT = "status"
 MESSAGE_STATUS_CHECK = f"status IN {sql_list(MessageStatus)}"
 # One turn per conversation that is not terminal: the index refuses a second one.
 OPEN_TURN_INDEX = "agent_turns_open_conversation_idx"
-# What the composite references name, so that the structure refuses, to every login, a turn in
-# another organization than its conversation's and a message of another conversation than its
-# turn's: (conversations.id, organization_id) and (agent_turns.id, conversation_id), both unique.
+# What the composite references name, so that the structure refuses, to every login that is not a
+# superuser, a turn in another organization than its conversation's and a message of another
+# conversation than its turn's: (conversations.id, organization_id) and (agent_turns.id,
+# conversation_id), both unique. Foreign keys do not fire under session_replication_role =
+# replica, which only a superuser sets: the superuser that owns the tables is the trust boundary.
 CONVERSATION_ORGANIZATION_INDEX = "conversations_id_organization_idx"
 TURN_CONVERSATION_INDEX = "agent_turns_id_conversation_idx"
 TURN_CONVERSATION = (["conversation_id", "organization_id"], ["conversations.id", "conversations.organization_id"])

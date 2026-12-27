@@ -103,7 +103,9 @@ async def transition(
     takes ``lease_seconds`` and raises the attempt by one; a wait takes ``wait``; a terminal state
     deletes the turn's data. ``last_seq`` stores the last number of the event stream in the same
     write: whoever ends a turn locks its row, appends the terminal event, then commits the state
-    with that event's number. Raises ``InvalidTransition`` for any other pair of statuses.
+    with that event's number. A ``last_seq`` below the stored one is not a lost turn: the
+    database refuses it (the sequence only grows) and the error is raised, not turned into False.
+    Raises ``InvalidTransition`` for any other pair of statuses.
     """
     values = _changes(source, target, error_code, lease_seconds, wait)
     if last_seq is not None:

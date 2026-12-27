@@ -1002,7 +1002,7 @@ class TestMigrations:
             " has_column_privilege(:r, 'messages', 'content', 'UPDATE'), has_column_privilege(:r, 'messages', 'status', 'UPDATE'),"
             " has_column_privilege(:r, 'messages', 'turn_id', 'UPDATE')",
             r=TENANT_ROLE,
-        ) == [(True, False, False, False, True, False, False)]
+        ) == [(True, False, False, False, False, False, False)]
         insert_rule = "SELECT with_check FROM pg_policies WHERE tablename = 'messages' AND cmd = 'INSERT'"
         assert "turn_id IS NULL" in self._sql(insert_rule)[0][0]
         user, org, conversation, message = (uuid.uuid4() for _ in range(4))

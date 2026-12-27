@@ -132,6 +132,12 @@ async def test_a_write_with_a_stale_attempt_or_from_another_status_changes_no_ro
 
     assert not await turns.move(turn, RUNNING, COMPLETED, attempt=0), "the attempt before the claim"
     assert not await turns.move(turn, WAITING, CANCELLED), "the turn is not waiting"
+    # The sequence only grows: a lower number with the current attempt is an error of the caller,
+    # refused by the database, not a lost turn.
+    await turns.sql("UPDATE agent_turns SET last_seq = 9 WHERE id = :t", t=turn)
+    with pytest.raises(DBAPIError, match="cannot decrease"):
+        await turns.move(turn, RUNNING, COMPLETED, last_seq=8)
+    claimed = await turns.state(turn)
     assert not await turns.move(uuid.uuid4(), RUNNING, COMPLETED, attempt=1), "another turn"
     assert await turns.state(turn) == claimed
     assert await turns.sql("SELECT count(*) FROM agent_turn_data WHERE turn_id = :t", t=turn) == [(1,)]
@@ -202,7 +208,7 @@ async def test_a_conversation_has_one_turn_that_is_not_terminal(turns: Turns) ->
 
 async def test_a_turn_is_admitted_queued_at_attempt_zero_with_counters_that_are_not_negative(turns: Turns) -> None:
     """What ``admit_turn`` will write, and nothing else: a turn does not begin claimed or ended."""
-    for forged in ({"status": "running", "lease_expires_at": text("now()")}, {"attempt": 1}):
+    for forged in ({"status": "running", "lease_expires_at": text("now()")}, {"attempt": 1}, {"segment": 1}, {"last_seq": 7}):
         with pytest.raises(DBAPIError, match="is admitted queued"):
             async with turns.db.system() as session:
                 await insert_row(

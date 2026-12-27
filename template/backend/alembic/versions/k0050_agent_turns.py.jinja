@@ -16,11 +16,14 @@ conversation with the conversation's organization (unique index on conversations
 
 Adds messages.turn_id and messages.status: every existing message is complete and belongs to no
 turn. A message references a turn of its own conversation; the application login inserts
-complete messages of no turn only and changes neither column. Nothing is backfilled.
+complete messages of no turn only and loses UPDATE on messages. Nothing is backfilled.
 
 The downgrade drops the two columns, the two tables with the turns they hold, the index on
 conversations and the trigger function; the messages stay, an incomplete one included, as
-ordinary messages, and the insert rule of messages is written again as it was.
+ordinary messages, and the insert rule of messages is written again as it was. DROP COLUMN ...
+CASCADE also drops what an operator built on messages.status or messages.turn_id, a view for
+instance: recreate it after the downgrade. The application login does not get UPDATE on messages
+back (UNCHANGEABLE_TABLES in app/db/tenancy.py): no release ever used it.
 """
 
 import sqlalchemy as sa

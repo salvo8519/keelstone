@@ -173,6 +173,11 @@ KEY_EXPIRY_CONSTRAINT_NAME = f"api_keys_{KEY_EXPIRY_CONSTRAINT}_check"
 # revocation (an UPDATE) and goes with its organization or its creator's purge, in system sessions.
 # Deleting a key and inserting it again would otherwise drop its expiry.
 UNDELETABLE_TABLES = frozenset({"api_keys"})
+# Keelstone (0006, maintainer decision): tables whose rows the application login inserts and
+# deletes and never updates (no UPDATE privilege, no UPDATE policy). No request changes a message;
+# with UPDATE, a member with an edit share could move another person's message into a conversation
+# of their own and delete it, or rewrite a message so that invented text reads as a model answer.
+UNCHANGEABLE_TABLES = frozenset({"messages"})
 # Keelstone (block C): the functions only the triggers of the lineage use, dropped by the
 # downgrade of k0024.
 KEY_LINEAGE_FUNCTIONS = (
@@ -341,8 +346,8 @@ def _never_populated(alias: str = "") -> str:
     return ORGANIZATION_NEVER_POPULATED.format(alias=alias)
 
 
-# Keelstone (0006): the columns of a message that the platform alone writes (k0050 adds them).
-FROZEN_MESSAGE_COLUMNS = ("turn_id", "status")
+# Keelstone (0006): the columns of a message that the platform alone sets (k0050 adds them).
+PLATFORM_MESSAGE_COLUMNS = ("turn_id", "status")
 _MESSAGE_VISIBLE = "EXISTS (SELECT 1 FROM messages m WHERE m.id = message_id)"
 _CONVERSATION_WRITERS = f"{S}.conversation_access(conversation_id) IN ('owner', 'edit')"
 # Keelstone (block B, organization segregation): a share is written by the conversation's owner,
@@ -668,14 +673,13 @@ POLICIES: dict[str, list[Policy]] = {
     "messages": [
         Policy("SELECT", using=f"{S}.conversation_access(conversation_id) IS NOT NULL"),
         # Keelstone (0006): a message a request writes is complete and of no turn; the messages of a
-        # turn are written by the platform (the two columns are frozen for updates as well).
+        # turn are written by the platform. No UPDATE policy: UNCHANGEABLE_TABLES.
         Policy(
             "INSERT",
             check=f"{_CONVERSATION_WRITERS} AND turn_id IS NULL AND status = '{MessageStatus.COMPLETE}'",
-            requires=FROZEN_MESSAGE_COLUMNS,
+            requires=PLATFORM_MESSAGE_COLUMNS,
             check_before=_CONVERSATION_WRITERS,
         ),
-        Policy("UPDATE", using=_CONVERSATION_WRITERS, check=_CONVERSATION_WRITERS),
         Policy("DELETE", using=f"{S}.conversation_access(conversation_id) = 'owner'"),
     ],
     # Readable with the message, writable by who may write the conversation.
@@ -875,8 +879,6 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
     # Keelstone (#70, k0026): and its expiry, set at its issue: no one extends or removes the
     # expiry of a key; a rotation issues a new one.
     "api_keys": ("organization_id", "lineage_id", "expiry_reminder_days", "expires_at", "created_at"),
-    # Keelstone (0006): the turn and the status of a message are written by the platform.
-    "messages": FROZEN_MESSAGE_COLUMNS,
     # Keelstone (#114): and the hash of a public link's token, set at its creation.
     "conversation_shares": ("shared_by", "share_token_hash"),
     # Keelstone (#88): where a chat file lives is set at its upload.
@@ -1675,10 +1677,19 @@ def _drop_policies(table: str, schema: str) -> str:
         """
 
 
-def _privileges(table: str) -> str:
+def _withheld(table: str) -> list[str]:
+    """The privileges ``table`` never gives the application login (the one rule of the lists)."""
     if table in READ_ONLY_TABLES:
-        return "SELECT"
-    return "SELECT, INSERT, UPDATE" if table in UNDELETABLE_TABLES else "SELECT, INSERT, UPDATE, DELETE"
+        return ["INSERT", "UPDATE", "DELETE"]
+    return [
+        privilege
+        for privilege, tables in (("UPDATE", UNCHANGEABLE_TABLES), ("DELETE", UNDELETABLE_TABLES))
+        if table in tables
+    ]
+
+
+def _privileges(table: str) -> str:
+    return ", ".join(p for p in ("SELECT", "INSERT", "UPDATE", "DELETE") if p not in _withheld(table))
 
 
 def table_statements(table: str, schema: str = "public") -> list[str]:
@@ -1687,7 +1698,8 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
         f'ALTER TABLE "{table}" ENABLE ROW LEVEL SECURITY',
         # A read-only table loses any other privilege it was given before.
         *([f'REVOKE ALL ON "{table}" FROM "{TENANT_ROLE}"'] if table in READ_ONLY_TABLES else []),
-        *([f'REVOKE DELETE ON "{table}" FROM "{TENANT_ROLE}"'] if table in UNDELETABLE_TABLES else []),
+        # A withheld privilege given before goes, on the table and on its columns.
+        *(f'REVOKE {privilege} ON "{table}" FROM "{TENANT_ROLE}"' for privilege in _withheld(table)),
         f'GRANT {_privileges(table)} ON "{table}" TO "{TENANT_ROLE}"',
         _drop_policies(table, schema),
     ]
@@ -1745,8 +1757,9 @@ def _turn_trigger_statements(schema: str) -> list[str]:
             f"""CREATE OR REPLACE FUNCTION {function} RETURNS trigger LANGUAGE plpgsql AS
             $$ BEGIN
                 IF TG_OP = 'INSERT' THEN
-                    IF NEW.status <> '{TurnStatus.QUEUED}' OR NEW.attempt <> 0 THEN
-                        RAISE EXCEPTION 'agent turn: a turn is admitted queued at attempt 0'
+                    IF NEW.status <> '{TurnStatus.QUEUED}' OR NEW.attempt <> 0 OR NEW.segment <> 0
+                            OR NEW.last_seq <> 0 THEN
+                        RAISE EXCEPTION 'agent turn: a turn is admitted queued at attempt, segment and sequence 0'
                             USING ERRCODE = 'check_violation';
                     END IF;
                 ELSIF OLD.status IS DISTINCT FROM NEW.status AND (OLD.status, NEW.status) NOT IN ({pairs}) THEN
