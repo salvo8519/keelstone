@@ -215,7 +215,7 @@ def test_keys_are_namespaced_by_organization_in_one_slot() -> None:
 
 
 async def started(
-    server: aioredis.Redis, keys: TurnKeys, token: str = "1", last: int = 0
+    server: aioredis.Redis, keys: TurnKeys, token: int = 1, last: int = 0
 ) -> TurnEventWriter:
     writer = TurnEventWriter(server, keys, token)
     assert await writer.start(last_seq=last, budget_seconds=BUDGET) is None
@@ -248,8 +248,8 @@ def seqs(items: Sequence[StreamEvent | Resync]) -> list[int]:
 async def test_a_writer_without_the_owner_token_writes_nothing(
     server: aioredis.Redis, keys: TurnKeys
 ) -> None:
-    await started(server, keys, token="2")
-    stale = TurnEventWriter(server, keys, "1")
+    await started(server, keys, token=2)
+    stale = TurnEventWriter(server, keys, 1)
     assert await stale.emit(other()) is WriteRefusal.NOT_OWNER
     assert await stale.emit(other()) is WriteRefusal.NOT_OWNER
     assert await stale.finish(END) is WriteRefusal.NOT_OWNER
@@ -260,9 +260,9 @@ async def test_a_writer_without_the_owner_token_writes_nothing(
 async def test_the_winner_of_a_terminal_transition_takes_the_turn(
     server: aioredis.Redis, keys: TurnKeys
 ) -> None:
-    worker = await started(server, keys, token="1")
+    worker = await started(server, keys, token=1)
     await worker.emit(other())
-    sweep = await started(server, keys, token="sweep-1", last=1)
+    sweep = await started(server, keys, token=2, last=1)  # a winner other than the worker
     assert await sweep.finish(RunErrorEvent(message="interrupted", code="turn_interrupted")) == 2
     await worker.emit(text("m", "late"))  # buffered: the loser learns of it at its finish
     assert await worker.finish(END) is WriteRefusal.NOT_OWNER
@@ -299,14 +299,21 @@ async def test_events_held_after_a_stop_are_bounded(
     await request_cancel(server, keys)
     for _ in range(5):
         await writer.emit(other())
+    await writer.emit(text("m", "after the hole"))  # buffered after events already dropped
     assert await writer.finish(END) == 4  # two held, one number skipped for the rest
-    assert (await collect(server, keys, 0, last_seq=4))[-1] == Resync(ResyncReason.GAP)
+    items = await collect(server, keys, 0, last_seq=4)
+    assert [item.event["type"] for item in items if isinstance(item, StreamEvent)] == [
+        "TOOL_CALL_START",
+        "TOOL_CALL_START",
+    ]
+    assert items[-1] == Resync(ResyncReason.GAP)
+    assert await server.xlen(keys.events) == 3  # nothing written after the hole but the end
 
 
 async def test_sequence_numbers_are_contiguous_across_writers(
     server: aioredis.Redis, keys: TurnKeys
 ) -> None:
-    first, second = await started(server, keys), TurnEventWriter(server, keys, "1")
+    first, second = await started(server, keys), TurnEventWriter(server, keys, 1)
     await asyncio.gather(*(writer.emit(other()) for writer in (first, second) for _ in range(50)))
     assert seqs(await collect(server, keys, 0, last_seq=100)) == list(range(1, 101))
     assert max(first.last_seq or 0, second.last_seq or 0) == 100
@@ -520,10 +527,10 @@ async def test_an_ended_turn_without_its_end_event_gets_resync(
 ) -> None:
     writer = await started(server, keys)
     await writer.emit(other())
-    phases = iter([TurnPhase.ACTIVE, TurnPhase.ENDED, TurnPhase.ENDED])
+    phases = iter([TurnPhase.ACTIVE, TurnPhase.ENDED])
 
     async def current() -> TurnView:
-        return TurnView(next(phases), 1)
+        return TurnView(next(phases), 2)  # the row names a final event the stream does not have
 
     items = [item async for item in read_events(server, keys, 0, current, block_seconds=BLOCK)]
     assert items[-1] == Resync(ResyncReason.INCOMPLETE)
@@ -573,10 +580,11 @@ async def test_keys_carry_a_safety_expiry_while_running_and_the_retention_after_
     assert await writer.finish(END) == 3
     for key in (keys.events, keys.seq, keys.cancel):
         assert EVENTS_RETENTION_SECONDS - 5 <= await server.ttl(key) <= EVENTS_RETENTION_SECONDS
-    assert not await server.exists(keys.owner)  # nobody writes after the end
-    await server.delete(keys.cancel)
+    assert await writer.emit(other()) is WriteRefusal.NOT_OWNER  # nobody writes after the end
 
-    continuation = await started(server, keys, token="2", last=3)
+    # The cancel key left by the stop does not refuse the continuation: the claim checked it.
+    continuation = await started(server, keys, token=2, last=3)
+    assert not await server.exists(keys.cancel)
     assert continuation.last_seq == 3
     assert await server.ttl(keys.events) > EVENTS_RETENTION_SECONDS
     assert await continuation.emit(other()) is None
@@ -597,7 +605,7 @@ async def test_a_continuation_after_the_expiry_continues_the_sequence(
 
     async def continue_later() -> None:
         await asyncio.sleep(BLOCK / 2)
-        continuation = await started(server, keys, token="2", last=2)
+        continuation = await started(server, keys, token=2, last=2)
         await continuation.emit(RunStartedEvent(thread_id="t", run_id="r2"))
         await continuation.finish(END)
 
@@ -638,10 +646,91 @@ async def test_an_unreachable_server_does_not_raise_into_the_turn() -> None:
     unreachable = aioredis.from_url("redis://127.0.0.1:9/0", decode_responses=True)
     keys = turn_keys(namespace(), namespace())
     try:
-        writer = TurnEventWriter(unreachable, keys, "1")
+        writer = TurnEventWriter(unreachable, keys, 1)
         assert await writer.start(last_seq=0, budget_seconds=BUDGET) is WriteRefusal.UNAVAILABLE
         assert await writer.emit(other()) is WriteRefusal.UNAVAILABLE
         assert await writer.finish(END) is WriteRefusal.UNAVAILABLE
         assert await request_cancel(unreachable, keys) is False
     finally:
         await unreachable.aclose()
+
+
+# --- The terminal write: Redis under the row lock, then the commit (record 0006) ----------
+
+
+async def test_a_late_start_after_the_winner_writes_nothing(
+    server: aioredis.Redis, keys: TurnKeys
+) -> None:
+    await started(server, keys, token=1)
+    sweep = await started(server, keys, token=2)
+    assert await sweep.finish(RunErrorEvent(message="interrupted", code="turn_interrupted")) == 1
+    late = TurnEventWriter(server, keys, 1)
+    assert await late.start(last_seq=0, budget_seconds=BUDGET) is WriteRefusal.NOT_OWNER
+    assert await late.emit(other()) is WriteRefusal.NOT_OWNER
+    assert await late.finish(END) is WriteRefusal.NOT_OWNER
+    assert await server.xlen(keys.events) == 1
+
+
+async def test_an_attempt_cannot_start_again_after_its_end(
+    server: aioredis.Redis, keys: TurnKeys
+) -> None:
+    writer = await started(server, keys, token=1)
+    assert await writer.finish(END) == 1  # a wait
+    again = TurnEventWriter(server, keys, 1)
+    assert await again.start(last_seq=1, budget_seconds=BUDGET) is WriteRefusal.NOT_OWNER
+    continuation = await started(server, keys, token=2, last=1)
+    assert await continuation.emit(other()) is None
+
+
+async def test_a_leftover_cancel_key_does_not_refuse_a_new_segment(
+    server: aioredis.Redis, keys: TurnKeys
+) -> None:
+    await request_cancel(server, keys)
+    writer = await started(server, keys)
+    assert await writer.emit(other()) is None
+
+
+async def test_an_ended_turn_read_from_before_its_end_gets_the_end(
+    server: aioredis.Redis, keys: TurnKeys
+) -> None:
+    writer = await started(server, keys)
+    await writer.emit(other())
+    await writer.finish(END)
+    assert seqs(await collect(server, keys, 1, TurnPhase.ENDED, last_seq=2)) == [2]
+
+
+async def test_the_end_committed_during_a_block_is_read(
+    server: aioredis.Redis, keys: TurnKeys
+) -> None:
+    """The read times out empty, then the terminal writer writes the end and commits before the
+    reader reads the row: one more read finds the end."""
+    writer = await started(server, keys)
+    await writer.emit(other())
+    calls = 0
+
+    async def current() -> TurnView:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return TurnView(TurnPhase.ACTIVE, 0)
+        await writer.finish(END)  # under the row lock, then the commit
+        return TurnView(TurnPhase.ENDED, 2)
+
+    items = [item async for item in read_events(server, keys, 1, current, block_seconds=BLOCK)]
+    assert seqs(items) == [2]
+    assert isinstance(items[-1], StreamEvent)
+    assert items[-1].event["type"] == "RUN_FINISHED"
+
+
+async def test_an_end_whose_commit_failed_is_followed_by_the_sweep(
+    server: aioredis.Redis, keys: TurnKeys
+) -> None:
+    """The residual risk: the live view showed an end that was not saved. The sweep ends the turn
+    later and a new subscription reads its end."""
+    worker = await started(server, keys, token=1)
+    assert await worker.finish(END) == 1  # its commit fails afterwards
+    assert seqs(await collect(server, keys, 0, TurnPhase.ACTIVE)) == [1]
+    sweep = await started(server, keys, token=2, last=0)
+    assert await sweep.finish(RunErrorEvent(message="interrupted", code="turn_interrupted")) == 2
+    items = await collect(server, keys, 1, TurnPhase.ENDED, last_seq=2)
+    assert [item.event["type"] for item in items if isinstance(item, StreamEvent)] == ["RUN_ERROR"]

@@ -182,13 +182,30 @@ security, which today refuses a turn the database refuses).
   the id `<seq>-0`. The token of a worker is its attempt. Whoever wins a terminal transition in
   PostgreSQL (the sweep, the API, a newer attempt) takes `owner` and writes the terminal event
   with the same script. A worker that lost the turn is therefore refused in Redis as well as
-  in PostgreSQL, and sequence numbers have one source.
+  in PostgreSQL, and sequence numbers have one source. Precision: tokens are integers that only
+  grow. A winner other than the worker of the segment uses the attempt plus one. Taking the keys
+  refuses a lower token, or the same one once its segment has ended, so a worker whose claim
+  arrives late writes nothing. Taking the keys also clears `cancel`, since the claim in
+  PostgreSQL already read the stop flag.
+- **The terminal write.** Whoever performs a wait or terminal transition (the worker, the
+  sweep, the API) locks the turn row with `SELECT ... FOR UPDATE` and the fencing condition,
+  takes the keys if it is not the worker, writes the final event to Redis while it holds the
+  lock, and then commits the state and the last sequence number, the final event's included, in
+  one transaction. A subscriber that reads an ended turn in PostgreSQL therefore finds its final
+  event in Redis. A read that ends with the turn ended and the client at the row's last number
+  closes; a client behind it without a final event to read gets `keelstone.resync`. One read
+  without blocking covers an end committed while the subscriber was blocked. Residual risk: if
+  the commit fails after the Redis write, the live view showed an end that was not saved; the
+  sweep ends the turn later, and a later subscription reads that end or resyncs from the row.
+  After a resync the client reads the turn from PostgreSQL and subscribes again only if it is
+  still running; it does not retry in a loop.
 - **Delta batching.** Consecutive text, thinking and tool argument deltas of the same part are
   joined into one event, flushed every 50 milliseconds, at 2,000 characters, or before any
   other event. Batching joins and never drops or cuts: the concatenation of the deltas equals
   the stored text. A turn writes at most 20 delta events a second. Precision: each part has
-  its own buffer, and the buffers are flushed together, at most 20 times a second; 2,000
-  characters flush only when that rate allows.
+  its own buffer, and the buffers are flushed together, at most 20 times a second, one event per
+  part per flush; 2,000 characters flush only when that rate allows. The flush forced before
+  another event is outside the rate.
 - **Retention.** A stream is never trimmed. Its keys expire as a whole 15 minutes after the
   turn enters a wait or a terminal state, and the expiry is removed when a continuation starts.
   A continuation whose keys have expired starts `seq` from the last number of the turn row.

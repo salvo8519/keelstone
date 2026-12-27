@@ -11,10 +11,21 @@ the result; the stream is a view of it, and a turn completes without it.
   client never names one.
 - **One script writes** (``_SCRIPT``). Every write is refused unless ``owner`` holds the
   writer's token; an append is also refused once ``cancel`` exists. The entry id is ``<seq>-0``,
-  so the numbers have one source and two writers never share one. The worker takes the keys
-  with ``start`` right after its claim; whoever wins a terminal transition in PostgreSQL (the
-  sweep, the API) takes them the same way and writes the terminal event, so a writer that lost
-  the turn writes nothing more.
+  so the numbers have one source and two writers never share one. Tokens are integers that only
+  grow: the worker's is its attempt, and a winner of a terminal transition other than that
+  worker (the sweep, the API) uses the attempt plus one. ``start`` takes the keys and refuses a
+  token lower than the one stored, or equal to one whose segment ended, so a late writer writes
+  nothing. ``start`` also clears ``cancel``: the claim in PostgreSQL already read the stop flag,
+  which is the authority.
+- **The terminal write.** Whoever performs a wait or terminal transition locks the turn row
+  (``SELECT ... FOR UPDATE`` with the fencing condition), calls ``start`` (a winner other than
+  the worker) and ``finish`` while holding the lock, then commits the state and the last number,
+  the final event's included, in the same transaction. A reader that finds the turn ended in
+  PostgreSQL therefore finds its final event in Redis. The residual risk: if that commit fails,
+  the live view showed an end that was not saved; the turn is ended later (the sweep), and a new
+  subscription reads that end, or resyncs from the row.
+- **After a resync** the client reads the turn and the conversation from PostgreSQL (the HTTP
+  API) and subscribes again only if the turn is still running; it never retries in a loop.
 - **Expiry.** A running segment gives the keys a safety expiry (the time budget left, a margin
   and the retention), renewed by each write; the wait or terminal event sets the retention.
 - **Batching.** Deltas are joined per part (``DeltaBatcher``), never dropped or cut.
@@ -75,15 +86,24 @@ _DELTA_PARTS = {
 ENDING_EVENT_TYPES = frozenset({EventType.RUN_FINISHED.value, EventType.RUN_ERROR.value})
 
 # KEYS: owner, cancel, seq, events. ARGV: mode, token, payload, skip, expiry, first number.
-# start: take the keys (owner, the numbers, or the given number after an expiry); returns the
-# last number. append: refused after a stop. force: not refused by a stop. final: also releases
-# owner. Every write renews the expiry. No shebang: on a full instance only the commands that
+# start: refused for a lower token, or the same one once its segment ended ("<token>!"); takes
+# the keys (owner, the numbers, or the given number after an expiry), clears cancel, returns the
+# last number. append: refused after a stop. force: not refused by a stop. final: marks the
+# segment ended. Every write renews the expiry. No shebang: on a full instance only the commands that
 # need memory fail, so a final write still releases owner and sets the retention. XADD runs
 # before seq moves, so a refused entry consumes no number.
 _SCRIPT = """
 local mode, token, expiry = ARGV[1], ARGV[2], ARGV[5]
 if mode == 'start' then
+  local held = redis.call('GET', KEYS[1])
+  if held then
+    local number = tonumber(string.match(held, '^%d+'))
+    if tonumber(token) < number or (tonumber(token) == number and string.sub(held, -1) == '!') then
+      return -1
+    end
+  end
   redis.call('SET', KEYS[1], token, 'EX', expiry)
+  redis.call('DEL', KEYS[2])
   if redis.call('EXISTS', KEYS[3]) == 0 then redis.call('SET', KEYS[3], ARGV[6]) end
   redis.call('EXPIRE', KEYS[3], expiry)
   redis.call('EXPIRE', KEYS[4], expiry)
@@ -95,7 +115,7 @@ local seq = tonumber(redis.call('GET', KEYS[3]) or '0') + 1 + tonumber(ARGV[4])
 local added = redis.pcall('XADD', KEYS[4], seq .. '-0', 'EVENT_FIELD', ARGV[3])
 local stored = type(added) ~= 'table'
 if stored then redis.pcall('SET', KEYS[3], seq) end
-if mode == 'final' then redis.call('DEL', KEYS[1]) end
+if mode == 'final' then redis.pcall('SET', KEYS[1], token .. '!') end
 for i = 1, 4 do redis.call('EXPIRE', KEYS[i], expiry) end
 if not stored then return -3 end
 return seq
@@ -206,17 +226,18 @@ def _payload(event: BaseEvent) -> str:
 class TurnEventWriter:
     """Writes the events of one segment through the script, with batching.
 
-    ``start`` takes the keys: the worker right after its claim and at each continuation, and
-    whoever wins a terminal transition before ``finish``. ``emit`` appends; ``finish`` writes what
-    is pending and the wait or terminal event, and returns its number. Each call returns the
-    refusal that stopped the writer when there is one. Nothing raises into the turn.
+    ``start`` takes the keys: the worker right after its claim and at each continuation, and a
+    winner of a terminal transition other than the worker before ``finish``. ``emit`` appends;
+    ``finish`` writes what is pending and the wait or terminal event, and returns its number.
+    Each call returns the refusal that stopped the writer when there is one. Nothing raises into
+    the turn.
     """
 
     def __init__(
         self,
         client: aioredis.Redis,
         keys: TurnKeys,
-        token: str,
+        token: int,
         *,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -266,7 +287,10 @@ class TurnEventWriter:
 
     async def finish(self, event: BaseEvent) -> int | WriteRefusal:
         """Write what is pending and the wait or terminal event, release the turn and let its
-        keys expire after ``EVENTS_RETENTION_SECONDS``. Returns the number of that event."""
+        keys expire after ``EVENTS_RETENTION_SECONDS``. Returns the number of that event.
+
+        Called while holding the lock of the turn row, before the commit that records the state
+        and this number (module docstring, The terminal write)."""
         async with self._lock:
             await self._stop_timer()
             try:
@@ -285,7 +309,9 @@ class TurnEventWriter:
     async def _finish(self, event: BaseEvent) -> int | WriteRefusal:
         if self._refusal is WriteRefusal.NOT_OWNER:
             return self._refusal
-        pending = [*self._held, *self._batcher.drain()]
+        buffered = self._batcher.drain()
+        # The held events come before any hole; what was buffered after one is lost with it.
+        pending = self._held if self._lost else [*self._held, *buffered]
         self._held = []
         if self._refusal is WriteRefusal.UNAVAILABLE:
             self._lost = self._lost or bool(pending)
@@ -357,7 +383,7 @@ class TurnEventWriter:
         try:
             result = await self._script(
                 keys=[keys.owner, keys.cancel, keys.seq, keys.events],
-                args=[mode, self._token, payload, skip, expiry, first],
+                args=[mode, str(self._token), payload, skip, expiry, first],
             )
         except (redis.exceptions.RedisError, OSError) as error:
             logger.warning(
@@ -396,8 +422,12 @@ class TurnPhase(Enum):
 
 @dataclass(frozen=True)
 class TurnView:
+    """The turn row as a subscriber reads it. ``last_seq`` is committed with a wait or terminal
+    state and includes that final event's number, which Redis already holds (the terminal write
+    of the module docstring)."""
+
     phase: TurnPhase
-    last_seq: int  # the last number of the turn row
+    last_seq: int
 
 
 class ResyncReason(StrEnum):
@@ -435,6 +465,16 @@ async def _last_number(client: aioredis.Redis, keys: TurnKeys) -> int | None:
     return None if value is None else int(value)
 
 
+def _closing(view: TurnView, last: int) -> Resync | bool:
+    """For a turn with nothing new after ``last``: True to end the read, a ``Resync`` when its
+    end cannot be read, False to go on reading."""
+    if view.phase is TurnPhase.WAITING:
+        return True
+    if view.phase is TurnPhase.ENDED:
+        return True if last >= view.last_seq else Resync(ResyncReason.INCOMPLETE)
+    return False
+
+
 async def read_events(
     client: aioredis.Redis,
     keys: TurnKeys,
@@ -446,34 +486,39 @@ async def read_events(
     """The events after number ``after``: the backlog, then the live entries, with no window
     between them, until the end of a run. ``state`` is read between two blocking reads.
 
-    It ends with a ``Resync`` when the client is ahead, when the stream of a running turn is
-    still missing after one more block, at a gap, and when the turn ended without its end event.
-    It ends without one when a waiting or ended turn has nothing more. The caller checks the
-    authorization of the subscriber.
+    The terminal write puts the final event in Redis before the commit of the ended state (module
+    docstring), so an ended turn whose row names a number the client has not read has that event
+    in the stream; one read without blocking covers an end committed during a block. It ends with
+    a ``Resync`` when the client is ahead of the stream or of the row, when the stream of a
+    running turn is still missing after one more block, at a gap, and when an ended turn's final
+    event cannot be read. It ends without one when a waiting turn has nothing new, and when an
+    ended turn has nothing after the row's last number. The caller checks the authorization of
+    the subscriber.
     """
     if after < 0:
         raise ValueError("after must be zero or more")
     newest = await _last_number(client, keys)
+    if newest is not None and after > newest:
+        yield Resync(ResyncReason.AHEAD)
+        return
     if newest is None or after == newest:
         view = await state()
         if newest is None and after > view.last_seq:
             yield Resync(ResyncReason.AHEAD)
             return
-        if view.phase is TurnPhase.ENDED:
-            if after < view.last_seq:
-                yield Resync(ResyncReason.INCOMPLETE)
-            if after <= view.last_seq:
-                return
-        if view.phase is TurnPhase.WAITING:
+        closing = _closing(view, after)
+        if isinstance(closing, Resync):
+            yield closing
+        if closing is not False:
             return
-    elif after > newest:
-        yield Resync(ResyncReason.AHEAD)
-        return
-    last, missing_once, ending = after, False, False
+    last, missing_once = after, False
+    ended: TurnView | None = None  # the ended state, once read: then one read without blocking
     while True:
         # [[key, [(id, {field: value})]]], or nothing after the block; bytes without decoding.
         reply: Any = await client.xread(
-            {keys.events: f"{last}-0"}, count=READ_COUNT, block=int(block_seconds * 1000)
+            {keys.events: f"{last}-0"},
+            count=READ_COUNT,
+            block=None if ended else int(block_seconds * 1000),
         )
         entries: list[tuple[Any, dict[Any, Any]]] = reply[0][1] if reply else []
         for entry_id, fields in entries:
@@ -490,15 +535,16 @@ async def read_events(
                 return
         if entries:
             continue
-        view = await state()
-        if view.phase is TurnPhase.WAITING:
+        view = ended or await state()
+        if view.phase is TurnPhase.ENDED and ended is None:
+            ended = view
+            continue
+        closing = _closing(view, last)
+        if isinstance(closing, Resync):
+            yield closing
+        if closing is not False:
             return
-        if view.phase is TurnPhase.ENDED:
-            if ending:  # one more read was given to an end written after the commit
-                yield Resync(ResyncReason.INCOMPLETE)
-                return
-            ending = True
-        elif view.phase is TurnPhase.ACTIVE and await _last_number(client, keys) is None:
+        if view.phase is TurnPhase.ACTIVE and await _last_number(client, keys) is None:
             if missing_once:
                 yield Resync(ResyncReason.MISSING)
                 return

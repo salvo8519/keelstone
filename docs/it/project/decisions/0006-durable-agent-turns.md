@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: 5c778547ef11
+source_hash: 6ac754105615
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -206,13 +206,32 @@ scritto sotto row level security, che oggi rifiuta un turno che il database rifi
   in PostgreSQL (la scansione, l'API, un tentativo più recente) prende `owner` e scrive
   l'evento terminale con lo stesso script. Un worker che ha perso il turno è quindi rifiutato
   in Redis oltre che in PostgreSQL, e i numeri di sequenza hanno una sola fonte.
+  Precisazione: i token sono interi che possono solo crescere. Un vincitore diverso dal worker
+  del segmento usa il tentativo più uno. Prendere le chiavi rifiuta un token più basso, o lo
+  stesso quando il suo segmento è finito, così un worker la cui presa in carico arriva in
+  ritardo non scrive nulla. Prendere le chiavi cancella anche `cancel`, perché la presa in carico
+  in PostgreSQL ha già letto il flag di stop.
+- **La scrittura terminale.** Chi esegue una transizione di attesa o terminale (il worker, la
+  scansione, l'API) blocca la riga del turno con `SELECT ... FOR UPDATE` e la condizione di
+  fencing, prende le chiavi se non è il worker, scrive l'evento finale in Redis mentre tiene il
+  blocco, e poi registra lo stato e l'ultimo numero di sequenza, compreso quello dell'evento
+  finale, in un'unica transazione. Un subscriber che legge in PostgreSQL un turno concluso trova
+  quindi il suo evento finale in Redis. Una lettura che termina con il turno concluso e il client
+  all'ultimo numero della riga si chiude; un client più indietro senza un evento finale da
+  leggere riceve `keelstone.resync`. Una lettura non bloccante copre una fine registrata mentre
+  il subscriber era in attesa. Rischio residuo: se la transazione fallisce dopo la scrittura in
+  Redis, la vista live ha mostrato una fine non salvata; la scansione conclude il turno più
+  tardi, e una sottoscrizione successiva legge quella fine o si risincronizza dalla riga. Dopo un
+  resync il client legge il turno da PostgreSQL e si iscrive di nuovo solo se è ancora in
+  esecuzione; non riprova in ciclo.
 - **Raggruppamento dei delta.** I delta consecutivi di testo, ragionamento e argomenti di
   strumento della stessa parte sono uniti in un solo evento, emesso ogni 50 millisecondi, a
   2.000 caratteri, o prima di qualunque altro evento. Il raggruppamento unisce e non scarta né
   taglia mai: la concatenazione dei delta è uguale al testo salvato. Un turno scrive al più 20
   eventi delta al secondo. Precisazione: ogni parte ha il suo buffer, e i buffer sono emessi
-  insieme, al più 20 volte al secondo; i 2.000 caratteri fanno emettere solo quando quel ritmo
-  lo consente.
+  insieme, al più 20 volte al secondo, un evento per parte a ogni emissione; i 2.000 caratteri
+  fanno emettere solo quando quel ritmo lo consente. L'emissione forzata prima di un altro
+  evento è fuori dal ritmo.
 - **Conservazione.** Un flusso non viene mai sfoltito. Le sue chiavi scadono per intero 15
   minuti dopo che il turno entra in un'attesa o in uno stato terminale, e la scadenza è rimossa
   quando parte una continuazione. Una continuazione le cui chiavi sono scadute fa ripartire
