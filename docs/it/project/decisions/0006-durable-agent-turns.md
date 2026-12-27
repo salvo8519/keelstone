@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: ca0b795cfee9
+source_hash: c5cc5a21a13e
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -120,6 +120,14 @@ unico:
    0 e senza lease, scrive le sue opzioni e chiama `pg_notify`.
 3. Il commit rende visibili insieme il prompt, l'avvio del turno, il turno e la notifica. Un
    rifiuto annulla tutto; `withdraw_turn` non serve più.
+
+Precisazione (revisione di sicurezza di #129): i passi 1 e 2 avvengono nell'ordine inverso,
+nella stessa transazione. La funzione blocca il turno aperto della conversazione, e il worker e
+lo sweep bloccano un turno prima di salvarne la risposta, che aggiorna la conversazione: ogni
+scrittore blocca prima il turno, poi la conversazione, altrimenti una richiesta e la fine di un
+turno si aspettano a vicenda. Un'ammissione aspetta un turno che sta finendo per tre secondi al
+massimo, perché la riga è tenuta mentre l'evento finale viene scritto su Redis; se Redis resta
+fermo più a lungo, l'ammissione fallisce con un errore che il client può ritentare.
 
 Regole della funzione, nell'ordine:
 

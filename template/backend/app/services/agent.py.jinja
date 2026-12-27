@@ -422,6 +422,7 @@ async def _persist_user_turn(
 {%- endif %}
     """
     newly_created = False
+    untitled = False  # an existing conversation without a title takes the prompt's
     organization_id: str | None = None
 {%- if enable_teams %}
     active_organization: UUID | None = {% if use_postgresql %}bound_organization(){% else %}None{% endif %}
@@ -476,14 +477,7 @@ async def _persist_user_turn(
                 if active_organization is not None:
                     organization_id = str(active_organization)
 {%- endif %}
-                if {% if enable_teams %}refusal is None and {% endif %}not conv.title and user_message:
-                    await conv_service.update_conversation(
-                        UUID(current_conversation_id),
-                        ConversationUpdate(title=truncate_title(user_message)),
-{%- if websocket_auth_jwt %}
-                        user_id=user.id,
-{%- endif %}
-                    )
+                untitled = not conv.title and bool(user_message)
             else:
 {%- if enable_teams and websocket_auth_jwt %}
                 # Keelstone: a new conversation belongs to the active organization.
@@ -512,17 +506,26 @@ async def _persist_user_turn(
                 current_conversation_id = str(conversation.id)
                 newly_created = True
 
-{%- if enable_teams %}
-            if refusal is None:
-                await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
-{%- if use_postgresql and websocket_auth_jwt %}
-            # Keelstone (block B, #69; one transaction since 0006, #127): the last step before the
-            # conversation and the prompt are committed: the budget and the quota admit the turn
-            # and record its start in this session, so a commit that fails leaves no start. A
-            # refused turn leaves nothing.
+{%- if enable_teams and use_postgresql and websocket_auth_jwt %}
+            # Keelstone (block B, #69; one transaction since 0006, #127): the budget and the quota
+            # admit the turn and record its start in this session, so a commit that fails leaves
+            # no start, and a refused turn leaves nothing. Before the conversation is written: a
+            # turn is admitted first, then its conversation changes (the lock order of
+            # app/core/turns.py).
             if refusal is None and active_organization is not None:
                 refusal = await limit_refusal(db, active_organization)
 {%- endif %}
+            if {% if enable_teams %}refusal is None and {% endif %}untitled:
+                await conv_service.update_conversation(
+                    UUID(current_conversation_id),
+                    ConversationUpdate(title=truncate_title(user_message)),
+{%- if websocket_auth_jwt %}
+                    user_id=user.id,
+{%- endif %}
+                )
+{%- if enable_teams %}
+            if refusal is None:
+                await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
 {%- else %}
             await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
 {%- endif %}

@@ -5,6 +5,7 @@ application login only reads turns, and cannot write an incomplete message):
 
 - ``bind_turn_principal`` reads again, at every claim, that the principal of a turn is in force,
   and binds it in the task of the turn.
+- ``admit_prompt`` is how a request begins a durable turn: admitted, then its prompt stored.
 - ``end_turn`` is the terminal write, in the order of the event log (app/services/turn_events.py):
   the caller holds the lock of the row; the final event is written to Redis; then the state and
   the last number are committed in one transaction, with the message of the turn. A writer
@@ -41,6 +42,7 @@ from app.repositories import (
     usage_event_repo,
     user_repo,
 )
+from app.services import usage_limits
 from app.services.session import impersonator_in_force
 from app.services.turn_events import TurnEventWriter, streamed_text, turn_keys
 
@@ -87,6 +89,19 @@ async def bind_turn_principal(db: AsyncSession, turn: Row[Any]) -> bool:
     await bind_user(None, user.id)
     await bind_organization(None, organization_id)
     return True
+
+
+async def admit_prompt(
+    db: AsyncSession, conversation_id: UUID, content: str, **admission: Any
+) -> usage_limits.Admission:
+    """Admit a durable turn of the principal of ``db``, the request's session, in the
+    conversation, then store its prompt: the turn first, then the conversation (the lock order
+    of app/core/turns.py). ``admission`` is what ``usage_limits.admit_turn`` takes. Nothing is
+    committed here, and a turn refused or replayed stores nothing."""
+    admitted = await usage_limits.admit_turn(db, conversation_id=conversation_id, **admission)
+    if admitted.refusal is None and not admitted.replayed:
+        await conversation_repo.create_message(db, conversation_id=conversation_id, role="user", content=content)
+    return admitted
 
 
 async def end_turn(

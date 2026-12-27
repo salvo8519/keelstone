@@ -72,11 +72,19 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
   instant can exceed it by the number of workers minus one for a moment.
 - **Fencing.** The lease lasts 30 seconds and is renewed every 10; every write names the
   attempt of the claim, and one that changes no row stops the turn. A claimed turn is never run
-  again. A stop requested before the claim, or keys already held by another writer, end or
+  again. A stop requested before the agent starts, or keys already held by another writer, end or
   leave the turn without a call to the agent.
 - **Time budget.** At `AGENT_TURN_TIME_BUDGET_SECONDS`, summed over the segments, the run is
   cancelled and the turn ends with `turn_timeout`. An agent that ignores its cancellation is
-  left behind after five seconds, and what it writes later is refused.
+  left behind after five seconds (`turn_agent_abandoned`): it keeps its slot of the process
+  until it ends, since the limit counts the agents alive; its sessions are closed and the
+  stream refuses it, so it writes nothing more to PostgreSQL or to Redis; a shutdown cancels it
+  again and waits for it for a moment.
+- **Lock order.** Every writer of a turn and its conversation locks the turn first, then the
+  conversation (`app/core/turns.py`): the worker and the sweep lock the row, then store the
+  answer; a request calls `admit_turn` before it stores the prompt (`admit_prompt`). An
+  admission waits up to three seconds for a turn that is ending, whose row is held while the
+  final event is written to Redis, and fails with a retryable error if Redis stalls longer.
 - **Principal.** Read again at every claim and bound in the task of the turn. One that is no
   longer in force ends the turn as `cancelled` with `principal_revoked`, with no call to the
   agent.

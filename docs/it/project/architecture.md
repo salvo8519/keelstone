@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: 2455c483157a
+source_hash: a37b4a344799
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -79,12 +79,21 @@ con la #131.
   numero di worker meno uno.
 - **Fencing.** Il lease dura 30 secondi ed è rinnovato ogni 10; ogni scrittura nomina il
   tentativo della presa in carico, e una scrittura che non cambia alcuna riga ferma il turno.
-  Un turno preso in carico non viene mai eseguito di nuovo. Uno stop richiesto prima della
-  presa in carico, o chiavi già tenute da un altro scrittore, chiudono o lasciano il turno
+  Un turno preso in carico non viene mai eseguito di nuovo. Uno stop richiesto prima che
+  l'agente parta, o chiavi già tenute da un altro scrittore, chiudono o lasciano il turno
   senza alcuna chiamata all'agente.
 - **Budget di tempo.** A `AGENT_TURN_TIME_BUDGET_SECONDS`, sommato sui segmenti, l'esecuzione
   viene annullata e il turno finisce con `turn_timeout`. Un agente che ignora l'annullamento
-  viene abbandonato dopo cinque secondi, e ciò che scrive in seguito è rifiutato.
+  viene abbandonato dopo cinque secondi (`turn_agent_abandoned`): tiene il suo posto nel
+  processo finché non finisce, perché il limite conta gli agenti vivi; le sue sessioni sono
+  chiuse e lo stream lo rifiuta, quindi non scrive più nulla né su PostgreSQL né su Redis; un
+  arresto lo annulla di nuovo e lo aspetta per un momento.
+- **Ordine dei lock.** Ogni scrittore di un turno e della sua conversazione blocca prima il
+  turno, poi la conversazione (`app/core/turns.py`): il worker e lo sweep bloccano la riga, poi
+  salvano la risposta; una richiesta chiama `admit_turn` prima di salvare il prompt
+  (`admit_prompt`). Un'ammissione aspetta fino a tre secondi un turno che sta finendo, la cui
+  riga è tenuta mentre l'evento finale viene scritto su Redis, e fallisce con un errore
+  ritentabile se Redis resta fermo più a lungo.
 - **Principal.** Riletto a ogni presa in carico e associato nel task del turno. Se non è più
   in vigore, il turno finisce `cancelled` con `principal_revoked`, senza alcuna chiamata
   all'agente.

@@ -151,8 +151,8 @@ async def claim(db: AsyncSession, *, lease_seconds: int, organization_limit: int
     Rows locked by another transaction are skipped, so workers never wait for each other. The
     limit is read without a lock: workers that claim at the same instant may each take a turn
     of one organization, so it can run its limit plus the number of workers minus one for a
-    moment. A stop already requested is not read here: the worker finds it at its first event
-    or lease renewal.
+    moment. The row returned carries the stop flag (``cancel_requested_at``); the worker reads
+    it again before the agent starts (``stop_requested``).
     """
     running = AgentTurn.__table__.alias("running")
     below_limit = (
@@ -185,6 +185,13 @@ async def renew_lease(db: AsyncSession, turn_id: UUID, *, attempt: int, lease_se
         .execution_options(synchronize_session=False)
     )
     return result.scalar_one_or_none()
+
+
+async def stop_requested(db: AsyncSession, turn_id: UUID) -> bool:
+    """Whether a stop was requested for the turn (``cancel_requested_at``), read now: the stop key
+    of Redis is cleared when a segment starts, so the row is the authority."""
+    query = select(AgentTurn.cancel_requested_at.is_not(None)).where(AgentTurn.id == turn_id)
+    return bool(await db.scalar(query))
 
 
 async def lock(db: AsyncSession, turn_id: UUID, *, attempt: int) -> Row[Any] | None:

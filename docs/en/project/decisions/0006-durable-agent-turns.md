@@ -105,6 +105,14 @@ Admission is one transaction on the request's session, and it is a one-way door:
 3. The commit makes the prompt, the turn start, the turn and the notification visible
    together. A refusal rolls everything back; `withdraw_turn` is no longer needed.
 
+Precision (security review of #129): steps 1 and 2 run in the other order, in the same
+transaction. The function locks the open turn of the conversation, and the worker and the sweep
+lock a turn before they store its answer, which updates the conversation: every writer locks
+the turn first, then the conversation, or a request and the end of a turn wait for each other.
+An admission waits for a turn that is ending for three seconds at most, since the row is held
+while the final event is written to Redis; when Redis stalls longer, the admission fails with
+an error the client may retry.
+
 Rules of the function, in order:
 
 - **Idempotency.** A key is scoped to the principal and the organization, and expires after 24

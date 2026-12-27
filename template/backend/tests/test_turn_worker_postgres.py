@@ -33,13 +33,13 @@ from app.core.config import settings
 from app.core.turns import TERMINAL_STATUSES, TURN_NOTIFY_CHANNEL, TurnErrorCode, TurnStatus, WaitKind
 from app.db.session import SessionFactory, _managed_session, application_dsn
 from app.db.tenancy import Principal, current_principal
-from app.repositories import agent_turn_repo
+from app.repositories import agent_turn_repo, conversation_repo
 from app.repositories.agent_turn import Wait
-from app.services import turn_events, usage_limits
+from app.services import turn_events
 from app.services import turns as turns_service
 from app.services.turn_events import TurnEventWriter, turn_keys
-from app.services.turns import end_expired, end_turn
-from app.worker.turn_worker import TurnContext, TurnWorker, serve
+from app.services.turns import admit_prompt, end_expired, end_turn
+from app.worker.turn_worker import SEGMENT_ENDED, TurnContext, TurnWorker, serve
 from tests.fakes import ScriptedAgent
 from tests.postgres import (
     SegregatedDatabase,
@@ -123,13 +123,12 @@ class Stage:
         return created
 
     async def prompt(self, organization: uuid.UUID, user: uuid.UUID, conversation: uuid.UUID | None = None) -> uuid.UUID:
-        """A prompt as a request sends it: stored and admitted by ``app_security.admit_turn`` in
-        one transaction of the application login; the turn it admitted."""
+        """A prompt as a request sends it: admitted by ``app_security.admit_turn`` and stored, in
+        one transaction of the application login (``admit_prompt``); the turn it admitted."""
         conversation = conversation or await self.row("conversations", user_id=user, organization_id=organization)
         with acting_as(Principal(user_id=user, organization_id=organization)):
             async with self.db.app() as session:
-                await insert_row(session, "messages", conversation_id=conversation, role="user", content="hello")
-                admission = await usage_limits.admit_turn(session, conversation_id=conversation)
+                admission = await admit_prompt(session, conversation, "hello")
                 await session.commit()
         assert admission.refusal is None and admission.turn_id is not None
         self.organizations[admission.turn_id] = organization
@@ -153,8 +152,9 @@ class Stage:
                     session, turn, attempt=attempt, source=source, target=target, **needs
                 )
 
-    async def interrupted(self, organization: uuid.UUID, user: uuid.UUID, *deltas: str) -> uuid.UUID:
-        """A turn whose worker died after it streamed ``deltas``: claimed, its lease expired."""
+    async def interrupted(self, organization: uuid.UUID, user: uuid.UUID, *deltas: str | None) -> uuid.UUID:
+        """A turn whose worker died after it streamed ``deltas`` (None: a new run begins):
+        claimed, its lease expired."""
         turn = await self.admit(organization, user)
         async with self.system() as session:
             claimed = await agent_turn_repo.claim(session, lease_seconds=30, organization_limit=99)
@@ -162,7 +162,8 @@ class Stage:
         writer = TurnEventWriter(self.redis, turn_keys(organization, turn), claimed.attempt)
         await writer.start(0, 300)
         flush = ToolCallStartEvent(tool_call_id="c", tool_call_name="flush")
-        for event in (RunStartedEvent(thread_id="t", run_id="r"), *map(said, deltas), flush):
+        started = RunStartedEvent(thread_id="t", run_id="r")
+        for event in (started, *(said(delta) if delta else started for delta in deltas), flush):
             await writer.emit(event)
         await writer.aclose()
         await self.sql("UPDATE agent_turns SET lease_expires_at = now() - interval '1 second' WHERE id = :t", t=turn)
@@ -591,6 +592,7 @@ async def test_the_sweep_ends_every_expired_turn_whatever_one_of_them_holds(
     unreadable = await stage.interrupted(first, a, "lost")
     await stage.redis.xadd(turn_keys(first, unreadable).events, {"other": "not an event"})
     long = await stage.interrupted(first, a, "x" * 50)
+    resumed = await stage.interrupted(first, a, "y" * 50, None, "the last run")  # only the last run counts
     behind = await stage.interrupted(first, a, "old")  # a Redis restored from an older snapshot
     await stage.sql("UPDATE agent_turns SET last_seq = 99 WHERE id = :t", t=behind)
     broken = await stage.interrupted(first, a, "never ended")
@@ -605,13 +607,14 @@ async def test_the_sweep_ends_every_expired_turn_whatever_one_of_them_holds(
 
     monkeypatch.setattr(turns_service, "end_turn", failing)
     with caplog.at_level("INFO"):
-        assert await stage.sweep() == 5
+        assert await stage.sweep() == 6
 
-    for turn in (whole, unreadable, long, behind, theirs):
+    for turn in (whole, unreadable, long, resumed, behind, theirs):
         assert outcome(await stage.state(turn)) == ("failed", "turn_interrupted")
     assert (await stage.state(broken)).status == "running", "left to the next sweep"
     assert await stage.messages(whole) == [("assistant", "kept whole", "incomplete")], "read in pages"
     assert await stage.messages(theirs) == [("assistant", "theirs", "incomplete")]
+    assert await stage.messages(resumed) == [("assistant", "the last run", "incomplete")]
     # A stream that cannot be read, or a text over the cap, stores nothing: never a cut text.
     assert await stage.messages(unreadable) == [] and await stage.messages(long) == []
     # The row is ahead of the stream: the turn ends and its last number does not decrease.
@@ -624,31 +627,73 @@ async def test_the_sweep_ends_every_expired_turn_whatever_one_of_them_holds(
     assert [record.error_type for record in own] == ["RuntimeError"] and not own[0].exc_info
 
 
-async def test_an_agent_that_ignores_its_cancellation_does_not_outlive_the_time_budget(stage: Stage) -> None:
+async def test_an_agent_that_ignores_its_cancellation_keeps_its_slot_and_writes_nothing_more(stage: Stage) -> None:
+    """At the time budget the turn ends, whatever its agent does. The agent left behind still
+    counts in the limit of the process, and neither PostgreSQL nor Redis takes what it writes."""
     user, organization = await stage.member("a")
-    release = asyncio.Event()
+    first, second, third = [await stage.admit(organization, user) for _ in range(3)]
+    releases = {first: asyncio.Event(), third: asyncio.Event()}
+    refused: list[str] = []
+
+    async def late(turn: TurnContext, content: str) -> None:
+        async with turn.sessions() as db:
+            await insert_row(db, "messages", conversation_id=turn.conversation_id, role="assistant", content=content)
 
     async def stubborn(turn: TurnContext) -> None:
+        if turn.id not in releases:
+            return
         try:
-            await release.wait()
-        except asyncio.CancelledError:
-            await release.wait()  # swallows the cancellation and goes on
+            async with turn.sessions() as db:  # a session open across the end of the segment
+                try:
+                    await releases[turn.id].wait()
+                except asyncio.CancelledError:
+                    await releases[turn.id].wait()  # swallows the cancellation and goes on
+                await insert_row(db, "messages", conversation_id=turn.conversation_id, role="assistant", content="open")
+        except RuntimeError as error:
+            refused.append(str(error))
+        try:
+            await late(turn, "new")
+        except RuntimeError as error:
+            refused.append(str(error))
 
-    turn = await stage.admit(organization, user)
-    worker = stage.worker(ScriptedAgent(said("in time"), stubborn, said(", too late")), time_budget=0.5, cancel_grace=0.1)
+    agent = ScriptedAgent(said("in time"), stubborn, said(", too late"))
+    worker = stage.worker(agent, concurrency=1, time_budget=0.5, cancel_grace=0.1)
     async with stage.running(worker):
-        done = await stage.ended(turn)
-        events = await stage.events(turn)
-        release.set()  # the agent left behind goes on: its text is refused
-        await asyncio.sleep(0.2)
+        done = await stage.ended(first)
+        events = await stage.events(first)
+        await asyncio.sleep(0.3)  # several polls
+        assert agent.calls == [first] and not worker.idle, "the slot is not free while the agent lives"
+        assert (await stage.state(second)).status == "queued"
+        releases[first].set()  # the agent left behind goes on, and ends
+        assert outcome(await stage.ended(second)) == ("completed", None)
+        assert outcome(await stage.ended(third)) == ("failed", "turn_timeout")
+    # The worker stopped with the third agent still alive: it was cancelled again and awaited.
+    assert worker.idle
     assert outcome(done) == ("failed", "turn_timeout") and done.running_seconds < 2.0
-    assert await stage.messages(turn) == [("assistant", "in time", "incomplete")]
-    assert await stage.events(turn) == events and await stage.state(turn) == done
+    assert await stage.messages(first) == [("assistant", "in time", "incomplete")]
+    assert await stage.events(first) == events and await stage.state(first) == done
+    assert refused == [SEGMENT_ENDED, SEGMENT_ENDED], "the open session is rolled back, a new one refused"
+    assert await stage.sql("SELECT count(*) FROM messages WHERE content IN ('open', 'new')") == [(0,)]
 
 
-async def test_a_turn_stopped_or_taken_before_its_agent_starts_never_calls_the_agent(stage: Stage) -> None:
+async def test_a_turn_stopped_or_taken_before_its_agent_starts_never_calls_the_agent(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
     user, organization = await stage.member("a")
     agent = ScriptedAgent(said("never"))
+    # A stop that arrives between the claim and the start of the writer, which clears the stop
+    # key of Redis: the flag of the row is read again before the agent.
+    racing = await stage.admit(organization, user)
+    start = TurnEventWriter.start
+
+    async def stopped_meanwhile(writer: TurnEventWriter, *arguments: Any) -> Any:
+        await stage.sql("UPDATE agent_turns SET cancel_requested_at = now() WHERE id = :t", t=racing)
+        return await start(writer, *arguments)
+
+    async with stage.running(stage.worker(agent)):
+        monkeypatch.setattr(TurnEventWriter, "start", stopped_meanwhile)
+        assert outcome(await stage.ended(racing)) == ("cancelled", None)
+    monkeypatch.setattr(TurnEventWriter, "start", start)
     # A stop requested between the admission and the claim ends the turn at once.
     stopped = await stage.admit(organization, user)
     await stage.sql("UPDATE agent_turns SET cancel_requested_at = now() WHERE id = :t", t=stopped)
@@ -682,6 +727,46 @@ def test_the_worker_listens_with_the_application_login() -> None:
     url = make_url(application_dsn())
     assert (url.username, url.drivername) == (settings.POSTGRES_APP_USER, "postgresql")
     assert inspect.signature(serve).parameters["listen_dsn"].default is application_dsn
+
+
+@pytest.mark.parametrize("ender", ["worker", "sweep"])
+async def test_a_new_prompt_and_the_end_of_a_turn_take_their_locks_in_one_order(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch, ender: str
+) -> None:
+    """A request admits a turn in a conversation while the worker, or the sweep, ends the open
+    one: both lock the turn, then the conversation, so neither waits for the other in a circle,
+    and the answer of the turn that ends is kept."""
+    user, organization = await stage.member("a")
+    reached, resume = asyncio.Event(), asyncio.Event()
+    create = conversation_repo.create_message
+
+    async def paused(db: Any, **message: Any) -> Any:
+        if message.get("turn_id") is not None:  # the end of the turn holds the lock of its row
+            reached.set()
+            await resume.wait()
+        return await create(db, **message)
+
+    monkeypatch.setattr(conversation_repo, "create_message", paused)
+    if ender == "worker":
+        ending = await stage.prompt(organization, user)
+        running = asyncio.create_task(stage.worker(ScriptedAgent(said("the answer"))).run())
+    else:
+        ending = await stage.interrupted(organization, user, "the answer")
+        running = asyncio.create_task(stage.sweep())
+    conversation = (await stage.state(ending)).conversation_id
+    await asyncio.wait_for(reached.wait(), WAIT)
+    request = asyncio.create_task(stage.prompt(organization, user, conversation))
+    await asyncio.sleep(0.5)
+    assert not request.done(), "the request waits for the turn that is ending"
+    resume.set()
+    following = await asyncio.wait_for(request, WAIT)  # no deadlock, no lock timeout
+    ended = await stage.ended(ending)
+    assert ended.status == ("completed" if ender == "worker" else "failed")
+    kind = "complete" if ender == "worker" else "incomplete"
+    assert await stage.messages(ending) == [("assistant", "the answer", kind)], "the answer is not lost"
+    assert (await stage.state(following)).conversation_id == conversation
+    running.cancel()
+    await asyncio.gather(running, return_exceptions=True)
 
 
 # The real process (``serve``, as ``python -m app.worker.turn_worker`` runs it) with a scripted

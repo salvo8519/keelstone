@@ -1,7 +1,7 @@
 {%- if enable_teams and use_postgresql %}
 """The admission of an agent turn, against a real PostgreSQL (Keelstone, record 0006, #127).
 
-One transaction on the request's session: the prompt, then ``app_security.admit_turn``. The tests
+One transaction on the request's session: ``app_security.admit_turn``, then the prompt. The tests
 compare what the function admits and refuses with every configured limit, at the limit and one
 above it, so the SQL rule and the settings cannot drift.
 """
@@ -96,15 +96,16 @@ class World:
         self, principal: Principal | None, conversation: uuid.UUID | None = None, *, key: str | None = None,
         body: str = BODY, prompt: bool = False, commit: bool = True,
     ) -> Admission:
-        """What the turn service does, as the application login: the prompt, then the function."""
+        """What the turn service does, as the application login: the function, then the prompt
+        (the lock order of app/core/turns.py)."""
         with acting_as(principal):
             async with self.db.app() as session:
-                if prompt:
-                    await insert_row(session, "messages", conversation_id=conversation, role="user", content="hello")
                 admission = await usage_limits.admit_turn(
                     session, conversation_id=conversation, idempotency_key=key, request_hash=body if key else None,
                     options={"model": "m"},
                 )
+                if prompt:
+                    await insert_row(session, "messages", conversation_id=conversation, role="user", content="hello")
                 await (session.commit() if commit else session.rollback())
         return admission
 

@@ -420,8 +420,8 @@ async def streamed_text(client: aioredis.Redis, keys: TurnKeys) -> str:
     the keys, so nothing is appended later, in pages of ``READ_COUNT`` entries.
 
     Whole or nothing: it is empty when the stream is missing, when it or one of its entries
-    cannot be read, and when the text is longer than ``PARTIAL_TEXT_MAX_CHARACTERS`` (logged as
-    ``turn_partial_text_dropped``). A cut text is never returned."""
+    cannot be read, and when the text of that run is longer than ``PARTIAL_TEXT_MAX_CHARACTERS``
+    (logged as ``turn_partial_text_dropped``). A cut text is never returned."""
     pieces: list[str] = []
     size, first = 0, "-"
     try:
@@ -432,17 +432,18 @@ async def streamed_text(client: aioredis.Redis, keys: TurnKeys) -> str:
             for _, fields in entries:
                 event = json.loads(fields.get(_EVENT_FIELD, fields.get(_EVENT_FIELD.encode())))
                 if event["type"] == EventType.RUN_STARTED.value:
-                    pieces, size = [], 0
+                    pieces, size = [], 0  # an earlier run, however long, does not count
                 elif event["type"] == EventType.TEXT_MESSAGE_CONTENT.value:
-                    pieces.append(event["delta"])
                     size += len(event["delta"])
-            if size > PARTIAL_TEXT_MAX_CHARACTERS:
-                logger.warning("turn_partial_text_dropped", extra={"key": keys.events, "reason": "too_long"})
-                return ""
+                    if size <= PARTIAL_TEXT_MAX_CHARACTERS:
+                        pieces.append(event["delta"])
             milliseconds, _, sequence = _text(entries[-1][0]).partition("-")
             first = f"{milliseconds}-{int(sequence) + 1}"
     except (redis.exceptions.RedisError, OSError, ValueError, TypeError, AttributeError, LookupError) as error:
         logger.warning("turn_partial_text_dropped", extra={"key": keys.events, "reason": type(error).__name__})
+        return ""
+    if size > PARTIAL_TEXT_MAX_CHARACTERS:
+        logger.warning("turn_partial_text_dropped", extra={"key": keys.events, "reason": "too_long"})
         return ""
     return "".join(pieces)
 

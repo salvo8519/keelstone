@@ -86,6 +86,15 @@ class MessageStatus(StrEnum):
     INCOMPLETE = "incomplete"
 
 
+# The lock order of every writer of a turn and its conversation: the turn first, then the
+# conversation. The worker and the sweep lock the turn row, then store the answer, which updates
+# the conversation; a request therefore calls ``admit_turn``, which locks the open turn of the
+# conversation, before it stores the prompt, in the same transaction (``admit_prompt`` in
+# app/services/turns.py). The other order deadlocks a request with the end of a turn. An
+# admission waits for a turn that is ending for ``ADMISSION_LOCK_TIMEOUT`` at most: the row is
+# held while the final event is written to Redis, so a Redis that stalls fails the admission
+# with an error the client may retry.
+
 # The lease of a running turn, and how often its worker renews it (maintainer decision, 0006).
 TURN_LEASE_SECONDS = 30
 TURN_LEASE_RENEW_SECONDS = 10
