@@ -1,6 +1,6 @@
 ---
 source: project/ci.md
-source_hash: 44b7e1900b8f
+source_hash: c80fa108ea59
 ---
 # Integrazione continua
 
@@ -60,8 +60,9 @@ uv run just affected          # stampa il piano rispetto a origin/main
 uv run just test-affected     # genera il progetto predefinito ed esegue il piano
 ```
 
-I test del backend hanno bisogno di un PostgreSQL: `POSTGRES_HOST`, `POSTGRES_PASSWORD` e
-`POSTGRES_DB` lo indicano. Un test saltato fa fallire il controllo, come in CI.
+I test del backend hanno bisogno di un PostgreSQL e di un Redis o Valkey: `POSTGRES_HOST`,
+`POSTGRES_PASSWORD` e `POSTGRES_DB` indicano il primo, `REDIS_HOST` e `REDIS_PORT` il secondo. Un
+test saltato fa fallire il controllo, come in CI.
 
 ## Cancello di rilascio
 

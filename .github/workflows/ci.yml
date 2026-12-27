@@ -93,8 +93,9 @@ jobs:
     # the frontend, contract, documentation and deployment checks its paths call for
     # (scripts/affected.py; the plan is in the job summary). Shared infrastructure, or a path
     # no rule knows, runs everything. The release gate runs every check, the other answers
-    # included. PostgreSQL is a service container: the row level security tests run, never skip;
-    # its image has pgvector (pgvector_image in copier.yml), for the pgvector answers.
+    # included. PostgreSQL and Valkey are service containers: the row level security tests and
+    # the tests of the turn event log run, never skip; the PostgreSQL image has pgvector
+    # (pgvector_image in copier.yml), for the pgvector answers.
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.full && 60 || 30 }}
     services:
@@ -107,9 +108,17 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: valkey/valkey:9-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       POSTGRES_HOST: localhost
       POSTGRES_PASSWORD: postgres
+      REDIS_HOST: localhost
+      REDIS_PORT: 6379
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
