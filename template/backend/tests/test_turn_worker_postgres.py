@@ -35,7 +35,7 @@ from app.db.session import SessionFactory, _managed_session, application_dsn
 from app.db.tenancy import Principal, current_principal
 from app.repositories import agent_turn_repo
 from app.repositories.agent_turn import Wait
-from app.services import turn_events
+from app.services import turn_events, usage_limits
 from app.services import turns as turns_service
 from app.services.turn_events import TurnEventWriter, turn_keys
 from app.services.turns import end_expired, end_turn
@@ -43,6 +43,7 @@ from app.worker.turn_worker import TurnContext, TurnWorker, serve
 from tests.fakes import ScriptedAgent
 from tests.postgres import (
     SegregatedDatabase,
+    acting_as,
     create_segregated_schema,
     dsn,
     insert_row,
@@ -121,14 +122,27 @@ class Stage:
         self.organizations[created] = organization
         return created
 
-    async def waited(self, turn: uuid.UUID, *, ran: float) -> None:
-        """The turn's segment ran ``ran`` seconds, waited for the user and was answered: it is
+    async def prompt(self, organization: uuid.UUID, user: uuid.UUID, conversation: uuid.UUID | None = None) -> uuid.UUID:
+        """A prompt as a request sends it: stored and admitted by ``app_security.admit_turn`` in
+        one transaction of the application login; the turn it admitted."""
+        conversation = conversation or await self.row("conversations", user_id=user, organization_id=organization)
+        with acting_as(Principal(user_id=user, organization_id=organization)):
+            async with self.db.app() as session:
+                await insert_row(session, "messages", conversation_id=conversation, role="user", content="hello")
+                admission = await usage_limits.admit_turn(session, conversation_id=conversation)
+                await session.commit()
+        assert admission.refusal is None and admission.turn_id is not None
+        self.organizations[admission.turn_id] = organization
+        return admission.turn_id
+
+    async def waited(self, turn: uuid.UUID, *, ran: float, answered: bool = True) -> None:
+        """The turn's segment ran ``ran`` seconds and waited for the user; once ``answered`` it is
         queued again, as a continuation."""
         wait = Wait(uuid.uuid4(), WaitKind.QUESTION, 600)
         steps: tuple[tuple[TurnStatus, TurnStatus, dict[str, Any]], ...] = (
             (QUEUED, RUNNING, {"lease_seconds": 30}), (RUNNING, WAITING, {"wait": wait}), (WAITING, QUEUED, {})
         )
-        for source, target, needs in steps:
+        for source, target, needs in steps if answered else steps[:2]:
             await self.sql(
                 "UPDATE agent_turns SET claimed_at = now() - make_interval(secs => :s) WHERE id = :t AND status = :r",
                 s=ran, t=turn, r=RUNNING.value,
@@ -239,6 +253,52 @@ async def test_a_notified_turn_completes_with_its_events_and_its_message(stage: 
     assert await stage.messages(turn) == [("assistant", "Hello, world", "complete")]
     assert await stage.sql("SELECT count(*) FROM agent_turn_data") == [(0,)]
     assert await stage.sql("SELECT turn_id FROM turn_starts") == [(turn,)], "a turn that ran counts as one"
+
+
+async def test_a_turn_admitted_by_admit_turn_completes_with_its_events_and_its_message(stage: Stage) -> None:
+    """The whole path: the function that admits a turn notifies, the worker claims and ends it."""
+    user, organization = await stage.member("a")
+    worker = stage.worker(ScriptedAgent(said("an answer")), listen_dsn=dsn(), poll_seconds=3 * WAIT)
+    async with stage.running(worker):
+        await until(lambda: worker.listening)
+        turn = await stage.prompt(organization, user)
+        done = await stage.ended(turn)
+    events = await stage.events(turn)
+    assert [event["type"] for event in events] == ["RUN_STARTED", "TEXT_MESSAGE_CONTENT", "RUN_FINISHED"]
+    assert (*outcome(done), done.attempt, done.last_seq) == ("completed", None, 1, len(events))
+    assert await stage.messages(turn) == [("assistant", "an answer", "complete")]
+    stored = await stage.sql("SELECT role, status, turn_id FROM messages ORDER BY created_at")
+    assert [tuple(row) for row in stored] == [("user", "complete", None), ("assistant", "complete", turn)]
+    assert await stage.sql("SELECT turn_id FROM turn_starts") == [(turn,)]
+
+
+async def test_a_superseded_turn_is_never_claimed_and_a_late_one_gives_back_the_start_admit_turn_recorded(
+    stage: Stage,
+) -> None:
+    user, organization = await stage.member("a")
+    # A turn waiting for the user, then a new prompt of the same person in its conversation.
+    waiting = await stage.prompt(organization, user)
+    conversation = (await stage.state(waiting)).conversation_id
+    await stage.waited(waiting, ran=1.0, answered=False)
+    replacing = await stage.prompt(organization, user, conversation)
+    superseded = await stage.state(waiting)
+    assert outcome(superseded) == ("cancelled", "superseded")
+    # A turn admitted and never claimed within the queue timeout.
+    late = await stage.prompt(organization, user)
+    await stage.sql(
+        "UPDATE agent_turns SET created_at = now() - make_interval(secs => :s) WHERE id = :t",
+        s=QUEUE_TIMEOUT + 1, t=late,
+    )
+    assert await stage.sweep() == 1
+    assert outcome(await stage.state(late)) == ("failed", "turn_not_started")
+    starts = {row[0] for row in await stage.sql("SELECT turn_id FROM turn_starts")}
+    assert starts == {waiting, replacing}, "the start of the turn that never ran is withdrawn"
+
+    agent = ScriptedAgent(said("the new answer"))
+    async with stage.running(stage.worker(agent)):
+        assert outcome(await stage.ended(replacing)) == ("completed", None)
+        await asyncio.sleep(0.2)
+    assert agent.calls == [replacing] and await stage.state(waiting) == superseded
 
 
 async def test_the_poll_alone_claims_a_turn(stage: Stage) -> None:
