@@ -1,0 +1,243 @@
+{%- if use_pgvector %}
+"""Every embedding provider of the project ingests a document into pgvector and finds it (Keelstone, #121).
+
+pgvector's hnsw index holds at most {{ pgvector_index_max_dimensions }} dimensions of ``vector``; the default models of OpenAI and
+Gemini produce 3072, so every ingestion failed. The provider is faked at its HTTP edge, the vectors
+have the dimension a real provider returns for the request (its own, or the one asked for), and the
+database is real.
+"""
+
+import logging
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import text
+
+from app.core.config import settings
+from app.services.rag.config import PGVECTOR_INDEX_MAX_DIMENSIONS, EmbeddingsConfig
+from app.services.rag.embeddings import EmbeddingService
+from app.services.rag.errors import KnowledgeBaseMisconfiguredError
+from app.services.rag.ingestion import IngestionService
+from app.services.rag.models import IngestionStatus
+from app.services.rag.tenancy import TenantFilter, organization_tenant
+from app.services.rag.vectorstore import PgVectorStore
+from tests.embedding_providers import Providers, metered, serve_providers
+from tests.postgres import require_postgres
+
+
+@pytest.fixture
+def providers(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[Providers]]:
+    with serve_providers(monkeypatch) as served:
+        yield served
+
+
+@pytest.fixture
+async def collection() -> Any:
+    await require_postgres("pgvector ingestion")
+    name = f"t{uuid.uuid4().hex[:12]}"
+    yield name
+    store = PgVectorStore(settings.rag, EmbeddingService(settings.rag, provider=_Unused()))
+    try:
+        await store.delete_collection(name)
+    finally:
+        await store.aclose()
+
+
+class _Unused:
+    system = model = "unused"
+
+    def embed_texts(self, texts: list[str], *, document: bool = False) -> Any:
+        raise AssertionError("no embedding expected")
+
+
+async def _stored_dimensions(store: PgVectorStore, name: str) -> int:
+    async with store.async_session() as session:
+        result = await session.execute(
+            text("SELECT atttypmod FROM pg_attribute WHERE attrelid = to_regclass(:table) AND attname = 'embedding'"),
+            {"table": store._table(name)},
+        )
+        return int(result.scalar_one())
+
+
+@pytest.mark.anyio
+async def test_a_document_is_ingested_and_found_with_the_default_embedding_model(
+    providers: type[Providers], collection: str, tmp_path: Path
+) -> None:
+    tenant = organization_tenant(uuid.uuid4())
+    service = IngestionService.from_settings()
+    store = service.store
+    assert isinstance(store, PgVectorStore)
+    try:
+        async with metered():
+            for name, content in {"alpha.txt": "alpha budget forecast", "beta.txt": "beta hiring plan"}.items():
+                (tmp_path / name).write_text(content, encoding="utf-8")
+                result = await service.ingest_file(tmp_path / name, collection, tenant=tenant)
+                assert result.status == IngestionStatus.DONE, result.error_message
+            found = await store.search(collection, "alpha forecast", tenants=TenantFilter.everything(), limit=2)
+        assert found[0].content == "alpha budget forecast"
+        assert found[0].score > found[1].score
+        stored = await _stored_dimensions(store, collection)
+        assert stored == settings.rag.embeddings_config.dim <= PGVECTOR_INDEX_MAX_DIMENSIONS
+        assert providers.requests, "the provider was called at its HTTP edge"
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_collection_of_another_dimension_is_refused_as_a_configuration_error(
+    providers: type[Providers], collection: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A collection built with another model is not mixed with new vectors: the refusal (503)
+    is the operator's to fix, its details are logged, and no embedding is paid for."""
+    rag = settings.rag
+    other = rag.model_copy(update={"embeddings_config": rag.embeddings_config.model_copy(update={"dim": 8})})
+    older = PgVectorStore(other, EmbeddingService(other, provider=_Unused()))
+    store = PgVectorStore(rag, EmbeddingService(rag))
+    try:
+        await older._ensure_collection(collection)
+        with caplog.at_level(logging.ERROR), pytest.raises(KnowledgeBaseMisconfiguredError) as refused:
+            await store._ensure_collection(collection)
+        assert refused.value.status_code == 503 and not refused.value.details
+        assert f"{collection} holds vectors of 8 dimensions" in caplog.text
+        assert f"produces {rag.embeddings_config.dim}" in caplog.text
+        with pytest.raises(KnowledgeBaseMisconfiguredError):
+            await store.search(collection, "alpha", tenants=TenantFilter.everything())
+        assert providers.requests == []
+        # The collection reports the dimension it holds, not the model's.
+        assert (await store.get_collection_info(collection)).dim == 8
+    finally:
+        await older.aclose()
+        await store.aclose()
+
+
+def test_the_models_the_application_names_fit_the_index() -> None:
+    """The default model, and the models the provider is asked to reduce."""
+    assert EmbeddingsConfig().dim <= PGVECTOR_INDEX_MAX_DIMENSIONS
+{%- if embeddings_take_dimensions %}
+    from app.services.rag.config import REDUCED_EMBEDDING_DIMENSIONS
+
+    for model in REDUCED_EMBEDDING_DIMENSIONS:
+        assert EmbeddingsConfig(model=model).dim <= PGVECTOR_INDEX_MAX_DIMENSIONS, model
+{%- endif %}
+
+
+@pytest.mark.anyio
+async def test_a_model_over_the_limit_is_refused_before_any_table(
+    collection: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A model the application cannot ask for fewer dimensions: the log names it, the limit and
+    what to set, and the settings still load (the commands and the chat need no collection)."""
+    over = PGVECTOR_INDEX_MAX_DIMENSIONS + 48  # within the maximum of every provider
+    rag = settings.rag.model_copy(
+        update={"embeddings_config": EmbeddingsConfig(model="an-unknown-model", dimensions=over)}
+    )
+    store = PgVectorStore(rag, EmbeddingService(rag, provider=_Unused()))
+    try:
+        with caplog.at_level(logging.ERROR), pytest.raises(KnowledgeBaseMisconfiguredError):
+            await store._ensure_collection(collection)
+        assert f"an-unknown-model produces {over} dimensions" in caplog.text
+        assert f"at most {PGVECTOR_INDEX_MAX_DIMENSIONS}" in caplog.text
+        assert "EMBEDDING_DIMENSIONS" in caplog.text
+        assert not await store._collection_exists(collection)
+    finally:
+        await store.aclose()
+{%- if not embeddings_take_dimensions %}
+
+
+@pytest.mark.anyio
+async def test_a_known_model_over_the_limit_is_refused_not_reduced(
+    collection: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The provider takes no dimension, so a known model over the limit is refused, and the log
+    suggests the default model of the project, which fits."""
+    rag = settings.rag.model_copy(
+        update={"embeddings_config": EmbeddingsConfig(model="text-embedding-3-large")}
+    )
+    store = PgVectorStore(rag, EmbeddingService(rag, provider=_Unused()))
+    try:
+        with caplog.at_level(logging.ERROR), pytest.raises(KnowledgeBaseMisconfiguredError):
+            await store._ensure_collection(collection)
+        assert "text-embedding-3-large produces 3072 dimensions" in caplog.text
+        assert EmbeddingsConfig().model in caplog.text and "EMBEDDING_DIMENSIONS" in caplog.text
+    finally:
+        await store.aclose()
+{%- endif %}
+
+
+@pytest.mark.anyio
+async def test_a_document_of_a_collection_that_does_not_exist_is_deleted_quietly(collection: str) -> None:
+    store = PgVectorStore(settings.rag, EmbeddingService(settings.rag, provider=_Unused()))
+    try:
+        await store.delete_document(collection, "a-document")
+    finally:
+        await store.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("model", "named"),
+    [
+        ("an-unknown-model", "EMBEDDING_DIMENSIONS"),
+{%- if use_gemini_embeddings %}
+        ("gemini-embedding-exp-03-07", "gemini-embedding-2"),
+{%- endif %}
+    ],
+)
+async def test_a_model_of_unknown_dimension_is_refused_before_any_table_or_call(
+    collection: str, model: str, named: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A model absent from the table without EMBEDDING_DIMENSIONS, or one its provider shut down:
+    no dimension is assumed, and the log says what to set."""
+    rag = settings.rag.model_copy(update={"embeddings_config": EmbeddingsConfig(model=model)})
+    store = PgVectorStore(rag, EmbeddingService(rag, provider=_Unused()))
+    try:
+        with caplog.at_level(logging.ERROR), pytest.raises(KnowledgeBaseMisconfiguredError):
+            await store._ensure_collection(collection)
+        assert named in caplog.text
+        with pytest.raises(KnowledgeBaseMisconfiguredError):
+            await store.search(collection, "alpha", tenants=TenantFilter.everything())
+        assert not await store._collection_exists(collection)
+    finally:
+        await store.aclose()
+{%- if use_openai_compatible %}
+
+
+@pytest.mark.anyio
+async def test_a_model_the_application_does_not_know_is_indexed_with_its_declared_dimension(
+    providers: type[Providers], collection: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EMBEDDING_DIMENSIONS states the dimension of a model served by an OpenAI-compatible server;
+    the server is not asked for it, since some refuse the parameter (vLLM)."""
+    monkeypatch.setattr(settings, "EMBEDDING_MODEL", "multilingual-e5-base")
+    monkeypatch.setattr(settings, "EMBEDDING_DIMENSIONS", 768)
+    service = IngestionService.from_settings()
+    store = service.store
+    assert isinstance(store, PgVectorStore)
+    tenant = organization_tenant(uuid.uuid4())
+    try:
+        async with metered():
+            for name, content in {"alpha.txt": "alpha budget forecast", "beta.txt": "beta hiring plan"}.items():
+                (tmp_path / name).write_text(content, encoding="utf-8")
+                result = await service.ingest_file(tmp_path / name, collection, tenant=tenant)
+                assert result.status == IngestionStatus.DONE, result.error_message
+            found = await store.search(collection, "alpha forecast", tenants=TenantFilter.everything(), limit=2)
+        assert found[0].content == "alpha budget forecast"
+        assert await _stored_dimensions(store, collection) == 768
+        assert providers.requests and all("dimensions" not in request for request in providers.requests)
+    finally:
+        await store.aclose()
+{%- endif %}
+{%- if use_gemini_embeddings %}
+
+
+def test_an_image_is_embedded_with_the_dimension_of_the_collection(providers: type[Providers]) -> None:
+    from app.services.rag.embeddings import GeminiEmbeddingProvider
+
+    service = EmbeddingService(settings.rag)
+    assert isinstance(service.provider, GeminiEmbeddingProvider)
+    assert len(service.provider.embed_image(b"\x89PNG")) == settings.rag.embeddings_config.dim
+{%- endif %}
+{%- endif %}

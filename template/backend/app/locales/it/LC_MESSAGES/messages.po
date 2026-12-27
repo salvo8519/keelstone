@@ -551,6 +551,13 @@ msgstr ""
 msgid "The request conflicts with the current state"
 msgstr "La richiesta è in conflitto con lo stato attuale"
 
+msgid ""
+"The knowledge base is not available until an administrator fixes its "
+"configuration"
+msgstr ""
+"La knowledge base non è disponibile finché un amministratore non ne corregge "
+"la configurazione"
+
 msgid "A deactivated account cannot be scheduled for deletion: reactivate it first"
 msgstr ""
 "Non si può programmare l'eliminazione di un account disattivato: prima "
@@ -676,6 +683,13 @@ msgstr "Il file non contiene testo da indicizzare."
 
 msgid "The document could not be indexed: the embedding service or the vector store failed. Retry later."
 msgstr "Non è stato possibile indicizzare il documento: il servizio di embedding o il database vettoriale non hanno risposto. Riprova più tardi."
+
+msgid ""
+"The document could not be indexed: the knowledge base is not available until"
+" an administrator fixes its configuration."
+msgstr ""
+"Non è stato possibile indicizzare il documento: la knowledge base non è "
+"disponibile finché un amministratore non ne corregge la configurazione."
 
 msgid "The document could not be processed. Retry later."
 msgstr "Non è stato possibile elaborare il documento. Riprova più tardi."

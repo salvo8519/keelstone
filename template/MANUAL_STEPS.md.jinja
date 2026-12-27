@@ -107,7 +107,11 @@ These are used to sign JWTs and the secrets of organization API keys. Rotate at 
 - [ ] Local: `docker compose up -d chroma` (or run embedded mode — set `CHROMA_HOST=localhost`).
 - [ ] No managed cloud service for Chroma; use Milvus or Qdrant in production.
 {%- elif use_pgvector %}
-- [ ] Run `CREATE EXTENSION vector;` against your Postgres database (already added to migration `0007`).
+- [ ] Local: the database image (`{{ database_image }}`) includes pgvector; the application creates the extension with its first collection.
+- [ ] Managed PostgreSQL: pgvector {{ pgvector_min_version }} or later, and `CREATE EXTENSION vector;` run once by a superuser when the application's login may not create it.
+- [ ] Upgrading a project of Keelstone 0.1.0: rebuild the indexes with `make dev-db-reindex` or `make prod-db-reindex` before the stack starts on `{{ database_image }}` (below).
+
+{% include "template/_includes/pgvector_reindex.jinja" %}
 {%- endif %}
 
 - [ ] (Optional) Ingest seed documents: `uv run {{ project_slug }} rag-ingest /path/to/file.pdf --collection docs`.

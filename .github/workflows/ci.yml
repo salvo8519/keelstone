@@ -94,12 +94,13 @@ jobs:
     # (scripts/affected.py; the plan is in the job summary). Shared infrastructure, or a path
     # no rule knows, runs everything. The release gate runs every check, the other answers
     # included. PostgreSQL and Valkey are service containers: the row level security tests and
-    # the tests of the turn event log run, never skip.
+    # the tests of the turn event log run, never skip; the PostgreSQL image has pgvector
+    # (pgvector_image in copier.yml), for the pgvector answers.
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.full && 60 || 30 }}
     services:
       postgres:
-        image: postgres:16-alpine
+        image: pgvector/pgvector:0.8.7-pg16
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: acme_service

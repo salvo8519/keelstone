@@ -128,7 +128,7 @@ test:
   stage: test
   image: python:${PYTHON_VERSION}-slim
   services:
-    - name: postgres:16-alpine
+    - name: {{ database_image }}
       alias: postgres
       variables:
         POSTGRES_USER: postgres

@@ -5,6 +5,8 @@ from types import TracebackType
 from typing import Any, Self
 
 from app.core.exceptions import BadRequestError
+from app.services.rag.config import EmbeddingsConfig, dimensions_refusal
+from app.services.rag.errors import misconfigured
 from app.services.rag.models import CollectionInfo, Document, DocumentPageChunk, SearchResult, DocumentInfo
 from app.schemas.rag import RAGDocumentItem, RAGDocumentList
 from app.services.rag.tenancy import TENANT_FIELD, TenantFilter
@@ -126,6 +128,13 @@ class BaseVectorStore(ABC):
     ) -> None:
         await self.aclose()
 
+    def _require_known_dimensions(self, config: EmbeddingsConfig) -> None:
+        """Keelstone (#121): refuse a retired model, or one of unknown dimension, before a
+        collection is created or a provider is called (app/services/rag/config.py)."""
+        refusal = dimensions_refusal(config)
+        if refusal is not None:
+            raise misconfigured(refusal)
+
     async def get_document_list(self, collection_name: str) -> RAGDocumentList:
         docs = await self.get_documents(collection_name)
         return RAGDocumentList(
@@ -246,6 +255,7 @@ class QdrantVectorStore(BaseVectorStore):
         await self.client.close()
 
     async def _ensure_collection(self, name: str) -> None:
+        self._require_known_dimensions(self.settings.embeddings_config)
         collections = await self.client.get_collections()
         if name not in [c.name for c in collections.collections]:
             await self.client.create_collection(
@@ -291,6 +301,7 @@ class QdrantVectorStore(BaseVectorStore):
         limit: int = 4,
         filter_expr: str = "",
     ) -> list[SearchResult]:
+        self._require_known_dimensions(self.settings.embeddings_config)
         if not tenants.unrestricted and not tenants.tenants:
             return []
         query_vector = self.embedder.embed_query(query)
@@ -324,10 +335,13 @@ class QdrantVectorStore(BaseVectorStore):
 
     async def get_collection_info(self, collection_name: str) -> CollectionInfo:
         info = await self.client.get_collection(collection_name)
+        # Keelstone (#121): the dimension the collection holds, which may be another model's.
+        vectors = info.config.params.vectors
+        size = getattr(vectors, "size", None)
         return CollectionInfo(
             name=collection_name,
             total_vectors=info.points_count or 0,
-            dim=self.settings.embeddings_config.dim,
+            dim=size if isinstance(size, int) else self.settings.embeddings_config.dim,
         )
 
     async def delete_collection(self, collection_name: str) -> None:
@@ -368,10 +382,19 @@ class QdrantVectorStore(BaseVectorStore):
 import json
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import settings as app_settings
-from app.services.rag.config import RAGSettings
+from app.services.rag.config import (
+{%- if not embeddings_take_dimensions %}
+    DEFAULT_EMBEDDING_MODEL,
+{%- endif %}
+    PGVECTOR_INDEX_MAX_DIMENSIONS,
+{%- if embeddings_take_dimensions %}
+    REDUCED_EMBEDDING_DIMENSIONS,
+{%- endif %}
+    RAGSettings,
+)
 from app.services.rag.embeddings import EmbeddingService
 
 
@@ -399,6 +422,8 @@ class PgVectorStore(BaseVectorStore):
         self.settings = settings
         self.embedder = embedding_service
         self.dim = settings.embeddings_config.dim
+        # Keelstone (#121): the tables whose vectors were found of this dimension.
+        self._checked_tables: set[str] = set()
         self.engine = create_async_engine(
             app_settings.DATABASE_URL, echo=False, hide_parameters=not app_settings.DEBUG
         )
@@ -420,6 +445,9 @@ class PgVectorStore(BaseVectorStore):
     async def _ensure_collection(self, name: str) -> None:
         """Create table for collection if not exists."""
         table = self._table(name)
+        self._require_known_dimensions(self.settings.embeddings_config)
+        if self.dim > PGVECTOR_INDEX_MAX_DIMENSIONS:
+            raise misconfigured(self._over_the_limit())
         async with self.async_session() as session:
             await session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
             await session.execute(text(f"""
@@ -432,6 +460,7 @@ class PgVectorStore(BaseVectorStore):
                     {TENANT_FIELD} VARCHAR(80)
                 )
             """))
+            await self._require_dimensions(session, table)
             await session.execute(text(f"""
                 CREATE INDEX IF NOT EXISTS {table}_{TENANT_FIELD}_idx ON {table} ({TENANT_FIELD})
             """))
@@ -440,6 +469,51 @@ class PgVectorStore(BaseVectorStore):
                 ON {table} USING hnsw (embedding vector_cosine_ops)
             """))
             await session.commit()
+
+    def _over_the_limit(self) -> str:
+        """Keelstone (#121): why a model over the limit of the hnsw index, which the provider is
+        not asked to reduce, is refused, and what to set: only models of the project's provider."""
+        model = self.settings.embeddings_config.model
+        limit = PGVECTOR_INDEX_MAX_DIMENSIONS
+        return (
+            f"The embedding model {model} produces {self.dim} dimensions and pgvector indexes at most "
+{%- if embeddings_take_dimensions %}
+            f"{limit}: set EMBEDDING_MODEL to one of {', '.join(sorted(REDUCED_EMBEDDING_DIMENSIONS))}, "
+            f"which are asked for fewer dimensions, or EMBEDDING_DIMENSIONS to at most {limit} for a model "
+            "that returns fewer on request"
+{%- else %}
+            f"{limit}: set EMBEDDING_MODEL to a model of at most {limit} dimensions, such as "
+            f"{DEFAULT_EMBEDDING_MODEL}, and EMBEDDING_DIMENSIONS to its dimension when the application "
+            "does not know it"
+{%- endif %}
+        )
+
+    async def _stored_dimensions(self, session: AsyncSession, table: str) -> int | None:
+        """The dimension of the vectors of ``table``, None when it does not exist."""
+        result = await session.execute(
+            text(
+                "SELECT atttypmod FROM pg_attribute "
+                "WHERE attrelid = to_regclass(:table) AND attname = 'embedding' AND NOT attisdropped"
+            ),
+            {"table": table},
+        )
+        return result.scalar()
+
+    async def _require_dimensions(self, session: AsyncSession, table: str) -> None:
+        """Keelstone (#121): refuse a collection built with a model of another dimension, which
+        pgvector would refuse at every insert and search with an error that names no model."""
+        if table in self._checked_tables:
+            return
+        stored = await self._stored_dimensions(session, table)
+        if stored is None:
+            return
+        if stored != self.dim:
+            raise misconfigured(
+                f"The collection {table.removeprefix(self.TABLE_PREFIX)} holds vectors of {stored} dimensions "
+                f"and the embedding model {self.settings.embeddings_config.model} produces {self.dim}: "
+                "delete it (rag-drop) and ingest its documents again, or set EMBEDDING_MODEL back"
+            )
+        self._checked_tables.add(table)
 
     async def _collection_exists(self, name: str) -> bool:
         """Return True if the backing table for a collection exists."""
@@ -490,9 +564,12 @@ class PgVectorStore(BaseVectorStore):
         limit: int = 4,
         filter_expr: str = "",
     ) -> list[SearchResult]:
+        self._require_known_dimensions(self.settings.embeddings_config)
         if not tenants.unrestricted and not tenants.tenants:
             return []
         table = self._table(collection_name)
+        async with self.async_session() as session:
+            await self._require_dimensions(session, table)
         query_vector = self.embedder.embed_query(query)
 
         # Parse the shared `parent_doc_id == "<value>"` filter format and apply
@@ -542,16 +619,22 @@ class PgVectorStore(BaseVectorStore):
         async with self.async_session() as session:
             result = await session.execute(text(f"SELECT COUNT(*) FROM {table}"))
             count = result.scalar() or 0
-        return CollectionInfo(name=collection_name, total_vectors=count, dim=self.dim)
+            # Keelstone (#121): the dimension the collection holds, which may be another model's.
+            stored = await self._stored_dimensions(session, table)
+        return CollectionInfo(name=collection_name, total_vectors=count, dim=stored or self.dim)
 
     async def delete_collection(self, collection_name: str) -> None:
         table = self._table(collection_name)
         async with self.async_session() as session:
             await session.execute(text(f"DROP TABLE IF EXISTS {table}"))
             await session.commit()
+        self._checked_tables.discard(table)
 
     async def delete_document(self, collection_name: str, document_id: str) -> None:
         table = self._table(collection_name)
+        # Keelstone (#121): a collection never created holds no document (as with Qdrant's filter).
+        if not await self._collection_exists(collection_name):
+            return
         sanitized = self._sanitize_id(document_id)
         async with self.async_session() as session:
             await session.execute(

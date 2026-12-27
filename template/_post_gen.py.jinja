@@ -398,6 +398,8 @@ if not enable_rag:
     remove_file(os.path.join(backend_app, "services", "rag_document.py"))
     remove_file(os.path.join(backend_app, "services", "rag_sync.py"))
     remove_file(os.path.join(backend_app, "db", "models", "rag_document.py"))
+    # Keelstone (#121): the fake embedding providers of the RAG tests.
+    remove_file(os.path.join(os.getcwd(), "backend", "tests", "embedding_providers.py"))
     # Remove sync source/log artifacts (they only exist for RAG)
     remove_file(os.path.join(backend_app, "db", "models", "sync_source.py"))
     remove_file(os.path.join(backend_app, "db", "models", "sync_log.py"))
