@@ -325,13 +325,15 @@ async def test_a_turn_refused_by_a_budget_lowered_below_the_usage_tells_it(
 ) -> None:
     """A platform default lowered below the month's usage leaves no call to tell it: the first
     turn the budget refuses does."""
-    from app.services.agent import _TurnStart, limit_refusal
+    from app.services.agent import limit_refusal
 
     await _set_budget(database, company.id, None)
     await _use(database, company.id, 500)
     monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET", 400)
-    with _system_sessions(database):
-        refusal = await limit_refusal(company.id, company.ids["member"], _TurnStart())
+    member = Principal(user_id=company.ids["member"], organization_id=company.id)
+    with _system_sessions(database), acting_as(member):
+        async with database.app() as db:
+            refusal = await limit_refusal(db, company.id)
     assert refusal is not None and refusal.code == "budget_exhausted"
     assert [row[2] for row in await _warnings(database)] == [100]
 

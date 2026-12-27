@@ -28,8 +28,11 @@ from app.core.oidc import OidcProvider
 
 {%- if enable_teams and use_postgresql %}
 from app.core.usage_limits import (
+    DEFAULT_DAILY_TURNS_PER_LINEAGE,
     DEFAULT_DAILY_TURNS_PER_USER,
     DEFAULT_MONTHLY_BUDGET,
+    DEFAULT_TURN_QUEUE_PER_ORGANIZATION,
+    DEFAULT_TURN_QUEUE_PLATFORM,
     MAX_DAILY_TURNS_PER_USER,
     MAX_MONTHLY_BUDGET,
     MIN_DAILY_TURNS_PER_USER,
@@ -966,6 +969,15 @@ class Settings(BaseSettings):
     USAGE_DAILY_TURNS_PER_USER_CAP: int = Field(
         default=MAX_DAILY_TURNS_PER_USER, ge=MIN_DAILY_TURNS_PER_USER, le=MAX_DAILY_TURNS_PER_USER
     )
+    # Keelstone (0006, #127): the turns the lineage of an API key may start per day, and the queued
+    # turns of one organization (429) and of the platform (503) at which a new turn is refused.
+    # Read in one place (``admission_limits``, app/services/usage_limits.py) and passed to the
+    # function that admits a turn.
+    USAGE_DAILY_TURNS_PER_LINEAGE: int = Field(
+        default=DEFAULT_DAILY_TURNS_PER_LINEAGE, ge=MIN_DAILY_TURNS_PER_USER, le=MAX_DAILY_TURNS_PER_USER
+    )
+    AGENT_TURN_QUEUE_PER_ORGANIZATION: int = Field(default=DEFAULT_TURN_QUEUE_PER_ORGANIZATION, ge=1, le=100_000)
+    AGENT_TURN_QUEUE_PLATFORM: int = Field(default=DEFAULT_TURN_QUEUE_PLATFORM, ge=1, le=1_000_000)
 
     @model_validator(mode="after")
     def _usage_caps_cover_the_defaults(self) -> "Settings":

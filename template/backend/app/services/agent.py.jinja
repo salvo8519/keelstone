@@ -38,7 +38,7 @@ from app.core.config import THINKING_EFFORTS, settings
 from app.db.results import refused_by_database
 from app.core.i18n import N_, gettext
 from app.core.telemetry_context import agent_turn, bind as bind_telemetry, current as telemetry
-from app.core.turns import TurnErrorCode
+from app.core.turns import AdmissionRefusal, TurnErrorCode
 
 {%- if use_database %}
 from app.api.deps import get_conversation_service
@@ -130,8 +130,8 @@ class AgentError(StrEnum):
     # budget, or the user has started the turns allowed per day in it; the event says when the
     # limit renews (``resets_at``). Refused by ``limit_refusal``, from the ``Admission`` of
     # app/services/usage_limits.py.
-    BUDGET_EXHAUSTED = "budget_exhausted"
-    TURN_QUOTA_EXHAUSTED = "turn_quota_exhausted"
+    BUDGET_EXHAUSTED = AdmissionRefusal.BUDGET_EXHAUSTED.value
+    TURN_QUOTA_EXHAUSTED = AdmissionRefusal.TURN_QUOTA_EXHAUSTED.value
 
 
 # The reason of a turn that ended without an answer, in its terminal ``complete`` event.
@@ -434,7 +434,7 @@ async def _persist_user_turn(
     if requested_conversation_id is not None and not _is_uuid(requested_conversation_id):
         raise NotFoundError(message="Conversation not found")
     try:
-        async with {% if enable_teams and use_postgresql and websocket_auth_jwt %}_TurnStart() as start, {% endif %}get_db_context() as db:
+        async with get_db_context() as db:
             conv_service = get_conversation_service(db)
 {%- if enable_teams and websocket_auth_jwt %}
             # Keelstone: the connection's organization is checked at every turn (membership_refusal,
@@ -516,11 +516,12 @@ async def _persist_user_turn(
             if refusal is None:
                 await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
 {%- if use_postgresql and websocket_auth_jwt %}
-            # Keelstone (block B, #69): the last step before the conversation and the prompt are
-            # committed: the budget and the quota admit the turn and record its start, which
-            # ``_TurnStart`` withdraws if the commit fails. A refused turn leaves nothing.
+            # Keelstone (block B, #69; one transaction since 0006, #127): the last step before the
+            # conversation and the prompt are committed: the budget and the quota admit the turn
+            # and record its start in this session, so a commit that fails leaves no start. A
+            # refused turn leaves nothing.
             if refusal is None and active_organization is not None:
-                refusal = await limit_refusal(active_organization, user.id, start)
+                refusal = await limit_refusal(db, active_organization)
                 if refusal is not None:
                     await db.rollback()
 {%- endif %}
@@ -606,55 +607,36 @@ async def membership_refusal(db: Any, user_id: Any, organization_id: UUID | str)
 {%- if use_postgresql %}
 
 
-class _TurnStart:
-    """Keelstone (block B, #69): the start an admitted turn recorded, withdrawn when the request
-    transaction around it fails (the turn does not run). Entered before that transaction, so it
-    sees the failure of its commit."""
-
-    def __init__(self) -> None:
-        self.start_id: UUID | None = None
-
-    async def __aenter__(self) -> "_TurnStart":
-        return self
-
-    async def __aexit__(self, kind: type[BaseException] | None, *_: object) -> None:
-        if kind is not None and self.start_id is not None:
-            await usage_limits.withdraw_turn(self.start_id)
-
-
-async def limit_refusal(organization_id: UUID | str, user_id: Any, start: _TurnStart) -> TurnRefused | None:
-    """Keelstone (block B, #69): admit a new turn by the budget and the quota of the organization
-    and record its start in ``start`` (``usage_limits.admit_turn``), or refuse it with when the
-    limit renews (``resets_at``, ISO 8601 in UTC, for the client to show in local time). Not
-    checked when a paused turn goes on: a turn already running finishes. A check that cannot run
-    (its lock not obtained within ``usage_limits.ADMISSION_LOCK_TIMEOUT``, the database
-    unavailable) refuses the turn with ``turn_failed``."""
+async def limit_refusal(db: Any, organization_id: UUID | str) -> TurnRefused | None:
+    """Keelstone (block B, #69): admit a new turn of the principal of ``db``, the request's
+    session, by the budget and the quota of its organization and record its start there
+    (``usage_limits.admit_turn``, the definer function of decision record 0006), or refuse it with
+    when the limit renews (``resets_at``, ISO 8601 in UTC, for the client to show in local time).
+    A turn of this path is bound to its connection: it names no conversation and gets no turn row.
+    Not checked when a paused turn goes on: a turn already running finishes. A check that cannot
+    run (its lock not obtained within ``ADMISSION_LOCK_TIMEOUT``, the database unavailable)
+    refuses the turn with ``turn_failed``."""
     try:
-        admission = await usage_limits.admit_turn(organization_id, user_id, turn_id=_turn_uuid())
+        admission = await usage_limits.admit_turn(db)
     except Exception:
         logger.warning("turn_limit_check_unavailable", exc_info=True)
         return TurnRefused(AgentError.TURN_FAILED)
-    start.start_id = admission.start_id
-    if admission.budget_resets_at is not None:
+    if admission.refusal is None:
+        return None
+    if admission.resets_at is None:  # no refusal of a turn bound to its connection: fail closed
+        return TurnRefused(AgentError.TURN_FAILED)
+    if admission.refusal is AdmissionRefusal.BUDGET_EXHAUSTED:
         # Keelstone (#69): a budget used up with no call left to tell it (a platform default or cap
         # lowered below the month's usage) is told here. Runs on every turn the budget refuses:
         # one statement when nothing changes, and a threshold already told is not told again.
         await usage_limits.recheck_budget(organization_id)
-        return _limit_refused(AgentError.BUDGET_EXHAUSTED, admission.budget_resets_at)
-    if admission.quota_resets_at is not None:
-        return _limit_refused(AgentError.TURN_QUOTA_EXHAUSTED, admission.quota_resets_at)
-    return None
+    return _limit_refused(AgentError(admission.refusal.value), admission.resets_at)
 
 
 def _limit_refused(code: AgentError, resets_at: datetime) -> TurnRefused:
     return TurnRefused(
         code, values={"resets_at": utc_text(resets_at)}, resets_at=resets_at.isoformat()
     )
-
-
-def _turn_uuid() -> UUID | None:
-    turn_id = telemetry().turn_id
-    return UUID(turn_id) if turn_id and _is_uuid(turn_id) else None
 {%- endif %}
 
 

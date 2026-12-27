@@ -324,21 +324,36 @@ the highest warning threshold reached and when the budget renews (`budget_resets
 screen warns from 80% and at 100%, and shows that moment in the reader's time zone. At 100%, a
 new turn is refused before the model runs, with the code `budget_exhausted`, and leaves no
 conversation, prompt or turn start; it starts again as soon as an owner or admin raises the budget. A person who
-has started the turns allowed today gets `turn_quota_exhausted`. Both refusals carry `resets_at`,
+has started the turns allowed today gets `turn_quota_exhausted`, and so does an API key whose
+lineage (the key and those that replace it by rotation) has started `USAGE_DAILY_TURNS_PER_LINEAGE`
+turns today. Both refusals carry `resets_at`,
 the moment the limit renews in ISO 8601 (UTC), for the client to show in local time, and their
 message names that moment in UTC. A turn already running when the budget is reached finishes,
 and its answers to the agent's questions and its resumes after an approval are not refused.
 
-The quota counts turns as they start: the admission is the last step before the turn's
-conversation and prompt are committed, and the platform records each admitted turn in
-`turn_starts` in the transaction of the check, under a lock per person and organization, so turns
-started at once from several tabs are counted one after the other. A turn that waits more than a
-few seconds for that lock, or whose check cannot run, is refused with `turn_failed`; a turn whose
-conversation or prompt is not committed after its admission has its start withdrawn. A turn
-resumed after an approval is the same turn and is not counted again. The budget counts the
-tokens of model calls already recorded, each written when its call ends: a turn started while the
-calls of earlier turns are still running is admitted on the tokens recorded so far, and may pass
-a budget those calls then use up. Turn starts are written by the platform only, read by the owners
+The quota counts turns as they start. The admission is the last step before the turn's
+conversation and prompt are committed, and it is one rule in one place: the database function
+`app_security.admit_turn` (decision record 0006), called in the transaction of the request, which
+records each admitted turn in `turn_starts`. The prompt and the turn start are therefore committed
+together or not at all. The function takes no principal: it reads the person or the API key
+lineage and the organization from the transaction, and it holds a lock per organization, so
+turns started at once are counted one after the other and the quota is never exceeded. A turn
+that waits more than three seconds for that lock, or whose check cannot run, is refused with
+`turn_failed`. A turn resumed after an approval is the same turn and is not counted again. The
+budget can still be exceeded by the model calls in flight: it counts the tokens of calls already
+recorded, each written when its call ends, so a turn started while the calls of earlier turns
+are still running is admitted on the tokens recorded so far.
+
+A durable turn (one queued for the turn worker, decision record 0006) is admitted by the same
+function with three more rules: an idempotency key returns the turn it created for 24 hours and
+is refused with another request (`idempotency_key_reused`); a conversation runs one turn at a
+time (`turn_in_progress`), except that a new prompt replaces the same principal's own unanswered
+question; and more queued turns than `AGENT_TURN_QUEUE_PER_ORGANIZATION` refuse the turn with
+429, more than `AGENT_TURN_QUEUE_PLATFORM` with 503, both with `Retry-After` of 10 seconds
+(`QUEUE_RETRY_AFTER_SECONDS` in `app/services/usage_limits.py`). The turns of the agent WebSocket
+are bound to their connection until they move to the turn worker: they pass the budget and the
+quota and have no queue. A turn is admitted for a person or for an API key that holds `agent:run`;
+a workload credential has no lineage to count and is refused, and none runs a turn today. Turn starts are written by the platform only, read by the owners
 and admins of the organization, and deleted with token usage after `USAGE_RETENTION_MONTHS`.
 
 ### Budget warnings
@@ -391,3 +406,6 @@ refusal `budget_exhausted`, which names when the budget renews.
 | `USAGE_DAILY_TURNS_PER_USER` | `200` | Agent turns per person per day in an organization that has not set its own quota (1 to 100000) |
 | `USAGE_MONTHLY_BUDGET_CAP` | `1000000000000` | Largest monthly budget an organization may set (from the default to 1000000000000) |
 | `USAGE_DAILY_TURNS_PER_USER_CAP` | `100000` | Largest daily turns per person an organization may set (from the default to 100000) |
+| `USAGE_DAILY_TURNS_PER_LINEAGE` | `200` | Agent turns the lineage of an API key may start per day in its organization (1 to 100000) |
+| `AGENT_TURN_QUEUE_PER_ORGANIZATION` | `20` | Queued turns of one organization at which a new durable turn is refused with 429 |
+| `AGENT_TURN_QUEUE_PLATFORM` | `200` | Queued turns of the platform at which a new durable turn is refused with 503 |

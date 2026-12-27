@@ -24,6 +24,13 @@ MAX_DAILY_TURNS_PER_USER = 100_000
 # The platform defaults, for an organization that has not set its own.
 DEFAULT_MONTHLY_BUDGET = 10_000_000
 DEFAULT_DAILY_TURNS_PER_USER = 200
+# Keelstone (0006, #127, maintainer decisions): the turns the lineage of an API key may start per
+# day (``USAGE_DAILY_TURNS_PER_LINEAGE``), and the queued turns of one organization and of the
+# platform at which a new turn is refused (``AGENT_TURN_QUEUE_PER_ORGANIZATION``, 429;
+# ``AGENT_TURN_QUEUE_PLATFORM``, 503). Estimates, to be tuned on real use.
+DEFAULT_DAILY_TURNS_PER_LINEAGE = 200
+DEFAULT_TURN_QUEUE_PER_ORGANIZATION = 20
+DEFAULT_TURN_QUEUE_PLATFORM = 200
 # The shares of the budget, in percent, at which owners and admins are warned; the last one
 # refuses new turns.
 WARNING_THRESHOLDS = (80, 100)
