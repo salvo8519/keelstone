@@ -6,6 +6,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 
+from app.core.exceptions import AppException
 from app.services.rag.models import SearchResult
 from app.services.rag.tenancy import TenantFilter
 from app.services.rag.vectorstore import BaseVectorStore
@@ -282,6 +283,10 @@ class RetrievalService(BaseRetrievalService):
                 for r in results:
                     r.metadata["collection"] = name
                 all_results.extend(results)
+            except AppException:
+                # Keelstone (#121): an error of the application (a misconfigured knowledge base,
+                # a refused request) reaches the caller; upstream returned no results instead.
+                raise
             except Exception:
                 logger.exception("[RETRIEVAL] Failed to search collection '%s'", name)
 

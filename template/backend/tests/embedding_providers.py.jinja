@@ -1,0 +1,163 @@
+{%- if enable_rag %}
+"""The embedding endpoints of the providers, served from a local HTTP server (Keelstone, #121).
+
+The tests that use it check the application against the providers, so what the providers return
+is stated here and not read from the application: the dimension of each model, and the models
+that return fewer dimensions on request (OpenAI ``dimensions``, Gemini ``outputDimensionality``).
+A request for a dimension that a model cannot return is refused, as vLLM refuses it.
+"""
+
+import json
+import struct
+import threading
+import zlib
+from base64 import b64encode
+from collections.abc import Iterator
+from contextlib import AbstractAsyncContextManager, {% if not (enable_teams and use_postgresql) %}asynccontextmanager, {% endif %}contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import pytest
+
+from app.core.config import settings
+{%- if enable_teams and use_postgresql %}
+from app.services import usage_metering
+{%- endif %}
+
+NATIVE_DIMENSIONS = {
+    "text-embedding-3-large": 3072,
+    "text-embedding-3-small": 1536,
+    "gemini-embedding-2": 3072,
+    "gemini-embedding-001": 3072,
+    "voyage-3": 1024,
+    # A model that the application does not know, served by an OpenAI-compatible server.
+    "multilingual-e5-base": 768,
+}
+REDUCIBLE = {"text-embedding-3-large", "text-embedding-3-small", "gemini-embedding-2", "gemini-embedding-001"}
+
+
+def vector(content: str, dimensions: int) -> list[float]:
+    """One axis per word: texts that share words are close."""
+    values = [0.0] * dimensions
+    for word in content.lower().split():
+        values[zlib.crc32(word.encode()) % dimensions] += 1.0
+    return values
+
+
+def _model(name: str) -> str:
+    return name.rsplit("/", 1)[-1].split(":", 1)[0]
+
+
+def _dimensions(model: str, requested: int | None) -> int:
+    if model not in NATIVE_DIMENSIONS:
+        raise ValueError(f"model {model} not found")
+    if requested is None:
+        return NATIVE_DIMENSIONS[model]
+    if model not in REDUCIBLE:
+        raise ValueError(f"{model} does not take a dimension")
+    return requested
+
+
+def _gemini_text(request: dict[str, Any]) -> str:
+    return " ".join(part.get("text", "") for part in request["content"]["parts"])
+
+
+class Providers(BaseHTTPRequestHandler):
+    """The embedding endpoints of OpenAI (and the servers compatible with it), Voyage AI and Gemini."""
+
+    requests: list[dict[str, Any]] = []
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return None
+
+    def do_POST(self) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.requests.append(body)
+        try:
+            if self.path.endswith(":batchEmbedContents"):
+                model = _model(self.path)
+                answer: dict[str, Any] = {
+                    "embeddings": [
+                        {"values": vector(_gemini_text(r), _dimensions(model, r.get("outputDimensionality")))}
+                        for r in body["requests"]
+                    ]
+                }
+            elif self.path.endswith(":embedContent"):
+                model = _model(self.path)
+                answer = {"embedding": {"values": vector(_gemini_text(body), _dimensions(model, body.get("outputDimensionality")))}}
+            else:
+                model = _model(body["model"])
+                texts = body["input"] if isinstance(body["input"], list) else [body["input"]]
+                size = _dimensions(model, body.get("dimensions", body.get("output_dimension")))
+                data = []
+                for index, content in enumerate(texts):
+                    values: Any = vector(content, size)
+                    if body.get("encoding_format") == "base64":
+                        values = b64encode(struct.pack(f"<{size}f", *values)).decode()
+                    data.append({"object": "embedding", "index": index, "embedding": values})
+                tokens = sum(len(content.split()) for content in texts)
+                answer = {
+                    "object": "list", "model": model, "data": data,
+                    "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+                }
+        except ValueError as error:
+            self._send(400, {"error": {"message": str(error)}})
+            return
+        self._send(200, answer)
+
+    def _send(self, status: int, answer: dict[str, Any]) -> None:
+        payload = json.dumps(answer).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def metered() -> AbstractAsyncContextManager[Any]:
+    """The context in which embeddings are paid for: the application's, when they are metered."""
+{%- if enable_teams and use_postgresql %}
+    return usage_metering.metered_work(usage_metering.APPLICATION)
+{%- else %}
+
+    @asynccontextmanager
+    async def nothing() -> Any:
+        yield
+
+    return nothing()
+{%- endif %}
+
+
+@contextmanager
+def serve_providers(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[Providers]]:
+    """The embedding provider of the project answers from a local server."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Providers)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    Providers.requests = []
+{%- if use_openai_embeddings %}
+{%- if use_openrouter %}
+    monkeypatch.setattr("app.services.rag.embeddings.OPENROUTER_BASE_URL", f"{url}/v1")
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "test-openrouter")
+{%- endif %}
+{%- if use_openai_compatible %}
+    monkeypatch.setattr(settings, "OPENAI_COMPATIBLE_BASE_URL", f"{url}/v1")
+    monkeypatch.setattr(settings, "OPENAI_COMPATIBLE_API_KEY", "test-compatible")
+{%- elif not use_openrouter or use_all_providers %}
+    monkeypatch.setenv("OPENAI_BASE_URL", f"{url}/v1")
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "test-openai")
+{%- endif %}
+{%- elif use_voyage_embeddings %}
+    monkeypatch.setattr("voyageai._base.get_default_base_url", lambda api_key: f"{url}/v1")
+    monkeypatch.setattr(settings, "VOYAGE_API_KEY", "test-voyage")
+{%- elif use_gemini_embeddings %}
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", url)
+    monkeypatch.setattr(settings, "GOOGLE_API_KEY", "test-google")
+{%- endif %}
+    try:
+        yield Providers
+    finally:
+        server.shutdown()
+        server.server_close()
+{%- endif %}

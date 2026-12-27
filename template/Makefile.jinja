@@ -7,7 +7,7 @@ SHELL := /bin/bash
 
 .PHONY: help quickstart install bootstrap dev seed e2e dev-down dev-logs dev-rebuild docker-clean \
 	dev-frontend prod-local prod-local-check prod-local-down prod-local-logs prod-local-clean \
-	prod prod-down prod-logs \
+	prod prod-down prod-logs{% if use_pgvector %} dev-db-reindex prod-db-reindex{% endif %} \
 	run run-prod routes test test-cov lint format openapi openapi-check client \
 	db-init db-migrate db-upgrade db-downgrade db-current db-history \
 	create-admin user-create user-list celery-worker celery-beat celery-flower \
@@ -49,6 +49,24 @@ define _start_migrated
 	$(1) run --rm --no-deps app {{ project_slug }} db upgrade
 	$(1) up -d
 endef
+
+{%- if use_pgvector %}
+
+# Keelstone (#121): stop the stack run by $(1) (volumes kept), so nothing serves on the old
+# indexes, start its database alone, rebuild the indexes with the stack's own user and database
+# and record the collation version of the image. Run once after moving from postgres:16-alpine
+# (byte order) to the pgvector image (locale order), before the stack migrates (MANUAL_STEPS.md).
+# The version is written, not refreshed: the Alpine image stored none, and ALTER DATABASE ...
+# REFRESH COLLATION VERSION refuses a change from no version ("invalid collation version change").
+define _reindex_db
+	$(1) stop
+	$(1) up -d db
+	$(call _wait_for_db,$(1))
+	$(1) exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" \
+		-c "REINDEX DATABASE \"$$POSTGRES_DB\"" \
+		-c "UPDATE pg_database SET datcollversion = pg_database_collation_actual_version(oid) WHERE datname = current_database()"'
+endef
+{%- endif %}
 
 backend/.env:
 	cp backend/.env.example backend/.env
@@ -125,6 +143,11 @@ bootstrap: dev ## Same as quickstart, without creating backend/.env
 
 dev-down: ## Stop the development stack
 	$(DEV) down
+{%- if use_pgvector %}
+
+dev-db-reindex: backend/.env ## Stop the development stack and rebuild its database indexes (upgrade from 0.1.0)
+	$(call _reindex_db,$(DEV))
+{%- endif %}
 
 dev-logs: ## Follow the logs of the development stack (on CI: print them once)
 	$(DEV) logs $(if $(CI),--no-color,-f)
@@ -213,6 +236,12 @@ prod: ## Build the production stack, apply migrations, then start it
 
 prod-down: ## Stop the production stack
 	$(PROD) down
+{%- if use_pgvector %}
+
+prod-db-reindex: ## Stop the production stack and rebuild its database indexes (upgrade from 0.1.0)
+	@test -f backend/.env || (echo "backend/.env is missing" && exit 1)
+	$(call _reindex_db,$(PROD))
+{%- endif %}
 
 prod-logs: ## Follow the logs of the production stack
 	$(PROD) logs -f

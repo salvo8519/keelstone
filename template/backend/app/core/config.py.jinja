@@ -18,7 +18,7 @@ from pydantic import PositiveFloat, PositiveInt, field_validator, model_validato
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 {%- if enable_mcp_client %}
 from pydantic import BaseModel, Field
-{%- elif enable_file_storage %}
+{%- elif enable_file_storage or enable_rag %}
 from pydantic import Field
 {%- endif %}
 {%- if enable_oauth %}
@@ -28,8 +28,11 @@ from app.core.oidc import OidcProvider
 
 {%- if enable_teams and use_postgresql %}
 from app.core.usage_limits import (
+    DEFAULT_DAILY_TURNS_PER_LINEAGE,
     DEFAULT_DAILY_TURNS_PER_USER,
     DEFAULT_MONTHLY_BUDGET,
+    DEFAULT_TURN_QUEUE_PER_ORGANIZATION,
+    DEFAULT_TURN_QUEUE_PLATFORM,
     MAX_DAILY_TURNS_PER_USER,
     MAX_MONTHLY_BUDGET,
     MIN_DAILY_TURNS_PER_USER,
@@ -67,6 +70,9 @@ from app.core.secret_rules import (  # noqa: F401 - re-exported, the settings' r
 from app.worker.limits import PARSER_TIMEOUT
 {%- endif %}
 from app.core.workload_identity import WorkloadTrust
+{%- if enable_rag %}
+from app.services.rag.config import MAX_EMBEDDING_DIMENSIONS
+{%- endif %}
 
 
 {%- if enable_mcp_client %}
@@ -841,6 +847,14 @@ class Settings(BaseSettings):
 
     # Keelstone: the default model has one source, template/_includes/embedding_model_default.jinja.
     EMBEDDING_MODEL: str = "{% include "template/_includes/embedding_model_default.jinja" %}"
+    # Keelstone (#121): the dimension of the embeddings, which overrides the table of known models
+    # (app/services/rag/config.py): required for a model the table does not list, and
+{%- if embeddings_take_dimensions %}
+    # asked of the provider; None: the table's.
+{%- else %}
+    # declared, not asked of the provider, which takes none; None: the table's.
+{%- endif %}
+    EMBEDDING_DIMENSIONS: int | None = Field(default=None, ge=1, le=MAX_EMBEDDING_DIMENSIONS)
     {%- if use_voyage_embeddings %}
     VOYAGE_API_KEY: str = ""
     {%- endif %}
@@ -975,6 +989,15 @@ class Settings(BaseSettings):
     USAGE_DAILY_TURNS_PER_USER_CAP: int = Field(
         default=MAX_DAILY_TURNS_PER_USER, ge=MIN_DAILY_TURNS_PER_USER, le=MAX_DAILY_TURNS_PER_USER
     )
+    # Keelstone (0006, #127): the turns the lineage of an API key may start per day, and the queued
+    # turns of one organization (429) and of the platform (503) at which a new turn is refused.
+    # Read in one place (``admission_limits``, app/services/usage_limits.py) and passed to the
+    # function that admits a turn.
+    USAGE_DAILY_TURNS_PER_LINEAGE: int = Field(
+        default=DEFAULT_DAILY_TURNS_PER_LINEAGE, ge=MIN_DAILY_TURNS_PER_USER, le=MAX_DAILY_TURNS_PER_USER
+    )
+    AGENT_TURN_QUEUE_PER_ORGANIZATION: int = Field(default=DEFAULT_TURN_QUEUE_PER_ORGANIZATION, ge=1, le=100_000)
+    AGENT_TURN_QUEUE_PLATFORM: int = Field(default=DEFAULT_TURN_QUEUE_PLATFORM, ge=1, le=1_000_000)
 
     @model_validator(mode="after")
     def _usage_caps_cover_the_defaults(self) -> "Settings":
@@ -1078,7 +1101,7 @@ class Settings(BaseSettings):
 {%- if rag_ocr %}
             enable_ocr=self.RAG_ENABLE_OCR,
 {%- endif %}
-            embeddings_config=EmbeddingsConfig(model=self.EMBEDDING_MODEL),
+            embeddings_config=EmbeddingsConfig(model=self.EMBEDDING_MODEL, dimensions=self.EMBEDDING_DIMENSIONS),
             pdf_parser=pdf_parser,
 {%- if enable_rag_image_description %}
             enable_image_description=self.RAG_ENABLE_IMAGE_DESCRIPTION,

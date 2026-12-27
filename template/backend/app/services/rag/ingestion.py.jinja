@@ -11,6 +11,7 @@ import httpx
 from app.core.config import settings
 from app.services.rag.documents import DocumentProcessor
 from app.services.rag.embeddings import EmbeddingService
+from app.services.rag.errors import KnowledgeBaseMisconfiguredError
 from app.services.rag.file_logs import file_ref, log_file_error
 from app.services.rag.models import Document, DocumentInfo, IngestionFailure, IngestionResult, IngestionStatus
 from app.services.rag.vectorstore import BaseVectorStore
@@ -146,6 +147,10 @@ class IngestionService:
             if existing_id:
                 await self.store.delete_document(collection_name, existing_id)
                 logger.info("Replaced existing document %s for %s", existing_id, ref)
+        except KnowledgeBaseMisconfiguredError:
+            # Keelstone (#121): refused before any vector is written; the reason is logged.
+            log_file_error(logger, "Ingestion of %s failed: the knowledge base is misconfigured", ref)
+            return self._failed(filepath, IngestionFailure.KNOWLEDGE_BASE_MISCONFIGURED)
         except Exception:
             log_file_error(logger, "Ingestion of %s failed: the document could not be indexed", ref)
             # Keelstone: vectors of the new version may be stored (a partial insert, an insert

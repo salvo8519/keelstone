@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: 4ea4ad5cb0a4
+source_hash: c7932b1b007b
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -352,23 +352,43 @@ avviso più alta raggiunta e il momento in cui il budget si rinnova (`budget_res
 schermata Consumi avvisa dall'80% e al 100%, e mostra quel momento nel fuso orario di chi legge.
 Al 100% un nuovo turno è rifiutato prima che il modello sia eseguito, con il codice
 `budget_exhausted`, e non lascia conversazione, prompt o avvio del turno; riparte appena un owner o un admin aumenta il budget. Una persona
-che ha avviato i turni consentiti per oggi riceve `turn_quota_exhausted`. Entrambi i rifiuti
+che ha avviato i turni consentiti per oggi riceve `turn_quota_exhausted`, e così una API key la
+cui lineage (la chiave e quelle che la sostituiscono per rotazione) ha avviato oggi
+`USAGE_DAILY_TURNS_PER_LINEAGE` turni. Entrambi i rifiuti
 riportano `resets_at`, il momento in cui il limite si rinnova in ISO 8601 (UTC), che il client
 mostra nell'ora locale, e il loro messaggio indica quel momento in UTC. Un turno già in corso
 quando il budget si esaurisce arriva alla fine, e le sue risposte alle domande dell'agente e le
 sue riprese dopo un'approvazione non vengono rifiutate.
 
-La quota conta i turni quando partono: l'ammissione è l'ultimo passo prima che la conversazione e
-il prompt del turno siano confermati, e la piattaforma registra ogni turno ammesso in
-`turn_starts` nella transazione del controllo, sotto un lock per persona e organizzazione, quindi
-turni avviati insieme da più schede sono contati uno dopo l'altro. Un turno che attende quel lock
-per più di qualche secondo, o il cui controllo non può essere eseguito, è rifiutato con
-`turn_failed`; un turno la cui conversazione o il cui prompt non vengono confermati dopo
-l'ammissione vede ritirato il proprio avvio. Un turno
-ripreso dopo un'approvazione è lo stesso turno e non viene contato di nuovo. Il budget conta i
-token delle chiamate al modello già registrate, ognuna scritta quando la chiamata termina: un turno
-avviato mentre le chiamate di turni precedenti sono ancora in corso è ammesso sui token registrati
-fino a quel momento, e può superare un budget che quelle chiamate poi esauriscono. Gli avvii dei
+La quota conta i turni quando partono. L'ammissione è l'ultimo passo prima che la conversazione e
+il prompt del turno siano confermati, ed è una sola regola in un solo posto: la funzione di
+database `app_security.admit_turn` (decision record 0006), chiamata nella transazione della
+richiesta, che registra ogni turno ammesso in `turn_starts`. Il prompt e l'avvio del turno sono
+quindi confermati insieme oppure nessuno dei due. La funzione non riceve alcun principal: legge
+dalla transazione la persona o la lineage della API key e l'organizzazione, e tiene un lock per
+organizzazione, quindi turni avviati insieme sono contati uno dopo l'altro e la quota non viene
+mai superata. Un turno che attende quel lock per più di tre secondi, o il cui controllo non può
+essere eseguito, è rifiutato con `turn_failed`. Un turno ripreso dopo un'approvazione è lo stesso
+turno e non viene contato di nuovo. Il budget può ancora essere superato dalle chiamate al modello
+in corso: conta i token delle chiamate già registrate, ognuna scritta quando la chiamata termina,
+quindi un turno avviato mentre le chiamate di turni precedenti sono ancora in corso è ammesso sui
+token registrati fino a quel momento.
+
+Un turno durevole (messo in coda per il worker dei turni, decision record 0006) è ammesso dalla
+stessa funzione con tre regole in più: una chiave di idempotenza restituisce per 24 ore il turno
+che ha creato ed è rifiutata con un'altra richiesta (`idempotency_key_reused`); una conversazione
+esegue un turno alla volta (`turn_in_progress`), salvo che un nuovo prompt sostituisce la domanda
+senza risposta dello stesso principal; e più turni in coda di `AGENT_TURN_QUEUE_PER_ORGANIZATION`
+rifiutano il turno con 429, più di `AGENT_TURN_QUEUE_PLATFORM` con 503, entrambi con `Retry-After`
+di 10 secondi (`QUEUE_RETRY_AFTER_SECONDS` in `app/services/usage_limits.py`). La soglia di piattaforma è
+approssimata: organizzazioni che ammettono nello stesso istante possono superarla di un numero
+pari al loro. I turni del
+WebSocket dell'agente restano legati alla loro connessione finché non passano al worker dei turni:
+superano il budget e la quota e non hanno coda. Un turno è ammesso per una persona o per una API
+key che possiede `agent:run`; una lineage conta solo finché una delle sue chiavi è utilizzabile (non
+revocata, non scaduta, con `agent:run`), e una credenziale di workload non ha una lineage da
+contare ed è rifiutata; oggi nessuna esegue un turno. Il mese e il giorno dei limiti sono quelli
+dell'orologio del database, in UTC. Gli avvii dei
 turni sono scritti solo dalla piattaforma, letti dagli owner e dagli admin dell'organizzazione ed
 eliminati con l'uso dei token dopo `USAGE_RETENTION_MONTHS`.
 
@@ -425,3 +445,6 @@ sapere del limite dal rifiuto `budget_exhausted`, che indica quando il budget si
 | `USAGE_DAILY_TURNS_PER_USER` | `200` | Turni con l'agente per persona al giorno in un'organizzazione che non ha impostato la propria quota (da 1 a 100000) |
 | `USAGE_MONTHLY_BUDGET_CAP` | `1000000000000` | Budget mensile massimo che un'organizzazione può impostare (dal predefinito a 1000000000000) |
 | `USAGE_DAILY_TURNS_PER_USER_CAP` | `100000` | Turni al giorno per persona massimi che un'organizzazione può impostare (dal predefinito a 100000) |
+| `USAGE_DAILY_TURNS_PER_LINEAGE` | `200` | Turni con l'agente che la lineage di una API key può avviare al giorno nella sua organizzazione (da 1 a 100000) |
+| `AGENT_TURN_QUEUE_PER_ORGANIZATION` | `20` | Turni in coda di un'organizzazione raggiunti i quali un nuovo turno durevole è rifiutato con 429 |
+| `AGENT_TURN_QUEUE_PLATFORM` | `200` | Turni in coda della piattaforma raggiunti i quali un nuovo turno durevole è rifiutato con 503 |

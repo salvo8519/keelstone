@@ -271,7 +271,7 @@ services:
 
 
   db:
-    image: postgres:16-alpine
+    image: {{ database_image }}
     container_name: {{ project_slug }}_db
     environment:
       - POSTGRES_USER=${POSTGRES_USER:-postgres}

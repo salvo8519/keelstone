@@ -1031,6 +1031,33 @@ class TestMigrations:
             self._sql("DELETE FROM users WHERE id = :u", u=user)
         assert self._sql("SELECT status FROM messages WHERE id = :m", m=message) == []
 
+    def test_turn_admission_migration_and_its_downgrade(self):
+        """Keelstone (block F, 0006, k0051): the application login executes the function that admits
+        a turn, PUBLIC does not; it still writes no turn and no turn start, and does not read the
+        idempotency key of a turn. The function goes with the columns it reads (the downgrade is
+        also compared by tests/test_schema_equivalence_postgres.py)."""
+        from app.db.tenancy import TENANT_ROLE
+
+        def function() -> list:
+            return self._sql("SELECT p.oid::regprocedure::text FROM pg_proc p WHERE p.proname = 'admit_turn'")
+
+        self._alembic("upgrade", "head")
+        assert self._sql(
+            "SELECT has_function_privilege(:r, :f, 'EXECUTE'), has_function_privilege('public', :f, 'EXECUTE'),"
+            " has_table_privilege(:r, 'agent_turns', 'INSERT'), has_table_privilege(:r, 'turn_starts', 'INSERT'),"
+            " has_column_privilege(:r, 'agent_turns', 'status', 'SELECT'),"
+            " has_column_privilege(:r, 'agent_turns', 'idempotency_key', 'SELECT'),"
+            " has_column_privilege(:r, 'agent_turns', 'request_hash', 'SELECT'),"
+            " has_column_privilege(:r, 'turn_starts', 'api_key_lineage_id', 'SELECT')",
+            r=TENANT_ROLE, f=function()[0][0],
+        ) == [(True, False, False, False, True, False, False, True)]
+        try:
+            self._alembic("downgrade", "k0050_agent_turns")
+            assert function() == []
+        finally:
+            self._alembic("upgrade", "head")
+        assert len(function()) == 1
+
     def test_budget_warnings_migration_and_its_downgrade(self):
         """Keelstone (block B, #69, k0029): the budget warnings are read-only for the application
         login, one row per organization and month, with a threshold of

@@ -93,11 +93,11 @@ every image once, from a machine with registry access:
 
 ```bash
 # The digest of the multi-platform index: the value to pin.
-docker buildx imagetools inspect postgres:16-alpine | grep -m1 '^Digest:'
+docker buildx imagetools inspect {{ database_image }} | grep -m1 '^Digest:'
 ```
 
-Write it after the tag wherever the image appears (`grep -rn "postgres:16-alpine" .`), for
-example `postgres:16-alpine@sha256:<digest>`, and keep the tag: Dependabot reads it to propose
+Write it after the tag wherever the image appears (`grep -rn "{{ database_image }}" .`), for
+example `{{ database_image }}@sha256:<digest>`, and keep the tag: Dependabot reads it to propose
 the next version and updates tag and digest together. Images built by this project
 (`{{ project_slug }}_backend`) are not pinned. Dependabot reads the Dockerfiles and the Compose
 files; the service images of `.github/workflows/ci.yml` are updated by hand, digest included,

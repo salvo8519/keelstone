@@ -222,7 +222,7 @@ Set `EMBEDDING_MODEL` to change the model.
 Embeddings are generated using **Voyage AI** (`voyage-3` by default).
 Set `VOYAGE_API_KEY` and `EMBEDDING_MODEL` to configure.
 {%- elif use_gemini_embeddings %}
-Embeddings are generated using **Google Gemini** (`gemini-embedding-exp-03-07`
+Embeddings are generated using **Google Gemini** (`{% include "template/_includes/embedding_model_default.jinja" %}`
 by default). Supports multimodal embeddings (text + images).
 {%- elif use_sentence_transformers %}
 Embeddings are generated locally using **Sentence Transformers**
@@ -243,7 +243,9 @@ Vectors are stored in **ChromaDB**. By default uses embedded/persistent mode
 (data in `CHROMA_PERSIST_DIR`). Set `CHROMA_HOST` for client-server mode.
 {%- elif use_pgvector %}
 Vectors are stored in **pgvector** using the existing PostgreSQL database.
-No additional services needed.
+No additional services needed. Its index holds at most {{ pgvector_index_max_dimensions }} dimensions;
+{%- if embeddings_take_dimensions %} larger models are asked for {{ pgvector_reduced_dimensions }}
+{%- else %} larger models are refused{% endif %} (see the configuration guide, Vector database).
 {%- endif %}
 
 {%- if enable_teams %}

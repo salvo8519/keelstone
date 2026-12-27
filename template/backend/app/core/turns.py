@@ -1,9 +1,9 @@
 """Statuses, transitions and error codes of a durable agent turn (Keelstone, decision record 0006).
 
 The one definition: the model and its checks (app/db/models/agent_turn.py), the trigger that
-refuses any other change of status (app/db/tenancy.py), the fenced writes
-(app/repositories/agent_turn.py), the turn worker (app/worker/turn_worker.py) and the events of
-the agent read them here.
+refuses any other change of status and the function that admits a turn (app/db/tenancy.py), the
+fenced writes (app/repositories/agent_turn.py), the turn worker (app/worker/turn_worker.py) and
+the events of the agent read them here.
 """
 
 from enum import StrEnum
@@ -49,6 +49,28 @@ class TurnErrorCode(StrEnum):
     PRINCIPAL_REVOKED = "principal_revoked"  # the principal is no longer in force
 
 
+class AdmissionRefusal(StrEnum):
+    """Why ``admit_turn`` (app/db/tenancy.py) refuses a new turn, in the order of its rules."""
+
+    IDEMPOTENCY_KEY_REUSED = "idempotency_key_reused"  # the key was used with another request
+    TURN_IN_PROGRESS = "turn_in_progress"  # the conversation has a turn that is not the caller's question
+    BUDGET_EXHAUSTED = "budget_exhausted"  # the organization's tokens of the month
+    TURN_QUOTA_EXHAUSTED = "turn_quota_exhausted"  # the turns of the day of the person or the key lineage
+    ORGANIZATION_QUEUE_FULL = "organization_queue_full"  # 429
+    PLATFORM_QUEUE_FULL = "platform_queue_full"  # 503
+
+
+# An idempotency key is kept this long, for its principal and organization.
+IDEMPOTENCY_KEY_HOURS = 24
+IDEMPOTENCY_KEY_LENGTH = 255
+# The channel of the notification of an admitted turn; its payload is the turn id and nothing else.
+TURN_NOTIFY_CHANNEL = "keelstone_turns"
+# The advisory lock that serialises the admissions of one organization (prefix, then its id), and
+# how long an admission waits for it before it fails, which refuses the turn.
+ADMISSION_LOCK = "keelstone.turn_admission:"
+ADMISSION_LOCK_TIMEOUT = "3s"
+
+
 class WaitKind(StrEnum):
     """What a turn that is ``waiting_for_user`` waits for."""
 
@@ -64,8 +86,6 @@ class MessageStatus(StrEnum):
     INCOMPLETE = "incomplete"
 
 
-# The channel of ``pg_notify`` that wakes the turn workers. Its payload is the turn id only.
-TURN_NOTIFY_CHANNEL = "keelstone_turns"
 # The lease of a running turn, and how often its worker renews it (maintainer decision, 0006).
 TURN_LEASE_SECONDS = 30
 TURN_LEASE_RENEW_SECONDS = 10

@@ -132,10 +132,16 @@ class UsageDaily(Base):
         return f"<UsageDaily(organization_id={self.organization_id}, day={self.day})>"
 
 
-class TurnStart(Base):
-    """An agent turn a person started: what the daily quota of turns counts (Keelstone, #69).
+# What k0051 adds to turn_starts: the key lineage of a turn started by an API key.
+KEY_LINEAGE = "api_key_lineage_id"
+TURN_START_LINEAGE_INDEX = "turn_starts_lineage_idx"
 
-    Written by the platform when the turn passes its checks, before the model runs, and never
+
+class TurnStart(Base):
+    """An agent turn a person or an API key lineage started: what the daily quota of turns counts
+    (Keelstone, #69; the lineage since #127).
+
+    Written by ``admit_turn`` (app/db/tenancy.py) when the turn passes its checks, and never
     changed: the quota counts turns as they start, also before their first model call ends, and
     once per turn however often it is resumed. Not a model call, so not a row of usage_events,
     whose rows and daily totals count calls. Read by the owners and admins of the organization;
@@ -147,6 +153,10 @@ class TurnStart(Base):
         Index("turn_starts_quota_idx", "organization_id", "user_id", "started_at"),
         Index("turn_starts_started_idx", "started_at"),
         Index("turn_starts_user_idx", "user_id", postgresql_where=text("user_id IS NOT NULL")),
+        Index(
+            TURN_START_LINEAGE_INDEX, "organization_id", KEY_LINEAGE, "started_at",
+            postgresql_where=text(f"{KEY_LINEAGE} IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -156,7 +166,8 @@ class TurnStart(Base):
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
-    # The turn id of the agent WebSocket (app/core/telemetry_context.py).
+    api_key_lineage_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    # The durable turn (agent_turns); none for a turn bound to its connection.
     turn_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 

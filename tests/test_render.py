@@ -6,6 +6,7 @@ must have, plus the files each answer adds or removes.
 
 from __future__ import annotations
 
+import importlib.util
 import ipaddress
 import json
 import py_compile
@@ -485,6 +486,173 @@ def test_repository_ci_uses_the_tool_versions_of_the_template() -> None:
                 assert env[name] == version, (path.name, name)
                 seen.add((path.name, name))
     assert {("ci.yml", name) for name in expected} <= seen
+
+
+def test_repository_ci_database_has_the_pgvector_of_the_template() -> None:
+    """The generated tests of the pgvector answers run in the repository's CI (#121)."""
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    images = {
+        service["image"]
+        for job in ci["jobs"].values()
+        for service in (job.get("services") or {}).values()
+    }
+    assert _template_default("pgvector_image") in images
+
+
+PGVECTOR_ANSWERS = {
+    "openai": {"llm_provider": "openai", "vector_database": "pgvector"},
+    "google": {"llm_provider": "google", "vector_database": "pgvector"},
+    "anthropic": CASES["api-only-celery-langgraph"],
+    "openai_compatible": {
+        "llm_provider": "openai_compatible",
+        "ai_framework": "pydantic_ai",
+        "vector_database": "pgvector",
+    },
+}
+DATABASE_FILES = (
+    "docker-compose.yml",
+    "docker-compose.dev.yml",
+    "docker-compose.prod.yml",
+    ".github/workflows/ci.yml",
+    ".gitlab-ci.yml",
+)
+
+
+def _rag_config(project: Path) -> Any:
+    """The rendered app/services/rag/config.py, loaded on its own (it imports Pydantic only)."""
+    path = project / "backend" / "app" / "services" / "rag" / "config.py"
+    spec = importlib.util.spec_from_file_location(f"rag_config_{abs(hash(path))}", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("provider", list(PGVECTOR_ANSWERS))
+def test_pgvector_projects_run_pgvector_and_index_their_embeddings(
+    render: Render, provider: str
+) -> None:
+    """The official PostgreSQL image has no pgvector, and the hnsw index of pgvector holds at
+    most pgvector_index_max_dimensions: the 3072 of the OpenAI and Gemini models are asked down
+    (#121)."""
+    project = render({"project_name": "acme_service", **PGVECTOR_ANSWERS[provider]})
+    image = _template_default("pgvector_image")
+    for name in DATABASE_FILES:
+        if (project / name).is_file():
+            text = (project / name).read_text(encoding="utf-8")
+            assert _template_default("postgres_image") not in text, name
+            assert f"image: {image}" in text or f"name: {image}" in text, name
+    rag = _rag_config(project)
+    config = rag.EmbeddingsConfig()
+    assert config.dim <= rag.PGVECTOR_INDEX_MAX_DIMENSIONS
+    native = rag.KNOWN_EMBEDDING_DIMENSIONS[config.model]
+    assert config.output_dim == (config.dim if native > rag.PGVECTOR_INDEX_MAX_DIMENSIONS else None)
+    # One source for the limits of pgvector: copier.yml.
+    limit = int(_template_default("pgvector_index_max_dimensions"))
+    assert limit == rag.PGVECTOR_INDEX_MAX_DIMENSIONS
+    guide = (project / "docs" / "en" / "guides" / "configuration.md").read_text(encoding="utf-8")
+    manual = (project / "MANUAL_STEPS.md").read_text(encoding="utf-8")
+    minimum = _template_default("pgvector_min_version")
+    assert f"pgvector {minimum} or later" in guide and f"pgvector {minimum} or later" in manual
+    # Projects of v0.1.0 ran the Alpine image: the indexes of their text columns follow musl's
+    # ordering and must be rebuilt on the Debian-based pgvector image (#121).
+    # One procedure per stack, in the Makefile: the stack's own compose invocation starts db
+    # alone, before `make dev` or `make prod` migrates; the documents name the targets only.
+    makefile = (project / "Makefile").read_text(encoding="utf-8")
+    for target, stack in (("dev-db-reindex", "$(DEV)"), ("prod-db-reindex", "$(PROD)")):
+        block = makefile.split(f"\n{target}:", 1)[1].split("\n\n", 1)[0]
+        assert f"\t$(call _reindex_db,{stack})" in block, target
+        assert target in guide and target in manual
+    macro = makefile.split("define _reindex_db", 1)[1].split("endef", 1)[0]
+    # The stack stops first (volumes kept), so nothing serves on the old indexes; the collation
+    # version is written, since REFRESH refuses the NULL that the Alpine image left.
+    steps = [line.strip() for line in macro.strip().splitlines()]
+    assert steps[0] == "$(1) stop" and steps[1] == "$(1) up -d db"
+    assert "_wait_for_db,$(1)" in macro and "REINDEX DATABASE" in macro
+    assert "SET datcollversion = pg_database_collation_actual_version(oid)" in macro
+    assert "docker compose exec" not in guide + manual
+
+
+def test_openai_compatible_pgvector_projects_reduce_no_dimension(render: Render) -> None:
+    """A compatible server is not asked for fewer dimensions: its default model fits the index,
+    and a model over the limit is refused, not reduced (#121)."""
+    project = render({"project_name": "acme_service", **PGVECTOR_ANSWERS["openai_compatible"]})
+    rag = _rag_config(project)
+    config = rag.EmbeddingsConfig()
+    assert (config.model, config.dim, config.output_dim) == ("text-embedding-3-small", 1536, None)
+    assert not hasattr(rag, "REDUCED_EMBEDDING_DIMENSIONS")
+    large = rag.EmbeddingsConfig(model="text-embedding-3-large")
+    assert (large.dim, large.output_dim) == (3072, None)
+
+
+def test_pgvector_limits_of_the_site_documentation_come_from_copier() -> None:
+    """The documentation site names the limits of pgvector that copier.yml defines (#121)."""
+    limit = _template_default("pgvector_index_max_dimensions")
+    reduced = _template_default("pgvector_reduced_dimensions")
+    minimum = _template_default("pgvector_min_version")
+    english = (ROOT / "docs" / "en" / "reference" / "questions.md").read_text(encoding="utf-8")
+    italian = (ROOT / "docs" / "it" / "reference" / "questions.md").read_text(encoding="utf-8")
+    assert f"pgvector {minimum} or later" in english
+    assert f"pgvector {minimum} o successivo" in italian
+    assert f"at most {limit} dimensions" in english and f"al massimo {limit} dimensioni" in italian
+    assert f"asked for {reduced}" in english and f"ne vengono chieste {reduced}" in italian
+    image = _template_default("postgres_image")
+    assert f"`{image}`" in english and f"`{image}`" in italian
+
+
+def test_the_upgrade_from_the_alpine_image_is_a_breaking_change() -> None:
+    fragment = " ".join((ROOT / "changes" / "121.breaking.md").read_text(encoding="utf-8").split())
+    assert _template_default("postgres_image") in fragment
+    assert "make dev-db-reindex" in fragment and "make prod-db-reindex" in fragment
+    assert "not reproduced" in fragment and "409" not in fragment
+
+
+RETIRED_GEMINI_EMBEDDING_MODEL = "gemini-embedding-exp-03-07"
+
+
+@pytest.mark.parametrize("vector_database", ["pgvector", "qdrant"])
+def test_gemini_projects_embed_with_a_model_google_serves(
+    render: Render, vector_database: str
+) -> None:
+    """Upstream's default Gemini embedding model was shut down on 2025-10-30; its replacement
+    is gemini-embedding-2, which pgvector projects ask for fewer dimensions (#121)."""
+    answers = {"llm_provider": "google", "vector_database": vector_database}
+    project = render({"project_name": "acme_service", **answers})
+    rag = _rag_config(project)
+    config = rag.EmbeddingsConfig()
+    assert config.model == "gemini-embedding-2"
+    reduced = int(_template_default("pgvector_reduced_dimensions"))
+    expected = (reduced, reduced) if vector_database == "pgvector" else (3072, None)
+    assert (config.dim, config.output_dim) == expected
+    refusal = rag.dimensions_refusal(rag.EmbeddingsConfig(model=RETIRED_GEMINI_EMBEDDING_MODEL))
+    assert refusal and "gemini-embedding-2" in refusal
+    # The retired model is named only where it is refused, and by the tests of the refusal.
+    allowed = {
+        project / "backend" / "app" / "services" / "rag" / "config.py",
+        project / "backend" / "tests" / "test_embedding_dimensions.py",
+        project / "backend" / "tests" / "test_pgvector_ingestion_postgres.py",
+    }
+    named = [
+        path.relative_to(project)
+        for path in project.rglob("*")
+        if path.is_file()
+        and path not in allowed
+        and "__pycache__" not in path.parts
+        and RETIRED_GEMINI_EMBEDDING_MODEL in path.read_text(encoding="utf-8", errors="ignore")
+    ]
+    assert named == []
+
+
+def test_other_projects_keep_the_official_postgres_image(render: Render) -> None:
+    project = render(answers("defaults"))
+    compose = yaml.safe_load((project / "docker-compose.yml").read_text(encoding="utf-8"))
+    assert compose["services"]["db"]["image"] == _template_default("postgres_image")
+    rag = _rag_config(project)
+    assert not hasattr(rag, "PGVECTOR_INDEX_MAX_DIMENSIONS")
+    config = rag.EmbeddingsConfig()
+    assert (config.dim, config.output_dim) == (3072, None), "Qdrant keeps the model's own dimension"
+    makefile = (project / "Makefile").read_text(encoding="utf-8")
+    assert "dev-db-reindex" not in makefile and "prod-db-reindex" not in makefile
 
 
 @pytest.mark.parametrize("case", list(CASES))

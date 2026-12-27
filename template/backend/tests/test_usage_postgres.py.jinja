@@ -669,20 +669,28 @@ async def test_embeddings_count_toward_the_monthly_budget(database: SegregatedDa
     other_user, other = await _people(database)
     async with database.system() as db:
         await db.execute(text("UPDATE organizations SET monthly_budget = :b WHERE id = :o"), {"b": EMBEDDING_TOKENS, "o": org})
+        for person, organization in (people := ((user, org), (other_user, other))):
+            await insert_row(db, "organization_members", organization_id=organization, user_id=person, role="member")
         await db.commit()
     with _system_sessions(database):
         async with usage_metering.metered_work(org):
             _embedder(_EmbeddingProvider()).embed_document(_chunks("a chunk"))
-        refused = await usage_limits.admit_turn(org, user, turn_id=None)
-        admitted = await usage_limits.admit_turn(other, other_user, turn_id=None)
+    admissions = []
+    for person, organization in people:
+        # As the request's session of a turn admits it: the principal is the transaction's.
+        with acting_as(Principal(user_id=person, organization_id=organization)):
+            async with database.app() as db:
+                admissions.append(await usage_limits.admit_turn(db))
+                await db.commit()
+    refused, admitted = admissions
 
     async with database.system() as db:
         assert await usage_event_repo.tokens_since(db, org, date(2000, 1, 1)) == EMBEDDING_TOKENS
         warned = (await db.execute(
             text("SELECT threshold FROM budget_warnings WHERE organization_id = :o"), {"o": org}
         )).scalars().all()
-    assert refused.budget_resets_at is not None
-    assert admitted.start_id is not None
+    assert refused.refusal == "budget_exhausted" and refused.resets_at is not None
+    assert admitted.refusal is None
     assert warned == [100]
     assert await _count(database, "turn_starts", f"organization_id = '{org}'") == 0
 
@@ -1574,6 +1582,8 @@ async def test_a_turn_of_an_impersonation_names_the_administrator_on_its_usage(
             acting_admin_var.reset(token)
         rows = await turns.rows()
     assert rows and {(row["user_id"], row["actor_user_id"]) for row in rows} == {(turns.user.id, admin)}
+    # The turn is admitted as the person the administrator acts for (record 0006).
+    assert turns.errors() == [] and await _turn_starts(database, turns.user.id) == 1
 
 
 async def test_a_member_removed_from_the_active_organization_runs_no_more_turns(
@@ -1805,8 +1815,8 @@ async def test_two_turns_started_before_any_model_call_ends_count_two(
 async def test_a_turn_whose_conversation_is_not_committed_after_its_admission_leaves_no_turn_start(
     database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The admission is the last step before the request transaction commits; a commit that
-    fails after it withdraws the turn start: the turn did not run and does not use the quota."""
+    """The admission is the last step of the request transaction (decision record 0006): a commit
+    that fails after it leaves no turn start: the turn did not run and does not use the quota."""
     from app.db.session import _managed_session
     from app.services import agent as agent_service
 
@@ -1840,14 +1850,13 @@ async def test_a_prompt_that_cannot_be_stored_leaves_no_turn_start(
 async def test_an_admission_that_waits_too_long_for_its_lock_refuses_the_turn(
     database: SegregatedDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The admission waits at most ADMISSION_LOCK_TIMEOUT for the lock of the person's turns."""
-    from app.services import usage_limits as usage_limits_service
+    """The admission waits at most ADMISSION_LOCK_TIMEOUT for the lock of its organization."""
+    from app.core.turns import ADMISSION_LOCK
 
-    monkeypatch.setattr(usage_limits_service, "ADMISSION_LOCK_TIMEOUT", "200ms")
     calls = _fake_model(monkeypatch)
     async with _Turns(database, monkeypatch, in_company=True) as turns:
         async with database.system() as holder:
-            key = usage_event_repo.turns_lock_key(turns.company, turns.user.id)
+            key = f"{ADMISSION_LOCK}{turns.company}"
             await holder.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": key})
             await turns.turn({"message": "and now?"})
             await holder.rollback()
@@ -1893,7 +1902,7 @@ async def test_a_limit_check_that_fails_is_logged_without_the_values_of_its_erro
     stream = io.StringIO()
     next(h for h in logging.getLogger().handlers if isinstance(h, _AppHandler)).setStream(stream)
     try:
-        refused = await agent_service.limit_refusal(uuid.uuid4(), uuid.uuid4(), agent_service._TurnStart())
+        refused = await agent_service.limit_refusal(AsyncMock(), uuid.uuid4())
     finally:
         setup_logging()
     lines = [line for line in stream.getvalue().splitlines() if "turn_limit_check_unavailable" in line]
@@ -2419,6 +2428,7 @@ async def test_a_project_chat_turn_is_metered_in_a_conversation_of_the_active_or
         (company, user.id, created)
     }
     assert len({row["turn_id"] for row in rows}) == 2
+    assert await _count(database, "turn_starts", f"user_id = '{user.id}'") == 2, "each turn was admitted"
 
 
 async def test_a_project_of_another_organization_is_not_found_and_not_charged(

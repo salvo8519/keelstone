@@ -1,0 +1,418 @@
+{%- if enable_teams and use_postgresql %}
+"""The admission of an agent turn, against a real PostgreSQL (Keelstone, record 0006, #127).
+
+One transaction on the request's session: the prompt, then ``app_security.admit_turn``. The tests
+compare what the function admits and refuses with every configured limit, at the limit and one
+above it, so the SQL rule and the settings cannot drift.
+"""
+
+import asyncio
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import asyncpg
+import pytest
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
+
+from app.core import usage_limits as limits
+from app.core.api_keys import Scope, effective_scopes
+from app.core.config import settings
+from app.core.turns import IDEMPOTENCY_KEY_HOURS, TURN_NOTIFY_CHANNEL, AdmissionRefusal, TurnStatus, WaitKind
+from app.db.models.api_key import ApiKey, usable_key_sql
+from app.db.tenancy import (
+    ROTATED_LINEAGE_SETTING,
+    TURN_ADMISSION_ARGUMENTS,
+    TURN_ADMISSION_FUNCTION,
+    Principal,
+    security_schema,
+)
+from app.repositories import agent_turn_repo, organization_repo
+from app.services import usage_limits
+from app.services.usage_limits import QUEUE_RETRY_AFTER_SECONDS, Admission
+from tests.postgres import SegregatedDatabase, acting_as, dsn, insert_row, require_postgres, segregated_database
+
+pytestmark = pytest.mark.anyio
+
+BODY, OTHER_BODY = "0" * 64, "1" * 64
+QUOTA, BUDGET = AdmissionRefusal.TURN_QUOTA_EXHAUSTED, AdmissionRefusal.BUDGET_EXHAUSTED
+IN_PROGRESS, REUSED = AdmissionRefusal.TURN_IN_PROGRESS, AdmissionRefusal.IDEMPOTENCY_KEY_REUSED
+# An organization's own limit, the platform default and the platform cap: the default, the
+# organization's own value, and a value stored above a cap lowered later.
+IN_FORCE = [(None, 2, 9), (3, 2, 9), (5, 2, 4)]
+WRITTEN = ("messages", "agent_turns", "agent_turn_data", "turn_starts")
+REQUEST = ("conversation", "idempotency", "body_hash", "turn_options")
+
+
+@dataclass
+class World:
+    db: SegregatedDatabase
+    org: uuid.UUID
+    owner: Principal  # owner of ``org``, member of ``other_org`` too
+    member: Principal
+    other_org: uuid.UUID
+    outsider: Principal  # member of ``other_org`` only
+
+    async def sql(self, statement: str, **params: object) -> list[Any]:
+        async with self.db.system() as session:
+            result = await session.execute(text(statement), params)
+            rows = list(result) if result.returns_rows else []
+            await session.commit()
+        return rows
+
+    async def count(self, table: str) -> int:
+        return (await self.sql(f"SELECT count(*) FROM {table}"))[0][0]
+
+    async def conversation(self, principal: Principal) -> uuid.UUID:
+        """A conversation of ``principal`` in its organization (of its lineage for an API key)."""
+        async with self.db.system() as session:
+            created = await insert_row(
+                session, "conversations", user_id=principal.user_id, organization_id=principal.organization_id,
+                api_key_lineage_id=principal.api_key_lineage,
+            )
+            await session.commit()
+        return created
+
+    async def key(self, *scopes: Scope, org: uuid.UUID | None = None, **columns: Any) -> Principal:
+        """A stored API key of ``org`` that begins a lineage, as authentication binds it."""
+        scopes = scopes or (Scope.AGENT_RUN, Scope.CONVERSATIONS_WRITE)
+        async with self.db.system() as session:
+            if lineage := columns.get("lineage_id"):  # a rotation continues its lineage
+                await session.execute(text(f"SELECT set_config('{ROTATED_LINEAGE_SETTING}', :l, true)"), {"l": str(lineage)})
+            key = await insert_row(
+                session, "api_keys", organization_id=org or self.org, name="erp", prefix=f"key_{uuid.uuid4().hex[:12]}",
+                secret_hash="0" * 64, scopes=list(scopes), **columns,
+            )
+            await session.commit()
+        granted = effective_scopes(scopes)
+        return Principal(
+            organization_id=self.org, service=True, scopes=granted, api_key=key, api_key_lineage=lineage or key
+        )
+
+    async def admit(
+        self, principal: Principal | None, conversation: uuid.UUID | None = None, *, key: str | None = None,
+        body: str = BODY, prompt: bool = False, commit: bool = True,
+    ) -> Admission:
+        """What the turn service does, as the application login: the prompt, then the function."""
+        with acting_as(principal):
+            async with self.db.app() as session:
+                if prompt:
+                    await insert_row(session, "messages", conversation_id=conversation, role="user", content="hello")
+                admission = await usage_limits.admit_turn(
+                    session, conversation_id=conversation, idempotency_key=key, request_hash=body if key else None,
+                    options={"model": "m"},
+                )
+                await (session.commit() if commit else session.rollback())
+        return admission
+
+    async def move(self, turn: uuid.UUID | None, *path: TurnStatus) -> None:
+        """The fenced writes of the platform, from the turn's status along ``path``."""
+        for target in path:
+            status, attempt = (await self.sql("SELECT status, attempt FROM agent_turns WHERE id = :t", t=turn))[0]
+            needs: dict[str, Any] = {"lease_seconds": 30} if target is TurnStatus.RUNNING else {}
+            if target is TurnStatus.WAITING_FOR_USER:
+                needs["wait"] = agent_turn_repo.Wait(uuid.uuid4(), WaitKind.QUESTION, 600)
+            async with self.db.system() as session:
+                assert await agent_turn_repo.transition(
+                    session, turn, attempt=attempt, source=TurnStatus(status), target=target, **needs
+                )
+                await session.commit()
+
+    async def use(self, organization: uuid.UUID, tokens: int) -> None:
+        await self.sql(
+            "INSERT INTO usage_daily (organization_id, day, provider, model, input_tokens) VALUES (:o, :d, 'p', :m, :t)",
+            o=organization, d=datetime.now(UTC).date(), m=uuid.uuid4().hex, t=tokens,
+        )
+
+    async def limited(self, column: str, own: int | None) -> Any:
+        """The organization with its own limit set, as the service reads it."""
+        await self.sql(f"UPDATE organizations SET {column} = :v WHERE id = :o", v=own, o=self.org)
+        async with self.db.system() as session:
+            return await organization_repo.get_by_id(session, self.org)
+
+
+@pytest.fixture
+async def world() -> AsyncIterator[World]:
+    await require_postgres("turn admission")
+    async with segregated_database() as db:
+        async with db.system() as session:
+            users = [
+                await insert_row(session, "users", email=f"{name}@example.com", hashed_password="x")
+                for name in ("owner", "member", "outsider")
+            ]
+            orgs = [
+                await insert_row(session, "organizations", name=slug, slug=slug, created_by_user_id=users[0])
+                for slug in ("a", "b")
+            ]
+            for org, user, role in ((0, 0, "owner"), (0, 1, "member"), (1, 0, "member"), (1, 2, "owner")):
+                await insert_row(session, "organization_members", organization_id=orgs[org], user_id=users[user], role=role)
+            await session.commit()
+        owner, member, outsider = (Principal(user_id=user, organization_id=orgs[0]) for user in users)
+        yield World(db, orgs[0], owner, member, orgs[1], replace(outsider, organization_id=orgs[1]))
+
+
+async def test_the_prompt_the_turn_its_start_and_the_notification_commit_together_or_not_at_all(world: World) -> None:
+    heard: list[str] = []
+    listener = await asyncpg.connect(dsn())
+    await listener.add_listener(TURN_NOTIFY_CHANNEL, lambda *event: heard.append(event[-1]))
+    try:
+        chat = await world.conversation(world.owner)
+        for commit in (False, True):  # a forced rollback, then a commit
+            admitted = await world.admit(world.owner, chat, prompt=True, commit=commit)
+            await asyncio.sleep(0.2)
+            assert admitted.refusal is None and admitted.turn_id is not None and not admitted.replayed
+            assert [await world.count(table) for table in WRITTEN] == [int(commit)] * len(WRITTEN)
+            assert heard == [str(admitted.turn_id)] * commit, "the turn id only, and only once committed"
+        turn = await world.sql(
+            "SELECT t.id, t.status, t.attempt, t.lease_expires_at, t.user_id, t.organization_id, d.options"
+            " FROM agent_turns t JOIN agent_turn_data d ON d.turn_id = t.id JOIN turn_starts s ON s.turn_id = t.id"
+        )
+        assert [tuple(row) for row in turn] == [
+            (admitted.turn_id, "queued", 0, None, world.owner.user_id, world.org, {"model": "m"})
+        ]
+        # A refusal writes nothing, even when its caller commits the transaction.
+        assert (await world.admit(world.owner, chat, prompt=False)).refusal == IN_PROGRESS
+        assert [await world.count(table) for table in WRITTEN] == [1] * len(WRITTEN)
+    finally:
+        await listener.close()
+
+
+async def test_an_idempotency_key_returns_its_turn_for_the_same_request_and_refuses_another(world: World) -> None:
+    chat = await world.conversation(world.owner)
+    first = await world.admit(world.owner, chat, key="k")
+    again = await world.admit(world.owner, chat, key="k")
+    assert (again.turn_id, again.replayed, again.refusal) == (first.turn_id, True, None)
+    assert (await world.admit(world.owner, chat, key="k", body=OTHER_BODY)).refusal == REUSED
+    assert (await world.admit(world.owner, await world.conversation(world.owner), key="k")).refusal == REUSED
+    assert await world.count("agent_turns") == await world.count("turn_starts") == 1
+    # The key is scoped to the principal and the organization: the same text elsewhere is new.
+    elsewhere = replace(world.owner, organization_id=world.other_org)
+    for principal in (world.member, elsewhere, await world.key()):
+        other = await world.admit(principal, await world.conversation(principal), key="k")
+        assert other.refusal is None and not other.replayed and other.turn_id != first.turn_id
+    # It expires: after 24 hours the same key and body admit a new turn.
+    await world.move(first.turn_id, TurnStatus.RUNNING, TurnStatus.COMPLETED)
+    assert (await world.admit(world.owner, chat, key="k")).replayed, "an ended turn is still returned"
+    await world.sql(
+        "UPDATE agent_turns SET created_at = now() - make_interval(hours => :h) WHERE id = :t",
+        h=IDEMPOTENCY_KEY_HOURS, t=first.turn_id,
+    )
+    fresh = await world.admit(world.owner, chat, key="k")
+    assert fresh.refusal is None and not fresh.replayed and fresh.turn_id != first.turn_id
+
+
+async def test_a_new_prompt_supersedes_the_principals_own_waiting_turn_and_no_other(world: World) -> None:
+    chat = await world.conversation(world.owner)
+    await world.sql(
+        "INSERT INTO conversation_shares (id, conversation_id, shared_by, shared_with, permission)"
+        " VALUES (gen_random_uuid(), :c, :o, :m, 'edit')",
+        c=chat, o=world.owner.user_id, m=world.member.user_id,
+    )
+    waiting = (await world.admit(world.owner, chat)).turn_id
+    assert (await world.admit(world.owner, chat)).refusal == IN_PROGRESS, "queued"
+    await world.move(waiting, TurnStatus.RUNNING)
+    assert (await world.admit(world.owner, chat)).refusal == IN_PROGRESS, "running"
+    await world.move(waiting, TurnStatus.WAITING_FOR_USER)
+    assert (await world.admit(world.member, chat)).refusal == IN_PROGRESS, "another principal's question"
+    assert await world.count("agent_turns") == 1
+
+    new = await world.admit(world.owner, chat)
+    assert new.refusal is None and new.turn_id != waiting
+    rows = await world.sql("SELECT id, status, error_code, finished_at IS NOT NULL FROM agent_turns ORDER BY created_at")
+    assert [tuple(row) for row in rows] == [(waiting, "cancelled", "superseded", True), (new.turn_id, "queued", None, False)]
+    assert await world.sql("SELECT turn_id FROM agent_turn_data") == [(new.turn_id,)], "an ended turn keeps no content"
+
+
+@pytest.mark.parametrize(("own", "default", "cap"), IN_FORCE)
+async def test_a_person_starts_the_daily_turns_in_force_and_not_one_more(
+    world: World, monkeypatch: pytest.MonkeyPatch, own: int | None, default: int, cap: int
+) -> None:
+    monkeypatch.setattr(settings, "USAGE_DAILY_TURNS_PER_USER", default)
+    monkeypatch.setattr(settings, "USAGE_DAILY_TURNS_PER_USER_CAP", cap)
+    limit = usage_limits.daily_turns_in_force(await world.limited("daily_turns_per_user", own))
+    await world.sql(
+        "INSERT INTO turn_starts (id, organization_id, user_id, started_at)"
+        " VALUES (gen_random_uuid(), :o, :u, now() - interval '1 day')",
+        o=world.org, u=world.owner.user_id,
+    )
+    outcomes = [await world.admit(world.owner) for _ in range(limit + 1)]
+    assert [outcome.refusal for outcome in outcomes] == [None] * limit + [QUOTA]
+    assert outcomes[-1].resets_at == limits.quota_resets_at(datetime.now(UTC))
+    assert await world.count("turn_starts") == limit + 1 and await world.count("agent_turns") == 0
+    # Counted per person and organization.
+    assert (await world.admit(world.member)).refusal is None
+    assert (await world.admit(replace(world.owner, organization_id=world.other_org))).refusal is None
+
+
+@pytest.mark.parametrize(("own", "default", "cap"), IN_FORCE)
+async def test_an_organization_starts_turns_below_the_budget_in_force_and_none_at_it(
+    world: World, monkeypatch: pytest.MonkeyPatch, own: int | None, default: int, cap: int
+) -> None:
+    monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET", default)
+    monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET_CAP", cap)
+    budget = usage_limits.budget_in_force(await world.limited("monthly_budget", own))
+    await world.use(world.org, budget - 1)
+    assert (await world.admit(world.owner)).refusal is None
+    await world.use(world.org, 1)
+    refused = await world.admit(world.member)
+    assert (refused.refusal, refused.resets_at) == (BUDGET, limits.budget_resets_at(datetime.now(UTC)))
+    error = usage_limits.admission_error(refused)
+    assert error.status_code == 429 and int(error.headers["Retry-After"]) > 0
+    assert (await world.admit(world.outsider)).refusal is None, "the budget of another organization"
+
+
+async def test_a_key_lineage_starts_its_daily_turns_and_not_one_more(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "USAGE_DAILY_TURNS_PER_LINEAGE", limit := 2)
+    key = await world.key()
+    chats = [await world.conversation(key) for _ in range(limit + 1)]
+    assert [(await world.admit(key, chat)).refusal for chat in chats] == [None] * limit + [QUOTA]
+    rows = await world.sql("SELECT DISTINCT user_id, api_key_lineage_id FROM agent_turns")
+    assert [tuple(row) for row in rows] == [(None, key.api_key_lineage)]
+    # A rotation continues the lineage and its count; another lineage and a person have their own.
+    assert (await world.admit(replace(key, api_key=uuid.uuid4()))).refusal == QUOTA
+    assert (await world.admit(await world.key())).refusal is None
+    assert (await world.admit(world.owner)).refusal is None
+
+
+async def test_a_usable_key_is_one_rule_in_sql_and_in_python_and_a_key_in_its_rotation_grace_is_one(world: World) -> None:
+    """A rotation revokes the old key at the end of a grace period: until then it authenticates
+    (``ApiKey.usable_at``) and starts turns, also once its replacement is revoked."""
+    now = datetime.now(UTC)
+    times = (None, now - timedelta(hours=1), now + timedelta(hours=1))
+    keys = [
+        (await world.key(revoked_at=revoked, expires_at=expires)).api_key
+        for revoked in times
+        for expires in times
+    ]
+    async with world.db.system() as session:
+        stored = (await session.execute(select(ApiKey).where(ApiKey.id.in_(keys)))).scalars().all()
+        usable = text(f"SELECT id FROM api_keys WHERE {usable_key_sql(':m')}").bindparams(m=now)
+        in_sql = set((await session.execute(usable)).scalars())
+    assert len(stored) == 9 and in_sql == {key.id for key in stored if key.usable_at(now)} and len(in_sql) == 4
+
+    old = await world.key(revoked_at=now + timedelta(hours=1))
+    new = await world.key(lineage_id=old.api_key_lineage, revoked_at=now)
+    assert new.api_key_lineage == old.api_key_lineage
+    assert (await world.admit(old)).refusal is None
+    await world.sql("UPDATE api_keys SET revoked_at = now() WHERE id = :k", k=old.api_key)
+    with pytest.raises(DBAPIError, match="agent turn: "):
+        await world.admit(old)
+
+
+async def test_queue_pressure_refuses_an_organization_with_429_and_the_platform_with_503(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "AGENT_TURN_QUEUE_PER_ORGANIZATION", 2)
+    monkeypatch.setattr(settings, "AGENT_TURN_QUEUE_PLATFORM", 3)
+
+    async def queue(principal: Principal) -> Admission:
+        return await world.admit(principal, await world.conversation(principal))
+
+    ours = [await queue(world.owner) for _ in range(3)]
+    theirs = [await queue(world.outsider) for _ in range(2)]
+    assert [turn.refusal for turn in ours] == [None, None, AdmissionRefusal.ORGANIZATION_QUEUE_FULL]
+    assert [turn.refusal for turn in theirs] == [None, AdmissionRefusal.PLATFORM_QUEUE_FULL]
+    for refused, status in ((ours[-1], 429), (theirs[-1], 503)):
+        error = usage_limits.admission_error(refused)
+        assert (error.status_code, error.headers) == (status, {"Retry-After": str(QUEUE_RETRY_AFTER_SECONDS)})
+    assert await world.count("agent_turns") == await world.count("turn_starts") == 3
+    # A turn bound to its connection waits in no queue; a claimed turn no longer counts.
+    assert (await world.admit(world.owner)).refusal is None
+    await world.move(ours[0].turn_id, TurnStatus.RUNNING)
+    assert (await queue(world.owner)).refusal is None
+
+
+async def test_admissions_at_once_take_turns_under_the_lock_of_their_organization(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "USAGE_DAILY_TURNS_PER_USER", 3)
+    outcomes = await asyncio.gather(*(world.admit(world.owner) for _ in range(8)))
+    assert sorted(str(outcome.refusal) for outcome in outcomes) == ["None"] * 3 + [QUOTA.value] * 5
+    assert await world.count("turn_starts") == 3
+
+
+async def test_the_principal_of_a_turn_comes_from_the_transaction_and_from_no_argument(world: World) -> None:
+    """The threat model of record 0006: a request forges no turn, no status and no principal."""
+    arguments = await world.sql(
+        "SELECT unnest(p.proargnames[1:p.pronargs]), unnest(p.proargtypes::oid[])::regtype::text FROM pg_proc p"
+        " JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.proname = :f AND n.nspname = :s",
+        f=TURN_ADMISSION_FUNCTION, s=security_schema(world.db.schema),
+    )
+    assert [name for name, _ in arguments] == list(TURN_ADMISSION_ARGUMENTS)
+    assert [name for name, kind in arguments if kind == "uuid"] == ["conversation"], "no id but the conversation's"
+    # The request and the platform limits, nothing else: the windows are the database's.
+    assert list(TURN_ADMISSION_ARGUMENTS) == [*REQUEST, *usage_limits.admission_limits()]
+
+    chat, private = await world.conversation(world.owner), await world.conversation(world.member)
+    await world.sql(
+        "INSERT INTO conversation_shares (id, conversation_id, shared_by, shared_with, permission)"
+        " VALUES (gen_random_uuid(), :c, :o, :m, 'view')",
+        c=chat, o=world.owner.user_id, m=world.member.user_id,
+    )
+    refused: list[tuple[Principal | None, uuid.UUID | str | None]] = [
+        (None, None),  # no principal
+        (Principal(user_id=world.owner.user_id), None),  # no organization
+        (replace(world.outsider, organization_id=world.org), None),  # not a member of the organization
+        (world.outsider, chat),  # a conversation of another organization
+        (world.owner, private),  # a conversation the principal does not reach
+        (world.member, chat),  # a read-only share
+        (await world.key(Scope.CONVERSATIONS_WRITE), None),  # a key that may not run the agent
+        (replace(usable := await world.key(), api_key_lineage=None), None),  # a workload credential: no lineage
+        # A lineage is counted only while one of its keys is usable in the organization: a forged
+        # one, a revoked or expired one, one of another organization or without the scope is not.
+        (replace(usable, api_key_lineage=uuid.uuid4()), None),
+        (await world.key(revoked_at=datetime.now(UTC)), None),
+        (await world.key(expires_at=datetime.now(UTC) - timedelta(seconds=1)), None),
+        (await world.key(org=world.other_org), None),
+        (replace(await world.key(Scope.CONVERSATIONS_WRITE), scopes=usable.scopes), None),
+        (world.owner, "an idempotency key without a conversation"),
+    ]
+    for principal, conversation in refused:
+        with pytest.raises(DBAPIError, match="agent turn: "):
+            if isinstance(conversation, str):
+                await world.admit(principal, None, key=conversation)
+            else:
+                await world.admit(principal, conversation)
+    assert [await world.count(table) for table in WRITTEN[1:]] == [0, 0, 0]
+
+    turn = (await world.admit(world.member, private)).turn_id
+    assert await world.sql("SELECT user_id, organization_id FROM agent_turns") == [(world.member.user_id, world.org)]
+    # Outside the function the application login writes no turn and no turn start.
+    for forged in (
+        "INSERT INTO agent_turns (id, organization_id, conversation_id, user_id) VALUES (gen_random_uuid(), :o, :c, :u)",
+        "UPDATE agent_turns SET status = 'cancelled', finished_at = now() WHERE id = :t",
+        "UPDATE agent_turns SET user_id = :u WHERE id = :t",
+        "DELETE FROM agent_turns WHERE id = :t",
+        "DELETE FROM turn_starts WHERE turn_id = :t",
+    ):
+        with acting_as(world.member), pytest.raises(DBAPIError, match="permission denied"):
+            async with world.db.app() as session:
+                await session.execute(text(forged), {"o": world.org, "c": private, "u": world.owner.user_id, "t": turn})
+
+
+@pytest.mark.parametrize("instant", ["2026-12-31 23:59:59.999999+00", "2027-01-01 00:00:00+00", "2027-03-28 01:30:00+02", None])
+async def test_the_function_counts_from_the_month_and_day_python_names_on_the_database_clock(
+    world: World, instant: str | None
+) -> None:
+    """The windows are computed in the function, in UTC whatever the session's time zone, from the
+    one expression of app/core/usage_limits.py: at a month and a day boundary and now, they are
+    the month and the day Python tells a client when a limit renews."""
+    at = "CAST(CAST(:i AS text) AS timestamptz)" if instant else "now()"
+    windows = f"SELECT {at}, {limits.window_start_sql('month', at)}, {limits.window_start_sql('day', at)}"
+    async with world.db.system() as session:
+        await session.execute(text("SET LOCAL TimeZone = 'Pacific/Kiritimati'"))
+        clock, month, day = (await session.execute(text(windows), {"i": instant} if instant else {})).one()
+    assert (month, day) == (limits.month_start(clock).replace(tzinfo=None), limits.day_start(clock).replace(tzinfo=None))
+
+
+async def test_an_admission_without_every_limit_is_refused(world: World) -> None:
+    """A limit left out would be no limit: the function refuses to decide without one."""
+    arguments = dict.fromkeys(REQUEST) | usage_limits.admission_limits()
+    for limit in usage_limits.admission_limits():
+        with acting_as(world.owner), pytest.raises(DBAPIError, match="every limit"):
+            async with world.db.app() as session:
+                await agent_turn_repo.admit(session, **arguments | {limit: None})
+{%- endif %}
