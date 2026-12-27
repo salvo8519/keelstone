@@ -20,7 +20,11 @@ class TestOrganizationService:
     @pytest.fixture
     def mock_db(self):
         db = MagicMock()
-        db.execute = AsyncMock()
+        # Keelstone: not a request's session, so the daily limit of new organizations counts on
+        # this mock and not in a system session on the real database (the tests passed only
+        # where one was reachable and migrated).
+        db.info = {}
+        db.execute = AsyncMock(return_value=MagicMock())
         db.get = AsyncMock()
         db.add = MagicMock()
         db.flush = AsyncMock()

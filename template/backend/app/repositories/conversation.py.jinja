@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import case, func, select, text, tuple_, update as sql_update
+from sqlalchemy import ColumnElement, case, func, select, text, tuple_, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import set_committed_value
@@ -14,6 +14,10 @@ from app.db.models.chat_file import ChatFile
 from app.db.models.user import User
 {%- endif %}
 
+{%- if enable_teams and use_postgresql %}
+
+from app.core.turns import MessageStatus
+{%- endif %}
 from app.db.models.conversation import Conversation, Message, ToolCall
 {%- if enable_teams and use_postgresql and use_jwt %}
 from app.db.models.conversation_share import ConversationShare
@@ -402,6 +406,15 @@ async def delete_conversation(db: AsyncSession, *, db_conversation: Conversation
 
 
 
+def _complete(only: bool) -> list[ColumnElement[bool]]:
+    """The condition of the history sent to the model, when ``only``."""
+{%- if enable_teams and use_postgresql %}
+    return [Message.status == MessageStatus.COMPLETE.value] if only else []
+{%- else %}
+    return []
+{%- endif %}
+
+
 async def get_message_by_id(db: AsyncSession, message_id: UUID) -> Message | None:
     """Get message by ID."""
     return await db.get(Message, message_id)
@@ -414,9 +427,14 @@ async def get_messages_by_conversation(
     skip: int = 0,
     limit: int = 100,
     include_tool_calls: bool = False,
+    complete_only: bool = False,
 ) -> list[Message]:
-    """Get messages for a conversation with pagination."""
-    query = select(Message).where(Message.conversation_id == conversation_id)
+    """Get messages for a conversation with pagination.
+
+    Keelstone (decision record 0006): ``complete_only`` is the history sent to the model. It
+    leaves out the incomplete messages, the text of failed or stopped turns, which readers see.
+    """
+    query = select(Message).where(Message.conversation_id == conversation_id, *_complete(complete_only))
     if include_tool_calls:
         query = query.options(selectinload(Message.tool_calls))
 {%- if use_jwt %}
@@ -427,9 +445,11 @@ async def get_messages_by_conversation(
     return list(result.scalars().all())
 
 
-async def count_messages(db: AsyncSession, conversation_id: UUID) -> int:
+async def count_messages(db: AsyncSession, conversation_id: UUID, *, complete_only: bool = False) -> int:
     """Count messages in a conversation."""
-    query = select(func.count(Message.id)).where(Message.conversation_id == conversation_id)
+    query = select(func.count(Message.id)).where(
+        Message.conversation_id == conversation_id, *_complete(complete_only)
+    )
     result = await db.execute(query)
     return result.scalar() or 0
 

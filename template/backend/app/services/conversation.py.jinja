@@ -593,6 +593,7 @@ class ConversationService:
         skip: int = 0,
         limit: int = 100,
         include_tool_calls: bool = False,
+        complete_only: bool = False,
 {%- if use_jwt %}
         user_id: UUID | None = None,
 {%- endif %}
@@ -609,8 +610,9 @@ class ConversationService:
             skip=skip,
             limit=limit,
             include_tool_calls=include_tool_calls,
+            complete_only=complete_only,
         )
-        total = await conversation_repo.count_messages(self.db, conversation_id)
+        total = await conversation_repo.count_messages(self.db, conversation_id, complete_only=complete_only)
 
 {%- if use_jwt %}
         if user_id is not None and items:

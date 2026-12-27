@@ -56,6 +56,9 @@ The rules (``POLICIES``) mirror the application's access model:
   knowledge base, a storage migration in progress): column privileges stop updates only;
 * the audit log is append-only: the application can write it, not read it.
 * the outbox of events to deliver is closed: only system sessions write and read it.
+* agent turns (decision record 0006) are read with their conversation and written by the
+  platform only; a change of status that is not a transition of the state machine is refused
+  for every login; the content a turn runs with (``agent_turn_data``) is closed.
 
 Policies are declared here and applied by migrations (``segregation_statements``); a change to
 them ships with a migration that applies them again. ``tests/test_segregation_postgres.py``
@@ -83,6 +86,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.api_keys import ISSUE_CLOCK_TOLERANCE, MAX_KEY_LIFETIME_DAYS
 from app.core.api_keys import Scope as KeyScope
+from app.core.turns import TRANSITIONS
 from app.db.models.api_key import KEY_EXPIRY_CONSTRAINT
 from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION, SUBJECT_DETAIL
 from app.db.models.organization import ORG_MANAGER_ROLES, ORG_WRITER_ROLES, OrgRole
@@ -127,6 +131,10 @@ CLOSED_TABLES: dict[str, str] = {
     "outbox_events": "transactional outbox, system sessions only",
     # Keelstone (block B): the lease and outcome of the retention task (app/services/usage_metering.py).
     "retention_runs": "scheduled maintenance, system sessions only",
+    # Keelstone (0006): what a turn runs with and continues from (questions, answers, tool
+    # arguments). The turn service reads it in a system session once it has checked that the caller
+    # may write the conversation, so a member with a read-only share never reads it.
+    "agent_turn_data": "content of agent turns, system sessions only",
 }
 
 # Keelstone (#88): the order in which the roles of an organization succeed a departing member
@@ -786,6 +794,16 @@ POLICIES: dict[str, list[Policy]] = {
     # Keelstone (#69): the budget threshold the owners and admins were warned of in a month; written
     # by the platform only, in the statement that queues the warnings.
     "budget_warnings": [Policy("SELECT", using=_ORG_ADMIN)],
+    # Keelstone (0006): a principal reads a turn when it may read its conversation, and an API key
+    # only the turns of its lineage. Written by the platform only, through the fenced transitions
+    # of app/repositories/agent_turn.py: a request cannot forge a turn, a status or a principal.
+    "agent_turns": [
+        Policy(
+            "SELECT",
+            using=f"{S}.conversation_access(conversation_id) IS NOT NULL"
+            f" AND (NOT {S}.is_service() OR {_key_reaches(KEY_LINEAGE_COLUMN)})",
+        )
+    ],
     # Keelstone (#88): the organizations a person created, counted by the daily limit of new
     # organizations. Written with the organization, in the request's transaction, by its author
     # only; never read, changed or deleted by the application login (no other policy): the limit
@@ -807,7 +825,7 @@ POLICIES: dict[str, list[Policy]] = {
 
 # Keelstone (block B): tables the application login only reads. It is granted SELECT and nothing
 # else, on top of policies that allow nothing else: the rows are written by system sessions.
-READ_ONLY_TABLES = frozenset({"usage_events", "usage_daily", "turn_starts", "budget_warnings"})
+READ_ONLY_TABLES = frozenset({"usage_events", "usage_daily", "turn_starts", "budget_warnings", "agent_turns"})
 
 # Columns the application login cannot read. Password hashes are read by sign-in, reset and
 # linking, which run in system sessions; a password change reads the user's own hash through a
@@ -874,6 +892,8 @@ FROZEN_COLUMNS: dict[str, tuple[str, ...]] = {
 # links it voided (the application login may write both on the user's own row).
 NON_DECREASING_COLUMNS: dict[str, tuple[str, ...]] = {
     "users": ("token_epoch", "magic_link_epoch"),
+    # Keelstone (0006): the fencing token, the segments and the sequence numbers of a turn.
+    "agent_turns": ("attempt", "segment", "last_seq"),
 }
 
 # Keelstone (block B): raising the session version of a user (a password change or reset, a
@@ -893,6 +913,9 @@ def _in_force(alias: str) -> str:
 
 
 SESSION_VERSION_TRIGGER = f"{POLICY_PREFIX}token_epoch_ends_sessions"
+# Keelstone (0006): the trigger on agent_turns that refuses, for every login, a change of status
+# that is not a transition of the state machine (app/core/turns.py).
+TURN_TRANSITION_TRIGGER = f"{POLICY_PREFIX}turn_status_follows_the_state_machine"
 # Keelstone (block B, k0021): triggers on organization_members (the end of a membership drops the
 # shares it leaves granting nothing; the first one marks its organization populated).
 MEMBERSHIP_END_TRIGGER = f"{POLICY_PREFIX}membership_end_drops_shares"
@@ -1462,6 +1485,15 @@ def _functions(schema: str) -> list[str]:
                 END IF;
                 RETURN NEW;
             END $$""",
+        # Trigger of TURN_TRANSITION_TRIGGER; the pairs are those of TRANSITIONS.
+        f"""CREATE OR REPLACE FUNCTION {S}.refuse_turn_transition() RETURNS trigger LANGUAGE plpgsql AS
+            $$ BEGIN
+                IF (OLD.status, NEW.status) NOT IN ({", ".join(f"('{a}', '{b}')" for a, b in sorted(TRANSITIONS))}) THEN
+                    RAISE EXCEPTION 'agent turn: % to % is not a transition', OLD.status, NEW.status
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NEW;
+            END $$""",
         # Trigger of SESSION_VERSION. It runs as the owner, so it ends every row of the user
         # whatever the login that raised the version and the policies that login is under.
         f"""CREATE OR REPLACE FUNCTION {S}.end_user_sessions() RETURNS trigger LANGUAGE plpgsql
@@ -1676,6 +1708,15 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
         statements.append(_key_period_triggers_statement(schema))
     if table == "organizations":
         statements.append(_key_max_age_trigger_statement(schema))
+    if table == "agent_turns":
+        statements.append(
+            _resolve(
+                f'CREATE OR REPLACE TRIGGER {TURN_TRANSITION_TRIGGER} BEFORE UPDATE OF status ON "{table}"'
+                f" FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status)"
+                f" EXECUTE FUNCTION {S}.refuse_turn_transition()",
+                schema,
+            )
+        )
     return statements
 
 

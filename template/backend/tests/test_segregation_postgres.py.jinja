@@ -25,6 +25,7 @@ from app.repositories import api_key_repo
 from app.db.tenancy import (
     CLOSED_TABLES,
     POLICIES,
+    READ_ONLY_TABLES,
     TENANT_ROLE,
     Principal,
     login_statements,
@@ -1232,6 +1233,90 @@ async def test_a_delete_refused_by_the_database_is_not_reported_as_done(world: W
     store.delete_collection.assert_not_awaited()
     assert await _system(world, "SELECT count(*) FROM rag_documents WHERE id = :d", d=document) == [(1,)]
 {%- endif %}
+
+
+# --- Agent turns (decision record 0006) ---------------------------------------------------
+
+
+async def _turn(world: World, conversation: uuid.UUID, org: uuid.UUID, **principal: object) -> uuid.UUID:
+    """A turn as the platform writes it, with its data row (content)."""
+    turn = await _seed(world, "agent_turns", conversation_id=conversation, organization_id=org, **principal)
+    await _system(world, "INSERT INTO agent_turn_data (turn_id, questions) VALUES (:t, '[\"secret\"]')", t=turn)
+    return turn
+
+
+async def test_a_turn_is_read_with_its_conversation_and_its_data_by_no_request(world: World) -> None:
+    """Keelstone (0006): a principal reads a turn when it may read its conversation: its author
+    and a member with a read-only share its status, a member without access, another
+    organization, another active organization and a request without principal nothing. Nobody
+    reads the turn's data, which holds questions, answers and tool arguments."""
+    shared = await _turn(world, world.conv_a1, world.org_a, user_id=world.a1)
+    private = await _turn(world, world.conv_a2, world.org_a, user_id=world.a2)
+    foreign = await _turn(world, world.conv_b1, world.org_b, user_id=world.b1)
+    author, reader = _user(world, world.a1, world.org_a), _user(world, world.a2, world.org_a)
+
+    assert await _ids(world, author, "agent_turns") == {shared}, "not the turn of a2's private conversation"
+    assert await _ids(world, reader, "agent_turns") == {shared, private}
+    assert await _ids(world, reader, "agent_turns", "status") == {"queued"}
+    assert await _ids(world, _user(world, world.b1, world.org_b), "agent_turns") == {foreign}
+    for nobody in (None, _user(world, world.c), _user(world, world.a1, world.personal_a1), _user(world, world.b1, world.org_a)):
+        assert await _ids(world, nobody, "agent_turns") == set()
+    for principal in (author, reader):
+        with acting_as(principal):
+            async with world.db.app() as session:
+                with pytest.raises(DBAPIError, match="permission denied"):
+                    await session.execute(text("SELECT * FROM agent_turn_data"))
+
+
+async def test_the_application_login_writes_no_turn(world: World) -> None:
+    """Keelstone (0006): a request cannot forge a turn, a status or a principal: turns are written
+    by the platform, also for the author of the conversation."""
+    turn = await _turn(world, world.conv_a1, world.org_a, user_id=world.a1)
+    author = _user(world, world.a1, world.org_a)
+    other = await _allowed_insert(world, author, "conversations", user_id=world.a1, organization_id=world.org_a)
+    await _refused_insert(world, author, "agent_turns", conversation_id=other, organization_id=world.org_a, user_id=world.a1)
+    for statement in (
+        "UPDATE agent_turns SET status = 'cancelled', finished_at = now() WHERE id = :t",
+        "UPDATE agent_turns SET cancel_requested_at = now() WHERE id = :t",
+        "DELETE FROM agent_turns WHERE id = :t",
+        "INSERT INTO agent_turn_data (turn_id) VALUES (:t)",
+        "DELETE FROM agent_turn_data WHERE turn_id = :t",
+    ):
+        with acting_as(author):
+            async with world.db.app() as session:
+                with pytest.raises(DBAPIError, match="permission denied"):
+                    await session.execute(text(statement), {"t": turn})
+    assert await _system(world, "SELECT status, cancel_requested_at FROM agent_turns WHERE id = :t", t=turn) == [("queued", None)]
+
+
+async def test_an_api_key_reaches_only_the_turns_of_its_lineage(world: World) -> None:
+    """Keelstone (0006): a key reads the turns of its lineage on the conversations it reaches, with
+    ``conversations:read``; never those of another key of its organization."""
+    hr, accounting = await _new_key(world, world.org_a), await _new_key(world, world.org_a)
+    payroll = await _seed(world, "conversations", organization_id=world.org_a, api_key_id=hr, api_key_lineage_id=hr)
+    turn = await _turn(world, payroll, world.org_a, api_key_lineage_id=hr)
+    await _system(world, "UPDATE agent_turns SET status = 'cancelled', finished_at = now() WHERE id = :t", t=turn)
+    stray = await _turn(world, payroll, world.org_a, api_key_lineage_id=accounting)
+
+    assert await _ids(world, _key(world, Scope.CONVERSATIONS_READ, key=hr), "agent_turns") == {turn}
+    assert await _ids(world, _key(world, Scope.AGENT_RUN, key=hr), "agent_turns") == set(), "no scope to read"
+    assert await _ids(world, _key(world, *Scope, key=accounting), "agent_turns") == set(), stray
+    assert await _ids(world, _key(world, *Scope, org=world.org_b, key=hr), "agent_turns") == set()
+    assert await _ids(world, _user(world, world.a1, world.org_a), "agent_turns") == set()
+
+
+async def test_read_only_and_closed_tables_grant_the_application_login_no_more(world: World) -> None:
+    """Generated over ``READ_ONLY_TABLES`` and ``CLOSED_TABLES``: SELECT and nothing else on the
+    first, with policies for SELECT only; no privilege at all on the second."""
+    assert "agent_turns" in READ_ONLY_TABLES and "agent_turn_data" in CLOSED_TABLES
+    privileges = "SELECT p FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) p WHERE has_table_privilege(:role, :table, p)"
+    for table in sorted((READ_ONLY_TABLES | set(CLOSED_TABLES)) & set(Base.metadata.tables)):
+        granted = {row[0] for row in await _system(world, privileges, role=TENANT_ROLE, table=table)}
+        commands = {row[0] for row in await _system(
+            world, "SELECT cmd FROM pg_policies WHERE schemaname = current_schema() AND tablename = :t", t=table
+        )}
+        expected = ({"SELECT"}, {"SELECT"}) if table in READ_ONLY_TABLES else (set(), set())
+        assert (granted, commands) == expected, table
 
 
 async def test_tables_created_later_stay_closed_to_the_application(world: World) -> None:

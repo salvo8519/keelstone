@@ -38,6 +38,7 @@ from app.core.config import THINKING_EFFORTS, settings
 from app.db.results import refused_by_database
 from app.core.i18n import N_, gettext
 from app.core.telemetry_context import agent_turn, bind as bind_telemetry, current as telemetry
+from app.core.turns import TurnErrorCode
 
 {%- if use_database %}
 from app.api.deps import get_conversation_service
@@ -109,7 +110,7 @@ class AgentError(StrEnum):
     THINKING_EFFORT_NOT_AVAILABLE = "thinking_effort_not_available"
     RATE_LIMITED = "rate_limited"
     CONVERSATION_NOT_AVAILABLE = "conversation_not_available"
-    TURN_FAILED = "turn_failed"
+    TURN_FAILED = TurnErrorCode.TURN_FAILED.value
     # Keelstone: the turn's conversation could not be saved, so its usage could not be attributed:
     # the model is not run (usage_metering).
     TURN_NOT_RECORDED = "turn_not_recorded"
@@ -134,7 +135,7 @@ class AgentError(StrEnum):
 
 
 # The reason of a turn that ended without an answer, in its terminal ``complete`` event.
-ASK_USER_TIMEOUT = "ask_user_timeout"
+ASK_USER_TIMEOUT = TurnErrorCode.ASK_USER_TIMEOUT.value
 
 AGENT_ERROR_MESSAGES: dict[AgentError, str] = {
     AgentError.EMPTY_MESSAGE: N_("Empty message"),
@@ -745,14 +746,17 @@ async def load_conversation_history(
     nothing. The most recent ``HISTORY_REPLAY_LIMIT`` messages are replayed.
     ``persist_user_turn`` has already stored ``current_prompt`` as the last
     message - it is this turn's prompt, so it is left out rather than sent twice.
+    Keelstone (decision record 0006): an incomplete message, the text of a failed or stopped
+    turn, is left out (``complete_only``), so no cut text reaches a prompt.
 
     The caller has already checked the user may access the conversation.
     """
     async with get_db_context() as db:
         conv_service = get_conversation_service(db)
-        _, total = await conv_service.list_messages(UUID(conversation_id), limit=1)
+        _, total = await conv_service.list_messages(UUID(conversation_id), limit=1, complete_only=True)
         messages, _ = await conv_service.list_messages(
             UUID(conversation_id),
+            complete_only=True,
             skip=max(0, total - HISTORY_REPLAY_LIMIT - 1),
             limit=HISTORY_REPLAY_LIMIT + 1,
         )

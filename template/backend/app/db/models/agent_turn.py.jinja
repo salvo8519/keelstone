@@ -1,0 +1,135 @@
+{%- if enable_teams and use_postgresql %}
+"""Durable agent turns (Keelstone, decision record 0006, block F).
+
+``agent_turns`` holds the state of a turn and no content: PostgreSQL is the only arbiter of who
+owns a turn. Its rows are written by system sessions through the fenced transitions of
+app/repositories/agent_turn.py; the application login only reads them, for the conversations it
+may read (app/db/tenancy.py). ``agent_turn_data`` holds what a turn needs to run and to continue
+after a wait, one row per turn, closed to the application login and deleted when the turn ends.
+"""
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    LargeBinary,
+    String,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.turns import TERMINAL_STATUSES, MessageStatus, TurnErrorCode, TurnStatus, WaitKind, sql_list
+from app.db.base import Base
+
+# The turns that are not terminal, as a condition of the partial indexes and the checks.
+OPEN_TURNS = f"status IN {sql_list(frozenset(TurnStatus) - TERMINAL_STATUSES)}"
+# name -> rule of the checks of agent_turns, shared by the model and the migration (k0050).
+TURN_CHECKS = {
+    "status": f"status IN {sql_list(TurnStatus)}",
+    "error_code": f"error_code IN {sql_list(TurnErrorCode)}",
+    "wait_kind": f"wait_kind IN {sql_list(WaitKind)}",
+    # A turn belongs to a person or to the lineage of an API key, never to both.
+    "one_principal": "user_id IS NULL OR api_key_lineage_id IS NULL",
+    "lease_while_running": f"(status = '{TurnStatus.RUNNING}') = (lease_expires_at IS NOT NULL)",
+    # The last wait stays on the row after its answer, so a repeated answer can name it.
+    "wait_while_waiting": (
+        f"(status <> '{TurnStatus.WAITING_FOR_USER}' OR wait_id IS NOT NULL)"
+        " AND (wait_id IS NULL) = (wait_kind IS NULL) AND (wait_id IS NULL) = (wait_expires_at IS NULL)"
+    ),
+    "finished_when_terminal": f"({OPEN_TURNS}) = (finished_at IS NULL)",
+    "error_code_by_status": (
+        f"CASE status WHEN '{TurnStatus.FAILED}' THEN error_code IS NOT NULL"
+        f" WHEN '{TurnStatus.CANCELLED}' THEN true ELSE error_code IS NULL END"
+    ),
+}
+# The check of messages.status, shared by the model and the migration.
+MESSAGE_STATUS_CONSTRAINT = "status"
+MESSAGE_STATUS_CHECK = f"status IN {sql_list(MessageStatus)}"
+# One turn per conversation that is not terminal: the index refuses a second one.
+OPEN_TURN_INDEX = "agent_turns_open_conversation_idx"
+
+
+class AgentTurn(Base):
+    """One turn of the agent in a conversation, from its admission to its terminal state."""
+
+    __tablename__ = "agent_turns"
+    __table_args__ = (
+        *(CheckConstraint(rule, name=name) for name, rule in TURN_CHECKS.items()),
+        Index(OPEN_TURN_INDEX, "conversation_id", unique=True, postgresql_where=text(OPEN_TURNS)),
+        # What the claim and the sweep read: the turns that are not terminal, oldest first.
+        Index("agent_turns_open_idx", "status", "created_at", postgresql_where=text(OPEN_TURNS)),
+        Index("agent_turns_conversation_idx", "conversation_id"),
+        Index("agent_turns_organization_idx", "organization_id"),
+        Index("agent_turns_user_idx", "user_id", postgresql_where=text("user_id IS NOT NULL")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    # The principal: a person, or the lineage of an API key (``api_keys.lineage_id``). The turns of
+    # a deleted person on a conversation that is kept stay without the person, as its messages do.
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    api_key_lineage_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    # The administrator's session of an impersonation (``user_sessions.id``), read again at every
+    # claim. No foreign key: a session that no longer exists is not in force.
+    actor_session_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default=TurnStatus.QUEUED.value)
+    # The fencing token: one more at every claim. Every write of a worker names it.
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    # The runs of the turn: 0, then one more for each continuation after a wait.
+    segment: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The last sequence number of the turn's event stream.
+    last_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    # The running time, summed over the segments that ended; waiting does not count.
+    running_seconds: Mapped[float] = mapped_column(Float, nullable=False, server_default="0")
+    wait_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    wait_kind: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    wait_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    # When the current segment was claimed.
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    def __repr__(self) -> str:
+        return f"<AgentTurn(id={self.id}, status={self.status}, attempt={self.attempt})>"
+
+
+class AgentTurnData(Base):
+    """What a turn runs with and continues from. It holds content (questions, answers, tool
+    arguments), so the application login reaches nothing of it; ``__repr__`` shows none."""
+
+    __tablename__ = "agent_turn_data"
+
+    turn_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("agent_turns.id", ondelete="CASCADE"), primary_key=True
+    )
+    # Model, effort, knowledge bases, language, trace context.
+    options: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    # The questions and approvals of the wait, and the answers once accepted.
+    questions: Mapped[list[Any] | None] = mapped_column(JSONB, nullable=True)
+    answers: Mapped[list[Any] | None] = mapped_column(JSONB, nullable=True)
+    # The state the framework needs to continue, as it serializes it.
+    state: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+
+    def __repr__(self) -> str:
+        return f"<AgentTurnData(turn_id={self.turn_id})>"
+{%- endif %}

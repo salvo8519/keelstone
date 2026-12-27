@@ -1,0 +1,117 @@
+{%- if enable_teams and use_postgresql %}
+"""Fenced writes of agent turns (Keelstone, decision record 0006).
+
+Every change of a turn's status goes through ``transition``: one UPDATE conditioned on the
+turn's id, its ``attempt`` (the fencing token) and the status the caller believes it has. An
+update that changes no row means the caller no longer owns the turn: it stops and writes nothing
+more. Leases and expiries are computed with PostgreSQL's ``now()``, never with a caller's clock.
+Run in a system session: the application login only reads turns (app/db/tenancy.py).
+"""
+
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import delete, func, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.turns import TERMINAL_STATUSES, TRANSITIONS, TurnErrorCode, TurnStatus, WaitKind
+from app.db.models.agent_turn import AgentTurn, AgentTurnData
+from app.db.results import affected_rows
+
+# What a status may carry as its error code: required, optional or none.
+_CODE_REQUIRED = frozenset({TurnStatus.FAILED})
+_CODE_ALLOWED = _CODE_REQUIRED | {TurnStatus.CANCELLED}
+# An ending for an expiry happens only once the database's clock has passed it: a lease renewed
+# or a wait answered in the meantime keeps the turn.
+_EXPIRED = {
+    TurnErrorCode.TURN_INTERRUPTED: AgentTurn.lease_expires_at <= func.now(),
+    TurnErrorCode.ASK_USER_TIMEOUT: AgentTurn.wait_expires_at <= func.now(),
+}
+
+
+class InvalidTransition(ValueError):
+    """The change is not one of the state machine, or lacks what its target needs."""
+
+
+@dataclass(frozen=True)
+class Wait:
+    """The wait a segment ended with: its id, what it waits for and how long it is kept."""
+
+    id: UUID
+    kind: WaitKind
+    expires_seconds: int
+
+
+def _in_seconds(seconds: int) -> Any:
+    return func.now() + func.make_interval(0, 0, 0, 0, 0, 0, seconds)
+
+
+def _changes(
+    source: TurnStatus,
+    target: TurnStatus,
+    error_code: TurnErrorCode | None,
+    lease_seconds: int | None,
+    wait: Wait | None,
+) -> dict[str, Any]:
+    if (source, target) not in TRANSITIONS:
+        raise InvalidTransition(f"{source} to {target} is not a transition of a turn")
+    if (
+        (error_code is None and target in _CODE_REQUIRED)
+        or (error_code is not None and target not in _CODE_ALLOWED)
+        or (lease_seconds is None) == (target is TurnStatus.RUNNING)
+        or (wait is None) == (target is TurnStatus.WAITING_FOR_USER)
+    ):
+        raise InvalidTransition(f"{source} to {target}: wrong error code, lease or wait")
+    values: dict[str, Any] = {"status": target.value, "error_code": error_code.value if error_code else None}
+    if source is TurnStatus.RUNNING:
+        values["lease_expires_at"] = None
+        values["running_seconds"] = AgentTurn.running_seconds + func.extract(
+            "epoch", func.now() - AgentTurn.claimed_at
+        )
+    if lease_seconds is not None:
+        values |= {
+            "attempt": AgentTurn.attempt + 1,
+            "claimed_at": func.now(),
+            "lease_expires_at": _in_seconds(lease_seconds),
+        }
+    if wait is not None:
+        values |= {"wait_id": wait.id, "wait_kind": wait.kind.value, "wait_expires_at": _in_seconds(wait.expires_seconds)}
+    if source is TurnStatus.WAITING_FOR_USER and target is TurnStatus.QUEUED:
+        values["segment"] = AgentTurn.segment + 1
+    if target in TERMINAL_STATUSES:
+        values["finished_at"] = func.now()
+    return values
+
+
+async def transition(
+    db: AsyncSession,
+    turn_id: UUID,
+    *,
+    attempt: int,
+    source: TurnStatus,
+    target: TurnStatus,
+    error_code: TurnErrorCode | None = None,
+    lease_seconds: int | None = None,
+    wait: Wait | None = None,
+) -> bool:
+    """Move the turn from ``source`` to ``target`` if it is at ``attempt`` and in ``source``.
+
+    True when the turn changed; False when the caller no longer owns it (a stale attempt, another
+    status, or an expiry that has not passed), and nothing was written. A claim (to ``running``)
+    takes ``lease_seconds`` and raises the attempt by one; a wait takes ``wait``; a terminal state
+    deletes the turn's data. Raises ``InvalidTransition`` for any other pair of statuses.
+    """
+    values = _changes(source, target, error_code, lease_seconds, wait)
+    statement = update(AgentTurn).where(
+        AgentTurn.id == turn_id, AgentTurn.attempt == attempt, AgentTurn.status == source.value
+    )
+    if error_code in _EXPIRED:
+        statement = statement.where(_EXPIRED[error_code])
+    result = await db.execute(statement.values(**values).execution_options(synchronize_session=False))
+    if affected_rows(result) != 1:
+        return False
+    if target in TERMINAL_STATUSES:
+        await db.execute(delete(AgentTurnData).where(AgentTurnData.turn_id == turn_id))
+    return True
+{%- endif %}
