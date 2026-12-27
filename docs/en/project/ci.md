@@ -54,8 +54,9 @@ uv run just affected          # print the plan against origin/main
 uv run just test-affected     # render the default project and run the plan
 ```
 
-The backend tests need a PostgreSQL: `POSTGRES_HOST`, `POSTGRES_PASSWORD` and `POSTGRES_DB`
-name it. A skipped test fails the check, as in CI.
+The backend tests need a PostgreSQL and a Redis or Valkey: `POSTGRES_HOST`, `POSTGRES_PASSWORD`
+and `POSTGRES_DB` name the first, `REDIS_HOST` and `REDIS_PORT` the second. A skipped test fails
+the check, as in CI.
 
 ## Release gate
 
