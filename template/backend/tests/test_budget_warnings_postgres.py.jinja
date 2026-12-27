@@ -330,11 +330,24 @@ async def test_a_turn_refused_by_a_budget_lowered_below_the_usage_tells_it(
     await _set_budget(database, company.id, None)
     await _use(database, company.id, 500)
     monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET", 400)
+    from app.core.turns import ADMISSION_LOCK
+
+    free: list[bool] = []
+    warn = usage_limits_service.recheck_budget
+
+    async def recheck(organization: uuid.UUID) -> None:
+        # The warning is another transaction: the admission's lock is released before it.
+        async with database.system() as other:
+            lock = text("SELECT pg_try_advisory_xact_lock(hashtextextended(:k, 0))")
+            free.append(await other.scalar(lock, {"k": f"{ADMISSION_LOCK}{organization}"}))
+        await warn(organization)
+
+    monkeypatch.setattr(usage_limits_service, "recheck_budget", recheck)
     member = Principal(user_id=company.ids["member"], organization_id=company.id)
     with _system_sessions(database), acting_as(member):
         async with database.app() as db:
             refusal = await limit_refusal(db, company.id)
-    assert refusal is not None and refusal.code == "budget_exhausted"
+    assert refusal is not None and refusal.code == "budget_exhausted" and free == [True]
     assert [row[2] for row in await _warnings(database)] == [100]
 
 

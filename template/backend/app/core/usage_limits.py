@@ -75,6 +75,14 @@ def percent_used(tokens_used: int, budget: int) -> int:
     return tokens_used * 100 // budget
 
 
+def window_start_sql(unit: str, instant: str = "now()") -> str:
+    """``month_start`` (``unit`` month) or ``day_start`` (day) of ``instant`` as PostgreSQL computes
+    it, a timestamp without zone in UTC: what ``admit_turn`` (app/db/tenancy.py) counts from, on
+    the database clock. The functions below say the same in Python, for when a limit renews;
+    tests/test_turn_admission_postgres.py compares the two at a month and a day boundary."""
+    return f"date_trunc('{unit}', {instant} AT TIME ZONE 'UTC')"
+
+
 def month_start(now: datetime) -> datetime:
     """The first instant (UTC) of the month of ``now``: the start of the budget in force."""
     return midnight(month_of(utc_day(now)))

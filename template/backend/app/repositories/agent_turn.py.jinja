@@ -90,11 +90,12 @@ async def admit(db: AsyncSession, **arguments: Any) -> Row[Any]:
     """Call ``admit_turn`` on the request's session with every argument of
     ``TURN_ADMISSION_ARGUMENTS``, by name: the turn admitted (``turn``, none for a turn bound to
     its connection), why it was refused (``refusal``, an ``AdmissionRefusal``) or that the turn is
-    the one its idempotency key already created (``replayed``). Nothing is committed here."""
+    the one its idempotency key already created (``replayed``), and the database clock of the
+    decision (``decided_at``). Nothing is committed here."""
     schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
     named = ", ".join(f"{name} => CAST(:{name} AS {kind})" for name, kind in TURN_ADMISSION_ARGUMENTS.items())
     # Constant names and the security schema's name; every value is bound.
-    call = f'SELECT turn, refusal, replayed FROM "{schema}".{TURN_ADMISSION_FUNCTION}({named})'  # noqa: S608 - constant names
+    call = f'SELECT turn, refusal, replayed, decided_at FROM "{schema}".{TURN_ADMISSION_FUNCTION}({named})'  # noqa: S608 - constant names
     return (await db.execute(text(call), arguments)).one()
 
 

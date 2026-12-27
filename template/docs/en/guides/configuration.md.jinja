@@ -308,6 +308,8 @@ defaults and the platform caps. See `docs/en/concepts/data-lifecycle.md` (Budget
 A cap below the default is refused at start. A value an organization stored before the cap was
 lowered is held to the cap. Both queue refusals carry `Retry-After` of 10 seconds, the constant
 `QUEUE_RETRY_AFTER_SECONDS` beside the limits in `app/services/usage_limits.py`; it is not a setting.
+The platform threshold is approximate: admissions are serialised per organization, so
+organizations that admit at the same instant may exceed it by their number.
 {%- endif %}
 
 {%- if enable_logfire %}

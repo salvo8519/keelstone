@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: 6ac754105615
+source_hash: 55ff1999ab10
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -107,7 +107,11 @@ unico:
    eseguire. La funzione riceve la conversazione, la chiave di idempotenza con l'hash del corpo
    della richiesta, e i limiti della piattaforma; legge il principal e l'organizzazione dalla
    transazione (`current_user_id()`, `current_organization_id()`, la discendenza della chiave),
-   che quindi non possono essere falsificati. Sotto il lock dell'organizzazione applica le
+   che quindi non possono essere falsificati dai dati di una richiesta. Precisazione (revisione
+   di sicurezza di #127): un login applicativo compromesso è fuori dal modello di minaccia, come
+   per tutta la row level security del template; in profondità, il mese e il giorno sono quelli
+   dell'orologio del database, e la discendenza di una chiave è contata solo finché una delle
+   sue chiavi è utilizzabile nell'organizzazione. Sotto il lock dell'organizzazione applica le
    regole qui sotto, registra l'avvio del turno, inserisce il turno come `queued` con tentativo
    0 e senza lease, scrive le sue opzioni e chiama `pg_notify`.
 3. Il commit rende visibili insieme il prompt, l'avvio del turno, il turno e la notifica. Un

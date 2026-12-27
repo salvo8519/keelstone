@@ -97,7 +97,7 @@ from app.core.turns import (
     TurnErrorCode,
     TurnStatus,
 )
-from app.core.usage_limits import EXHAUSTED
+from app.core.usage_limits import EXHAUSTED, window_start_sql
 from app.db.models.api_key import KEY_EXPIRY_CONSTRAINT
 from app.db.models.audit_log import DETAIL_STRINGS_FUNCTION, SUBJECT_DETAIL
 from app.db.models.organization import ORG_MANAGER_ROLES, ORG_WRITER_ROLES, OrgRole
@@ -134,13 +134,13 @@ KEY_LINEAGE_LOCK = "keelstone.key_lineage:"
 POLICY_PREFIX = "keelstone_"
 # Keelstone (0006, #127): the definer function that admits a turn, and its arguments in order: the
 # conversation (none for a turn bound to its connection, which gets no turn row), the idempotency
-# key with the hash of the request body, the options, the start of the month and of the day in
-# UTC, and the platform limits (``admission_limits``, app/services/usage_limits.py). None names a
-# principal: the person, the key lineage and the organization are the transaction's.
+# key with the hash of the request body, the options, and the platform limits
+# (``admission_limits``, app/services/usage_limits.py). None names a principal or a time: the
+# person, the key lineage and the organization are the transaction's, the month and the day the
+# database clock's (security review of #127: a caller could name a window with nothing in it).
 TURN_ADMISSION_FUNCTION = "admit_turn"
 TURN_ADMISSION_ARGUMENTS: dict[str, str] = {
     "conversation": "uuid", "idempotency": "text", "body_hash": "text", "turn_options": "jsonb",
-    "month_start": "date", "day_start": "timestamptz",
     "default_budget": "bigint", "budget_cap": "bigint", "default_turns": "integer", "turns_cap": "integer",
     "key_turns": "integer", "organization_queue": "integer", "platform_queue": "integer",
 }
@@ -1814,6 +1814,13 @@ def _turn_admission_statement(schema: str) -> str:
     queued, waiting = TurnStatus.QUEUED.value, TurnStatus.WAITING_FOR_USER.value
     mine = "t.user_id IS NOT DISTINCT FROM person AND t.api_key_lineage_id IS NOT DISTINCT FROM lineage"
     limits = ", ".join(list(TURN_ADMISSION_ARGUMENTS)[4:])
+    # A lineage is counted while one of its keys is usable in the organization: a forged lineage
+    # would otherwise start a quota of its own (security review of #127, defence in depth).
+    usable_key = (
+        f'{_key_holds(KeyScope.AGENT_RUN)} AND EXISTS (SELECT 1 FROM "{schema}".api_keys k'
+        " WHERE k.lineage_id = lineage AND k.organization_id = org AND k.revoked_at IS NULL"
+        f" AND (k.expires_at IS NULL OR k.expires_at > now()) AND '{KeyScope.AGENT_RUN.value}' = ANY (k.scopes))"
+    )
     arguments = ", ".join(f"{name} {kind}" for name, kind in TURN_ADMISSION_ARGUMENTS.items())
     function = f"{S}.{TURN_ADMISSION_FUNCTION}"
 
@@ -1821,7 +1828,7 @@ def _turn_admission_statement(schema: str) -> str:
         return f"refusal := '{refusal.value}'; RETURN;"
 
     create = f"""CREATE OR REPLACE FUNCTION {function}({arguments},
-            OUT turn uuid, OUT refusal text, OUT replayed boolean) LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+            OUT turn uuid, OUT refusal text, OUT replayed boolean, OUT decided_at timestamptz) LANGUAGE plpgsql VOLATILE SECURITY DEFINER
             SET search_path = pg_catalog, "{schema}", pg_temp SET lock_timeout = '{ADMISSION_LOCK_TIMEOUT}' AS
         $admit$ DECLARE
             org uuid := {S}.current_organization_id();
@@ -1831,14 +1838,17 @@ def _turn_admission_statement(schema: str) -> str:
         BEGIN
             IF num_nulls({limits}) > 0 THEN
                 RAISE EXCEPTION 'agent turn: every limit of an admission is required';
+            ELSIF conversation IS NULL AND idempotency IS NOT NULL THEN
+                RAISE EXCEPTION 'agent turn: an idempotency key needs a conversation';
             ELSIF org IS NULL OR (person IS NULL) = (lineage IS NULL) OR NOT {S}.in_organization(org)
-                    OR (lineage IS NOT NULL AND NOT {_key_holds(KeyScope.AGENT_RUN)})
+                    OR (lineage IS NOT NULL AND NOT ({usable_key}))
                     OR (conversation IS NOT NULL
                         AND COALESCE({S}.conversation_access(conversation) NOT IN ('owner', 'edit'), true)) THEN
                 RAISE EXCEPTION 'agent turn: the principal may not start this turn' USING ERRCODE = '42501';
             END IF;
             PERFORM pg_advisory_xact_lock(hashtextextended('{ADMISSION_LOCK}' || org::text, 0));
             replayed := false;
+            decided_at := now();
             IF conversation IS NOT NULL THEN
                 SELECT t.id, t.request_hash = body_hash AND t.conversation_id = conversation AS same INTO previous
                   FROM "{schema}".agent_turns t
@@ -1859,12 +1869,12 @@ def _turn_admission_statement(schema: str) -> str:
             END IF;
             SELECT o.monthly_budget, o.daily_turns_per_user INTO own FROM "{schema}".organizations o WHERE o.id = org;
             SELECT COALESCE(sum(d.input_tokens + d.output_tokens), 0) INTO used
-              FROM "{schema}".usage_daily d WHERE d.organization_id = org AND d.day >= month_start;
+              FROM "{schema}".usage_daily d WHERE d.organization_id = org AND d.day >= ({window_start_sql("month")})::date;
             IF used * 100 >= {EXHAUSTED} * LEAST(COALESCE(own.monthly_budget, default_budget), budget_cap) THEN
                 {refused(AdmissionRefusal.BUDGET_EXHAUSTED)}
             END IF;
             SELECT count(*) INTO started FROM "{schema}".turn_starts s
-             WHERE s.organization_id = org AND s.started_at >= day_start
+             WHERE s.organization_id = org AND s.started_at >= ({window_start_sql("day")}) AT TIME ZONE 'UTC'
                AND (s.user_id = person OR s.api_key_lineage_id = lineage);
             IF started >= (CASE WHEN lineage IS NOT NULL THEN key_turns
                     ELSE LEAST(COALESCE(own.daily_turns_per_user, default_turns), turns_cap) END) THEN

@@ -91,8 +91,11 @@ Admission is one transaction on the request's session, and it is a one-way door:
 2. It calls `app_security.admit_turn`, a definer function that the application login may
    execute. The function takes the conversation, the idempotency key with the hash of the
    request body, and the platform limits; it reads the principal and the organization from the
-   transaction (`current_user_id()`, `current_organization_id()`, the key lineage), so they
-   cannot be forged. Under the organization's lock it applies the rules below, records the turn
+   transaction (`current_user_id()`, `current_organization_id()`, the key lineage), so request
+   input cannot forge them. Precision (security review of #127): a compromised application
+   login is outside the threat model, as for all row level security of the template; in depth,
+   the month and the day are the database clock's, and a key lineage is counted only while one
+   of its keys is usable in the organization. Under the organization's lock it applies the rules below, records the turn
    start, inserts the turn as `queued` with attempt 0 and no lease, writes its options, and
    calls `pg_notify`.
 3. The commit makes the prompt, the turn start, the turn and the notification visible

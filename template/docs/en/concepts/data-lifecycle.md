@@ -350,10 +350,13 @@ is refused with another request (`idempotency_key_reused`); a conversation runs 
 time (`turn_in_progress`), except that a new prompt replaces the same principal's own unanswered
 question; and more queued turns than `AGENT_TURN_QUEUE_PER_ORGANIZATION` refuse the turn with
 429, more than `AGENT_TURN_QUEUE_PLATFORM` with 503, both with `Retry-After` of 10 seconds
-(`QUEUE_RETRY_AFTER_SECONDS` in `app/services/usage_limits.py`). The turns of the agent WebSocket
+(`QUEUE_RETRY_AFTER_SECONDS` in `app/services/usage_limits.py`). The platform threshold is
+approximate: organizations that admit at the same instant may exceed it by their number. The turns of the agent WebSocket
 are bound to their connection until they move to the turn worker: they pass the budget and the
 quota and have no queue. A turn is admitted for a person or for an API key that holds `agent:run`;
-a workload credential has no lineage to count and is refused, and none runs a turn today. Turn starts are written by the platform only, read by the owners
+a lineage counts only while one of its keys is usable (not revoked, not expired, with
+`agent:run`), and a workload credential has no lineage to count and is refused; none runs a
+turn today. The month and the day of the limits are those of the database clock, in UTC. Turn starts are written by the platform only, read by the owners
 and admins of the organization, and deleted with token usage after `USAGE_RETENTION_MONTHS`.
 
 ### Budget warnings

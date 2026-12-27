@@ -522,8 +522,6 @@ async def _persist_user_turn(
             # refused turn leaves nothing.
             if refusal is None and active_organization is not None:
                 refusal = await limit_refusal(db, active_organization)
-                if refusal is not None:
-                    await db.rollback()
 {%- endif %}
 {%- else %}
             await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
@@ -620,9 +618,13 @@ async def limit_refusal(db: Any, organization_id: UUID | str) -> TurnRefused | N
         admission = await usage_limits.admit_turn(db)
     except Exception:
         logger.warning("turn_limit_check_unavailable", exc_info=True)
+        await db.rollback()
         return TurnRefused(AgentError.TURN_FAILED)
     if admission.refusal is None:
         return None
+    # A refused turn leaves nothing; the rollback also releases the organization's lock before
+    # the budget warning below, which is another transaction (security review of #127).
+    await db.rollback()
     if admission.resets_at is None:  # no refusal of a turn bound to its connection: fail closed
         return TurnRefused(AgentError.TURN_FAILED)
     if admission.refusal is AdmissionRefusal.BUDGET_EXHAUSTED:

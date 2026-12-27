@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: c08735db67eb
+source_hash: c7932b1b007b
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -380,11 +380,15 @@ che ha creato ed è rifiutata con un'altra richiesta (`idempotency_key_reused`);
 esegue un turno alla volta (`turn_in_progress`), salvo che un nuovo prompt sostituisce la domanda
 senza risposta dello stesso principal; e più turni in coda di `AGENT_TURN_QUEUE_PER_ORGANIZATION`
 rifiutano il turno con 429, più di `AGENT_TURN_QUEUE_PLATFORM` con 503, entrambi con `Retry-After`
-di 10 secondi (`QUEUE_RETRY_AFTER_SECONDS` in `app/services/usage_limits.py`). I turni del
+di 10 secondi (`QUEUE_RETRY_AFTER_SECONDS` in `app/services/usage_limits.py`). La soglia di piattaforma è
+approssimata: organizzazioni che ammettono nello stesso istante possono superarla di un numero
+pari al loro. I turni del
 WebSocket dell'agente restano legati alla loro connessione finché non passano al worker dei turni:
 superano il budget e la quota e non hanno coda. Un turno è ammesso per una persona o per una API
-key che possiede `agent:run`; una credenziale di workload non ha una lineage da contare ed è
-rifiutata, e oggi nessuna esegue un turno. Gli avvii dei
+key che possiede `agent:run`; una lineage conta solo finché una delle sue chiavi è utilizzabile (non
+revocata, non scaduta, con `agent:run`), e una credenziale di workload non ha una lineage da
+contare ed è rifiutata; oggi nessuna esegue un turno. Il mese e il giorno dei limiti sono quelli
+dell'orologio del database, in UTC. Gli avvii dei
 turni sono scritti solo dalla piattaforma, letti dagli owner e dagli admin dell'organizzazione ed
 eliminati con l'uso dei token dopo `USAGE_RETENTION_MONTHS`.
 
