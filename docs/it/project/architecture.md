@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: 4bc570412373
+source_hash: d9429623cd1d
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -56,6 +56,15 @@ flowchart TB
 | Agenti e strumenti | `app/agents/` (un assistente per framework, `tools/`, `usage.py`) | Turni dell'agente, strumenti con gli scope del chiamante, aggancio della misura dei consumi | Servizi | Repository, SQL |
 | Core | `app/core/` | Impostazioni, primitive di sicurezza, log, telemetria, problemi, i18n | La libreria standard e le librerie di terze parti | Servizi, route |
 
+Il blocco F aggiunge a questa mappa un processo, il worker dei turni (decision record
+[0006](decisions/0006-durable-agent-turns.md), accettato, non ancora nel template). È
+indipendente dal backend di task: prende in carico i turni dell'agente da PostgreSQL, esegue
+l'agente con il principal del turno associato per singolo task, e aggiunge gli eventi a un
+Redis Stream per turno. Chiama i servizi e gli agenti, come i worker qui sopra. L'API non
+esegue più un turno: lo ammette, e le sue route WebSocket e SSE si sottoscrivono al flusso. Un
+passaggio tra agenti resta dentro il worker dei turni, nel segmento che delega, e non
+attraversa alcuna coda.
+
 ### Violazioni dei livelli misurate
 
 Una scansione AST del render predefinito ha trovato dieci import, in tre gruppi, contrari alla
@@ -80,6 +89,7 @@ tabella. Diventano errori quando esiste il test del contratto dei livelli della 
 | Passi di conservazione | `app/services/usage_metering.py` (`maintain` `:372`, `_retain` `:437`: partizioni dei consumi, totali giornalieri, sessioni concluse, conversazioni di lineage di chiavi concluse), `app/services/outbox.py` (potatura), `app/services/account_deletion.py` (purge), `app/worker/tasks/storage_tasks.py` (pulizia dello storage), `app/services/rag/stale_jobs.py` (job rimasti a metà) | Tabella di lease `retention_runs`, chiusa | `tests/test_usage_postgres.py`, `test_pruning_counts_the_retention_from_when_an_event_finished`, `tests/test_rag_stale_jobs_postgres.py`, `tests/test_account_deletion_postgres.py` |
 | Registrazione dei task e limiti | Un modulo per famiglia di task sotto `app/worker/tasks/`, ciascuno scritto tre volte (Taskiq, Celery, ARQ); pianificazioni in `app/worker/tasks/schedules.py` (Taskiq), `app/worker/celery_app.py:53` (`beat_schedule`), `app/worker/arq_app.py` (`functions`, `cron_jobs`); limiti in `app/worker/limits.py` | Nessuno | `tests/test_worker_taskiq.py`, `tests/test_task_dispatch.py`, `tests/test_rag_time_limits.py`, `tests/test_schedule_timezone.py` |
 | Misura dei consumi | `app/services/usage_metering.py` (conteggio per turno e per chiamata, scritture in sessioni di sistema), `app/agents/usage.py`, `app/repositories/usage_events.py`, `app/services/usage_report.py`, `app/services/usage_limits.py` (budget e quota dei nuovi turni, avvii dei turni, avvisi sul budget) | `usage_events`, `usage_daily`, `turn_starts`, `budget_warnings` in sola lettura per il login applicativo | `tests/test_usage_postgres.py`, `tests/test_usage_reads_postgres.py`, `tests/test_budget_warnings_postgres.py` |
+| Turni dell'agente e loro eventi (pianificato: blocco F, decision record 0006) | Oggi `app/services/agent_session.py` e `app/api/routes/v1/agent.py` eseguono un turno dentro l'handler del WebSocket. Pianificato: un servizio dei turni che ammette, annulla e risponde; il worker dei turni (presa in carico, lease, scansione, budget di tempo); il registro degli eventi (un solo script di scrittura, proprietario, sequenza, raggruppamento, conservazione); WebSocket e SSE come sottoscrittori | Pianificato, migrazioni da `k0050` a `k0059`: `agent_turns` in sola lettura per il login applicativo, `agent_turn_data` chiusa, `messages.turn_id` e `messages.status`, la funzione definer `app_security.admit_turn`, che contiene la regola di budget e quota applicata oggi da `app/services/usage_limits.py` | I test indicati dalle slice del decision record 0006 |
 | Riservatezza dei log | `app/core/log_privacy.py`, `app/core/logging.py` (oscuramento, record JSON), `app/core/telemetry_context.py`, `app/core/audit.py`, `app/worker/telemetry.py` | Tabella di audit in sola aggiunta | `tests/test_log_trap.py`, `tests/test_file_names_out_of_logs.py`, `tests/test_audit_secrets.py`, `tests/test_model_repr.py` |
 | Impostazioni | `app/core/config.py` (96 impostazioni nel render predefinito), `app/core/secret_rules.py`, `.env.example`, decision record 0005 | Nessuno | `tests/test_settings.py`, `tests/test_production_settings.py` |
 

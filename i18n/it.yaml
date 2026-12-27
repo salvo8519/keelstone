@@ -25,7 +25,9 @@ english_only:
   - project/mutation-testing.md
   - project/release-notes.md
   - project/changelog.md
-  - project/decisions/*.md
+  # Records 0001 to 0005 and their index; later records are translated.
+  - project/decisions/index.md
+  - project/decisions/000[1-5]-*.md
 generated: []
 # Root documents translated as <NAME>.it.md
 root_documents:

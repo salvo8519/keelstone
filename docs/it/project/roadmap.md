@@ -1,6 +1,6 @@
 ---
 source: project/roadmap.md
-source_hash: 87d1a5fc45f6
+source_hash: 4865e08da423
 ---
 # Roadmap
 
@@ -69,20 +69,42 @@ guida REST di Microsoft.
 
 ### Chat e passaggi tra agenti
 
-- **I passaggi avvengono nello stesso processo.** Dentro un turno di chat, l'agente principale
-  delega a un agente specialista come se chiamasse un tool, e gli eventi dello specialista
-  confluiscono nello stesso flusso. Una coda tra agenti aggiungerebbe latenza e interromperebbe
-  lo streaming. Il consumo di token si somma sul turno, quindi la misurazione per tenant resta
-  esatta. Gli specialisti indipendenti girano in parallelo.
-- **Un protocollo di eventi, due trasporti.** WebSocket per il browser, che ha bisogno di un
-  canale di ritorno (stop, risposte alle domande di chiarimento); Server-Sent Events per le
-  integrazioni con API key, perché è una normale richiesta HTTP che attraversa i proxy
-  aziendali. Entrambi leggono lo stesso flusso interno. Il protocollo aperto AG-UI viene valutato
-  prima di definire un formato proprio.
-- **Un budget di tempo per turno.** Un tool che può superarlo avvia un lavoro asincrono e
-  restituisce il suo identificativo; la chat mostra l'avanzamento e il risultato quando arriva.
+- **Un turno è durevole, la sua risposta è un flusso.** Il decision record
+  [0006](decisions/0006-durable-agent-turns.md) separa le due cose. Il turno è una riga in
+  PostgreSQL, ammessa in una sola transazione con il suo prompt e la sua quota, ed eseguita da
+  un worker dei turni dedicato, indipendente dal backend di task. Ciò che la persona legge resta
+  un flusso di eventi, token per token. Un ricaricamento, un cambio di rete o un riavvio
+  dell'API non fanno quindi perdere alcuna risposta; un turno il cui worker muore termina in un
+  errore dichiarato, con il testo parziale conservato, e non viene mai eseguito una seconda
+  volta.
+- **I passaggi avvengono nello stesso processo, dentro il worker dei turni.** Dentro un turno,
+  l'agente principale delega a un agente specialista come se chiamasse un tool: lo specialista
+  gira nello stesso processo e nello stesso segmento del turno, e i suoi eventi sono aggiunti al
+  flusso del turno con la stessa sequenza. La coda sta davanti al turno, mai tra gli agenti. Una
+  coda tra agenti metterebbe una presa in carico, con la sua latenza, prima di ogni delega, e
+  dividerebbe una risposta su più flussi, ciascuno con il proprio proprietario e la propria
+  sequenza, che la ripresa per numero di sequenza non può seguire. Il consumo di token si somma
+  sul turno, quindi la misurazione per tenant resta esatta. Gli specialisti indipendenti girano
+  in parallelo, e nessuno sopravvive al proprio segmento.
+- **Un protocollo di eventi, due trasporti.** Gli eventi sono AG-UI (decision record 0002),
+  scritti dal worker dei turni su un Redis
+  Stream per turno; un segmento di un turno è una run AG-UI. Il WebSocket serve il browser, che
+  ha bisogno di un canale di ritorno (stop, risposte alle domande di chiarimento, decisioni sui
+  tool); i Server-Sent Events servono le integrazioni con API key, perché sono una normale
+  richiesta HTTP che attraversa i proxy aziendali. Entrambi sono sottoscrittori dello stesso
+  flusso, quindi qualunque replica dell'API serve qualunque turno.
+- **Un budget di tempo per turno.** Limita il tempo di esecuzione sommato sui segmenti di un
+  turno; l'attesa della persona non conta. Un tool che può superarlo avvia un lavoro asincrono
+  e restituisce il suo identificativo; la chat mostra l'avanzamento e il risultato quando
+  arriva.
 - **Flussi ripristinabili.** Gli eventi di un turno hanno un numero di sequenza, quindi un client
-  che si riconnette riprende dall'ultimo evento ricevuto.
+  che si riconnette riprende dall'ultimo evento ricevuto, con `Last-Event-ID` su SSE e un frame
+  `subscribe` su WebSocket. A un client che non può riprendere viene detto di ricaricare la
+  conversazione.
+- **Domande e approvazioni non tengono occupato nulla.** Una domanda di chiarimento o
+  l'approvazione di un tool chiudono il segmento e ne salvano lo stato. Nessun worker e nessuna
+  connessione restano impegnati, la risposta può arrivare ore dopo da un altro dispositivo, e un
+  nuovo prompt sostituisce una domanda dimenticata.
 - **I flussi lunghi sono lavori, non chat.** I flussi che durano ore o attendono
   un'approvazione umana conservano il loro stato nel database e riprendono.
 
@@ -115,7 +137,7 @@ l'operatore vede costi ed errori per cliente.
 | C. Integrazioni: API, lavori, adattatori ([#70](https://github.com/salvo8519/keelstone/issues/70)) | API key sulle rotte di conversazioni, basi di conoscenza e retrieval; tool dell'agente autorizzati in base agli scope della chiave chiamante; la risorsa lavoro generica; webhook firmati in uscita; il contratto del connettore con un connettore di riferimento; rate limit su letture e upload; il contratto API enterprise: problem details dichiarati nell'OpenAPI, errori di validazione uniformi, un catalogo dei codici d'errore, header `Deprecation` e `Sunset` con una policy scritta, un changelog delle API, ETag, header `RateLimit`, un solo formato di paginazione | A | L |
 | D. Shell applicativa ([#71](https://github.com/salvo8519/keelstone/issues/71)) | Componenti riusabili, costruiti quando li richiedono le schermate di basi di conoscenza e chat: una tabella dati con ordinamento, filtri, selezione e azioni massive; un pannello di dettaglio; breadcrumb; una command palette; una sidebar raggruppata per modulo; una dashboard con indicatori; un centro notifiche per i lavori asincroni. Gestione completa di membri e inviti. Conformità WCAG 2.2 AA verificata con axe nei test end-to-end | A | M-L |
 | E. Basi di conoscenza ([#72](https://github.com/salvo8519/keelstone/issues/72)) | Impostazioni di parsing e chunking per base di conoscenza, registrate su ogni documento; reindicizzazione come lavoro; anteprima dei chunk prima dell'embedding; ricerca ibrida vera; limite di dimensione per il chunking per titoli; schermate per basi di conoscenza, upload e stato dell'ingestione. Ogni modifica al retrieval misurata sull'insieme di valutazione; fedeltà delle risposte aggiunta all'insieme, misurata da un modello giudice (spostata da A: costa chiamate al modello e non è deterministica, e conta quando cambia il retrieval) | A, D, lavori di C | M-L |
-| F. Chat ([#73](https://github.com/salvo8519/keelstone/issues/73)) | Schermate di chat portate dal template upstream; passaggi tra agenti nello stesso processo; un protocollo di eventi su WebSocket e SSE; un endpoint SSE per l'agente con API key; un budget di tempo per turno; flussi ripristinabili; citazioni strutturate, domande di chiarimento e scelta del modello. Test con risposte del modello registrate e una piccola suite con un modello reale | B, C, D, E | L |
+| F. Chat ([#73](https://github.com/salvo8519/keelstone/issues/73)) | Schermate di chat portate dal template upstream; turni durevoli eseguiti da un worker dei turni dedicato (decision record 0006, sedici slice); passaggi tra agenti nello stesso processo, dentro il worker dei turni; un protocollo di eventi su WebSocket e SSE; un endpoint SSE per l'agente con API key; un budget di tempo per turno; flussi ripristinabili; domande e approvazioni che sopravvivono a un riavvio; citazioni strutturate, domande di chiarimento e scelta del modello. Test con risposte del modello registrate e una piccola suite con un modello reale | B, C, D, E | L |
 | G. Cancello di rilascio ([#74](https://github.com/salvo8519/keelstone/issues/74)) | Un uso reale della piattaforma come utente; test end-to-end estesi a chat, documenti e lavori; CI verde sui progetti generati; README e documentazione aggiornati | Tutti | S |
 
 ```mermaid
