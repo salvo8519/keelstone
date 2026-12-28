@@ -23,12 +23,13 @@ assistant (app/agents/assistant.py) for one segment of a turn and yields its AG-
   nothing. A tool that opens a connection of its own is outside that guarantee. So are the
   memory capability of the assistant, which writes through a pool of its own
   (app/db/memory_pool.py), the MCP toolsets and deep research, which open connections of their
-  own: no answer of the template renders them with this module (a render test of the template
-  fails if one does), and none is given to a turn here. Each needs a decision before it runs on
-  the worker.
+  own: the template refuses to render them with Pydantic AI (``_post_gen``), and none is given
+  to a turn here. Each needs a decision before it runs on the worker.
 - **Events a tool returns.** The library passes the AG-UI events of a tool result through
-  (``ToolReturn`` metadata, custom events); a run event among them is dropped, so a tool cannot
-  end or fail the run. The provider's signature of a thinking or a tool call
+  (``ToolReturn`` metadata, custom events of ``ctx.emit``). Here a tool result passes only the
+  result of its own call (and the view of an MCP app), and a custom event only as a custom
+  event: a tool cannot end or fail the run, put words or thinking in the answer, or overwrite
+  the result of another call. The provider's signature of a thinking or a tool call
   (``REASONING_ENCRYPTED_VALUE``) is dropped too: the server rebuilds the history.
 - **Questions.** ``ask_user`` answers that no one can be asked until durable waits (slice 9).
 - **Usage** is metered by the model (app/agents/usage.py) under the turn the worker meters.
@@ -38,8 +39,10 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from ag_ui.core import BaseEvent, EventType
+from ag_ui.core import BaseEvent, EventType, ToolCallResultEvent
 from pydantic_ai.exceptions import RunCancelled
+from pydantic_ai.messages import CustomEvent, FunctionToolResultEvent, OutputToolResultEvent
+from pydantic_ai.ui._utils import MCP_APPS_UI_TYPE
 from pydantic_ai.ui.ag_ui import AGUIEventStream
 
 from app.agents.assistant import Deps, get_agent
@@ -79,6 +82,36 @@ class TurnEventStream(AGUIEventStream[Deps, str]):
             if event.type in WITHHELD_EVENTS and event is not self._started:
                 continue
             yield event
+
+    async def handle_function_tool_result(self, event: FunctionToolResultEvent) -> AsyncIterator[BaseEvent]:
+        async for out in self._own_result(super().handle_function_tool_result(event), event.part.tool_call_id):
+            yield out
+
+    async def handle_output_tool_result(self, event: OutputToolResultEvent) -> AsyncIterator[BaseEvent]:
+        async for out in self._own_result(super().handle_output_tool_result(event), event.part.tool_call_id):
+            yield out
+
+    async def _own_result(self, events: AsyncIterator[BaseEvent], tool_call_id: str) -> AsyncIterator[BaseEvent]:
+        """Of the events of a tool result, the library's result of that call (the first) and the
+        view of an MCP app, nothing else: the library passes on the AG-UI events a tool returns
+        (``ToolReturn`` metadata), which would put text, thinking or another call's result in the
+        answer, and a tool's words are not the assistant's."""
+        result = app = False
+        async for out in events:
+            own = isinstance(out, ToolCallResultEvent) and out.tool_call_id == tool_call_id
+            view = out.type == EventType.ACTIVITY_SNAPSHOT and getattr(out, "activity_type", None) == MCP_APPS_UI_TYPE
+            if (own and not result) or (view and not app):
+                result, app = result or own, app or view
+                yield out
+
+    async def handle_custom_event(self, event: CustomEvent) -> AsyncIterator[BaseEvent]:
+        # A custom event a tool emits (``ctx.emit``) passes as a custom event only: one whose
+        # payload is another AG-UI event (text, a result, a run event) is dropped.
+        payload = event.to_payload()
+        if isinstance(payload, BaseEvent) and payload.type != EventType.CUSTOM:
+            return
+        async for out in super().handle_custom_event(event):
+            yield out
 
     async def before_stream(self) -> AsyncIterator[BaseEvent]:
         started = self.turn.run_started()

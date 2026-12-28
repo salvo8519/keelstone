@@ -149,8 +149,9 @@ The worker runs the agent of the project, `app/agents/turn_agent.py`.
 - **Tools and the database.** A tool of the agent reads and writes PostgreSQL only through
   `ctx.deps.sessions`, the sessions of the segment. The worker ends them with the segment, so a
   tool of a turn that timed out or was stopped writes nothing. A tool that opens a connection
-  of its own is outside that guarantee: do not write one. An AG-UI event that ends or fails a
-  run is dropped from a tool result, so a tool cannot end the turn.
+  of its own is outside that guarantee: do not write one. A tool result passes only its own
+  result: AG-UI events a tool returns or emits are dropped, so a tool cannot end the turn or
+  put words in the answer.
 - **Models.** A turn runs only a model of `AI_AVAILABLE_MODELS`, or `AI_MODEL` when it names
   none. A turn stored with another model, one withdrawn since, fails with `turn_failed`.
 - **Not yet.** The agent cannot ask the user a question from the worker, and it does not read

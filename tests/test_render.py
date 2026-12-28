@@ -242,8 +242,29 @@ TURN_AGENT_TESTS = (
     "test_a_failed_segment_stores_an_incomplete_message_that_the_next_turn_does_not_send",
     "test_a_tool_of_a_turn_that_timed_out_writes_nothing",
     "test_a_tool_cannot_end_the_run_or_publish_a_provider_signature",
+    "test_a_tool_cannot_put_words_in_the_answer_or_overwrite_a_result",
     "test_a_whole_pydantic_ai_turn_leaves_no_content_in_its_logs_or_its_spans",
 )
+
+
+@pytest.mark.parametrize("option", ["enable_memory", "enable_mcp_client", "enable_deep_research"])
+def test_pydantic_ai_turns_refuse_a_capability_outside_the_segment(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], option: str
+) -> None:
+    """The memory pool, the MCP toolsets and deep research write or connect outside the sessions
+    of a segment (app/agents/turn_agent.py): the render stops with the reason (#130)."""
+    with pytest.raises(Exception):  # noqa: B017 - the failed post-generation task, whatever Copier names it
+        run_copy(
+            str(ROOT),
+            tmp_path,
+            data={**answers("defaults"), option: True},
+            defaults=True,
+            unsafe=True,
+            vcs_ref="HEAD",
+            quiet=True,
+        )
+    written = capfd.readouterr()
+    assert "cannot run on the turn worker" in written.out + written.err
 
 
 @pytest.mark.parametrize(

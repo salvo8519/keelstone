@@ -17,11 +17,16 @@ from ag_ui.core import (
     CustomEvent,
     EventType,
     ReasoningMessageContentEvent,
+    ReasoningMessageEndEvent,
+    ReasoningMessageStartEvent,
     RunErrorEvent,
     RunFinishedEvent,
     RunStartedEvent,
     TextMessageContentEvent,
+    TextMessageEndEvent,
+    TextMessageStartEvent,
     ToolCallArgsEvent,
+    ToolCallResultEvent,
     ToolCallStartEvent,
 )
 from hypothesis import given, settings
@@ -41,6 +46,7 @@ from app.services.turn_events import (
     TurnEventWriter,
     TurnKeys,
     TurnPhase,
+    Transcript,
     TurnView,
     WriteRefusal,
     read_events,
@@ -96,6 +102,33 @@ def shape(events: Sequence[BaseEvent]) -> list[dict[str, str] | BaseEvent]:
             out.append(texts)
         texts[delta[0]] = texts.get(delta[0], "") + delta[1]
     return out
+
+
+def test_the_transcript_keeps_the_words_of_the_open_message_and_the_first_result_of_a_call() -> None:
+    """Defence in depth, whatever framework wrote the stream: text and thinking count only for the
+    message of their kind that a start opened and no end closed yet, and a call keeps its first
+    result. A stray event (a tool's, a forged one) is not the assistant's answer."""
+    answer = Transcript()
+    for event in [
+        TextMessageContentEvent(message_id="stray", delta="never opened "),
+        TextMessageStartEvent(message_id="a", role="assistant"),
+        TextMessageContentEvent(message_id="a", delta="Hello"),
+        TextMessageContentEvent(message_id="b", delta=" from another message"),
+        TextMessageEndEvent(message_id="a"),
+        TextMessageContentEvent(message_id="a", delta=" after its end"),
+        ReasoningMessageStartEvent(message_id="r", role="reasoning"),
+        ReasoningMessageContentEvent(message_id="r", delta="A thought"),
+        ReasoningMessageContentEvent(message_id="q", delta=" from another message"),
+        ReasoningMessageEndEvent(message_id="r"),
+        ToolCallStartEvent(tool_call_id="c", tool_call_name="search"),
+        ToolCallResultEvent(message_id="m1", tool_call_id="c", content="the result", role="tool"),
+        ToolCallResultEvent(message_id="m2", tool_call_id="c", content="a second result", role="tool"),
+        TextMessageStartEvent(message_id="d", role="assistant"),
+        TextMessageContentEvent(message_id="d", delta=", world"),
+    ]:
+        answer.add(event)
+    assert (answer.content, answer.thinking) == ("Hello, world", "A thought")
+    assert answer.tool_calls["c"].result == "the result"
 
 
 _delta = st.builds(

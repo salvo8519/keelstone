@@ -31,6 +31,7 @@ from ag_ui.core import (
     ReasoningMessageStartEvent,
     RunStartedEvent,
     TextMessageContentEvent,
+    TextMessageStartEvent,
     ToolCallArgsEvent,
     ToolCallResultEvent,
     ToolCallStartEvent,
@@ -191,8 +192,14 @@ class Stage:
         await writer.start(0, 300)
         flush = ToolCallStartEvent(tool_call_id="c", tool_call_name="flush")
         started = RunStartedEvent(thread_id="t", run_id="r")
-        said_or_started = [(said(delta) if delta else started) if isinstance(delta, str | None) else delta for delta in deltas]
-        for event in (started, *said_or_started, flush):
+        opened = TextMessageStartEvent(message_id="m", role="assistant")  # each run opens its message
+        streamed: list[BaseEvent] = [started, opened]
+        for delta in deltas:
+            if delta is None:
+                streamed += [started, opened]
+            else:
+                streamed.append(said(delta) if isinstance(delta, str) else delta)
+        for event in (*streamed, flush):
             await writer.emit(event)
         await writer.aclose()
         await self.sql("UPDATE agent_turns SET lease_expires_at = now() - interval '1 second' WHERE id = :t", t=turn)
@@ -313,7 +320,7 @@ async def test_a_turn_admitted_by_admit_turn_completes_with_its_events_and_its_m
         turn = await stage.prompt(organization, user)
         done = await stage.ended(turn)
     events = await stage.events(turn)
-    assert [event["type"] for event in events] == ["RUN_STARTED", "TEXT_MESSAGE_CONTENT", "RUN_FINISHED"]
+    assert [event["type"] for event in events] == ["RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "RUN_FINISHED"]
     assert (*outcome(done), done.attempt, done.last_seq) == ("completed", None, 1, len(events))
     assert await stage.messages(turn) == [("assistant", "an answer", "complete")]
     stored = await stage.sql("SELECT role, status, turn_id FROM messages ORDER BY created_at")
@@ -1269,13 +1276,13 @@ async def test_an_append_cancelled_in_flight_leaves_a_gap_so_readers_resync_to_t
 
     assert outcome(done) == ("failed", "turn_timeout")
     events = await stage.events(turn)
-    assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_ERROR"], "nothing of the answer was streamed"
+    assert [event["type"] for event in events] == ["RUN_STARTED", "TEXT_MESSAGE_START", "RUN_ERROR"], "no text was streamed"
     rows = await stage.sql("SELECT id, content, status FROM messages WHERE turn_id = :t", t=turn)
     assert [tuple(row)[1:] for row in rows] == [("inflight ", "incomplete")], "the stored answer has it"
-    assert done.last_seq == 3, "the terminal event skipped a number"
+    assert done.last_seq == 4, "the terminal event skipped a number"
 
     async def view() -> TurnView:
         return TurnView(TurnPhase.ENDED, done.last_seq)
 
     read = [item async for item in read_events(stage.redis, turn_keys(organization, turn), 0, view)]
-    assert [getattr(item, "seq", item) for item in read] == [1, Resync(ResyncReason.GAP)]
+    assert [getattr(item, "seq", item) for item in read] == [1, 2, Resync(ResyncReason.GAP)]

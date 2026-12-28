@@ -123,6 +123,24 @@ def remove_dir(path: str) -> None:
 
 backend_app = os.path.join(os.getcwd(), "backend", "app")
 
+# Keelstone (0006, #130): Pydantic AI runs its turns on the turn worker, whose tools write
+# PostgreSQL only through the sessions of a segment. The memory pool writes outside them, and
+# the MCP toolsets and deep research open connections of their own: refused until decided.
+outside_the_segment = [
+    name
+    for name, enabled in (
+        ("the memory capability", enable_memory),
+        ("the MCP client", enable_mcp_client),
+        ("deep research", enable_deep_research),
+    )
+    if enabled
+]
+if use_pydantic_ai and outside_the_segment:
+    sys.exit(
+        f"{', '.join(outside_the_segment)} cannot run on the turn worker: it writes or connects "
+        "outside the sessions of a segment (app/agents/turn_agent.py, decision record 0006)."
+    )
+
 print("Cleaning up unused files...")
 
 if not use_pydantic_ai:
