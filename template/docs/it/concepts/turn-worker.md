@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: ab1d3394e0ce
+source_hash: 6e979442fef0
 ---
 # Worker dei turni
 
@@ -42,7 +42,13 @@ I valori predefiniti sono nel [riferimento delle impostazioni](../reference/sett
 | `AGENT_TURN_WORKER_CONCURRENCY` | Turni che un processo worker esegue alla volta |
 | `AGENT_TURN_ORGANIZATION_CONCURRENCY` | Turni in esecuzione di un'organizzazione, su tutti i worker |
 | `AGENT_TURN_SUBSCRIBERS_PER_PROCESS` | Sottoscrizioni ai turni che un processo dell'API serve alla volta; oltre questo numero una sottoscrizione è rifiutata con `503` e `Retry-After` |
-| `AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL` | Tra queste, le sottoscrizioni di un utente o di una linea di chiavi API in un processo; oltre questo numero lo stesso rifiuto, così un client non può prendere la capacità degli altri |
+| `AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL` | Tra queste, le sottoscrizioni di un utente o di una linea di chiavi API in un processo; oltre questo numero lo stesso rifiuto, così un client non può prendere la capacità degli altri. Deve essere minore di `AGENT_TURN_SUBSCRIBERS_PER_PROCESS`, altrimenti l'API non si avvia |
+
+Il tetto per principal lascia due limiti. Tutte le credenziali di workload di un'organizzazione
+senza chiave API condividono un solo conteggio. Il tetto è per principal, non per
+organizzazione, quindi molti membri o molte chiavi di una stessa organizzazione possono ancora
+riempire insieme il tetto di un processo. Un tetto per organizzazione è stato valutato e non
+scelto per la beta (2026-12-28).
 
 ## Periodo di grazia
 

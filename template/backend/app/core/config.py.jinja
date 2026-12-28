@@ -1176,6 +1176,18 @@ class Settings(BaseSettings):
 {%- endif %}
 
     @model_validator(mode="after")
+    def keep_the_principal_cap_below_the_process_cap(self) -> "Settings":
+        """Keelstone (record 0006, Capacity): at the cap of the process one principal would hold
+        every subscription of it, and the cap per principal would protect no one."""
+        if self.AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL >= self.AGENT_TURN_SUBSCRIBERS_PER_PROCESS:
+            raise ValueError(
+                "AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL must be lower than "
+                "AGENT_TURN_SUBSCRIBERS_PER_PROCESS: one user or API key would otherwise hold "
+                "every subscription of a process"
+            )
+        return self
+
+    @model_validator(mode="after")
     def check_database_logins(self) -> "Settings":
         """Keelstone: passwords both drivers can use, and two distinct logins."""
         for name in DATABASE_PASSWORDS:

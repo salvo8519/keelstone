@@ -15,8 +15,9 @@ A transport (the WebSocket, the server-sent events) delivers the events of a tur
   force), and the turn row read in a request's session, under row level security
   (``agent_turn_repo.visible``). The policy of turns shows a row only in the active organization,
   to a member in force or a key of its lineage that may read the conversation. At the open a
-  turn that does not exist, of another organization or without access, and a transport check
-  that refuses, are one ``NotFoundError``, the same for each. The row is read again between two
+  turn that does not exist, of another organization or without access, a transport check that
+  refuses, and a task with no principal bound (refused before any count) are one
+  ``NotFoundError``, the same for each. The row is read again between two
   blocks and every ``RECHECK_EVENTS`` events, so a membership suspended or an access to the
   conversation lost closes the subscription within a block of a quiet turn, and within
   ``RECHECK_EVENTS`` events of a turn that emits without a pause.
@@ -115,11 +116,9 @@ class _Closed(Exception):
         self.reason = reason
 
 
-def _holder(principal: Principal | None) -> tuple[str, UUID | None]:
+def _holder(principal: Principal) -> tuple[str, UUID | None]:
     """Whom a subscription counts against: the lineage of an API key, the organization of a
     workload credential (a service without a key), the user of a person."""
-    if principal is None:
-        return ("none", None)
     if principal.service:
         if principal.api_key_lineage is not None:
             return ("key", principal.api_key_lineage)
@@ -255,6 +254,13 @@ def _checked(turn_id: UUID, *, guarded: bool = True) -> Generator[None]:
         raise _Closed(CloseReason.CHECK_UNAVAILABLE) from error
 
 
+def _not_found(turn_id: UUID, transport: str) -> NotFoundError:
+    """The one refusal of a turn the principal may not read, logged."""
+    refused = {"turn_id": str(turn_id), "transport": transport, "reason": "not_found"}
+    logger.info("turn_subscription_refused", extra=refused)
+    return NotFoundError(message="Turn not found", details={"turn_id": str(turn_id)})
+
+
 class TurnSubscribers:
     """The subscriptions of one process: its cap and its Redis client (module docstring)."""
 
@@ -297,8 +303,12 @@ class TurnSubscribers:
         """A subscription to ``turn_id`` after number ``after``, for the principal bound in the
         running task. Raises ``SubscriptionRefused`` above the cap of the process or of the
         principal and ``NotFoundError`` for a turn the principal may not read; closed, and its
-        slots given back, when the block ends."""
-        holder = _holder(current_principal())
+        slots given back, when the block ends. With no principal bound it fails closed, before
+        any count, as a turn it may not read."""
+        principal = current_principal()
+        if principal is None:
+            raise _not_found(turn_id, transport)
+        holder = _holder(principal)
         full = "process_capacity" if self._slots.locked() else None
         if full is None and self._held[holder] >= self.per_principal:
             full = "principal_capacity"
@@ -312,9 +322,7 @@ class TurnSubscribers:
             try:
                 await subscription.open()
             except _Closed:
-                refused = {"turn_id": str(turn_id), "transport": transport, "reason": "not_found"}
-                logger.info("turn_subscription_refused", extra=refused)
-                raise NotFoundError(message="Turn not found", details={"turn_id": str(turn_id)}) from None
+                raise _not_found(turn_id, transport) from None
             self._active += 1
             started = time.monotonic()
             details: dict[str, Any] = {"turn_id": str(turn_id), "transport": transport}

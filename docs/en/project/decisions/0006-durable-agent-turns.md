@@ -288,7 +288,12 @@ security, which today refuses a turn the database refuses).
   of the process, a cap per principal, counted in the process: the user for a person (every
   session of that user together), the key lineage for an API key, and the organization for a
   service credential without a key. One client cannot hold every subscription of a process; above it the
-  same refusal, and the log line names which cap was reached (decision of 2026-12-28).
+  same refusal, and the log line names which cap was reached (decision of 2026-12-28). The
+  settings refuse a cap per principal that is not lower than the cap of the process, and a
+  subscription with no principal bound is refused as not found before it is counted. Two
+  residuals remain. All workload credentials of an organization without a key share one count.
+  The cap is per principal, so many members or keys of one organization can still fill the cap
+  of a process; a cap per organization was considered and not chosen for the beta (2026-12-28).
 
 ### Waits
 
