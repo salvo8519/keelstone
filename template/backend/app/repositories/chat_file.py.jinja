@@ -33,17 +33,31 @@ async def get_many(db: AsyncSession, file_ids: Iterable[UUID]) -> list[ChatFile]
     return list(result.scalars().all())
 
 
+async def sum_size(db: AsyncSession, file_ids: Iterable[UUID]) -> int:
+    """Keelstone (#156): the bytes of the chat files among ``file_ids`` that the principal of
+    ``db`` reads (row level security): what a prompt naming them would read."""
+    ids = list(file_ids)
+    if not ids:
+        return 0
+    result = await db.execute(select(func.coalesce(func.sum(ChatFile.size), 0)).where(ChatFile.id.in_(ids)))
+    return int(result.scalar_one())
+
+
 async def link_to_message(db: AsyncSession, *, message_id: UUID, file_ids: Iterable[UUID]) -> int:
     """Link multiple chat files to a message by setting message_id on each.
 
-    Keelstone (#156): the number of files linked. Row level security links only the files the
-    principal of ``db`` may change (``_OWN_FILE`` in app/db/tenancy.py): fewer than asked means
-    another person's file, one of another organization, or none."""
+    Keelstone (#156): the number of files linked. A file stays with its message: only one not
+    attached yet is linked, here and by row level security (``_LINKABLE_FILE`` in
+    app/db/tenancy.py), which also links only the principal's own files, uploaded where it acts,
+    to a message it may write. Fewer than asked means another person's file, one of another
+    organization, one already attached (to reuse it, the user uploads it again), or none."""
     ids = list(file_ids)
     if not ids:
         return 0
     result = await db.execute(
-        sql_update(ChatFile).where(ChatFile.id.in_(ids)).values(message_id=message_id)
+        sql_update(ChatFile)
+        .where(ChatFile.id.in_(ids), ChatFile.message_id.is_(None))
+        .values(message_id=message_id)
     )
     await db.flush()
     return affected_rows(result)

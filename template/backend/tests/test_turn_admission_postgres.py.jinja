@@ -28,6 +28,8 @@ from app.core.turns import (
     IDEMPOTENCY_KEY_HOURS,
     IDEMPOTENCY_KEY_LENGTH,
     TURN_ATTACHMENTS_MAX,
+    TURN_ATTACHMENTS_MAX_BYTES,
+    TURN_ATTACHMENTS_MAX_MB,
     TURN_KNOWLEDGE_BASES_MAX,
     TURN_NOTIFY_CHANNEL,
     AdmissionRefusal,
@@ -712,4 +714,150 @@ async def test_a_prompt_attaches_a_bounded_number_of_files(world: World, chat: C
         chat.service.AgentError.TOO_MANY_ATTACHMENTS, {"max_count": str(TURN_ATTACHMENTS_MAX)}
     )
     assert await chat.written() == [0, 0, 0, 0, 0]
+
+
+async def _as_application(world: World, principal: Principal, statement: str, **params: object) -> int:
+    """The rows ``statement`` changes as the application login, for ``principal``."""
+    with acting_as(principal):
+        async with world.db.app() as session:
+            result = await session.execute(text(statement), params)
+            await session.commit()
+    return result.rowcount  # type: ignore[attr-defined]
+
+
+async def _message(world: World, conversation: uuid.UUID) -> uuid.UUID:
+    async with world.db.system() as session:
+        message = await insert_row(session, "messages", conversation_id=conversation, role="user", content="earlier")
+        await session.commit()
+    return message
+
+
+async def test_an_attached_file_stays_with_its_message_and_no_prompt_takes_it(world: World, chat: Chat) -> None:
+    """#156, security review: a file stays with its message; to reuse it, the user uploads it
+    again. Neither the owner of a conversation shared read only, nor the member who reads it,
+    takes their own file away from its message, by a prompt or at the database; and a member
+    who only reads a conversation links no file to its messages."""
+    shared = await world.conversation(world.owner)
+    await world.sql(
+        "INSERT INTO conversation_shares (id, conversation_id, shared_by, shared_with, permission)"
+        " VALUES (gen_random_uuid(), :c, :o, :m, 'view')",
+        c=shared, o=world.owner.user_id, m=world.member.user_id,
+    )
+    message = await _message(world, shared)
+    async with world.db.system() as session:
+        attached = {
+            principal.user_id: await chat_file(
+                session, user=principal.user_id, organization=world.org, message_id=message
+            )
+            for principal in (world.owner, world.member)
+        }
+        loose = {
+            principal.user_id: await chat_file(session, user=principal.user_id, organization=world.org)
+            for principal in (world.owner, world.member)
+        }
+        await session.commit()
+    for principal in (world.owner, world.member):
+        own = await world.conversation(principal)
+        refusal = await chat.refused(principal, "again", own, file_ids=[attached[principal.user_id]])
+        assert refusal.code == chat.service.AgentError.ATTACHMENT_NOT_AVAILABLE
+        target = await _message(world, own)
+        file = attached[principal.user_id]
+        for statement in (
+            "UPDATE chat_files SET message_id = :t WHERE id = :f",
+            "UPDATE chat_files SET message_id = NULL WHERE id = :f",
+            "DELETE FROM chat_files WHERE id = :f",
+        ):
+            assert await _as_application(world, principal, statement, t=target, f=file) == 0, statement
+        # The rule links the principal's own file not attached yet: the probes above are not vacuous.
+        assert await _as_application(
+            world, principal, "UPDATE chat_files SET message_id = :t WHERE id = :f", t=target, f=loose[principal.user_id]
+        ) == 1
+    rows = await world.sql("SELECT id FROM chat_files WHERE message_id = :m", m=message)
+    assert {row[0] for row in rows} == set(attached.values()), "both files are still with their message"
+    async with world.db.system() as session:
+        another = await chat_file(session, user=world.member.user_id, organization=world.org)
+        await session.commit()
+    with pytest.raises(DBAPIError, match="row-level security"):
+        await _as_application(
+            world, world.member, "UPDATE chat_files SET message_id = :m WHERE id = :f", m=message, f=another
+        )
+
+
+async def test_two_prompts_with_the_same_file_attach_it_once(world: World, chat: Chat) -> None:
+    """#156, security review: two admissions at once with one file: one links it, the other is
+    refused and writes nothing."""
+    from app.repositories import user_repo
+    from tests.postgres import serving
+
+    async with world.db.system() as session:
+        file = await chat_file(session, user=world.owner.user_id, organization=world.org)
+        user = await user_repo.get_by_id(session, world.owner.user_id)
+        await session.commit()
+    conversations = [await world.conversation(world.owner) for _ in range(2)]
+    with serving(chat.application, world.db), acting_as(world.owner):
+        outcomes = await asyncio.gather(
+            *(chat.service.admit_chat_turn(user, "hello", str(c), file_ids=[file]) for c in conversations),
+            return_exceptions=True,
+        )
+    admitted = [outcome for outcome in outcomes if not isinstance(outcome, BaseException)]
+    refused = [outcome for outcome in outcomes if isinstance(outcome, chat.service.TurnRefused)]
+    assert (len(admitted), [r.code for r in refused]) == (1, [chat.service.AgentError.ATTACHMENT_NOT_AVAILABLE])
+    linked = await world.sql(
+        "SELECT f.id, m.conversation_id FROM chat_files f JOIN messages m ON m.id = f.message_id"
+    )
+    assert [tuple(row) for row in linked] == [(file, uuid.UUID(admitted[0].conversation_id))]
+    assert await chat.written() == [2, 1, 1, 1, 1]
+
+
+async def test_the_files_of_a_prompt_hold_a_bounded_number_of_bytes(world: World, chat: Chat) -> None:
+    """#156, security review: TURN_ATTACHMENTS_MAX_BYTES for the files of one prompt together,
+    refused before anything is written; the bound holds one chat file of the largest size."""
+    from app.services.file_storage import MAX_UPLOAD_SIZE
+
+    assert TURN_ATTACHMENTS_MAX_BYTES >= MAX_UPLOAD_SIZE
+    async with world.db.system() as session:
+        at_limit = [
+            await chat_file(session, user=world.owner.user_id, organization=world.org, size=size)
+            for size in (TURN_ATTACHMENTS_MAX_BYTES - 1, 1)
+        ]
+        one_more = await chat_file(session, user=world.owner.user_id, organization=world.org)
+        await session.commit()
+    refusal = await chat.refused(world.owner, "hello", file_ids=[*at_limit, one_more])
+    assert (refusal.code, refusal.values) == (
+        chat.service.AgentError.TOO_MANY_ATTACHMENT_BYTES, {"max_mb": str(TURN_ATTACHMENTS_MAX_MB)}
+    )
+    assert await chat.written() == [0, 0, 0, 0, 0]
+    assert (await chat.admit(world.owner, "hello", file_ids=at_limit)).turn_id is not None, "the limit itself"
+
+
+async def test_the_websocket_path_takes_no_attached_file_and_bounds_the_bytes_of_its_files(
+    world: World, chat: Chat
+) -> None:
+    """#156, security review: the turn bound to its connection follows the same rules. A file
+    attached to an earlier message is not linked to the new prompt (dropped, as another
+    person's file is), and files over TURN_ATTACHMENTS_MAX_BYTES refuse the turn with nothing
+    written."""
+    from app.repositories import user_repo
+    from tests.postgres import serving
+
+    conversation = await world.conversation(world.owner)
+    message = await _message(world, conversation)
+    async with world.db.system() as session:
+        attached = await chat_file(session, user=world.owner.user_id, organization=world.org, message_id=message)
+        large = await chat_file(
+            session, user=world.owner.user_id, organization=world.org, size=TURN_ATTACHMENTS_MAX_BYTES + 1
+        )
+        user = await user_repo.get_by_id(session, world.owner.user_id)
+        await session.commit()
+    with serving(chat.application, world.db), acting_as(world.owner):
+        await chat.service.persist_user_turn(user, "again", [str(attached)], str(conversation), None)
+        with pytest.raises(chat.service.TurnRefused) as refusal:
+            await chat.service.persist_user_turn(user, "large", [str(large), "not-an-id"], str(conversation), None)
+    assert (refusal.value.code, refusal.value.values) == (
+        chat.service.AgentError.TOO_MANY_ATTACHMENT_BYTES, {"max_mb": str(TURN_ATTACHMENTS_MAX_MB)}
+    )
+    files = await world.sql("SELECT id, message_id FROM chat_files")
+    assert {tuple(row) for row in files} == {(attached, message), (large, None)}
+    prompts = await world.sql("SELECT content FROM messages WHERE conversation_id = :c ORDER BY created_at", c=conversation)
+    assert [row[0] for row in prompts] == ["earlier", "again"]
 {%- endif %}

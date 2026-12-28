@@ -105,7 +105,7 @@ async def bind_turn_principal(db: AsyncSession, turn: Row[Any]) -> bool:
 
 class AttachmentRefused(Exception):
     """A file of the prompt that its principal may not attach: another person's, one of another
-    organization, or none. Raised by ``admit_prompt`` after it wrote; the caller rolls back."""
+    organization, one already attached to a message (it stays there), or none. Raised by ``admit_prompt`` after it wrote; the caller rolls back."""
 
 
 async def admit_prompt(

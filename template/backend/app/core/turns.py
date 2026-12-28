@@ -78,6 +78,13 @@ TURN_KNOWLEDGE_BASES_MAX = 100
 # The files a prompt may attach (``TurnOptions.file_ids``), on the same ground: a bound on what a
 # request stores, links and the run reads.
 TURN_ATTACHMENTS_MAX = 100
+# The bytes the files of one prompt hold together (``chat_files.size``): a bound on what one turn
+# reads into the memory of the process that serves every client. Checked at admission on both
+# paths (``attachment_bytes_refusal`` in app/services/agent.py). Its own value, not the size
+# limit of a document (``MAX_UPLOAD_SIZE_MB``) nor that of one chat file (``MAX_UPLOAD_SIZE``
+# in app/services/file_storage.py, which it holds at least once).
+TURN_ATTACHMENTS_MAX_MB = 50
+TURN_ATTACHMENTS_MAX_BYTES = TURN_ATTACHMENTS_MAX_MB * 1024 * 1024
 # The channel of the notification of an admitted turn; its payload is the turn id and nothing else.
 TURN_NOTIFY_CHANNEL = "keelstone_turns"
 # The advisory lock that serialises the admissions of one organization (prefix, then its id), and

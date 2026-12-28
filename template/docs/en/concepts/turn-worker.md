@@ -165,12 +165,23 @@ The worker runs the agent of the project, `app/agents/turn_agent.py`.
 - **Models.** A turn runs only a model of `AI_AVAILABLE_MODELS`, or `AI_MODEL` when it names
   none. A turn stored with another model, one withdrawn since, fails with `turn_failed`.
 - **Attachments.** The chat files of a prompt are linked to it when the turn is admitted, in
-  the same transaction. A file of another person, one uploaded in another organization or one
-  that does not exist refuses the turn with `attachment_not_available`, and nothing is stored;
-  a prompt attaches 100 files at most (`too_many_attachments`). The agent reads them as the
-  WebSocket route does: the parsed text of a file is added to the prompt, an image is sent to
-  the model as it is. They are input to the model, never events of the stream, and they keep
-  their own lifecycle: the retention of a turn leaves them with the prompt.
+  the same transaction. A file of another person, one uploaded in another organization, one
+  already attached to a message or one that does not exist refuses the turn with
+  `attachment_not_available`, and nothing is stored. A prompt attaches 100 files at most
+  (`too_many_attachments`), of 50 MB together at most (`too_many_attachment_bytes`). The
+  WebSocket route applies the same byte limit, and links no file already attached. The agent
+  reads them as the WebSocket route does: the parsed text of a file is added to the prompt, an
+  image is sent to the model as it is. They are input to the model, never events of the
+  stream, and they keep their own lifecycle: the retention of a turn leaves them with the
+  prompt.
+- **A file stays with its message.** Once attached, a file is neither moved to another message
+  nor detached nor deleted by its uploader; it goes with its message. To use it again, the user
+  uploads it again. The database enforces this: the uploader changes only a file attached to
+  no message, and links it only to a message of a conversation they may write.
+- **The content of a file is user input.** The text of an attached file, and an image, reach
+  the model as the prompt does, with the same trust: a file can carry instructions meant to
+  steer the agent (prompt injection). Treat it as input of the user who attached it: the tools
+  of the agent act with that user's rights only, and a file grants no more.
 - **Not yet.** The agent cannot ask the user a question from the worker. The WebSocket route
   still runs its own turns until it admits durable ones.
 

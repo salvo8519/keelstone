@@ -180,21 +180,22 @@ async def insert_row(session: AsyncSession, table: str, **values: object) -> uui
 
 
 async def chat_file(
-    session: AsyncSession, *, user: uuid.UUID, organization: uuid.UUID, file_type: str = "txt", **columns: object
+    session: AsyncSession, *, user: uuid.UUID, organization: uuid.UUID, file_type: str = "txt", size: int = 1,
+    **columns: object,
 ) -> uuid.UUID:
-    """A chat file ``user`` uploaded in ``organization``, not attached yet, with its object (the
-    organization's)."""
+    """A chat file ``user`` uploaded in ``organization``, of ``size`` bytes, not attached yet
+    unless ``columns`` name its ``message_id``, with its object (the organization's)."""
     from app.db.models.stored_object import ORGANIZATION_PREFIX
 
     stored = uuid.uuid4()
     await insert_row(
-        session, "stored_objects", id=stored, organization_id=organization, size=1,
+        session, "stored_objects", id=stored, organization_id=organization, size=size,
         content_type="text/plain", backend="local", storage_key=f"{ORGANIZATION_PREFIX}/{organization}/{stored}",
         status="available",
     )
     values: dict[str, object] = {"filename": "notes.txt", "mime_type": "text/plain", **columns}
     return await insert_row(
-        session, "chat_files", user_id=user, organization_id=organization, stored_object_id=stored, size=1,
+        session, "chat_files", user_id=user, organization_id=organization, stored_object_id=stored, size=size,
         file_type=file_type, **values,
     )
 

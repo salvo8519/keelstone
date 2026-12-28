@@ -701,6 +701,9 @@ msgstr "Un file allegato non è disponibile per te."
 msgid "A message may attach {max_count} files at most."
 msgstr "Un messaggio può allegare al massimo {max_count} file."
 
+msgid "The files of a message may hold {max_mb} MB together at most."
+msgstr "I file di un messaggio possono occupare al massimo {max_mb} MB in tutto."
+
 msgid "You have created the organizations allowed per day"
 msgstr "Hai creato le organizzazioni consentite al giorno"
 
