@@ -5,9 +5,11 @@ Houses framework-agnostic helpers used by every WebSocket agent route:
   - ``build_message_history`` — convert dicts to provider-native messages
   - ``persist_user_turn`` / ``persist_assistant_turn`` — DB persistence
   - ``resolve_kb_collections`` — Teams+RAG collection lookup
+  - ``multimodal_input`` — the attachments of a prompt, for Pydantic AI (#156)
   - ``normalize_tool_args`` / ``truncate_title`` — small utilities
 
-Framework-specific concerns (multimodal input, streaming events) stay in the route.
+Framework-specific concerns (streaming events, the multimodal input of the other frameworks)
+stay in the route.
 """
 
 import logging
@@ -24,6 +26,7 @@ from uuid import UUID
 from fastapi import WebSocket, WebSocketDisconnect
 {%- if use_pydantic_ai %}
 from pydantic_ai.messages import (
+    BinaryContent,
     ModelRequest,
     ModelResponse,
     SystemPromptPart,
@@ -51,6 +54,10 @@ from app.schemas.conversation import (
     ToolCallCreate,
 )
 from app.db.session import SessionFactory, get_db_context
+{%- if use_pydantic_ai %}
+from collections.abc import Sequence
+from app.services.stored_object import StoredObjectService
+{%- endif %}
 {%- endif %}
 {%- if enable_teams and enable_rag %}
 from app.services.knowledge_base import KnowledgeBaseService, stored_knowledge_base_ids
@@ -73,8 +80,14 @@ from dataclasses import dataclass
 from app.core.config import ThinkingEffort
 from app.core.i18n import current_language
 from app.core.telemetry_context import trace_context
-from app.core.turns import IDEMPOTENCY_KEY_LENGTH, TURN_KNOWLEDGE_BASES_MAX, TurnOptions, request_hash
-from app.services.turns import admit_prompt
+from app.core.turns import (
+    IDEMPOTENCY_KEY_LENGTH,
+    TURN_ATTACHMENTS_MAX,
+    TURN_KNOWLEDGE_BASES_MAX,
+    TurnOptions,
+    request_hash,
+)
+from app.services.turns import AttachmentRefused, admit_prompt
 {%- endif %}
 {%- if not (use_pydantic_ai or use_pydantic_deep) %}
 # Registers the callback that meters every LangChain model call (app/agents/usage.py).
@@ -152,6 +165,10 @@ class AgentError(StrEnum):
     IDEMPOTENCY_KEY_INVALID = "idempotency_key_invalid"
     # Keelstone (#132): a turn names TURN_KNOWLEDGE_BASES_MAX knowledge bases at most.
     TOO_MANY_KNOWLEDGE_BASES = "too_many_knowledge_bases"
+    # Keelstone (#156): a file of the prompt is not the user's to attach here (another person's,
+    # one of another organization, or none), and a prompt attaches TURN_ATTACHMENTS_MAX at most.
+    ATTACHMENT_NOT_AVAILABLE = "attachment_not_available"
+    TOO_MANY_ATTACHMENTS = "too_many_attachments"
 
 
 # The reason of a turn that ended without an answer, in its terminal ``complete`` event.
@@ -193,6 +210,9 @@ AGENT_ERROR_MESSAGES: dict[AgentError, str] = {
     AgentError.IDEMPOTENCY_KEY_INVALID: N_("An idempotency key has 1 to {max_length} characters."),
     # Keelstone (#132): ``{max_count}`` is TURN_KNOWLEDGE_BASES_MAX.
     AgentError.TOO_MANY_KNOWLEDGE_BASES: N_("A message may use {max_count} knowledge bases at most."),
+    AgentError.ATTACHMENT_NOT_AVAILABLE: N_("An attached file is not available to you."),
+    # Keelstone (#156): ``{max_count}`` is TURN_ATTACHMENTS_MAX.
+    AgentError.TOO_MANY_ATTACHMENTS: N_("A message may attach {max_count} files at most."),
 }
 
 
@@ -722,6 +742,7 @@ async def admit_chat_turn(
     model: str | None = None,
     thinking_effort: ThinkingEffort | None = None,
     knowledge_base_ids: list[UUID] | None = None,
+    file_ids: list[Any] | None = None,
     language: str | None = None,
     idempotency_key: str | None = None,
 ) -> AdmittedTurn:
@@ -737,7 +758,9 @@ async def admit_chat_turn(
     the turn it admitted (``replayed``), with another one it is refused. It is accepted only with
     an existing conversation, since a resent prompt for a new one would create another.
 
-    Attachments are not taken: how a durable turn links its files is an open decision (#156).
+    ``file_ids`` are the chat files of the prompt (#156), in any order and with repeats: the turn
+    records the set, and ``admit_prompt`` links them to the prompt in the same transaction, or
+    refuses the turn (``attachment_not_available``) when one is not the user's to attach.
 
     The caller applies first what this function does not check: the session in force
     (``turn_refusal`` in app/api/deps.py) and the agent rate limit (``turn_rate_problem`` in
@@ -758,10 +781,17 @@ async def admit_chat_turn(
         raise TurnRefused(problem)
     if knowledge_base_ids is not None and len(knowledge_base_ids) > TURN_KNOWLEDGE_BASES_MAX:
         raise TurnRefused(AgentError.TOO_MANY_KNOWLEDGE_BASES, values={"max_count": str(TURN_KNOWLEDGE_BASES_MAX)})
+    try:
+        attached = {UUID(str(file_id)) for file_id in file_ids or ()}
+    except ValueError:
+        raise TurnRefused(AgentError.ATTACHMENT_NOT_AVAILABLE) from None
+    if len(attached) > TURN_ATTACHMENTS_MAX:
+        raise TurnRefused(AgentError.TOO_MANY_ATTACHMENTS, values={"max_count": str(TURN_ATTACHMENTS_MAX)})
     options = TurnOptions(
         model=model,
         thinking_effort=thinking_effort,
         knowledge_base_ids=knowledge_base_ids,
+        file_ids=list(attached),
         language=language or current_language(),
         trace_context=trace_context(),
     )
@@ -774,6 +804,9 @@ async def admit_chat_turn(
             key = {"idempotency_key": idempotency_key, "request_hash": request_hash(conversation, user_message, options)}
         try:
             admission = await admit_prompt(db, conversation, user_message, options=options, **key)
+        except AttachmentRefused:
+            await db.rollback()
+            return TurnRefused(AgentError.ATTACHMENT_NOT_AVAILABLE)
         except Exception as error:
             # A refusal of the database (the principal may not write the conversation) and a
             # conversation deleted since it was resolved (a foreign key of the turn or the prompt)
@@ -919,6 +952,43 @@ async def load_conversation_history(
     if history and history[-1] == {"role": "user", "content": current_prompt}:
         history.pop()
     return history[-HISTORY_REPLAY_LIMIT:]
+{%- if use_pydantic_ai %}
+
+
+async def multimodal_input(
+    user_message: str, file_ids: Sequence[Any], *, sessions: SessionFactory | None = None
+) -> str | list[Any]:
+    """Fold the attached images and the parsed text of the other files into the user message:
+    the input of the model for a prompt with attachments. One builder for the turn bound to its
+    connection and the durable turn (#156), which reads through the sessions of its segment
+    (``sessions``), as the principal of the turn: row level security decides which files it
+    reads. Their text and bytes are the user's input to the model, never logged; a file that
+    cannot be read is left out, logged by its id."""
+    if not file_ids:
+        return user_message
+
+    image_parts: list[BinaryContent] = []
+    file_context_parts: list[str] = []
+    async with (sessions or get_db_context)() as file_db:
+        attached_files = await get_conversation_service(file_db).list_attached_files([str(f) for f in file_ids])
+        for chat_file in attached_files:
+            try:
+                if chat_file.file_type == "image":
+                    file_data = await StoredObjectService(file_db).read_bytes(chat_file.stored_object_id)
+                    image_parts.append(BinaryContent(data=file_data, media_type=chat_file.mime_type))
+                elif chat_file.parsed_content:
+                    file_context_parts.append(
+                        f"\n---\nAttached file: {chat_file.filename}\n```\n{chat_file.parsed_content}\n```"
+                    )
+            except Exception as error:
+                # Keelstone (#156): without the error's text, which may quote the file.
+                logger.warning("attachment_unreadable", extra={"file_id": str(chat_file.id), "error_type": type(error).__name__})
+
+    full_text = user_message + "".join(file_context_parts)
+    if image_parts:
+        return [full_text, *image_parts]
+    return full_text
+{%- endif %}
 
 
 async def persist_assistant_turn(

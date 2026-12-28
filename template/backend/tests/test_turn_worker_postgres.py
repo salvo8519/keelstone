@@ -49,6 +49,7 @@ from app.core.turns import (
     TERMINAL_STATUSES,
     TURN_NOTIFY_CHANNEL,
     TurnErrorCode,
+    TurnOptions,
     TurnStatus,
     WaitKind,
     segment_run_id,
@@ -148,14 +149,17 @@ class Stage:
         return created
 
     async def prompt(
-        self, organization: uuid.UUID, user: uuid.UUID, conversation: uuid.UUID | None = None, content: str = "hello"
+        self, organization: uuid.UUID, user: uuid.UUID, conversation: uuid.UUID | None = None, content: str = "hello",
+        file_ids: list[uuid.UUID] | None = None,
     ) -> uuid.UUID:
-        """A prompt as a request sends it: admitted by ``app_security.admit_turn`` and stored, in
-        one transaction of the application login (``admit_prompt``); the turn it admitted."""
+        """A prompt as a request sends it, with its attached files: admitted by
+        ``app_security.admit_turn`` and stored, in one transaction of the application login
+        (``admit_prompt``); the turn it admitted."""
         conversation = conversation or await self.row("conversations", user_id=user, organization_id=organization)
         with acting_as(Principal(user_id=user, organization_id=organization)):
             async with self.db.app() as session:
-                admission = await admit_prompt(session, conversation, content)
+                options = TurnOptions(file_ids=file_ids or [])
+                admission = await admit_prompt(session, conversation, content, options=options)
                 await session.commit()
         assert admission.refusal is None and admission.turn_id is not None
         self.organizations[admission.turn_id] = organization

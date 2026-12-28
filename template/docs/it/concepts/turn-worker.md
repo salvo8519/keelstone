@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: 6e979442fef0
+source_hash: da2aa22743ea
 ---
 # Worker dei turni
 
@@ -179,9 +179,16 @@ Il worker esegue l'agente del progetto, `app/agents/turn_agent.py`.
 - **Modelli.** Un turno esegue solo un modello di `AI_AVAILABLE_MODELS`, o `AI_MODEL` quando
   non ne nomina nessuno. Un turno salvato con un altro modello, per esempio uno ritirato nel
   frattempo, fallisce con `turn_failed`.
-- **Non ancora.** Dal worker l'agente non può fare una domanda all'utente, e non legge gli
-  allegati di un prompt. La route WebSocket esegue ancora i propri turni finché non ammette
-  quelli durevoli.
+- **Allegati.** I file della chat allegati a un prompt vengono collegati al prompt quando il
+  turno viene ammesso, nella stessa transazione. Un file di un'altra persona, uno caricato in
+  un'altra organizzazione o uno che non esiste rifiuta il turno con `attachment_not_available`,
+  e non viene salvato nulla; un prompt allega al massimo 100 file (`too_many_attachments`).
+  L'agente li legge come la route WebSocket: il testo estratto da un file viene aggiunto al
+  prompt, un'immagine viene inviata al modello così com'è. Sono input del modello, mai eventi
+  dello stream, e mantengono il proprio ciclo di vita: la conservazione di un turno li lascia
+  con il prompt.
+- **Non ancora.** Dal worker l'agente non può fare una domanda all'utente. La route WebSocket
+  esegue ancora i propri turni finché non ammette quelli durevoli.
 
 ## Messaggi incompleti
 

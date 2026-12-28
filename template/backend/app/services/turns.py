@@ -5,7 +5,8 @@ application login only reads turns, and cannot write an incomplete message):
 
 - ``bind_turn_principal`` reads again, at every claim, that the principal of a turn is in force,
   and binds it in the task of the turn.
-- ``admit_prompt`` is how a request begins a durable turn: admitted, then its prompt stored.
+- ``admit_prompt`` is how a request begins a durable turn: admitted, then its prompt stored with
+  its attachments.
 - ``end_turn`` is the terminal write, in the order of the event log (app/services/turn_events.py):
   the caller holds the lock of the row; the final event is written to Redis; then the state and
   the last number are committed in one transaction, with the message of the turn. A writer
@@ -33,12 +34,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.api_keys import Scope, effective_scopes
 from app.core.config import settings
 from app.core.security import sign_in_refusal
-from app.core.turns import MessageStatus, TurnErrorCode, TurnStatus, segment_run_id
+from app.core.turns import MessageStatus, TurnErrorCode, TurnOptions, TurnStatus, segment_run_id
 from app.db.session import SessionFactory
 from app.db.tenancy import bind_organization, bind_service, bind_user
 from app.repositories import (
     agent_turn_repo,
     api_key_repo,
+    chat_file_repo,
     conversation_repo,
     member_repo,
     session_repo,
@@ -101,16 +103,29 @@ async def bind_turn_principal(db: AsyncSession, turn: Row[Any]) -> bool:
     return True
 
 
+class AttachmentRefused(Exception):
+    """A file of the prompt that its principal may not attach: another person's, one of another
+    organization, or none. Raised by ``admit_prompt`` after it wrote; the caller rolls back."""
+
+
 async def admit_prompt(
-    db: AsyncSession, conversation_id: UUID, content: str, **admission: Any
+    db: AsyncSession, conversation_id: UUID, content: str, *, options: TurnOptions | None = None, **admission: Any
 ) -> usage_limits.Admission:
     """Admit a durable turn of the principal of ``db``, the request's session, in the
     conversation, then store its prompt: the turn first, then the conversation (the lock order
-    of app/core/turns.py). ``admission`` is what ``usage_limits.admit_turn`` takes. Nothing is
-    committed here, and a turn refused or replayed stores nothing."""
-    admitted = await usage_limits.admit_turn(db, conversation_id=conversation_id, **admission)
+    of app/core/turns.py). ``options`` and ``admission`` are what ``usage_limits.admit_turn``
+    takes. Nothing is committed here, and a turn refused or replayed stores nothing.
+
+    The files of the prompt (``options.file_ids``) are linked to it as the WebSocket path links
+    them (``chat_file_repo.link_to_message``), under the row level security of the principal: the
+    one rule of whose files a prompt attaches. One that is not linked raises
+    ``AttachmentRefused``, and the caller rolls back the turn with the prompt."""
+    admitted = await usage_limits.admit_turn(db, conversation_id=conversation_id, options=options, **admission)
     if admitted.refusal is None and not admitted.replayed:
-        await conversation_repo.create_message(db, conversation_id=conversation_id, role="user", content=content)
+        prompt = await conversation_repo.create_message(db, conversation_id=conversation_id, role="user", content=content)
+        attached = options.file_ids if options is not None else []
+        if attached and await chat_file_repo.link_to_message(db, message_id=prompt.id, file_ids=attached) != len(attached):
+            raise AttachmentRefused
     return admitted
 
 

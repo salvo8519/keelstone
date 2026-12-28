@@ -164,9 +164,15 @@ The worker runs the agent of the project, `app/agents/turn_agent.py`.
   with the answer: a client must never render a `CUSTOM` value as assistant text.
 - **Models.** A turn runs only a model of `AI_AVAILABLE_MODELS`, or `AI_MODEL` when it names
   none. A turn stored with another model, one withdrawn since, fails with `turn_failed`.
-- **Not yet.** The agent cannot ask the user a question from the worker, and it does not read
-  the attachments of a prompt. The WebSocket route still runs its own turns until it admits
-  durable ones.
+- **Attachments.** The chat files of a prompt are linked to it when the turn is admitted, in
+  the same transaction. A file of another person, one uploaded in another organization or one
+  that does not exist refuses the turn with `attachment_not_available`, and nothing is stored;
+  a prompt attaches 100 files at most (`too_many_attachments`). The agent reads them as the
+  WebSocket route does: the parsed text of a file is added to the prompt, an image is sent to
+  the model as it is. They are input to the model, never events of the stream, and they keep
+  their own lifecycle: the retention of a turn leaves them with the prompt.
+- **Not yet.** The agent cannot ask the user a question from the worker. The WebSocket route
+  still runs its own turns until it admits durable ones.
 
 ## Incomplete messages
 

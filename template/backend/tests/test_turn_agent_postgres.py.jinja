@@ -4,7 +4,8 @@
 The worker runs the agent of the project (``app/agents/turn_agent.py``) on recorded model
 responses: no network. The acceptance criteria of slice 5 of decision record 0006: the AG-UI
 events of a segment against a stored expectation, the stored answer, the usage, a failed
-segment, a tool of a turn that timed out, and the log trap over whole turns.
+segment, a tool of a turn that timed out, and the log trap over whole turns; and of #156: the
+attachments of a prompt reach the model, and stay when the turn is deleted.
 """
 
 import asyncio
@@ -45,9 +46,10 @@ from app.core.config import settings
 from app.core.logging import _AppHandler, setup_logging
 from app.core.turns import segment_run_id, turn_metadata
 from app.services import usage_metering
+from app.services.stored_object import StoredObjectService
 from app.worker.turn_worker import project_agent
 from tests import test_turn_worker_postgres as worker_tests
-from tests.postgres import insert_row
+from tests.postgres import chat_file, insert_row
 from tests.test_turn_worker_postgres import Stage, outcome, until
 from tests.tracing import global_spans
 
@@ -113,6 +115,20 @@ def recorded(stage: Stage, monkeypatch: pytest.MonkeyPatch) -> Iterator[Recorded
     monkeypatch.setattr(assistant_module, "search_knowledge_base", sources)
     with stage.metering():
         yield model
+
+
+async def attached(stage: Stage, organization: uuid.UUID, user: uuid.UUID, **columns: Any) -> uuid.UUID:
+    """A chat file of ``user`` in ``organization``, not attached yet."""
+    async with stage.db.system() as session:
+        created = await chat_file(session, user=user, organization=organization, **columns)
+        await session.commit()
+    return created
+
+
+def prompt_sent(model: Recorded, call: int) -> Any:
+    """The content of the one user prompt of the model's ``call``-th request."""
+    (prompt,) = [part for message in model.requests[call] for part in message.parts if part.part_kind == "user-prompt"]
+    return prompt.content
 
 
 def canonical(events: list[dict[str, Any]], turn: uuid.UUID, segment: int, conversation: uuid.UUID) -> list[dict[str, Any]]:
@@ -401,7 +417,10 @@ async def test_a_whole_pydantic_ai_turn_leaves_no_content_in_its_logs_or_its_spa
     """The log trap over whole turns of the framework (threat model of 0006): the prompt, the
     thinking, the answer, the arguments and the result of a tool, and the text of an error are
     in no log line, at any level, and in no span, the model's and the tools' included."""
-    canary = {name: f"canary-{name}-{uuid.uuid4().hex}" for name in ("prompt", "thinking", "text", "query", "error")}
+    canary = {
+        name: f"canary-{name}-{uuid.uuid4().hex}"
+        for name in ("prompt", "thinking", "text", "query", "error", "attachment", "filename")
+    }
     result = f"canary-result-{uuid.uuid4().hex}"
 
     async def sources(**search_arguments: Any) -> str:
@@ -414,6 +433,7 @@ async def test_a_whole_pydantic_ai_turn_leaves_no_content_in_its_logs_or_its_spa
         [canary["text"], RuntimeError(canary["error"])],
     ]
     user, organization = await stage.member("a")
+    notes = await attached(stage, organization, user, parsed_content=canary["attachment"], filename=canary["filename"])
     spans = global_spans()
     monkeypatch.setattr(Agent, "_instrument_default", Agent._instrument_default)  # restored after the test
     instrument_agents(trace.get_tracer_provider())  # type: ignore[arg-type]
@@ -422,7 +442,7 @@ async def test_a_whole_pydantic_ai_turn_leaves_no_content_in_its_logs_or_its_spa
     next(h for h in logging.getLogger().handlers if isinstance(h, _AppHandler)).setStream(written)
     try:
         async with stage.running(stage.worker(project_agent())):
-            completed = await stage.prompt(organization, user, content=canary["prompt"])
+            completed = await stage.prompt(organization, user, content=canary["prompt"], file_ids=[notes])
             assert outcome(await stage.ended(completed)) == ("completed", None)
             failed = await stage.prompt(organization, user, content=canary["prompt"])
             assert outcome(await stage.ended(failed)) == ("failed", "turn_failed")
@@ -432,6 +452,7 @@ async def test_a_whole_pydantic_ai_turn_leaves_no_content_in_its_logs_or_its_spa
 
     stored = await stage.sql("SELECT content, thinking FROM messages WHERE turn_id = :t", t=completed)
     assert [tuple(row) for row in stored] == [(canary["text"] + "done", canary["thinking"])], "the content was there"
+    assert canary["attachment"] in prompt_sent(recorded, 0) and canary["filename"] in prompt_sent(recorded, 0)
     logs = written.getvalue()
     for line in ("turn_claimed", "turn_ended", "turn_agent_failed"):
         assert line in logs, f"{line} was not logged: the trap would pass vacuously"
@@ -442,6 +463,41 @@ async def test_a_whole_pydantic_ai_turn_leaves_no_content_in_its_logs_or_its_spa
     traces = "".join(span.to_json() for span in finished)
     leaked = [name for name, value in {**canary, "result": result}.items() if value in logs or value in traces]
     assert leaked == [], f"content of a turn in its logs or spans: {leaked}"
+
+
+async def test_a_turn_reads_its_attachments_as_the_websocket_path_and_its_deletion_keeps_them(
+    stage: Stage, recorded: Recorded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#156: the parsed text of a file is folded into the prompt and an image is sent as its
+    bytes, as on the WebSocket path (``multimodal_input``); neither is an event of the stream.
+    The files are linked to the prompt, and the retention of the turn leaves them there."""
+    user, organization = await stage.member("a")
+    notes = await attached(stage, organization, user, parsed_content="Order 42 ships on Monday.")
+    label = await attached(stage, organization, user, file_type="image", filename="label.png", mime_type="image/png")
+    pixels = b"label-pixels"
+
+    async def read_bytes(service: StoredObjectService, object_id: uuid.UUID) -> bytes:
+        return pixels  # the bytes of the object, without a storage backend
+
+    monkeypatch.setattr(StoredObjectService, "read_bytes", read_bytes)
+    recorded.responses.append(["It ships on Monday."])
+    async with stage.running(stage.worker(project_agent())):
+        turn = await stage.prompt(organization, user, content="When does it ship?", file_ids=[label, notes, label])
+        assert outcome(await stage.ended(turn)) == ("completed", None)
+
+    text, image = prompt_sent(recorded, 0)
+    assert text == "When does it ship?\n---\nAttached file: notes.txt\n```\nOrder 42 ships on Monday.\n```"
+    assert (image.data, image.media_type) == (pixels, "image/png")
+    assert not [event for event in await stage.events(turn) if "Order 42" in json.dumps(event)], "input, not an event"
+    assert await stage.messages(turn) == [("assistant", "It ships on Monday.", "complete")]
+    linked = "SELECT m.content FROM chat_files f JOIN stored_objects o ON o.id = f.stored_object_id JOIN messages m ON m.id = f.message_id"
+    assert [tuple(row) for row in await stage.sql(linked)] == [("When does it ship?",)] * 2, "both on the prompt"
+
+    days = settings.AGENT_TURN_RETENTION_DAYS
+    await stage.sql("UPDATE agent_turns SET finished_at = now() - make_interval(days => :d) WHERE id = :t", d=days + 1, t=turn)
+    result = await usage_metering.maintain(stage.db.system.kw["bind"])
+    assert (result["agent_turns_deleted"], result["failed_steps"]) == (1, [])
+    assert [tuple(row) for row in await stage.sql(linked)] == [("When does it ship?",)] * 2, "the files stay with the prompt"
 
 
 async def test_the_agent_of_the_project_is_the_pydantic_ai_agent() -> None:

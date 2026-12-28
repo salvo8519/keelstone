@@ -27,6 +27,7 @@ from app.core.config import settings
 from app.core.turns import (
     IDEMPOTENCY_KEY_HOURS,
     IDEMPOTENCY_KEY_LENGTH,
+    TURN_ATTACHMENTS_MAX,
     TURN_KNOWLEDGE_BASES_MAX,
     TURN_NOTIFY_CHANNEL,
     AdmissionRefusal,
@@ -45,7 +46,7 @@ from app.db.tenancy import (
 from app.repositories import agent_turn_repo, organization_repo
 from app.services import usage_limits
 from app.services.usage_limits import QUEUE_RETRY_AFTER_SECONDS, Admission
-from tests.postgres import SegregatedDatabase, acting_as, dsn, insert_row, require_postgres, segregated_database
+from tests.postgres import SegregatedDatabase, acting_as, chat_file, dsn, insert_row, require_postgres, segregated_database
 
 pytestmark = pytest.mark.anyio
 
@@ -668,4 +669,47 @@ async def test_a_turn_names_a_bounded_number_of_knowledge_bases(world: World, ch
     )
     admitted = await chat.admit(world.owner, "hello", knowledge_base_ids=bases[:-1])
     assert admitted.turn_id is not None, "the limit itself is accepted"
+
+
+async def test_a_prompt_attaches_the_users_own_files_and_is_refused_any_other_with_nothing_written(
+    world: World, chat: Chat
+) -> None:
+    """#156: the files of the prompt are linked to it in the transaction of the turn, by the rule
+    of the WebSocket path (row level security of the request); a file of another person, one
+    uploaded in another organization, or none at all refuses the turn and writes nothing."""
+    async with world.db.system() as session:
+        own = await chat_file(session, user=world.owner.user_id, organization=world.org)
+        others = [
+            await chat_file(session, user=world.member.user_id, organization=world.org),
+            await chat_file(session, user=world.owner.user_id, organization=world.other_org),
+        ]
+        await session.commit()
+    conversation = await world.conversation(world.owner)
+    for refused in (*others, uuid.uuid4(), "not-an-id"):
+        for target in (conversation, None):
+            refusal = await chat.refused(world.owner, "hello", target, file_ids=[own, refused])
+            assert refusal.code == chat.service.AgentError.ATTACHMENT_NOT_AVAILABLE, refused
+    assert await chat.written() == [1, 0, 0, 0, 0], "no conversation, prompt or turn of a refused attachment"
+    assert await world.sql("SELECT count(*) FROM chat_files WHERE message_id IS NOT NULL") == [(0,)]
+
+    first = await chat.admit(world.owner, "hello", conversation, idempotency_key="k", file_ids=[own, str(own)])
+    linked = await world.sql("SELECT f.id, m.content FROM chat_files f JOIN messages m ON m.id = f.message_id")
+    assert [tuple(row) for row in linked] == [(own, "hello")]
+    (options,) = await world.sql("SELECT options FROM agent_turn_data WHERE turn_id = :t", t=first.turn_id)
+    assert TurnOptions.model_validate(options[0]).file_ids == [own]
+    again = await chat.admit(world.owner, "hello", conversation, idempotency_key="k", file_ids=[str(own)])
+    assert (again.turn_id, again.replayed) == (first.turn_id, True), "the same set of files is the same request"
+    other = await chat.refused(world.owner, "hello", conversation, idempotency_key="k")
+    assert other.code == chat.service.AgentError.IDEMPOTENCY_KEY_REUSED, "another set of files is another request"
+
+
+async def test_a_prompt_attaches_a_bounded_number_of_files(world: World, chat: Chat) -> None:
+    files = [uuid.uuid4() for _ in range(TURN_ATTACHMENTS_MAX + 1)]
+    with pytest.raises(ValidationError):
+        TurnOptions(file_ids=files)
+    refusal = await chat.refused(world.owner, "hello", file_ids=files)
+    assert (refusal.code, refusal.values) == (
+        chat.service.AgentError.TOO_MANY_ATTACHMENTS, {"max_count": str(TURN_ATTACHMENTS_MAX)}
+    )
+    assert await chat.written() == [0, 0, 0, 0, 0]
 {%- endif %}

@@ -13,7 +13,10 @@ assistant (app/agents/assistant.py) for one segment of a turn and yields its AG-
   code.
 - **The prompt and the history** are read from PostgreSQL through the sessions of the segment:
   the complete messages of the conversation, the last of which is the prompt of the turn. An
-  incomplete message is never among them. Attachments of a prompt are not read yet (#132).
+  incomplete message is never among them. The files attached to the prompt (``file_ids`` of
+  ``TurnOptions``, linked to it at admission) are read through the same sessions by the builder
+  of the WebSocket path (``multimodal_input``): the user's input to the model, never an event
+  of the stream (#156).
 - **Options.** The model, the thinking effort, the knowledge bases and the language are those
   the turn was admitted with (``TurnOptions``, whose model is one of ``AI_AVAILABLE_MODELS``);
   the worker is told the model that ran.
@@ -58,7 +61,7 @@ from app.agents.assistant import Deps, get_agent
 from app.core.api_keys import PERSON, KeyScopes
 from app.core.i18n import LanguageSource, set_language
 from app.db.tenancy import current_principal
-from app.services.agent import build_message_history, load_conversation_history
+from app.services.agent import build_message_history, load_conversation_history, multimodal_input
 {%- if enable_rag %}
 from app.services.agent import resolve_kb_collections
 {%- endif %}
@@ -206,7 +209,7 @@ async def turn_agent(turn: TurnContext) -> AsyncGenerator[BaseEvent]:
     history = await load_conversation_history(str(turn.conversation_id), sessions=turn.sessions)
     if not history or history[-1]["role"] != "user":
         raise RuntimeError("the turn has no prompt")
-    prompt = history.pop()["content"]
+    prompt = await multimodal_input(history.pop()["content"], options.file_ids, sessions=turn.sessions)
     assistant = get_agent(
         principal=KeyScopes(principal.scopes) if principal.service else PERSON,
         model_name=options.model,

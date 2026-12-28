@@ -179,6 +179,26 @@ async def insert_row(session: AsyncSession, table: str, **values: object) -> uui
     return values["id"]  # type: ignore[return-value]
 
 
+async def chat_file(
+    session: AsyncSession, *, user: uuid.UUID, organization: uuid.UUID, file_type: str = "txt", **columns: object
+) -> uuid.UUID:
+    """A chat file ``user`` uploaded in ``organization``, not attached yet, with its object (the
+    organization's)."""
+    from app.db.models.stored_object import ORGANIZATION_PREFIX
+
+    stored = uuid.uuid4()
+    await insert_row(
+        session, "stored_objects", id=stored, organization_id=organization, size=1,
+        content_type="text/plain", backend="local", storage_key=f"{ORGANIZATION_PREFIX}/{organization}/{stored}",
+        status="available",
+    )
+    values: dict[str, object] = {"filename": "notes.txt", "mime_type": "text/plain", **columns}
+    return await insert_row(
+        session, "chat_files", user_id=user, organization_id=organization, stored_object_id=stored, size=1,
+        file_type=file_type, **values,
+    )
+
+
 async def started_session(
     database: SegregatedDatabase, user: Any, *, signed_in_at: int | None = None
 ) -> tuple[str, str]:

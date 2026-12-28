@@ -75,6 +75,9 @@ IDEMPOTENCY_KEY_LENGTH = 255
 # The knowledge bases a turn may name (``TurnOptions.knowledge_base_ids``): a bound on what a
 # request stores and what its run searches.
 TURN_KNOWLEDGE_BASES_MAX = 100
+# The files a prompt may attach (``TurnOptions.file_ids``), on the same ground: a bound on what a
+# request stores, links and the run reads.
+TURN_ATTACHMENTS_MAX = 100
 # The channel of the notification of an admitted turn; its payload is the turn id and nothing else.
 TURN_NOTIFY_CHANNEL = "keelstone_turns"
 # The advisory lock that serialises the admissions of one organization (prefix, then its id), and
@@ -201,7 +204,10 @@ class TurnOptions(BaseModel):
     keys, for both sides: admission stores it (``usage_limits.admit_turn``) and the turn worker
     reads it; a key it does not name is ignored. ``model`` and ``thinking_effort`` are the names
     of the client's contract. ``knowledge_base_ids`` and ``language`` are the contract of the
-    frameworks that move to the worker: nothing reads them until the first one does."""
+    frameworks that move to the worker: nothing reads them until the first one does.
+    ``file_ids`` are the chat files of the prompt (#156), sorted and without repeats: admission
+    links them to the prompt (``admit_prompt``) and the agent reads them as the WebSocket path
+    does (``multimodal_input`` in app/services/agent.py)."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -210,6 +216,7 @@ class TurnOptions(BaseModel):
     # None: those of the conversation.
     knowledge_base_ids: list[uuid.UUID] | None = Field(default=None, max_length=TURN_KNOWLEDGE_BASES_MAX)
     language: str | None = None
+    file_ids: list[uuid.UUID] = Field(default_factory=list, max_length=TURN_ATTACHMENTS_MAX)
     # The W3C trace context of the request that admitted the turn: its span continues that trace.
     trace_context: dict[str, str] = Field(default_factory=dict)
 
@@ -221,11 +228,18 @@ class TurnOptions(BaseModel):
             raise ValueError("the deployment does not offer this model")
         return model
 
+    @field_validator("file_ids")
+    @classmethod
+    def _as_set(cls, file_ids: list[uuid.UUID]) -> list[uuid.UUID]:
+        # One order and no repeats: the same files are the same request (``request_hash``).
+        return sorted(set(file_ids))
+
 
 def request_hash(conversation_id: uuid.UUID, content: str, options: TurnOptions) -> str:
     """What an idempotency key is compared with (``agent_turns.request_hash``): the SHA-256 of
-    what a request asks, the conversation, the prompt, the model, the thinking effort and the set
-    of knowledge bases (sorted, without repeats). Not covered: the language and the trace context,
+    what a request asks, the conversation, the prompt, the model, the thinking effort, the set
+    of knowledge bases (sorted, without repeats) and the set of attached files (``file_ids``,
+    sorted and without repeats by ``TurnOptions``). Not covered: the language and the trace context,
     which a resend of the same prompt may change (the interface switched to another language, a
     new trace with every request) and which do not change what is asked; the replay returns the
     turn already admitted, with the options it was admitted with. The same key with another
