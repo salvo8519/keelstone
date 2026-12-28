@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: b96b35880291
+source_hash: bed832146c3b
 ---
 # Worker dei turni
 
@@ -145,6 +145,35 @@ segreti dei client OAuth e del single sign-on (`OIDC_PROVIDERS`).
 
 `backend/tests/test_turn_worker_deployment.py` confronta ogni manifest con la lista, e le
 impostazioni lette dal codice del worker con la lista.
+
+## L'agente
+
+Il worker esegue l'agente del progetto, `app/agents/turn_agent.py`.
+
+- **Pydantic AI** gira sul worker. I suoi eventi sono eventi AG-UI, un run per ogni segmento di
+  un turno; il prompt e la cronologia sono i messaggi completi della conversazione. Un turno
+  che fallisce finisce con un codice (`turn_failed`, `turn_timeout`): il testo di un errore non
+  viene mai scritto nello stream.
+- **Gli altri framework** non girano ancora sul worker: un progetto generato con uno di essi
+  tiene i suoi turni nell'handler del WebSocket, e un turno preso in carico dal worker
+  fallisce con `turn_failed`.
+- **Strumenti e database.** Uno strumento dell'agente legge e scrive PostgreSQL solo attraverso
+  `ctx.deps.sessions`, le sessioni del segmento. Il worker le chiude con il segmento, quindi
+  uno strumento di un turno scaduto o fermato non scrive nulla. Uno strumento che apre una
+  connessione propria è fuori da questa garanzia: non scriverne. Il risultato di uno strumento
+  porta solo il proprio risultato: gli eventi AG-UI che uno strumento restituisce o emette
+  vengono scartati, quindi uno strumento non può chiudere il turno né mettere parole nella
+  risposta.
+- **Eventi custom.** Un evento custom che uno strumento emette (`ctx.emit`) arriva nello stream
+  così com'è, come evento `CUSTOM`. Il suo valore è dello strumento, non parole
+  dell'assistente, e non viene salvato con la risposta: un client non deve mai mostrare il
+  valore di un `CUSTOM` come testo dell'assistente.
+- **Modelli.** Un turno esegue solo un modello di `AI_AVAILABLE_MODELS`, o `AI_MODEL` quando
+  non ne nomina nessuno. Un turno salvato con un altro modello, per esempio uno ritirato nel
+  frattempo, fallisce con `turn_failed`.
+- **Non ancora.** Dal worker l'agente non può fare una domanda all'utente, e non legge gli
+  allegati di un prompt. La route WebSocket esegue ancora i propri turni finché non ammette
+  quelli durevoli.
 
 ## Messaggi incompleti
 

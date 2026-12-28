@@ -31,6 +31,7 @@ from ag_ui.core import (
     ReasoningMessageStartEvent,
     RunStartedEvent,
     TextMessageContentEvent,
+    TextMessageStartEvent,
     ToolCallArgsEvent,
     ToolCallResultEvent,
     ToolCallStartEvent,
@@ -146,13 +147,15 @@ class Stage:
         self.organizations[created] = organization
         return created
 
-    async def prompt(self, organization: uuid.UUID, user: uuid.UUID, conversation: uuid.UUID | None = None) -> uuid.UUID:
+    async def prompt(
+        self, organization: uuid.UUID, user: uuid.UUID, conversation: uuid.UUID | None = None, content: str = "hello"
+    ) -> uuid.UUID:
         """A prompt as a request sends it: admitted by ``app_security.admit_turn`` and stored, in
         one transaction of the application login (``admit_prompt``); the turn it admitted."""
         conversation = conversation or await self.row("conversations", user_id=user, organization_id=organization)
         with acting_as(Principal(user_id=user, organization_id=organization)):
             async with self.db.app() as session:
-                admission = await admit_prompt(session, conversation, "hello")
+                admission = await admit_prompt(session, conversation, content)
                 await session.commit()
         assert admission.refusal is None and admission.turn_id is not None
         self.organizations[admission.turn_id] = organization
@@ -189,8 +192,14 @@ class Stage:
         await writer.start(0, 300)
         flush = ToolCallStartEvent(tool_call_id="c", tool_call_name="flush")
         started = RunStartedEvent(thread_id="t", run_id="r")
-        said_or_started = [(said(delta) if delta else started) if isinstance(delta, str | None) else delta for delta in deltas]
-        for event in (started, *said_or_started, flush):
+        opened = TextMessageStartEvent(message_id="m", role="assistant")  # each run opens its message
+        streamed: list[BaseEvent] = [started, opened]
+        for delta in deltas:
+            if delta is None:
+                streamed += [started, opened]
+            else:
+                streamed.append(said(delta) if isinstance(delta, str) else delta)
+        for event in (*streamed, flush):
             await writer.emit(event)
         await writer.aclose()
         await self.sql("UPDATE agent_turns SET lease_expires_at = now() - interval '1 second' WHERE id = :t", t=turn)
@@ -311,7 +320,7 @@ async def test_a_turn_admitted_by_admit_turn_completes_with_its_events_and_its_m
         turn = await stage.prompt(organization, user)
         done = await stage.ended(turn)
     events = await stage.events(turn)
-    assert [event["type"] for event in events] == ["RUN_STARTED", "TEXT_MESSAGE_CONTENT", "RUN_FINISHED"]
+    assert [event["type"] for event in events] == ["RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "RUN_FINISHED"]
     assert (*outcome(done), done.attempt, done.last_seq) == ("completed", None, 1, len(events))
     assert await stage.messages(turn) == [("assistant", "an answer", "complete")]
     stored = await stage.sql("SELECT role, status, turn_id FROM messages ORDER BY created_at")
@@ -974,12 +983,14 @@ async def test_the_answer_is_stored_with_its_thinking_and_its_tool_calls(stage: 
     with its result. A failed segment stores the same as an incomplete message."""
     user, organization = await stage.member("a")
     completed, failed = [await stage.admit(organization, user) for _ in range(2)]
-    options = json.dumps({"model": "model-of-the-turn", "a key of a later version": 1})
+    model = (settings.AI_AVAILABLE_MODELS or [None])[0]  # the model chosen for the turn
+    options = json.dumps({"model": model, "a key of a later version": 1})
     await stage.sql("UPDATE agent_turn_data SET options = CAST(:o AS jsonb) WHERE turn_id = :t", o=options, t=completed)
 
     async def fail_the_second(turn: TurnContext) -> None:
         if turn.id == failed:
             raise RuntimeError("a private detail")
+        turn.ran_model(f"ran-{turn.options.model}")  # the agent says which model it ran
 
     agent = ScriptedAgent(
         ReasoningMessageStartEvent(message_id="r1"),
@@ -1004,8 +1015,8 @@ async def test_the_answer_is_stored_with_its_thinking_and_its_tool_calls(stage: 
     thinking = "First, the sources.\n\nThen the answer."
     calls = [("search_documents", {"query": "returns"}, "returns-policy.md: 30 days", "completed"), ("never_returned", {}, "", "failed")]
     expected = {
-        completed: ("Hello, world", thinking, "model-of-the-turn", "complete"),
-        failed: ("Hello, ", thinking, settings.AI_MODEL, "incomplete"),
+        completed: ("Hello, world", thinking, f"ran-{model}", "complete"),
+        failed: ("Hello, ", thinking, None, "incomplete"),  # its agent named no model
     }
     for turn, stored in expected.items():
         rows = await stage.sql("SELECT id, content, thinking, model_name, status FROM messages WHERE turn_id = :t", t=turn)
@@ -1033,10 +1044,15 @@ async def test_a_segment_that_only_called_tools_stores_them_and_one_that_said_no
     assert await stage.messages(tools_only) == [("assistant", "", "incomplete")]
 
 
-async def test_options_that_cannot_be_read_fail_the_turn_before_its_agent(stage: Stage) -> None:
+@pytest.mark.parametrize(
+    "options", ['{"model": ["not", "a", "name"]}', '{"model": "not-offered:any-model"}'], ids=["unreadable", "not offered"]
+)
+async def test_options_that_cannot_be_read_fail_the_turn_before_its_agent(stage: Stage, options: str) -> None:
+    """Options that are not a ``TurnOptions``, or name a model outside ``AI_AVAILABLE_MODELS``
+    (stored before the model was withdrawn, or by a writer that skipped admission)."""
     user, organization = await stage.member("a")
     turn = await stage.admit(organization, user)
-    await stage.sql("""UPDATE agent_turn_data SET options = '{"model": ["not", "a", "name"]}' WHERE turn_id = :t""", t=turn)
+    await stage.sql("UPDATE agent_turn_data SET options = CAST(:o AS jsonb) WHERE turn_id = :t", o=options, t=turn)
     agent = ScriptedAgent(said("never"))
     async with stage.running(stage.worker(agent)):
         assert outcome(await stage.ended(turn)) == ("failed", "turn_failed")
@@ -1260,13 +1276,13 @@ async def test_an_append_cancelled_in_flight_leaves_a_gap_so_readers_resync_to_t
 
     assert outcome(done) == ("failed", "turn_timeout")
     events = await stage.events(turn)
-    assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_ERROR"], "nothing of the answer was streamed"
+    assert [event["type"] for event in events] == ["RUN_STARTED", "TEXT_MESSAGE_START", "RUN_ERROR"], "no text was streamed"
     rows = await stage.sql("SELECT id, content, status FROM messages WHERE turn_id = :t", t=turn)
     assert [tuple(row)[1:] for row in rows] == [("inflight ", "incomplete")], "the stored answer has it"
-    assert done.last_seq == 3, "the terminal event skipped a number"
+    assert done.last_seq == 4, "the terminal event skipped a number"
 
     async def view() -> TurnView:
         return TurnView(TurnPhase.ENDED, done.last_seq)
 
     read = [item async for item in read_events(stage.redis, turn_keys(organization, turn), 0, view)]
-    assert [getattr(item, "seq", item) for item in read] == [1, Resync(ResyncReason.GAP)]
+    assert [getattr(item, "seq", item) for item in read] == [1, 2, Resync(ResyncReason.GAP)]

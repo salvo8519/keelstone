@@ -62,8 +62,9 @@ the segment that delegates, and crosses no queue.
 #### The turn worker
 
 In the template since #129: `app/worker/turn_worker.py` (`python -m app.worker.turn_worker`)
-and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a claimed turn with
-`turn_failed`). It runs in every Compose stack and in the Kubernetes manifests since #131
+and `app/services/turns.py`. Its agent is the project's (`app/agents/turn_agent.py`): Pydantic
+AI since #130; for the other frameworks `no_agent`, which fails a claimed turn with
+`turn_failed`, until their slices. It runs in every Compose stack and in the Kubernetes manifests since #131
 (`docs/en/concepts/turn-worker.md` of a generated project).
 
 - **Claim.** `LISTEN` on the channel `keelstone_turns`, on a connection of the application
@@ -111,6 +112,36 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
   generated before it reads the same answers and ignores it. Pydantic Deep is given a path for
   a history archive (`messages.json`); at the pinned version nothing writes that file, and a
   test fails if a release starts to.
+- **Pydantic AI on the worker.** `app/agents/turn_agent.py` runs the assistant for a segment.
+  The events are those of `pydantic_ai.ui.ag_ui.AGUIEventStream`; `TurnEventStream` changes
+  its edges only: the run starts with the event of the segment, and it writes no
+  `RUN_FINISHED` and no `RUN_ERROR`, which are the worker's terminal write. The library's
+  `RUN_ERROR` carries the text of the exception; here the error is raised to the worker once
+  the open messages are closed, and the turn ends with a code. The prompt and the history are
+  the complete messages of the conversation, read through the sessions of the segment; the
+  model, the thinking effort, the knowledge bases and the language are those of
+  `TurnOptions`, and the agent tells the worker the model that ran (`ran_model`), stored on
+  the message. A tool reads and writes PostgreSQL only through `ctx.deps.sessions`, which end
+  with the segment, so a tool of a turn that timed out writes nothing; a tool that opens a
+  connection of its own is outside that guarantee, and so are the memory capability, the MCP
+  toolsets and deep research: the template refuses to render them with Pydantic AI
+  (`_post_gen.py`, `tests/test_render.py`), and none is given to a turn. Of the events of a
+  tool result only the library's result of that call passes (not the view of an MCP app, since
+  the MCP client is refused), and a custom event passes only as a custom event: a tool cannot end or fail the run, put words
+  or thinking in the answer, or overwrite another call's result. No provider signature
+  (`REASONING_ENCRYPTED_VALUE`) is streamed. Whatever framework wrote the stream, `Transcript`
+  keeps text and thinking of the messages open at that point (a start opened them, no end
+  closed them), drops a delta outside its message, and keeps the first result of a call. The
+  library goes on with text after a thinking in a message it never started (FunctionModel,
+  Mistral), and starts a message again before a tool call: `TurnEventStream` starts each
+  message once, opens such a message before its delta (under a new id if that one has ended)
+  and closes it when the library does or with the stream, so a client builds one message per
+  id and the stored answer is the streamed one. The model of `TurnOptions` is one of
+  `AI_AVAILABLE_MODELS` (`model_offered` in `app/core/turns.py`, the rule of the WebSocket
+  route too): admission refuses another, and the worker fails a turn stored with one. `ask_user`
+  answers that no one can be asked until durable waits. The stored expectation of the events
+  is `tests/data/pydantic_ai_turn_events.json`. The WebSocket route still runs its own turns
+  until it admits durable ones (#132).
 - **Usage.** The model calls of a segment are metered under the turn id and are written before
   the terminal write, the calls still running estimated. The metering of a turn then closes: a
   call reported by an agent left behind is not written a second time, and a new call of that
@@ -190,7 +221,7 @@ above. They become errors once the layer contract test of slice 3 exists.
 | Retention steps | `app/services/usage_metering.py` (`maintain` `:372`, `_retain` `:437`: usage partitions, daily totals, ended sessions, conversations of ended key lineages), `app/services/outbox.py` (prune), `app/services/account_deletion.py` (purge), `app/worker/tasks/storage_tasks.py` (storage cleanup), `app/services/rag/stale_jobs.py` (stale jobs) | `retention_runs` lease table, closed | `tests/test_usage_postgres.py`, `test_pruning_counts_the_retention_from_when_an_event_finished`, `tests/test_rag_stale_jobs_postgres.py`, `tests/test_account_deletion_postgres.py` |
 | Task registration and limits | One module per task family under `app/worker/tasks/`, each written three times (Taskiq, Celery, ARQ); schedules in `app/worker/tasks/schedules.py` (Taskiq), `app/worker/celery_app.py:53` (`beat_schedule`), `app/worker/arq_app.py` (`functions`, `cron_jobs`); limits in `app/worker/limits.py` | None | `tests/test_worker_taskiq.py`, `tests/test_task_dispatch.py`, `tests/test_rag_time_limits.py`, `tests/test_schedule_timezone.py` |
 | Metering | `app/services/usage_metering.py` (turn and call accounting, writes in system sessions), `app/agents/usage.py`, `app/repositories/usage_events.py`, `app/services/usage_report.py`, `app/services/usage_limits.py` (budget and quota of new turns, turn starts, budget warnings) | `usage_events`, `usage_daily`, `turn_starts`, `budget_warnings` read-only for the application login | `tests/test_usage_postgres.py`, `tests/test_usage_reads_postgres.py`, `tests/test_budget_warnings_postgres.py` |
-| Agent turns and their events (planned: block F, decision record 0006) | Today `app/services/agent_session.py` and `app/api/routes/v1/agent.py` run a turn inside the WebSocket handler. In the template: the event log (`app/services/turn_events.py`, #128) and the turn worker (`app/worker/turn_worker.py`, `app/services/turns.py`, #129: claim, lease, sweep, time budget, the principal of each turn; #130: one run per segment, the stored answer with its thinking and tool calls, usage metered under the turn id), with no framework on it yet. Planned: a turn service that admits, cancels and answers; the frameworks on the worker; WebSocket and SSE as subscribers | In the template since `k0050` (#126): `agent_turns` read-only for the application login, `agent_turn_data` closed, `messages.turn_id` and `messages.status` (incomplete messages are left out of the model history), the statuses, transitions and error codes in `app/core/turns.py`, the fenced writes in `app/repositories/agent_turn.py`. Since `k0051` (#127): the definer function `app_security.admit_turn` (`app/db/tenancy.py`) holds the budget and quota rule and admits a turn in the transaction of its prompt; `app/services/usage_limits.py` reads the limits and calls it | `tests/test_agent_turns_postgres.py`, `tests/test_turn_admission_postgres.py`, `tests/test_turn_events.py`, `tests/test_turn_worker_postgres.py` and the turn tests of `tests/test_segregation_postgres.py`; then the tests named by the slices of decision record 0006 |
+| Agent turns and their events (planned: block F, decision record 0006) | Today `app/services/agent_session.py` and `app/api/routes/v1/agent.py` run a turn inside the WebSocket handler. In the template: the event log (`app/services/turn_events.py`, #128) and the turn worker (`app/worker/turn_worker.py`, `app/services/turns.py`, #129: claim, lease, sweep, time budget, the principal of each turn; #130: one run per segment, the stored answer with its thinking and tool calls, usage metered under the turn id, Pydantic AI as its first framework), the other frameworks not on it yet. Planned: a turn service that admits, cancels and answers; the frameworks on the worker; WebSocket and SSE as subscribers | In the template since `k0050` (#126): `agent_turns` read-only for the application login, `agent_turn_data` closed, `messages.turn_id` and `messages.status` (incomplete messages are left out of the model history), the statuses, transitions and error codes in `app/core/turns.py`, the fenced writes in `app/repositories/agent_turn.py`. Since `k0051` (#127): the definer function `app_security.admit_turn` (`app/db/tenancy.py`) holds the budget and quota rule and admits a turn in the transaction of its prompt; `app/services/usage_limits.py` reads the limits and calls it | `tests/test_agent_turns_postgres.py`, `tests/test_turn_admission_postgres.py`, `tests/test_turn_events.py`, `tests/test_turn_worker_postgres.py` and the turn tests of `tests/test_segregation_postgres.py`; then the tests named by the slices of decision record 0006 |
 | Logging privacy | `app/core/log_privacy.py`, `app/core/logging.py` (redaction, JSON records), `app/core/telemetry_context.py`, `app/core/audit.py`, `app/worker/telemetry.py` | Audit table append-only | `tests/test_log_trap.py`, `tests/test_file_names_out_of_logs.py`, `tests/test_audit_secrets.py`, `tests/test_model_repr.py` |
 | Settings | `app/core/config.py` (96 settings in the default render), `app/core/secret_rules.py`, `.env.example`, decision record 0005 | None | `tests/test_settings.py`, `tests/test_production_settings.py` |
 

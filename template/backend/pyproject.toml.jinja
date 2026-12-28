@@ -114,24 +114,28 @@ dependencies = [
     "boto3>=1.42.0",
 {%- endif %}
 {%- if use_pydantic_ai %}
+{#- Keelstone (#130): the first release the turn agent works with (app/agents/turn_agent.py):
+    RunCancelled, on_cancelled, an AGUIEventStream built from a thread and a run, and the role of
+    TEXT_MESSAGE_START that 0.x clients require (tests/data/pydantic_ai_turn_events.json). #}
+{%- set pydantic_ai_minimum = "2.63.0" %}
 {%- if use_all_providers %}
     # Multi-provider: install every SDK so the runtime model picker can route
     # to whichever backend the user (or env default) selects.
-    "pydantic-ai-slim[openai,anthropic,google,openrouter,duckduckgo,web-fetch]>=2.0.0",
+    "pydantic-ai-slim[openai,anthropic,google,openrouter,duckduckgo,web-fetch]>={{ pydantic_ai_minimum }}",
 {%- elif use_openai %}
-    "pydantic-ai-slim[openai,duckduckgo,web-fetch]>=2.0.0",
+    "pydantic-ai-slim[openai,duckduckgo,web-fetch]>={{ pydantic_ai_minimum }}",
 {%- elif use_anthropic %}
-    "pydantic-ai-slim[anthropic,duckduckgo,web-fetch]>=2.0.0",
+    "pydantic-ai-slim[anthropic,duckduckgo,web-fetch]>={{ pydantic_ai_minimum }}",
 {%- elif use_google %}
-    "pydantic-ai-slim[google,duckduckgo,web-fetch]>=2.0.0",
+    "pydantic-ai-slim[google,duckduckgo,web-fetch]>={{ pydantic_ai_minimum }}",
 {%- elif use_openrouter %}
-    "pydantic-ai-slim[openrouter,duckduckgo,web-fetch]>=2.0.0",
+    "pydantic-ai-slim[openrouter,duckduckgo,web-fetch]>={{ pydantic_ai_minimum }}",
 {%- elif use_openai_compatible %}
-    "pydantic-ai-slim[openai,duckduckgo,web-fetch]>=2.0.0",
+    "pydantic-ai-slim[openai,duckduckgo,web-fetch]>={{ pydantic_ai_minimum }}",
 {%- endif %}
 {%- if enable_mcp_client %}
     # MCP client transports + toolset support (Settings → Integrations).
-    "pydantic-ai-slim[mcp]>=2.0.0",
+    "pydantic-ai-slim[mcp]>={{ pydantic_ai_minimum }}",
     # 2.x: the streamable-HTTP client and the OAuth helpers speak httpx2.
     "mcp>=2.0.0",
     "httpx2>=2.13.0",

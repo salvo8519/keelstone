@@ -63,8 +63,11 @@ from ag_ui.core import (
     Event,
     EventType,
     ReasoningMessageContentEvent,
+    ReasoningMessageEndEvent,
     ReasoningMessageStartEvent,
     TextMessageContentEvent,
+    TextMessageEndEvent,
+    TextMessageStartEvent,
     ToolCallArgsEvent,
     ToolCallResultEvent,
     ToolCallStartEvent,
@@ -295,13 +298,22 @@ class ToolCallRecord:
 class Transcript:
     """What a segment said, read from its events: the text, the thinking and the tool calls of
     the main agent (a subagent's are its own). ``content`` is the concatenation of the text
-    deltas, so the stored message is the text the stream carried."""
+    deltas, so the stored message is the text the stream carried.
+
+    Whatever framework wrote the stream, a text or thinking delta counts for a message of its
+    kind that is open: a start opened it and no end has closed it, side by side with another; a
+    delta outside its message is dropped, and a call keeps its first result. The stream of a
+    turn keeps every delta inside its message, and the events a tool returns are filtered where
+    it is written (app/agents/turn_agent.py).
+    """
 
     model_name: str | None = None
     text: list[str] = field(default_factory=list)
     reasoning: list[str] = field(default_factory=list)
     tool_calls: dict[str, ToolCallRecord] = field(default_factory=dict)
     characters: int = 0  # of everything kept: what the sweep's memory guard measures
+    _open_text: set[str] = field(default_factory=set, repr=False)  # the messages open now
+    _open_reasoning: set[str] = field(default_factory=set, repr=False)
 
     @property
     def content(self) -> str:
@@ -314,22 +326,33 @@ class Transcript:
     def add(self, event: BaseEvent) -> None:
         if getattr(event, "subagent_run_id", None) is not None:
             return
-        self.characters += len(getattr(event, "delta", None) or "")
-        if isinstance(event, TextMessageContentEvent):
-            self.text.append(event.delta)
+        if isinstance(event, TextMessageStartEvent):
+            self._open_text.add(event.message_id)
+        elif isinstance(event, TextMessageEndEvent):
+            self._open_text.discard(event.message_id)
+        elif isinstance(event, TextMessageContentEvent):
+            if event.message_id in self._open_text:
+                self.text.append(event.delta)
+                self.characters += len(event.delta)
         elif isinstance(event, ReasoningMessageStartEvent):
+            self._open_reasoning.add(event.message_id)
             if self.reasoning:
                 self.reasoning.append("\n\n")  # one paragraph per reasoning message
+        elif isinstance(event, ReasoningMessageEndEvent):
+            self._open_reasoning.discard(event.message_id)
         elif isinstance(event, ReasoningMessageContentEvent):
-            self.reasoning.append(event.delta)
+            if event.message_id in self._open_reasoning:
+                self.reasoning.append(event.delta)
+                self.characters += len(event.delta)
         elif isinstance(event, ToolCallStartEvent):
             self.tool_calls[event.tool_call_id] = ToolCallRecord(event.tool_call_name, datetime.now(UTC))
         elif isinstance(event, ToolCallArgsEvent | ToolCallResultEvent):
             call = self.tool_calls.get(event.tool_call_id)
-            if call is None:
+            if call is None or call.completed_at is not None:  # unknown, or its result is in
                 return
             if isinstance(event, ToolCallArgsEvent):
                 call.arguments.append(event.delta)
+                self.characters += len(event.delta)
             else:
                 content = event.content
                 if not isinstance(content, str):  # a result in parts: its text, not its files

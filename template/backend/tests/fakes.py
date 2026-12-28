@@ -153,12 +153,20 @@ class ScriptedAgent:
     async def __call__(self, turn: Any) -> Any:
         import asyncio
 
-        from ag_ui.core import BaseEvent
+        from ag_ui.core import BaseEvent, EventType, TextMessageStartEvent
 
         self.calls.append(turn.id)
         yield turn.run_started()
+        opened: set[str] = set()
         for step in self.script:
             if isinstance(step, BaseEvent):
+                # A text delta of the main agent belongs to a message its start opened, as in
+                # every AG-UI stream (the answer of a turn is read by that rule): opened here once.
+                message = getattr(step, "message_id", None)
+                main = getattr(step, "subagent_run_id", None) is None
+                if step.type == EventType.TEXT_MESSAGE_CONTENT and main and message not in opened:
+                    opened.add(message)
+                    yield TextMessageStartEvent(message_id=message, role="assistant")
                 yield step
             elif isinstance(step, asyncio.Event):
                 await step.wait()

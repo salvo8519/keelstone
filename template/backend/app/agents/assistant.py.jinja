@@ -67,6 +67,7 @@ from pydantic_ai_skills import SkillsCapability
 {%- endif %}
 from app.core.api_keys import ToolPrincipal, tool_allowed
 from app.core.config import settings
+from app.db.session import SessionFactory
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,10 @@ class Deps:
 {%- endif %}
     metadata: dict[str, Any] = field(default_factory=dict)
     ask_user: AskUserCallback | None = None
+    # Keelstone (0006): the sessions of the segment of a durable turn (app/agents/turn_agent.py).
+    # A tool reads and writes PostgreSQL through them and no other way: they end with the
+    # segment, so a tool of a turn that timed out writes nothing. None outside a durable turn.
+    sessions: SessionFactory | None = None
 {%- if enable_subagents %}
     # Required by SubAgentDepsProtocol; kept empty (capabilities carry the agents).
     subagents: dict[str, Any] = field(default_factory=dict)
@@ -100,6 +105,7 @@ class Deps:
 {%- endif %}
             metadata=self.metadata,
             ask_user=None,
+            sessions=self.sessions,  # Keelstone (0006): a subagent writes through the same sessions
             subagents={} if max_depth <= 0 else self.subagents,
         )
 {%- endif %}

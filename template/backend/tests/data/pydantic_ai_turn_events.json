@@ -1,0 +1,85 @@
+[
+  {
+    "type": "RUN_STARTED",
+    "threadId": "the conversation",
+    "runId": "the run of the segment",
+    "parentRunId": "the run of the segment before"
+  },
+  {
+    "type": "REASONING_START",
+    "messageId": "message 1"
+  },
+  {
+    "type": "REASONING_MESSAGE_START",
+    "messageId": "message 1",
+    "role": "reasoning"
+  },
+  {
+    "type": "REASONING_MESSAGE_CONTENT",
+    "messageId": "message 1",
+    "delta": "The policy is in the knowledge base."
+  },
+  {
+    "type": "REASONING_MESSAGE_END",
+    "messageId": "message 1"
+  },
+  {
+    "type": "REASONING_END",
+    "messageId": "message 1"
+  },
+  {
+    "type": "TEXT_MESSAGE_START",
+    "messageId": "message 2",
+    "role": "assistant"
+  },
+  {
+    "type": "TEXT_MESSAGE_CONTENT",
+    "messageId": "message 2",
+    "delta": "Let me check. "
+  },
+  {
+    "type": "TEXT_MESSAGE_END",
+    "messageId": "message 2"
+  },
+  {
+    "type": "TOOL_CALL_START",
+    "toolCallId": "call_1",
+    "toolCallName": "search_documents",
+    "parentMessageId": "message 2"
+  },
+  {
+    "type": "TOOL_CALL_ARGS",
+    "toolCallId": "call_1",
+    "delta": "{\"query\": \"returns\"}"
+  },
+  {
+    "type": "TOOL_CALL_END",
+    "toolCallId": "call_1"
+  },
+  {
+    "type": "TOOL_CALL_RESULT",
+    "messageId": "message 3",
+    "toolCallId": "call_1",
+    "content": "returns-policy.md: returns are accepted within 30 days",
+    "role": "tool"
+  },
+  {
+    "type": "TEXT_MESSAGE_START",
+    "messageId": "message 4",
+    "role": "assistant"
+  },
+  {
+    "type": "TEXT_MESSAGE_CONTENT",
+    "messageId": "message 4",
+    "delta": "You have 30 days."
+  },
+  {
+    "type": "TEXT_MESSAGE_END",
+    "messageId": "message 4"
+  },
+  {
+    "type": "RUN_FINISHED",
+    "threadId": "the conversation",
+    "runId": "the run of the segment"
+  }
+]

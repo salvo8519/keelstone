@@ -11,9 +11,9 @@ import uuid
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.core.config import ThinkingEffort
+from app.core.config import ThinkingEffort, settings
 
 
 class TurnStatus(StrEnum):
@@ -183,6 +183,14 @@ def segment_run_id(turn_id: uuid.UUID, segment: int) -> str:
     return str(uuid.uuid5(turn_id, f"segment:{segment}"))
 
 
+def model_offered(model: str | None) -> bool:
+    """Whether a turn may run ``model``: none named (``AI_MODEL``), or one the deployment offers
+    (``AI_AVAILABLE_MODELS``, read at each call). The one rule of the options of a turn, for the
+    WebSocket route (``turn_options_problem``), admission and the turn worker (``TurnOptions``):
+    a client must not run, and make the deployment pay for, a model it does not offer."""
+    return model is None or model in settings.AI_AVAILABLE_MODELS
+
+
 class TurnOptions(BaseModel):
     """What a turn runs with, as ``agent_turn_data.options`` holds it. The one definition of its
     keys, for both sides: admission stores it (``usage_limits.admit_turn``) and the turn worker
@@ -198,6 +206,14 @@ class TurnOptions(BaseModel):
     language: str | None = None
     # The W3C trace context of the request that admitted the turn: its span continues that trace.
     trace_context: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("model")
+    @classmethod
+    def _offered(cls, model: str | None) -> str | None:
+        # Admission refuses such options, and the worker fails a turn stored with them.
+        if not model_offered(model):
+            raise ValueError("the deployment does not offer this model")
+        return model
 
 
 def sql_list(values: type[StrEnum] | frozenset[StrEnum]) -> str:

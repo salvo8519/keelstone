@@ -1,0 +1,246 @@
+{%- if use_pydantic_ai %}
+"""Pydantic AI on the turn worker (Keelstone, decision record 0006).
+
+``turn_agent`` is the agent the turn worker runs (app/worker/turn_worker.py): it runs the
+assistant (app/agents/assistant.py) for one segment of a turn and yields its AG-UI events.
+
+- **Events.** ``pydantic_ai.ui.ag_ui.AGUIEventStream`` translates the events of the library, so
+  no translation is written here. ``TurnEventStream`` changes its edges only: the run starts
+  with the event of the segment (its run, the run before it); it writes no ``RUN_FINISHED`` and
+  no ``RUN_ERROR``, which are the worker's terminal write. The library's ``RUN_ERROR`` carries
+  the text of the exception, which can hold a provider's answer or a prompt: here the error is
+  raised to the worker after the events that close what was open, and the turn ends with a
+  code.
+- **The prompt and the history** are read from PostgreSQL through the sessions of the segment:
+  the complete messages of the conversation, the last of which is the prompt of the turn. An
+  incomplete message is never among them. Attachments of a prompt are not read yet (#132).
+- **Options.** The model, the thinking effort, the knowledge bases and the language are those
+  the turn was admitted with (``TurnOptions``, whose model is one of ``AI_AVAILABLE_MODELS``);
+  the worker is told the model that ran.
+- **Tools and PostgreSQL.** A tool reads and writes PostgreSQL only through
+  ``ctx.deps.sessions``, the sessions of the segment: when the segment ends the worker
+  invalidates their connections, so a tool of a turn that timed out or was stopped writes
+  nothing. A tool that opens a connection of its own is outside that guarantee. So are the
+  memory capability of the assistant, which writes through a pool of its own
+  (app/db/memory_pool.py), the MCP toolsets and deep research, which open connections of their
+  own: the template refuses to render them with Pydantic AI (``_post_gen``), and none is given
+  to a turn here. Each needs a decision before it runs on the worker.
+- **Events a tool returns.** The library passes the AG-UI events of a tool result through
+  (``ToolReturn`` metadata, custom events of ``ctx.emit``). Here a tool result passes only the
+  result of its own call, and a custom event only as a custom event, which is not the
+  assistant's words: a tool cannot end or fail the run, put words or thinking in the answer, or overwrite
+  the result of another call. The provider's signature of a thinking or a tool call
+  (``REASONING_ENCRYPTED_VALUE``) is dropped too: the server rebuilds the history.
+- **Questions.** ``ask_user`` answers that no one can be asked until durable waits (slice 9).
+- **Usage** is metered by the model (app/agents/usage.py) under the turn the worker meters.
+"""
+
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Any
+from uuid import uuid4
+
+from ag_ui.core import (
+    BaseEvent,
+    EventType,
+    ReasoningMessageEndEvent,
+    ReasoningMessageStartEvent,
+    TextMessageEndEvent,
+    TextMessageStartEvent,
+    ToolCallResultEvent,
+)
+from pydantic_ai.exceptions import RunCancelled
+from pydantic_ai.messages import CustomEvent, FunctionToolResultEvent, OutputToolResultEvent
+from pydantic_ai.ui.ag_ui import AGUIEventStream
+
+from app.agents.assistant import Deps, get_agent
+from app.core.api_keys import PERSON, KeyScopes
+from app.core.i18n import LanguageSource, set_language
+from app.db.tenancy import current_principal
+from app.services.agent import build_message_history, load_conversation_history
+{%- if enable_rag %}
+from app.services.agent import resolve_kb_collections
+{%- endif %}
+from app.worker.turn_worker import TurnContext
+
+
+# Never written by the stream of a turn, but for its own start (``TurnEventStream``).
+WITHHELD_EVENTS = frozenset(
+    {EventType.RUN_STARTED, EventType.RUN_FINISHED, EventType.RUN_ERROR, EventType.REASONING_ENCRYPTED_VALUE}
+)
+
+
+# The messages of text and of thinking: the type of the start, of the delta and of the end, and
+# how this stream starts one (``TurnEventStream.transform_stream``).
+STARTS = {EventType.TEXT_MESSAGE_START, EventType.REASONING_MESSAGE_START}
+ENDS = {EventType.TEXT_MESSAGE_END: TextMessageEndEvent, EventType.REASONING_MESSAGE_END: ReasoningMessageEndEvent}
+DELTAS: dict[EventType, Callable[..., BaseEvent]] = {
+    EventType.TEXT_MESSAGE_CONTENT: partial(TextMessageStartEvent, role="assistant"),
+    EventType.REASONING_MESSAGE_CONTENT: partial(ReasoningMessageStartEvent, role="reasoning"),
+}
+END_OF = {EventType.TEXT_MESSAGE_CONTENT: TextMessageEndEvent, EventType.REASONING_MESSAGE_CONTENT: ReasoningMessageEndEvent}
+
+
+@dataclass
+class TurnEventStream(AGUIEventStream[Deps, str]):
+    """The AG-UI events of one segment, without the end of its run."""
+
+    turn: TurnContext = field(kw_only=True)
+    # The error that ended the run, for the caller to raise once the stream has closed.
+    error: Exception | None = field(default=None, init=False)
+
+    # The start of the run, the one run event of the stream (``transform_stream``).
+    _started: BaseEvent | None = field(default=None, init=False, repr=False)
+
+    async def transform_stream(self, *args: Any, **kwargs: Any) -> AsyncIterator[BaseEvent]:
+        """The library's events, less those this stream does not let through: a run event other
+        than its own start, which a tool can return as an AG-UI event (``ToolReturn`` metadata, a
+        custom event) to end or fail the run in the middle of it, and the provider's signature of
+        a thinking or a tool call, which no client needs: the server rebuilds the history. Each
+        message is started once, and every delta and every end falls inside its open message."""
+        started: set[str] = set()  # every message started in this stream: once each
+        open_now: dict[str, EventType] = {}  # the messages open now, by the type of their deltas
+        renamed: dict[str, str] = {}  # a message the library goes on with after its end
+        async for event in super().transform_stream(*args, **kwargs):
+            if event.type in WITHHELD_EVENTS and event is not self._started:
+                continue
+            message: str = getattr(event, "message_id", None) or ""
+            if event.type in STARTS:
+                if message in started:
+                    continue  # the library starts again a message it started (before a tool call)
+                started.add(message)
+                open_now[message] = (
+                    EventType.TEXT_MESSAGE_CONTENT
+                    if event.type == EventType.TEXT_MESSAGE_START
+                    else EventType.REASONING_MESSAGE_CONTENT
+                )
+            elif event.type in ENDS:
+                message = renamed.pop(message, message)
+                if open_now.pop(message, None) is None:
+                    continue  # the end of a start dropped above, or of a message already ended
+                event = ENDS[event.type](message_id=message, timestamp=event.timestamp)
+            elif event.type in DELTAS:
+                message = renamed.get(message, message)
+                if message not in open_now:
+                    # The library goes on with text or thinking after a part of the other kind, in
+                    # a message it never started or already ended (FunctionModel, Mistral): a
+                    # client would drop it, and so would the answer (``Transcript``). Started here,
+                    # under a new id if that one was used, and ended with the stream at the latest.
+                    if message in started:
+                        renamed[message] = message = str(uuid4())
+                    yield self._stamped(DELTAS[event.type](message_id=message))
+                    started.add(message)
+                    open_now[message] = event.type
+                event = event.model_copy(update={"message_id": message})
+            yield event
+        for message, kind in open_now.items():
+            yield self._stamped(END_OF[kind](message_id=message))
+
+    def _stamped(self, event: BaseEvent) -> BaseEvent:
+        event.timestamp = self._get_timestamp()
+        return event
+
+    async def handle_function_tool_result(self, event: FunctionToolResultEvent) -> AsyncIterator[BaseEvent]:
+        async for out in self._own_result(super().handle_function_tool_result(event), event.part.tool_call_id):
+            yield out
+
+    async def handle_output_tool_result(self, event: OutputToolResultEvent) -> AsyncIterator[BaseEvent]:
+        async for out in self._own_result(super().handle_output_tool_result(event), event.part.tool_call_id):
+            yield out
+
+    async def _own_result(self, events: AsyncIterator[BaseEvent], tool_call_id: str) -> AsyncIterator[BaseEvent]:
+        """Of the events of a tool result, the library's result of that call (the first), nothing
+        else: the library passes on the AG-UI events a tool returns (``ToolReturn`` metadata),
+        which would put text, thinking or another call's result in the answer, and a tool's words
+        are not the assistant's. The view of an MCP app (an ``ACTIVITY_SNAPSHOT`` of the type
+        ``pydantic_ai.ui._utils.MCP_APPS_UI_TYPE``, written after the result) is dropped too: the
+        template refuses the MCP client with Pydantic AI on the worker, so only a forged one could
+        come here. Let it through here, once, if that decision changes."""
+        passed = False
+        async for out in events:  # read to the end, so the library's generator closes
+            if not passed and isinstance(out, ToolCallResultEvent) and out.tool_call_id == tool_call_id:
+                passed = True
+                yield out
+
+    async def handle_custom_event(self, event: CustomEvent) -> AsyncIterator[BaseEvent]:
+        # A custom event a tool emits (``ctx.emit``) passes as a custom event only: one whose
+        # payload is another AG-UI event (text, a result, a run event) is dropped.
+        payload = event.to_payload()
+        if isinstance(payload, BaseEvent) and payload.type != EventType.CUSTOM:
+            return
+        async for out in super().handle_custom_event(event):
+            yield out
+
+    async def before_stream(self) -> AsyncIterator[BaseEvent]:
+        started = self.turn.run_started()
+        started.timestamp = self._get_timestamp()
+        self._started = started
+        yield started
+
+    async def on_error(self, error: Exception) -> AsyncIterator[BaseEvent]:
+        self.error = error
+        return
+        yield  # an async generator, as the library's is
+
+    async def on_cancelled(self, cancelled: RunCancelled) -> AsyncIterator[BaseEvent]:
+        # A run cancelled by the application (``ctx.cancel()``, a timeout of the run) is not an
+        # answer: the library ends it as a success, and the turn would store its cut text as
+        # complete. Raised to the worker as any other error.
+        self.error = cancelled
+        return
+        yield
+
+    async def after_stream(self) -> AsyncIterator[BaseEvent]:
+        return
+        yield  # the worker writes the end of the run
+
+
+async def turn_agent(turn: TurnContext) -> AsyncGenerator[BaseEvent]:
+    """Run the assistant for one segment of ``turn`` as the principal bound by the worker."""
+    principal = current_principal()
+    if principal is None:
+        raise RuntimeError("a turn runs as its principal")
+    options = turn.options
+    set_language(options.language, LanguageSource.USER)
+    history = await load_conversation_history(str(turn.conversation_id), sessions=turn.sessions)
+    if not history or history[-1]["role"] != "user":
+        raise RuntimeError("the turn has no prompt")
+    prompt = history.pop()["content"]
+    assistant = get_agent(
+        principal=KeyScopes(principal.scopes) if principal.service else PERSON,
+        model_name=options.model,
+        thinking_effort=options.thinking_effort,
+    )
+    turn.ran_model(assistant.model_name)
+    deps = Deps(user_id=str(principal.user_id) if principal.user_id else None, sessions=turn.sessions)
+{%- if enable_rag %}
+    selected = options.knowledge_base_ids
+    deps.kb_collection_names = await resolve_kb_collections(
+        str(turn.conversation_id),
+        principal.user_id,
+        override_kb_ids=[str(chosen) for chosen in selected] if selected is not None else None,
+        organization_id=str(turn.organization_id),
+        sessions=turn.sessions,
+    )
+{%- endif %}
+    stream = TurnEventStream(thread_id=str(turn.conversation_id), run_id=turn.run_id, turn=turn)
+    async with assistant.agent.run_stream_events(
+        prompt, deps=deps, message_history=build_message_history(history)
+    ) as events:
+        async for event in stream.transform_stream(events):
+            yield event
+    if stream.error is not None:
+        raise stream.error
+{%- else %}
+"""The agent the turn worker runs (Keelstone, decision record 0006).
+
+The framework of this project does not run on the turn worker yet: it keeps its turns in the
+WebSocket handler until its slice of block F, and a turn claimed by the worker fails with
+``turn_failed`` (``no_agent``).
+"""
+
+from app.worker.turn_worker import no_agent as turn_agent
+
+__all__ = ["turn_agent"]
+{%- endif %}

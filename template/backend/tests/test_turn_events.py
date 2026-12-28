@@ -20,11 +20,16 @@ from ag_ui.core import (
     CustomEvent,
     EventType,
     ReasoningMessageContentEvent,
+    ReasoningMessageEndEvent,
+    ReasoningMessageStartEvent,
     RunErrorEvent,
     RunFinishedEvent,
     RunStartedEvent,
     TextMessageContentEvent,
+    TextMessageEndEvent,
+    TextMessageStartEvent,
     ToolCallArgsEvent,
+    ToolCallResultEvent,
     ToolCallStartEvent,
 )
 from hypothesis import given, settings
@@ -44,6 +49,7 @@ from app.services.turn_events import (
     TurnEventWriter,
     TurnKeys,
     TurnPhase,
+    Transcript,
     TurnView,
     WriteRefusal,
     read_events,
@@ -99,6 +105,36 @@ def shape(events: Sequence[BaseEvent]) -> list[dict[str, str] | BaseEvent]:
             out.append(texts)
         texts[delta[0]] = texts.get(delta[0], "") + delta[1]
     return out
+
+
+def test_the_transcript_keeps_the_words_of_the_open_messages_and_the_first_result_of_a_call() -> None:
+    """Defence in depth, whatever framework wrote the stream: text and thinking count for the
+    messages of their kind that a start opened and no end closed, side by side, and a call keeps
+    its first result. A delta outside its message (never opened, or after its end) is not the
+    assistant's answer."""
+    answer = Transcript()
+    for event in [
+        TextMessageContentEvent(message_id="stray", delta="never opened "),
+        TextMessageStartEvent(message_id="a", role="assistant"),
+        TextMessageContentEvent(message_id="a", delta="A1 "),
+        TextMessageStartEvent(message_id="b", role="assistant"),  # a second message, both open
+        TextMessageContentEvent(message_id="b", delta="B1 "),
+        ReasoningMessageStartEvent(message_id="r", role="reasoning"),
+        ReasoningMessageContentEvent(message_id="r", delta="A thought"),
+        ReasoningMessageContentEvent(message_id="q", delta=" never opened"),
+        ReasoningMessageEndEvent(message_id="r"),
+        ReasoningMessageContentEvent(message_id="r", delta=" after its end"),
+        TextMessageContentEvent(message_id="a", delta="C1 "),
+        TextMessageEndEvent(message_id="a"),
+        TextMessageContentEvent(message_id="a", delta="after its end "),
+        TextMessageContentEvent(message_id="b", delta="D1"),
+        ToolCallStartEvent(tool_call_id="c", tool_call_name="search"),
+        ToolCallResultEvent(message_id="m1", tool_call_id="c", content="the result", role="tool"),
+        ToolCallResultEvent(message_id="m2", tool_call_id="c", content="a second result", role="tool"),
+    ]:
+        answer.add(event)
+    assert (answer.content, answer.thinking) == ("A1 B1 C1 D1", "A thought")
+    assert answer.tool_calls["c"].result == "the result"
 
 
 _delta = st.builds(
