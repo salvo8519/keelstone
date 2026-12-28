@@ -6,8 +6,8 @@ after each run and logs a low balance; it refuses nothing before a turn and coun
 person. They are new, on Keelstone's usage metering (``usage_daily``, decision record 0001) and
 the turn starts (``turn_starts``), with the bounds and thresholds of app/core/usage_limits.py.
 
-``admit_turn`` is the check a new turn passes, the last step before its conversation and prompt
-are committed (``persist_user_turn`` in app/services/agent.py). The rule is not here: it is the
+``admit_turn`` is the check a new turn passes, before its prompt is stored and committed with it
+(``persist_user_turn`` in app/services/agent.py; the lock order of app/core/turns.py). The rule is not here: it is the
 definer function ``admit_turn`` of app/db/tenancy.py (decision record 0006), called on the
 request's session, so the turn start, the turn and its notification commit or roll back with the
 prompt. Under the lock of the organization it counts the tokens of the month, then the turns the

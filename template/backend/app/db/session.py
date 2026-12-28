@@ -19,6 +19,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
 
 from fastapi.exceptions import RequestValidationError, WebSocketRequestValidationError
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext import asyncio as sqlalchemy_asyncio
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
@@ -160,6 +161,22 @@ async_session_maker = _request_sessions.home_maker
 _system_sessions = LoopSessions(settings.DATABASE_URL, ENGINE_SETTINGS["system"])
 system_engine = _system_sessions.engine
 system_session_maker = _system_sessions.home_maker
+
+
+def _asyncpg_dsn(url: str) -> str:
+    return make_url(url).set(drivername="postgresql").render_as_string(hide_password=False)
+
+
+def owner_dsn() -> str:
+    """Keelstone: the owner login as asyncpg takes it, for a connection outside SQLAlchemy that
+    needs the owner's rights (the rotation of the database passwords)."""
+    return _asyncpg_dsn(settings.DATABASE_URL)
+
+
+def application_dsn() -> str:
+    """Keelstone: the application login as asyncpg takes it, for a connection outside SQLAlchemy
+    that needs no right (the ``LISTEN`` of the turn worker)."""
+    return _asyncpg_dsn(settings.APP_DATABASE_URL)
 
 
 def declare_home_loop() -> None:

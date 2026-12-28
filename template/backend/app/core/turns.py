@@ -2,7 +2,8 @@
 
 The one definition: the model and its checks (app/db/models/agent_turn.py), the trigger that
 refuses any other change of status and the function that admits a turn (app/db/tenancy.py), the
-fenced writes (app/repositories/agent_turn.py) and the events of the agent read them here.
+fenced writes (app/repositories/agent_turn.py), the turn worker (app/worker/turn_worker.py) and
+the events of the agent read them here.
 """
 
 from enum import StrEnum
@@ -83,6 +84,32 @@ class MessageStatus(StrEnum):
 
     COMPLETE = "complete"
     INCOMPLETE = "incomplete"
+
+
+# The lock order of every writer of a turn and its conversation: the turn first, then the
+# conversation. The worker and the sweep lock the turn row, then store the answer, which updates
+# the conversation; a request therefore calls ``admit_turn``, which locks the open turn of the
+# conversation, before it stores the prompt, in the same transaction (``admit_prompt`` in
+# app/services/turns.py). The other order deadlocks a request with the end of a turn. An
+# admission waits for a turn that is ending for ``ADMISSION_LOCK_TIMEOUT`` at most: the row is
+# held while the final event is written to Redis, so a Redis that stalls fails the admission
+# with an error the client may retry.
+
+# The lease of a running turn, and how often its worker renews it (maintainer decision, 0006).
+TURN_LEASE_SECONDS = 30
+TURN_LEASE_RENEW_SECONDS = 10
+# The poll of a turn worker, its fallback when no notification arrives (``LISTEN`` does not work
+# behind PgBouncer in transaction mode), and how often it sweeps the expired turns.
+TURN_POLL_SECONDS = 1.0
+TURN_SWEEP_SECONDS = 5.0
+# How often the turn worker tries again to listen, when the connection cannot be opened.
+TURN_LISTEN_RETRY_SECONDS = 30.0
+# How long a run that was cancelled (the time budget, a stop) may take to end before the worker
+# ends the turn without it; an agent that ignores its cancellation is left behind, refused.
+TURN_CANCEL_GRACE_SECONDS = 5.0
+# How long the turn worker waits for Redis: beyond it a write is refused as unavailable, so a
+# Redis that does not answer never holds the lock of a turn row.
+TURN_REDIS_TIMEOUT_SECONDS = 5.0
 
 
 def sql_list(values: type[StrEnum] | frozenset[StrEnum]) -> str:
