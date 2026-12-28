@@ -120,6 +120,9 @@ EVENTS_RETENTION_SECONDS = 15 * 60
 # (app/services/turn_deletion.py): written by the deletion of an organization and the purge of an
 # account, and by the trigger of deleted turns (``TURN_KEYS_TRIGGER`` in app/db/tenancy.py).
 TURN_KEYS_REMOVAL = "turns.remove_keys"
+# The retention task deletes terminal turns this many at a time, each batch in a short
+# transaction of its own: a backlog of any size never holds its locks for long.
+TURN_RETENTION_BATCH = 1000
 
 # The lease of a running turn, and how often its worker renews it (maintainer decision, 0006).
 TURN_LEASE_SECONDS = 30

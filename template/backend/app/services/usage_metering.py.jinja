@@ -43,6 +43,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from app.core.config import settings
+from app.core.turns import TURN_RETENTION_BATCH
 from app.db.models.usage_event import (
     MODEL_LENGTH,
     PARTITIONS_AHEAD,
@@ -581,11 +582,15 @@ async def _retain(engine: AsyncEngine, today: date, kept_from: date, result: dic
         failures,
         lambda c: api_key_repo.delete_conversations_unheld_since(c, before=unheld_before),
     ) or 0
-    # Keelstone (0006, #137): the terminal turns past their retention; their messages stay.
+    # Keelstone (0006, #137): the terminal turns past their retention; their messages stay. In
+    # batches, each a step of its own, until one is not full; a batch that fails ends the step.
     finished_before = datetime.now(UTC) - timedelta(days=settings.AGENT_TURN_RETENTION_DAYS)
-    result["agent_turns_deleted"] = await _step(
-        engine, "agent turns", failures, lambda c: agent_turn_repo.delete_finished(c, before=finished_before)
-    ) or 0
+    deleted: int | None = TURN_RETENTION_BATCH
+    while deleted == TURN_RETENTION_BATCH:
+        deleted = await _step(
+            engine, "agent turns", failures, lambda c: agent_turn_repo.delete_finished(c, before=finished_before)
+        )
+        result["agent_turns_deleted"] += deleted or 0
 {%- if enable_email %}
     # Keelstone (block C, #70): the reminders of the API keys that expire soon, sent by the outbox.
     result["key_expiry_reminders"] = await _step(

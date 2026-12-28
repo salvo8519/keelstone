@@ -10,7 +10,7 @@ The keys of the event log are in Redis, which no transaction reaches: they are r
 worker once the deletion is committed, through one kind of outbox event (``TURN_KEYS_REMOVAL``).
 Its payload names organizations, whose keys are found by their namespace, and turns with their
 organization, whose keys are named. The deletion of an organization writes the first, the purge
-of an account the second for the turns it keeps, and the trigger of deleted turns
+of an account the second for its turns that may still have keys, and the trigger of deleted turns
 (``TURN_KEYS_TRIGGER`` in app/db/tenancy.py) the second for every turn deleted with its
 conversation, by a request included. Removing keys that have expired removes nothing: the
 event is delivered. A worker still writing to a cancelled turn is refused once its keys are gone.
@@ -66,11 +66,13 @@ async def forget_organizations(db: AsyncSession, organization_ids: Sequence[UUID
 
 async def forget_account(db: AsyncSession, user_id: UUID) -> None:
     """Cancel the open turns of the account about to be purged, in every conversation, and queue
-    the removal of their keys. Those in a conversation that is kept stay, cancelled and without
-    the person; the others are deleted with their conversation."""
-    cancelled = await cancel_open(db, AgentTurn.user_id == user_id)
-    if cancelled:
-        named = [[str(turn.organization_id), str(turn.id)] for turn in cancelled]
+    the removal of the keys of its turns that may still have some: those just cancelled, and
+    those that ended a moment ago. Those in a conversation that is kept stay, without the
+    person; the others are deleted with their conversation."""
+    of_account = AgentTurn.user_id == user_id
+    await cancel_open(db, of_account)
+    named = [[str(turn.organization_id), str(turn.id)] for turn in await agent_turn_repo.with_keys(db, of_account)]
+    if named:
         await enqueue(db, TURN_KEYS_REMOVAL, {"turns": named})
 
 

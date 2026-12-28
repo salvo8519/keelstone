@@ -21,7 +21,15 @@ from uuid import UUID
 from sqlalchemy import ColumnElement, Row, and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
-from app.core.turns import TERMINAL_STATUSES, TRANSITIONS, TurnErrorCode, TurnStatus, WaitKind
+from app.core.turns import (
+    EVENTS_RETENTION_SECONDS,
+    TERMINAL_STATUSES,
+    TRANSITIONS,
+    TURN_RETENTION_BATCH,
+    TurnErrorCode,
+    TurnStatus,
+    WaitKind,
+)
 from app.db.models.agent_turn import AgentTurn, AgentTurnData
 from app.db.models.conversation import Conversation
 from app.db.results import affected_rows
@@ -241,6 +249,18 @@ async def open_turns(db: AsyncSession, turns: ColumnElement[bool]) -> list[Row[A
     return list(result)
 
 
+async def with_keys(db: AsyncSession, turns: ColumnElement[bool]) -> list[Row[Any]]:
+    """The turns among ``turns`` whose keys of the event log may still exist: those that are not
+    terminal, and those that ended within the retention of the keys (the rule of
+    ``TURN_KEYS_TRIGGER`` in app/db/tenancy.py, for turns that are kept)."""
+    kept = func.now() - func.make_interval(0, 0, 0, 0, 0, 0, EVENTS_RETENTION_SECONDS)
+    query = select(AgentTurn.organization_id, AgentTurn.id).where(
+        turns, or_(AgentTurn.finished_at.is_(None), AgentTurn.finished_at > kept)
+    )
+    result: Any = await db.execute(query.order_by(AgentTurn.id))
+    return list(result)
+
+
 async def organizations_with_turns(db: AsyncSession, organization_ids: Sequence[UUID]) -> list[UUID]:
     """Those of the organizations that have a turn, in any status: the only ones that can have a
     key of the event log in Redis."""
@@ -248,13 +268,18 @@ async def organizations_with_turns(db: AsyncSession, organization_ids: Sequence[
     return list(await db.scalars(query.order_by(AgentTurn.organization_id)))
 
 
-async def delete_finished(db: AsyncSession | AsyncConnection, *, before: datetime) -> int:
-    """Delete the terminal turns that ended before ``before`` (the retention task, with
-    ``AGENT_TURN_RETENTION_DAYS``); the number deleted. Their messages stay, without the turn
-    (``ON DELETE SET NULL``): the turn first, then its messages, the order a deleted
-    conversation waits for (app/core/turns.py)."""
+async def delete_finished(
+    db: AsyncSession | AsyncConnection, *, before: datetime, limit: int = TURN_RETENTION_BATCH
+) -> int:
+    """Delete terminal turns that ended before ``before`` (the retention task, with
+    ``AGENT_TURN_RETENTION_DAYS``), ``limit`` of them at most; the number deleted, so the caller
+    goes on while a batch is full. Their messages stay, without the turn (``ON DELETE SET
+    NULL``): the turn first, then its messages, the order a deleted conversation waits for
+    (app/core/turns.py). A turn another transaction holds (a deletion in progress) is left to it."""
     finished = AgentTurn.status.in_([status.value for status in TERMINAL_STATUSES])
-    return affected_rows(await db.execute(delete(AgentTurn).where(finished, AgentTurn.finished_at < before)))
+    batch = select(AgentTurn.id).where(finished, AgentTurn.finished_at < before).limit(limit)
+    batch = batch.with_for_update(skip_locked=True)
+    return affected_rows(await db.execute(delete(AgentTurn).where(AgentTurn.id.in_(batch))))
 
 
 async def expired(
