@@ -72,6 +72,9 @@ class AdmissionRefusal(StrEnum):
 # An idempotency key is kept this long, for its principal and organization.
 IDEMPOTENCY_KEY_HOURS = 24
 IDEMPOTENCY_KEY_LENGTH = 255
+# The knowledge bases a turn may name (``TurnOptions.knowledge_base_ids``): a bound on what a
+# request stores and what its run searches.
+TURN_KNOWLEDGE_BASES_MAX = 100
 # The channel of the notification of an admitted turn; its payload is the turn id and nothing else.
 TURN_NOTIFY_CHANNEL = "keelstone_turns"
 # The advisory lock that serialises the admissions of one organization (prefix, then its id), and
@@ -204,7 +207,8 @@ class TurnOptions(BaseModel):
 
     model: str | None = None
     thinking_effort: ThinkingEffort | None = None
-    knowledge_base_ids: list[uuid.UUID] | None = None  # None: those of the conversation
+    # None: those of the conversation.
+    knowledge_base_ids: list[uuid.UUID] | None = Field(default=None, max_length=TURN_KNOWLEDGE_BASES_MAX)
     language: str | None = None
     # The W3C trace context of the request that admitted the turn: its span continues that trace.
     trace_context: dict[str, str] = Field(default_factory=dict)
@@ -219,14 +223,17 @@ class TurnOptions(BaseModel):
 
 
 def request_hash(conversation_id: uuid.UUID, content: str, options: TurnOptions) -> str:
-    """What an idempotency key is compared with (``agent_turns.request_hash``): the SHA-256 of the
-    conversation, the prompt and the options of a request, without its trace context, which is
-    new with every request. The same key with another request is ``idempotency_key_reused``."""
-    body = {
-        "conversation_id": str(conversation_id),
-        "content": content,
-        "options": options.model_dump(mode="json", exclude={"trace_context"}),
-    }
+    """What an idempotency key is compared with (``agent_turns.request_hash``): the SHA-256 of
+    what a request asks, the conversation, the prompt, the model, the thinking effort and the set
+    of knowledge bases (sorted, without repeats). Not covered: the language and the trace context,
+    which a resend of the same prompt may change (the interface switched to another language, a
+    new trace with every request) and which do not change what is asked; the replay returns the
+    turn already admitted, with the options it was admitted with. The same key with another
+    request is ``idempotency_key_reused``."""
+    asked = options.model_dump(mode="json", exclude={"language", "trace_context"})
+    if options.knowledge_base_ids is not None:
+        asked["knowledge_base_ids"] = sorted({str(base) for base in options.knowledge_base_ids})
+    body = {"conversation_id": str(conversation_id), "content": content, "options": asked}
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 

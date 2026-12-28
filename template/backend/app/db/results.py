@@ -23,6 +23,8 @@ CHARACTER_NOT_IN_REPERTOIRE = "22021"
 # A statement stopped by lock_timeout (lock_not_available) or by statement_timeout (query_canceled).
 LOCK_NOT_AVAILABLE = "55P03"
 QUERY_CANCELED = "57014"
+# A row that references one that no longer exists (deleted by a transaction committed meanwhile).
+FOREIGN_KEY_VIOLATION = "23503"
 
 
 def sqlstate(error: BaseException) -> str | None:
@@ -39,3 +41,9 @@ def refused_by_database(error: BaseException) -> bool:
 def unstorable_text(error: BaseException) -> bool:
     """Whether the database refused a text it cannot hold (a NUL character): the client's error."""
     return sqlstate(error) == CHARACTER_NOT_IN_REPERTOIRE
+
+
+def references_deleted_row(error: BaseException) -> bool:
+    """Whether a statement referenced a row that no longer exists (a foreign key violation): a
+    conversation deleted while a turn was admitted in it, for instance."""
+    return sqlstate(error) == FOREIGN_KEY_VIOLATION

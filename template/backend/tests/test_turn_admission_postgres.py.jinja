@@ -24,7 +24,16 @@ from sqlalchemy.exc import DBAPIError
 from app.core import usage_limits as limits
 from app.core.api_keys import Scope, effective_scopes
 from app.core.config import settings
-from app.core.turns import IDEMPOTENCY_KEY_HOURS, IDEMPOTENCY_KEY_LENGTH, TURN_NOTIFY_CHANNEL, AdmissionRefusal, TurnOptions, TurnStatus, WaitKind
+from app.core.turns import (
+    IDEMPOTENCY_KEY_HOURS,
+    IDEMPOTENCY_KEY_LENGTH,
+    TURN_KNOWLEDGE_BASES_MAX,
+    TURN_NOTIFY_CHANNEL,
+    AdmissionRefusal,
+    TurnOptions,
+    TurnStatus,
+    WaitKind,
+)
 from app.db.models.api_key import ApiKey, usable_key_sql
 from app.db.tenancy import (
     ROTATED_LINEAGE_SETTING,
@@ -476,6 +485,8 @@ async def test_a_refused_turn_leaves_an_untitled_conversation_as_it_was_and_an_a
 # --- The durable admission of a chat prompt (#132) -------------------------------------------
 
 CHAT_WRITTEN = ("conversations", *WRITTEN)
+# How long a test waits for a statement to queue behind a lock it arranged.
+LOCK_WAIT_SECONDS = 10.0
 # A span of the request that admits a turn: its W3C context is what the turn continues.
 REQUEST_SPAN = SpanContext(trace_id=0x5CE0E9A56015FEC5AADFA328AE398115, span_id=0xD7AD6B7169203331, is_remote=False,
                            trace_flags=TraceFlags(TraceFlags.SAMPLED))
@@ -597,4 +608,64 @@ async def test_an_idempotency_key_is_accepted_only_for_an_existing_conversation(
     assert (await chat.refused(world.owner, "hello", conversation, model=NOT_OFFERED)).code == codes.MODEL_NOT_AVAILABLE
     assert (await chat.refused(world.owner, "", conversation)).code == codes.EMPTY_MESSAGE
     assert await chat.written() == [1, 0, 0, 0, 0]
+
+
+async def test_a_resend_in_another_language_or_with_the_bases_in_another_order_returns_its_turn(
+    world: World, chat: Chat
+) -> None:
+    """The hash covers what is asked: the set of knowledge bases, not their order, and not the
+    language of the interface that sends the prompt again."""
+    conversation = await world.conversation(world.owner)
+    first_base, second_base = uuid.uuid4(), uuid.uuid4()
+    first = await chat.admit(world.owner, "hello", conversation, idempotency_key="k",
+                             knowledge_base_ids=[first_base, second_base], language="en")
+    for bases, language in (([second_base, first_base], "en"), ([first_base, second_base, first_base], "it")):
+        again = await chat.admit(world.owner, "hello", conversation, idempotency_key="k",
+                                 knowledge_base_ids=bases, language=language)
+        assert (again.turn_id, again.replayed) == (first.turn_id, True), (bases, language)
+    other = await chat.refused(world.owner, "hello", conversation, idempotency_key="k", knowledge_base_ids=[first_base])
+    assert other.code == chat.service.AgentError.IDEMPOTENCY_KEY_REUSED, "another set of bases is another request"
+    assert await chat.written() == [1, 1, 1, 1, 1]
+
+
+async def test_a_conversation_deleted_during_the_admission_is_not_available(
+    world: World, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleted after its resolution, the deletion committed while the admission writes the turn
+    (its foreign key waits for the deletion, then fails): a resend would be refused the same way,
+    so the client is not told to try again (``turn_failed``)."""
+    import time
+
+    conversation = await world.conversation(world.owner)
+    admit_prompt = chat.service.admit_prompt
+
+    async def deleted_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        async with world.db.system() as deletion:
+            await deletion.execute(text("DELETE FROM conversations WHERE id = :c"), {"c": conversation})
+            admission = asyncio.ensure_future(admit_prompt(*args, **kwargs))
+            deadline = time.monotonic() + LOCK_WAIT_SECONDS
+            while not admission.done() and not (await world.sql(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            ))[0][0]:
+                assert time.monotonic() < deadline, "the admission never waited for the deletion"
+                await asyncio.sleep(0.05)
+            await deletion.commit()
+        return await admission
+
+    monkeypatch.setattr(chat.service, "admit_prompt", deleted_meanwhile)
+    refusal = await chat.refused(world.owner, "hello", conversation)
+    assert refusal.code == chat.service.AgentError.CONVERSATION_NOT_AVAILABLE
+    assert await chat.written() == [0, 0, 0, 0, 0]
+
+
+async def test_a_turn_names_a_bounded_number_of_knowledge_bases(world: World, chat: Chat) -> None:
+    bases = [uuid.uuid4() for _ in range(TURN_KNOWLEDGE_BASES_MAX + 1)]
+    with pytest.raises(ValidationError):
+        TurnOptions(knowledge_base_ids=bases)
+    refusal = await chat.refused(world.owner, "hello", knowledge_base_ids=bases)
+    assert (refusal.code, refusal.values) == (
+        chat.service.AgentError.TOO_MANY_KNOWLEDGE_BASES, {"max_count": str(TURN_KNOWLEDGE_BASES_MAX)}
+    )
+    admitted = await chat.admit(world.owner, "hello", knowledge_base_ids=bases[:-1])
+    assert admitted.turn_id is not None, "the limit itself is accepted"
 {%- endif %}
