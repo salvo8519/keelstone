@@ -99,7 +99,9 @@ async def publish_statuses(events: Iterable[StatusEvent]) -> None:
     if not batch:
         return
     try:
-        client = aioredis.from_url(f"redis://{settings.REDIS_HOST}:{settings.REDIS_PORT}/{settings.REDIS_DB}")  # type: ignore[no-untyped-call]
+        # Keelstone: REDIS_URL, with the password; the URL built here had none, so a worker could
+        # not publish to a Redis that requires one.
+        client = aioredis.from_url(settings.REDIS_URL)  # type: ignore[no-untyped-call]
         try:
             for event in batch:
                 await client.publish(

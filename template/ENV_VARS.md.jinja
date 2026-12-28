@@ -133,7 +133,13 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 |---|---|---|---|
 | `REDIS_HOST` | optional | `localhost` | Redis host; used by{% if enable_caching %} cache,{% endif %}{% if use_celery %} Celery broker,{% endif %}{% if enable_rate_limiting %} rate-limiter,{% endif %} session store |
 | `REDIS_PORT` | optional | `6379` | Redis port |
-| `REDIS_PASSWORD` | optional | — | Redis password |
+| `REDIS_PASSWORD` | optional | — | Redis password. The settings encode it in every Redis URL, so any character works; the production Compose Valkey accepts only `{{ redis_password_characters }}` (`openssl rand -hex 32`) |
+{%- if use_celery %}
+| `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND` | optional | built from `REDIS_*`, database 0 | Left unset, the settings build them from `REDIS_HOST`, `REDIS_PORT` and `REDIS_PASSWORD`, with the password encoded; set them only for a broker other than that Redis |
+{%- endif %}
+{%- if use_taskiq %}
+| `TASKIQ_BROKER_URL`, `TASKIQ_RESULT_BACKEND` | optional | built from `REDIS_*`, database 1 | Left unset, the settings build them from `REDIS_HOST`, `REDIS_PORT` and `REDIS_PASSWORD`, with the password encoded; set them only for a broker other than that Redis |
+{%- endif %}
 | `REDIS_DB` | optional | `0` | Redis database number |
 {%- if enable_rate_limiting %}
 | `RATE_LIMITS_DISABLED` | optional | `false` | `true` switches every rate limit off, for an end-to-end test run (`frontend/tests`) on a developer's machine or a CI runner; refused in staging and production, accepted with `ENVIRONMENT` `local` or `development`: a development server reachable from a network runs with staging settings or leaves it unset |
@@ -237,6 +243,16 @@ Documents and chat files are stored objects (see `docs/en/concepts/document-stor
 | `GARAGE_RPC_SECRET` | Compose production | — | Secret of the Garage service (`openssl rand -hex 32`); `cmd garage-bootstrap` refuses a weak one in staging and production |
 | `GARAGE_ADMIN_TOKEN` | Compose production | — | Administration token of Garage, used by `cmd garage-bootstrap`, which refuses a weak one in staging and production |
 {%- endif %}
+
+## Compose stacks (read by Compose, not by the application)
+
+Compose reads these when it renders a stack: from the shell or the `.env` file next to the
+Compose files for `make dev` and `docker compose`, from `backend/.env` for `make prod` (it passes
+`--env-file backend/.env`), and from `.env.prod-local` for `make prod-local`.
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `VALKEY_MAXMEMORY` | optional | `{{ valkey_maxmemory_mb }}mb` | Memory limit of Valkey, which runs with `{{ valkey_eviction_policy }}`; size it in `docs/en/concepts/turn-worker.md` (Valkey) |
 
 {%- if use_frontend %}
 

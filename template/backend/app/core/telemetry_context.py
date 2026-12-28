@@ -261,12 +261,16 @@ def _tracer() -> trace.Tracer:
 
 
 @contextmanager
-def agent_turn() -> Generator[str]:
-    """One turn of an agent: a new turn id in the context and a span around the turn."""
-    turn_id = str(uuid4())
+def agent_turn(turn_id: str | None = None, trace_context: Mapping[str, str] | None = None) -> Generator[str]:
+    """One turn of an agent: its turn id in the context and a span around the turn. A turn
+    bound to its connection gets a new id; a durable turn (decision record 0006) names its own,
+    and its span continues the trace of the request that admitted it (``trace_context``, a W3C
+    carrier), or starts a trace of its own."""
+    turn_id = turn_id or str(uuid4())
     token = _context.set(replace(_context.get(), turn_id=turn_id))
     try:
-        with _tracer().start_as_current_span(TURN_SPAN):
+        parent = _propagator.extract(trace_context) if trace_context else None
+        with _tracer().start_as_current_span(TURN_SPAN, context=parent):
             yield turn_id
     finally:
         _context.reset(token)

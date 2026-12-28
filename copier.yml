@@ -541,6 +541,36 @@ qdrant_uid:
   # stack hands the storage volume to it before Qdrant starts.
   default: 1000
 
+valkey_maxmemory_mb:
+  type: int
+  when: false
+  # Single source of the default memory limit of Valkey in the Compose stacks (VALKEY_MAXMEMORY
+  # overrides it), with the noeviction policy (record 0006, Memory). Below the 256M of the
+  # production container, which also holds the process and its client buffers.
+  default: 192
+
+valkey_maxmemory:
+  type: str
+  when: false
+  # Single source of the memory limit of Valkey as the Compose stacks read it (interpolation).
+  default: "${VALKEY_MAXMEMORY:-{{ valkey_maxmemory_mb }}mb}"
+
+valkey_eviction_policy:
+  type: str
+  when: false
+  # Single source of the policy of the Compose stacks and of the one a deployed turn worker
+  # requires (app/services/stream_memory.py): a full instance refuses writes and evicts nothing.
+  default: noeviction
+
+redis_password_characters:
+  type: str
+  when: false
+  # Single source of the characters the production Compose Valkey accepts in REDIS_PASSWORD: it
+  # writes the password in its configuration file, and Compose puts it as it is in the broker
+  # URLs of that stack. URL-safe characters (RFC 3986, unreserved), as `openssl rand -hex 32`
+  # gives. The settings accept any character: they encode it (redis_url).
+  default: "A-Za-z0-9._~-"
+
 qdrant_health_check:
   type: str
   when: false

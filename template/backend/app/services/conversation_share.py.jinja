@@ -251,6 +251,7 @@ class ConversationShareService:
                         "id": str(m.id),
                         "role": m.role,
                         "content": m.content,
+                        "status": m.status,
                         "created_at": m.created_at.isoformat() if m.created_at else None,
                     }
                     for m in (conv.messages or [])

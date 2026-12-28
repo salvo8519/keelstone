@@ -188,7 +188,10 @@ security, which today refuses a turn the database refuses).
 - **Protocol.** The events are those of 0002. A segment is one AG-UI run: its `runId` is new,
   its `parentRunId` is the run of the previous segment, `threadId` is the conversation, and the
   turn id, the segment and the sequence number are in the event metadata. This amends 0002,
-  where the run was the turn.
+  where the run was the turn. Precision (#130): the `runId` is a version 5 UUID of the turn id
+  and the segment number, so the `parentRunId` is computed and no run id is stored. A run id
+  is an identifier, not a secret: whoever may read a turn may compute it. The metadata keys
+  are `turnId`, `segment` and `seq`.
 - **Keys**, all under `agent:{<organization>:turn:<turn>}:`: `events` (the stream), `owner`,
   `seq` and `cancel`. The braces are a hash tag: the keys of a turn share one slot, so the
   script also runs on a Redis Cluster.
@@ -229,10 +232,19 @@ security, which today refuses a turn the database refuses).
   terminal event was never written still expire. The worker takes the keys right after its
   claim.
 - **Memory.** Valkey runs with a memory limit and the `noeviction` policy. A full instance
-  refuses new writes and evicts nothing, so sessions and rate limit counters are kept and a
-  turn completes without a live view; its answer is in PostgreSQL. A stream that is missing
-  for any other reason (an expiry, a restart without persistence) gives subscribers
-  `keelstone.resync`. The operations page states the sizing.
+  evicts nothing and refuses every command that needs memory (`ZADD`, `SET NX EX`, `LPUSH`,
+  the stream writes) with `OOM`: sign-in and re-authentication answer `503` (their rate limit
+  fails closed) while other routes pass uncounted; refresh-token rotation and sign-out answer
+  `503` `SESSION_STORE_UNAVAILABLE`; tasks cannot be queued (the broker, the result backend and
+  ARQ share the instance); the cache writes nothing; a running turn completes without a live
+  view, its answer in PostgreSQL, and its subscribers resync. A stream that is missing for any
+  other reason (an expiry, a restart without persistence) gives subscribers
+  `keelstone.resync`. A deployed turn worker refuses to start on a policy other than
+  `noeviction` and on `maxmemory 0` (no limit, Valkey's default: the instance would grow until
+  the out-of-memory killer ends it); managed services that default to `volatile-lru`
+  (ElastiCache, Azure, Memorystore) need their parameter group changed. The operations page
+  states the sizing: streams, sessions and counters, task queues and results, the cache, and
+  the fork of the RDB snapshots within the container's memory.
 - **Persisted or streamed.** PostgreSQL holds the prompt, the turn, the final or incomplete
   answer with its tool calls, thinking and citations, the wait data and the usage events.
   Deltas and lifecycle events are only streamed.

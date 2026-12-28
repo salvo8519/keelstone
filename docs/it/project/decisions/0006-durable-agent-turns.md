@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: 6fb00489ab71
+source_hash: 5e7bcd0a9f8f
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -212,7 +212,11 @@ scritto sotto row level security, che oggi rifiuta un turno che il database rifi
 - **Protocollo.** Gli eventi sono quelli della 0002. Un segmento è una run AG-UI: il suo
   `runId` è nuovo, il suo `parentRunId` è la run del segmento precedente, `threadId` è la
   conversazione, e l'id del turno, il segmento e il numero di sequenza sono nei metadati
-  dell'evento. Questo modifica la 0002, dove la run era il turno.
+  dell'evento. Questo modifica la 0002, dove la run era il turno. Precisazione (#130): il
+  `runId` è un UUID versione 5 dell'id del turno e del numero del segmento, quindi il
+  `parentRunId` si calcola e nessun run id viene salvato. Un run id è un identificatore, non un
+  segreto: chi può leggere un turno può calcolarlo. Le chiavi dei metadati sono `turnId`,
+  `segment` e `seq`.
 - **Chiavi**, tutte sotto `agent:{<organization>:turn:<turn>}:`: `events` (il flusso), `owner`,
   `seq` e `cancel`. Le parentesi graffe sono un hash tag: le chiavi di un turno stanno in un solo
   slot, quindi lo script gira anche su un Redis Cluster.
@@ -257,10 +261,21 @@ scritto sotto row level security, che oggi rifiuta un turno che il database rifi
   il cui evento terminale non è mai stato scritto scadono comunque. Il worker prende le chiavi
   subito dopo la presa in carico.
 - **Memoria.** Valkey gira con un limite di memoria e la policy `noeviction`. Un'istanza piena
-  rifiuta le nuove scritture e non elimina nulla: sessioni e contatori dei limiti di frequenza
-  restano, e un turno si completa senza vista dal vivo; la sua risposta è in PostgreSQL. Un
-  flusso che manca per un altro motivo (una scadenza, un riavvio senza persistenza) dà ai
-  sottoscrittori `keelstone.resync`. La pagina operativa indica il dimensionamento.
+  non elimina nulla e rifiuta ogni comando che richiede memoria (`ZADD`, `SET NX EX`, `LPUSH`,
+  le scritture dei flussi) con `OOM`: accesso e nuova autenticazione rispondono `503` (il loro
+  limite di frequenza fallisce in modo chiuso) mentre le altre route passano senza essere
+  contate; la rotazione dei refresh token e l'uscita rispondono `503`
+  `SESSION_STORE_UNAVAILABLE`; i task non possono essere accodati (broker, backend dei
+  risultati e ARQ condividono l'istanza); la cache non scrive nulla; un turno in esecuzione si
+  completa senza vista dal vivo, con la risposta in PostgreSQL, e i suoi sottoscrittori si
+  risincronizzano. Un flusso che manca per un altro motivo (una scadenza, un riavvio senza
+  persistenza) dà ai sottoscrittori `keelstone.resync`. Un worker dei turni in deploy rifiuta
+  di avviarsi con una policy diversa da `noeviction` e con `maxmemory 0` (nessun limite, il
+  valore predefinito di Valkey: l'istanza crescerebbe finché l'out-of-memory killer la
+  termina); i servizi gestiti con `volatile-lru` predefinito (ElastiCache, Azure, Memorystore)
+  richiedono una modifica del parameter group. La pagina operativa indica il dimensionamento:
+  flussi, sessioni e contatori, code e risultati dei task, la cache, e il fork degli snapshot
+  RDB entro la memoria del container.
 - **Salvato o solo trasmesso.** PostgreSQL tiene il prompt, il turno, la risposta finale o
   incompleta con le sue chiamate a strumenti, il ragionamento e le citazioni, i dati
   dell'attesa e gli eventi di utilizzo. I delta e gli eventi del ciclo di vita sono solo

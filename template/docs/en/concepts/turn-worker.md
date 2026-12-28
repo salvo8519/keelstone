@@ -39,7 +39,8 @@ The defaults are in the [settings reference](../reference/settings.md).
 
 A deploy or a stop waits for the running turns. The grace period of the worker,
 `stop_grace_period` in Compose and `terminationGracePeriodSeconds` in Kubernetes, is the time
-budget plus the cancel grace plus a margin for the second wait and the last writes. A turn still running when it ends is stopped with the process, and the sweep
+budget plus the cancel grace plus a margin for the second wait and the last writes. A turn
+still running when it ends is stopped with the process, and the sweep
 ends it as `turn_interrupted`.
 
 The manifests set `AGENT_TURN_TIME_BUDGET_SECONDS` on the worker next to its grace period. To
@@ -58,6 +59,51 @@ change the budget, change both together in `docker-compose.yml`, `docker-compose
   workers are supported by the design, not by the default manifests.
 - **PgBouncer.** `LISTEN` does not work behind PgBouncer in transaction mode. The poll does: a
   new turn is claimed within one second.
+
+## Valkey
+
+One Valkey instance holds the event streams of the turns, the sessions and the rate limit
+counters of the API, the queue of the task backend and its results, and the cache.
+
+- **Limit and policy.** The Compose stacks run Valkey with a memory limit (`VALKEY_MAXMEMORY`,
+  default and where Compose reads it in `ENV_VARS.md`) and `maxmemory-policy noeviction`.
+- **A full instance** evicts nothing and refuses every command that needs memory (`ZADD`,
+  `SET NX EX`, `LPUSH` and the stream writes) with an `OOM` error. Then:
+  - sign-in and re-authentication answer `503`: their rate limit fails closed; other routes pass
+    without being counted;
+  - refresh-token rotation and sign-out answer `503` `SESSION_STORE_UNAVAILABLE`;
+  - tasks cannot be queued: the broker, the result backend and ARQ share the instance;
+  - the cache writes nothing;
+  - the event log refuses the writes of running turns, which complete and are stored in
+    PostgreSQL; their subscribers reload the conversation (`keelstone.resync`).
+
+  A policy that evicts would instead drop keys at random: those of running turns, sessions and
+  counters.
+- **The start check.** The worker reads `INFO memory`. A deployed worker refuses to start with a
+  policy other than `noeviction`, and with `maxmemory 0`: without a limit `noeviction` never
+  applies, and the instance grows until the out-of-memory killer ends it and every key is lost.
+  `maxmemory 0` is Valkey's default, so a Valkey started without a configuration is refused. A
+  wrong password or a refused connection is refused too: it is a configuration error. A
+  missing or unreadable answer is logged as a warning (`stream_memory_unknown`), and a
+  development worker only warns (`stream_memory_evicts`, `stream_memory_unlimited`,
+  `stream_memory_unreachable`).
+- **Managed services.** ElastiCache, Azure Cache for Redis and Memorystore default to
+  `volatile-lru`: a deployed worker refuses them until the parameter group (or its equivalent)
+  sets `noeviction`.
+- **Kubernetes.** The manifests do not run Valkey: give the instance you run, or the managed
+  service, a memory limit and `noeviction` (see the comment of the ConfigMap).
+- **Sizing.** Add up:
+  - the event streams: a stream lives while its turn runs and for 15 minutes after it ends or
+    waits; its size is about the text of the answer plus a few hundred bytes per event (its
+    metadata), and a turn writes at most 20 delta events a second. Count the turns of 15
+    minutes at your peak;
+  - the sessions and the rate limit counters;
+  - the queued tasks, their results until they expire, and the cache.
+
+  Keep the limit well below the memory of the container: Valkey forks for its RDB snapshots,
+  and the copy-on-write pages of the fork count against the same container (256M in the
+  production stack). Measure a real stream with
+  `MEMORY USAGE agent:{<organization>:turn:<turn>}:events` and the instance with `INFO memory`.
 
 ## Secrets
 
@@ -88,6 +134,23 @@ or the OAuth and single sign-on client secrets (`OIDC_PROVIDERS`).
 
 `backend/tests/test_turn_worker_deployment.py` compares every manifest with the list, and the
 settings that the code of the worker reads with the list.
+
+## Incomplete messages
+
+A turn that fails or is stopped keeps the text it produced as an incomplete message. The reader
+sees it; it is never sent to a model as history.
+
+- **Where the API says so.** Every response that returns a message carries `status`, `complete`
+  or `incomplete`: the messages of `GET /api/v1/conversations/{id}` and
+  `GET /api/v1/conversations/{id}/messages`, the answer of
+  `POST /api/v1/conversations/{id}/messages`, the latest message in the administrator's list of
+  conversations, and the messages of a public link (`GET /api/v1/conversations/shared/{token}`).
+- **The export.** `GET /api/v1/conversations/export` carries `status` on each message too. The
+  API contract does not show it: the export is described there as a list of free-form objects.
+- **A client that rebuilds a history**, to send it to a model of its own or to another system,
+  leaves the messages whose `status` is `incomplete` out: their text was cut.
+- **Compatibility.** The field is optional in the contract and defaults to `complete`. A client
+  generated before it reads the same responses and ignores the field.
 
 ## Known limits
 

@@ -142,6 +142,9 @@ class ConversationService:
                         "id": str(m.id),
                         "role": m.role,
                         "content": m.content,
+                        # Keelstone (0006): an incomplete message is marked, so that whoever
+                        # rebuilds a history from the export leaves it out.
+                        "status": m.status,
                         "created_at": m.created_at.isoformat() if m.created_at else None,
                         "model_name": m.model_name,
                         "tokens_used": m.tokens_used,
