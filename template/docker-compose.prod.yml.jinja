@@ -305,8 +305,8 @@ services:
     # in `docker inspect`. The health check reads it into REDISCLI_AUTH for the same reason.
     # The same file sets the memory limit (VALKEY_MAXMEMORY) and no eviction (record 0006,
     # Memory): a full instance refuses new writes and keeps every key. A password outside the
-    # characters of redis_password_characters (copier.yml) stops the start: the application puts
-    # it unquoted in its Redis URL.
+    # characters of redis_password_characters (copier.yml) stops the start: this file and the
+    # broker URLs of this stack carry it as it is.
     command:
       - sh
       - -c

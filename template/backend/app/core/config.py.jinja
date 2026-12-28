@@ -123,9 +123,16 @@ SECRETS_WHEN_DEPLOYED = (
     # reads it, so a deployed environment needs one (Prometheus sends it as a bearer token).
     "PROMETHEUS_AUTH_TOKEN",
 )
-# Keelstone: the characters a REDIS_PASSWORD may hold where deployed (redis_password_characters of
-# copier.yml): REDIS_URL carries it unquoted, and the production Valkey refuses any other.
-REDIS_PASSWORD_CHARACTERS = "{{ redis_password_characters }}"
+
+
+def redis_url(host: str, port: int, db: int, password: str | None) -> str:
+    """Keelstone: the one place that builds a Redis URL from its parts (REDIS_URL, the broker and
+    result URLs of the task queue). The password is percent-encoded: the token of a managed
+    service may hold characters (@ : / % # or a space) that would otherwise change the URL."""
+    auth = f":{quote(password, safe='')}@" if password else ""
+    return f"redis://{auth}{host}:{port}/{db}"
+
+
 # Keelstone: the processes of the application, named by the manifests in APP_PROCESS.
 AppProcess = Literal["api", "turn_worker"]
 # Keelstone: the secrets the turn worker receives (turn_worker_secrets of copier.yml; record 0006,
@@ -519,10 +526,8 @@ class Settings(BaseSettings):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def REDIS_URL(self) -> str:
-        """Build Redis connection URL."""
-        if self.REDIS_PASSWORD:
-            return f"redis://:{self.REDIS_PASSWORD}@{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
-        return f"redis://{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
+        """Build Redis connection URL (redis_url: the password percent-encoded)."""
+        return redis_url(self.REDIS_HOST, self.REDIS_PORT, self.REDIS_DB, self.REDIS_PASSWORD)
 {%- endif %}
 
 {%- if enable_rate_limiting %}
@@ -543,6 +548,23 @@ class Settings(BaseSettings):
 
     TASKIQ_BROKER_URL: str = "redis://localhost:6379/1"
     TASKIQ_RESULT_BACKEND: str = "redis://localhost:6379/1"
+{%- endif %}
+{%- if use_celery or use_taskiq %}
+
+    @model_validator(mode="after")
+    def derive_task_queue_urls(self) -> "Settings":
+        """Keelstone: a broker or result URL that is not set is built from the REDIS_* settings
+        (redis_url), so a password with any character reaches it encoded; Celery on database 0,
+        Taskiq on 1. A URL that is set is used as it is."""
+        for name, db in (
+            ("CELERY_BROKER_URL", 0),
+            ("CELERY_RESULT_BACKEND", 0),
+            ("TASKIQ_BROKER_URL", 1),
+            ("TASKIQ_RESULT_BACKEND", 1),
+        ):
+            if name in type(self).model_fields and name not in self.model_fields_set:
+                setattr(self, name, redis_url(self.REDIS_HOST, self.REDIS_PORT, db, self.REDIS_PASSWORD))
+        return self
 {%- endif %}
 
 {%- if use_arq %}
@@ -1186,12 +1208,6 @@ class Settings(BaseSettings):
             weak.append("DATA_ENCRYPTION_KEYS")
         if weak:
             raise ValueError(f"{', '.join(weak)} {WEAK_SECRET_RULE} in {self.ENVIRONMENT} (openssl rand -hex 32)")
-        redis_password = getattr(self, "REDIS_PASSWORD", None)
-        if redis_password and not re.fullmatch(f"[{REDIS_PASSWORD_CHARACTERS}]+", redis_password):
-            raise ValueError(
-                f"REDIS_PASSWORD may hold only the characters {REDIS_PASSWORD_CHARACTERS} in {self.ENVIRONMENT}: "
-                "REDIS_URL carries it unquoted (openssl rand -hex 32)"
-            )
         if self.DEBUG:
             raise ValueError(f"DEBUG must be false in {self.ENVIRONMENT}")
         if getattr(self, "RATE_LIMITS_DISABLED", False):

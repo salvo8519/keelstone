@@ -565,10 +565,10 @@ valkey_eviction_policy:
 redis_password_characters:
   type: str
   when: false
-  # Single source of the characters a REDIS_PASSWORD may hold: the settings put it unquoted in
-  # REDIS_URL and the production Valkey writes it in its configuration file, so only URL-safe
-  # characters (RFC 3986, unreserved), as `openssl rand -hex 32` gives. A regular expression
-  # class, read by the settings and the production Valkey command.
+  # Single source of the characters the production Compose Valkey accepts in REDIS_PASSWORD: it
+  # writes the password in its configuration file, and Compose puts it as it is in the broker
+  # URLs of that stack. URL-safe characters (RFC 3986, unreserved), as `openssl rand -hex 32`
+  # gives. The settings accept any character: they encode it (redis_url).
   default: "A-Za-z0-9._~-"
 
 qdrant_health_check:

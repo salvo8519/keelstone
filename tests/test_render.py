@@ -1093,50 +1093,38 @@ def test_kubernetes_volumes_exist_and_fit_their_access_mode(render: Render, case
     assert mounted, "the backend keeps its avatars on a volume"
 
 
-BROKER_URLS = {
-    "celery": ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND"),
-    "taskiq": ("TASKIQ_BROKER_URL", "TASKIQ_RESULT_BACKEND"),
-}
-
-
 @pytest.mark.parametrize("task_backend", ["taskiq", "celery", "arq"])
-def test_kubernetes_broker_urls_carry_the_redis_password(render: Render, task_backend: str) -> None:
-    """Broker URLs are built in each pod from the Secret's password, never kept without it.
-
-    ARQ reads host, port and password separately (ARQ_REDIS_PASSWORD in the Secret).
-    """
+def test_kubernetes_task_queues_reach_redis_through_the_settings(
+    render: Render, task_backend: str
+) -> None:
+    """No Redis URL is written in the manifests: the settings build the broker and result URLs
+    from REDIS_HOST and REDIS_PORT (config map) and REDIS_PASSWORD (Secret), with the password
+    percent-encoded (redis_url). A URL built here would carry a managed service's token as it is.
+    ARQ reads its password apart, from the same key of the Secret."""
     project = render({"project_name": "acme_service", "task_backend": task_backend})
     kubernetes = project / "kubernetes"
-    config = _documents(kubernetes / "configmap.yaml")[0]["data"]
-    assert not [key for key in config if key.endswith(("_BROKER_URL", "_RESULT_BACKEND"))]
-    assert not [value for value in config.values() if "redis://" in str(value)]
+    for name in ("configmap.yaml", "deployment.yaml"):
+        assert "redis://" not in (kubernetes / name).read_text(encoding="utf-8"), name
+    config = _documents(kubernetes / "configmap.yaml")[0]
     secret = _documents(kubernetes / "secret.yaml")[0]
-    names = BROKER_URLS.get(task_backend, ())
+    assert {"REDIS_HOST", "REDIS_PORT"} <= set(config["data"])
+    assert "REDIS_PASSWORD" in secret["stringData"]
+    secret_ref = {"name": secret["metadata"]["name"], "key": "REDIS_PASSWORD"}
     for deployment in _deployments(kubernetes):
-        env = deployment["spec"]["template"]["spec"]["containers"][0].get("env", [])
-        defined: dict[str, int] = {entry["name"]: n for n, entry in enumerate(env)}
-        for n, entry in enumerate(env):
-            for reference in re.findall(r"\$\((\w+)\)", entry.get("value", "")):
-                # Kubernetes expands only variables defined earlier in the same list.
-                assert defined.get(reference, n) < n, (deployment["metadata"]["name"], entry)
+        container = deployment["spec"]["template"]["spec"]["containers"][0]
+        env = {entry["name"]: entry for entry in container.get("env", [])}
+        assert not {name for name in env if name.endswith(("_BROKER_URL", "_RESULT_BACKEND"))}
         if deployment["metadata"]["name"].endswith("-turn-worker"):
-            continue  # not a client of the task queue (test_turn_worker_runs_in_every_stack)
-        assert set(names) <= set(defined), deployment["metadata"]["name"]
-        secret_ref = {"name": secret["metadata"]["name"], "key": "REDIS_PASSWORD"}
-        if names:
-            source = env[defined["REDIS_PASSWORD"]]["valueFrom"]["secretKeyRef"]
-            assert source == secret_ref
-            config_name = _documents(kubernetes / "configmap.yaml")[0]["metadata"]["name"]
-            for key in ("REDIS_HOST", "REDIS_PORT"):
-                source = env[defined[key]]["valueFrom"]["configMapKeyRef"]
-                assert source == {"name": config_name, "key": key}
-            for name in names:
-                url = env[defined[name]]["value"]
-                assert url.startswith("redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/")
+            continue  # its own list of keys (test_turn_worker_runs_in_every_stack)
+        assert {"configMapRef": {"name": config["metadata"]["name"]}} in container["envFrom"]
+        assert {"secretRef": {"name": secret["metadata"]["name"]}} in container["envFrom"]
         if task_backend == "arq":
-            # ARQ reads its password apart, from the same key of the Secret.
-            source = env[defined["ARQ_REDIS_PASSWORD"]]["valueFrom"]["secretKeyRef"]
+            source = env["ARQ_REDIS_PASSWORD"]["valueFrom"]["secretKeyRef"]
             assert source == secret_ref, deployment["metadata"]["name"]
+    settings = (project / "backend" / "app" / "core" / "config.py").read_text(encoding="utf-8")
+    assert "quote(password, safe='')" in settings
+    if task_backend != "arq":
+        assert "def derive_task_queue_urls" in settings
 
 
 def test_backend_image_user_is_the_kubernetes_user(render: Render) -> None:
@@ -1667,8 +1655,3 @@ def test_production_valkey_refuses_a_password_outside_the_safe_characters(
         assert not conf.exists()
         characters = _template_default("redis_password_characters")
         assert f"REDIS_PASSWORD may hold only the characters {characters}" in result.stderr
-    # The settings refuse the same characters (REDIS_URL carries the password unquoted).
-    config = (project / "backend" / "app" / "core" / "config.py").read_text(encoding="utf-8")
-    assert (
-        f'REDIS_PASSWORD_CHARACTERS = "{_template_default("redis_password_characters")}"' in config
-    )
