@@ -332,6 +332,28 @@ and subscribers.
   transition. Terminal turns are deleted by the daily retention task after
   `AGENT_TURN_RETENTION_DAYS`; their messages stay.
 
+Precision (security review of #145, #137): a deletion follows the lock order of Admission. A
+deleted conversation takes its turns with it, and the purge of an account changes the
+conversations it keeps and then takes the person from their turns: the conversation first, the
+turn second, which deadlocked with the end of a turn. Whatever deletes or changes conversations
+locks their turns first, in the order of their ids, through one statement
+(`app_security.lock_turns`): the request that deletes a conversation, the deletion of an
+organization, the purge of an account, the deletion of the last key of a lineage, the removal of
+the conversations nobody reads any more, and the retention task. The application login cannot
+lock a turn, so a request calls `app_security.lock_conversation_turns`, which locks only the
+turns of a conversation its caller owns. Terminal turns are locked too: their retention deletes
+a turn and then takes it from its messages, while a deleted conversation deletes its messages
+and then its turns. Residual risk: a turn admitted and ended while the deletion of a single
+conversation is between the two locks can still deadlock with it; the deletion fails and can be
+repeated, and no answer is lost. The deletion of an organization excludes it, since it holds
+the row of the organization, which a new turn references; the purge of an account excludes it
+only in the organizations the account still belongs to. A conversation created by an API key
+names that key and loses the name with it (`ON DELETE SET NULL`), which locks the conversation:
+a trigger on `api_keys` locks the turns of those conversations before the key is deleted,
+whatever deletes it (security review of #149). The
+conversations deleted with their project are not covered: the project chat has no durable turn
+in 0.2.0.
+
 ### Operations
 
 - **Metrics**: queued turns and the age of the oldest, running turns per organization, time

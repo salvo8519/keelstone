@@ -25,6 +25,9 @@ from app.db.models.organization import OrganizationMember
 from app.db.tenancy import security_schema
 from app.repositories import member as member_repo
 {%- endif %}
+{%- if enable_teams and use_postgresql %}
+from app.repositories.agent_turn import lock_for_deletion
+{%- endif %}
 
 
 async def get_conversation_by_id(
@@ -401,6 +404,10 @@ async def archive_conversation(
 
 async def delete_conversation(db: AsyncSession, *, db_conversation: Conversation) -> None:
     """Delete a conversation and all related messages/tool_calls (cascades)."""
+{%- if enable_teams and use_postgresql %}
+    # Keelstone (0006, #137): the turns first, then the conversation (app/core/turns.py).
+    await lock_for_deletion(db, db_conversation.id)
+{%- endif %}
     await db.delete(db_conversation)
     await db.flush()
 

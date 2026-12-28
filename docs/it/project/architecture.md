@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: 6dea614d1c84
+source_hash: b5f31ce00095
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -97,7 +97,11 @@ dalla #131 (`docs/it/concepts/turn-worker.md` di un progetto generato).
   salvano la risposta; una richiesta chiama `admit_turn` prima di salvare il prompt
   (`admit_prompt`). Un'ammissione aspetta fino a tre secondi un turno che sta finendo, la cui
   riga è tenuta mentre l'evento finale viene scritto su Redis, e fallisce con un errore
-  ritentabile se Redis resta fermo più a lungo.
+  ritentabile se Redis resta fermo più a lungo. Le eliminazioni seguono lo stesso ordine: tutto
+  ciò che elimina o modifica conversazioni blocca prima i loro turni, con
+  `app_security.lock_turns` (`agent_turn_repo.lock_of_conversations`); una richiesta, il cui
+  login non può bloccare un turno, con `app_security.lock_conversation_turns`, solo per il
+  proprietario della conversazione (`agent_turn_repo.lock_for_deletion`).
 - **Principal.** Riletto a ogni presa in carico e associato nel task del turno. Se non è più
   in vigore, il turno finisce `cancelled` con `principal_revoked`, senza alcuna chiamata
   all'agente.

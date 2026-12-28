@@ -89,6 +89,10 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
   answer; a request calls `admit_turn` before it stores the prompt (`admit_prompt`). An
   admission waits up to three seconds for a turn that is ending, whose row is held while the
   final event is written to Redis, and fails with a retryable error if Redis stalls longer.
+  Deletions follow the same order: whatever deletes or changes conversations locks their
+  turns first, through `app_security.lock_turns` (`agent_turn_repo.lock_of_conversations`); a
+  request, whose login cannot lock a turn, through `app_security.lock_conversation_turns`,
+  for the owner of the conversation only (`agent_turn_repo.lock_for_deletion`).
 - **Principal.** Read again at every claim and bound in the task of the turn. One that is no
   longer in force ends the turn as `cancelled` with `principal_revoked`, with no call to the
   agent.
