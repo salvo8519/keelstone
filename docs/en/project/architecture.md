@@ -97,7 +97,11 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
   stored as `{}`. A turn ended by the sweep is read from its stream by the same rule
   (`streamed_transcript`), so it stores its thinking and its tool calls too, whole or not at
   all. Once a segment has ended, nothing its agent says enters the answer or the stream: an
-  agent left behind cannot make the stored text differ from the streamed one.
+  agent left behind cannot make the stored text differ from the streamed one. The worker
+  records an event in the answer before it appends it to the stream, so the stored answer
+  never says less than the stream; an append cancelled while in flight (the time budget, a
+  stop, a lost lease) counts as a lost event, the terminal event leaves a gap, and readers
+  resync to the stored answer.
 - **Usage.** The model calls of a segment are metered under the turn id and are written before
   the terminal write, the calls still running estimated. The metering of a turn then closes: a
   call reported by an agent left behind is not written a second time, and a new call of that
@@ -121,10 +125,13 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
   agent.
 - **Sweep.** Every five seconds, and exposed for the API (`end_expired`): expired leases
   (`turn_interrupted`), expired waits, and turns never claimed within
-  `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` (`turn_not_started`, the turn start withdrawn). The partial
-  text of a turn whose worker is gone is rebuilt from its Redis Stream and stored as an
-  incomplete message, whole or not at all: when the stream is gone, cannot be read or holds
-  more than 200,000 characters, no message is stored. A turn that cannot be ended is logged
+  `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` (`turn_not_started`, the turn start withdrawn). The
+  answer of a turn whose worker is gone is rebuilt from its Redis Stream and stored as an
+  incomplete message, whole or not at all: when the stream is gone, cannot be read, or holds
+  more text, thinking, tool arguments and results than `SWEEP_TRANSCRIPT_MAX_CHARACTERS`, no
+  message is stored (`turn_sweep_transcript_dropped`). That bound is a memory guard of the
+  sweep, which holds what it rebuilds in memory, not a limit of an answer: the worker of a
+  segment stores without it. A turn that cannot be ended is logged
   (`turn_sweep_failed`) and stops no other. A continuation queued
   again after a wait has no queue timeout yet (#134).
 - **Shutdown.** A termination signal stops the claims; the running turns finish and the process

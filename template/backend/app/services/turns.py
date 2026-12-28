@@ -116,8 +116,7 @@ async def admit_prompt(
 
 async def _store_answer(db: AsyncSession, turn: Row[Any], answer: Transcript, status: MessageStatus) -> None:
     """The message of a turn: what its segment streamed, with its thinking and its tool calls. A
-    call that never returned is stored as failed, without a result. The calls are those known
-    now: an agent left behind may still add to the transcript while they are stored."""
+    call that never returned is stored as failed, without a result."""
     message = await conversation_repo.create_message(
         db,
         conversation_id=turn.conversation_id,
@@ -128,7 +127,7 @@ async def _store_answer(db: AsyncSession, turn: Row[Any], answer: Transcript, st
         turn_id=turn.id,
         status=status,
     )
-    for call_id, call in list(answer.tool_calls.items()):
+    for call_id, call in answer.tool_calls.items():
         stored = await conversation_repo.create_tool_call(
             db, message_id=message.id, tool_call_id=call_id, tool_name=call.name, args=call.args, started_at=call.started_at
         )

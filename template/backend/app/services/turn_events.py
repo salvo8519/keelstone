@@ -33,7 +33,9 @@ the result; the stream is a view of it, and a turn completes without it.
   (``turn_metadata`` in app/core/turns.py); a reader adds the sequence number.
 - **The answer.** ``Transcript`` reads the text, the thinking and the tool calls of a segment
   from the events it wrote, whatever framework produced them: what is stored is what was
-  streamed.
+  streamed. The worker records an event before it appends it, so the stored answer never says
+  less than the stream; an append that was cancelled is a lost event, and its gap makes
+  readers resync to the stored answer.
 - **Failures.** A server that refuses a write (``noeviction`` on a full instance) or cannot be
   reached, or any other error, never raises into the turn: the writer reports
   ``WriteRefusal.UNAVAILABLE`` and stops writing for the segment. If it dropped events, its
@@ -91,9 +93,10 @@ SUBSCRIBE_BLOCK_SECONDS = 5.0
 # Entries returned by one read at most.
 READ_COUNT = 100
 RESYNC_EVENT_NAME = "keelstone.resync"
-# What the sweep rebuilds from a stream (text, thinking, tool arguments and results) is stored
-# whole or not at all: above this many characters nothing is stored.
-PARTIAL_TEXT_MAX_CHARACTERS = 200_000
+# A memory guard of the sweep, not a limit of an answer: what it rebuilds from a stream (text,
+# thinking, tool arguments and results) is held in memory, so above this many characters it
+# stores nothing, never a part. The worker of a segment stores its answer without this bound.
+SWEEP_TRANSCRIPT_MAX_CHARACTERS = 200_000
 # An entry of a stream read back as the AG-UI event it is, or refused.
 _EVENT = TypeAdapter[BaseEvent](Event)
 # The metadata field of an event that carries its sequence number.
@@ -277,7 +280,7 @@ class Transcript:
     text: list[str] = field(default_factory=list)
     reasoning: list[str] = field(default_factory=list)
     tool_calls: dict[str, ToolCallRecord] = field(default_factory=dict)
-    characters: int = 0  # of everything kept: the cap of what the sweep rebuilds
+    characters: int = 0  # of everything kept: what the sweep's memory guard measures
 
     @property
     def content(self) -> str:
@@ -378,12 +381,21 @@ class TurnEventWriter:
         return self._refusal
 
     async def emit(self, event: BaseEvent) -> WriteRefusal | None:
-        async with self._lock:
-            try:
-                await self._write(self._batcher.add(event, self._clock()))
-                self._arm()
-            except Exception:
-                self._fail()
+        """Append ``event``. The caller records what it emits before this call (the answer of
+        the segment), so a call that is cancelled (the time budget, a stop, a lost lease), while
+        it waits for the lock or with its append in flight, leaves an event that may not be in
+        the stream: the writer then counts it as lost, and the terminal event leaves a gap, so a
+        reader resyncs and reads the stored answer instead of a stream that says less."""
+        try:
+            async with self._lock:
+                try:
+                    await self._write(self._batcher.add(event, self._clock()))
+                    self._arm()
+                except Exception:
+                    self._fail()
+        except asyncio.CancelledError:
+            self._lost = True
+            raise
         return self._refusal
 
     async def finish(self, event: BaseEvent) -> int | WriteRefusal:
@@ -525,8 +537,9 @@ async def streamed_transcript(client: aioredis.Redis, keys: TurnKeys) -> Transcr
     nothing is appended later, in pages of ``READ_COUNT`` entries.
 
     Whole or nothing: it is empty when the stream is missing, when it or one of its entries
-    cannot be read, and when that run holds more than ``PARTIAL_TEXT_MAX_CHARACTERS`` (logged as
-    ``turn_partial_text_dropped``). A cut text is never returned."""
+    cannot be read, and when that run holds more than ``SWEEP_TRANSCRIPT_MAX_CHARACTERS``, the
+    memory guard of the sweep (logged as ``turn_sweep_transcript_dropped``). A cut text is never
+    returned."""
     transcript, too_long, first = Transcript(), False, "-"
     try:
         while True:
@@ -536,17 +549,19 @@ async def streamed_transcript(client: aioredis.Redis, keys: TurnKeys) -> Transcr
             for _, fields in entries:
                 event = _EVENT.validate_json(fields.get(_EVENT_FIELD, fields.get(_EVENT_FIELD.encode())))
                 if event.type == EventType.RUN_STARTED:
-                    transcript, too_long = Transcript(), False  # an earlier run, however long, does not count
+                    # An earlier run, however long, does not count.
+                    transcript = Transcript()
+                    too_long = False
                 if not too_long:
                     transcript.add(event)
-                    too_long = transcript.characters > PARTIAL_TEXT_MAX_CHARACTERS
+                    too_long = transcript.characters > SWEEP_TRANSCRIPT_MAX_CHARACTERS
             milliseconds, _, sequence = _text(entries[-1][0]).partition("-")
             first = f"{milliseconds}-{int(sequence) + 1}"
     except (redis.exceptions.RedisError, OSError, ValueError, TypeError, AttributeError, LookupError) as error:
-        logger.warning("turn_partial_text_dropped", extra={"key": keys.events, "reason": type(error).__name__})
+        logger.warning("turn_sweep_transcript_dropped", extra={"key": keys.events, "reason": type(error).__name__})
         return Transcript()
     if too_long:
-        logger.warning("turn_partial_text_dropped", extra={"key": keys.events, "reason": "too_long"})
+        logger.warning("turn_sweep_transcript_dropped", extra={"key": keys.events, "reason": "too_long"})
         return Transcript()
     return transcript
 

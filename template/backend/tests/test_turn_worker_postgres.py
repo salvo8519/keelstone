@@ -59,7 +59,7 @@ from app.repositories import agent_turn_repo, conversation_repo
 from app.repositories.agent_turn import Wait
 from app.services import turn_events, usage_limits, usage_metering
 from app.services import turns as turns_service
-from app.services.turn_events import TurnEventWriter, TurnPhase, TurnView, read_events, turn_keys
+from app.services.turn_events import Resync, ResyncReason, TurnEventWriter, TurnPhase, TurnView, read_events, turn_keys
 from app.services.turns import admit_prompt, end_expired, end_turn
 from app.worker import turn_worker
 from app.worker.turn_worker import TurnContext, TurnWorker, serve
@@ -649,7 +649,7 @@ async def test_the_sweep_ends_every_expired_turn_whatever_one_of_them_holds(
     broken = await stage.interrupted(first, a, "never ended")
     theirs = await stage.interrupted(second, b, "theirs")
     monkeypatch.setattr(turn_events, "READ_COUNT", 1)  # one entry per page
-    monkeypatch.setattr(turn_events, "PARTIAL_TEXT_MAX_CHARACTERS", 20)
+    monkeypatch.setattr(turn_events, "SWEEP_TRANSCRIPT_MAX_CHARACTERS", 20)
 
     async def failing(db: Any, redis: Any, turn: Any, *args: Any, **options: Any) -> bool:
         if turn.id == broken:
@@ -672,7 +672,7 @@ async def test_the_sweep_ends_every_expired_turn_whatever_one_of_them_holds(
     assert (await stage.state(behind)).last_seq == 99
     logged = {(record.message, getattr(record, "turn_id", getattr(record, "key", None))) for record in caplog.records}
     assert ("turn_sweep_failed", str(broken)) in logged
-    assert ("turn_partial_text_dropped", turn_keys(first, long).events) in logged
+    assert ("turn_sweep_transcript_dropped", turn_keys(first, long).events) in logged
     # The sweep's own line names the error type only (the session's rollback log is not its own).
     own = [record for record in caplog.records if record.message == "turn_sweep_failed"]
     assert [record.error_type for record in own] == ["RuntimeError"] and not own[0].exc_info
@@ -1224,3 +1224,38 @@ async def test_a_whole_turn_leaves_no_content_in_its_logs_or_its_spans(stage: St
     assert str(completed) in traces and (str(completed) in logs) == (fmt == "json")
     leaked = [name for name, value in canary.items() if value in logs or value in traces]
     assert leaked == [], f"content of a turn in its logs or spans: {leaked}"
+
+
+async def test_an_append_cancelled_in_flight_leaves_a_gap_so_readers_resync_to_the_stored_answer(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The time budget cancels the run while an append is in flight: the event is in the stored
+    answer and may not be in the stream. The terminal event then skips a number, so a reader
+    sees a gap and reloads the conversation: stored and streamed are equal, or the reader
+    resyncs (confirmation review of #147)."""
+    user, organization = await stage.member("a")
+    turn = await stage.admit(organization, user)
+    append = TurnEventWriter._run
+
+    async def slow_append(writer: TurnEventWriter, mode: str, payload: str, **options: Any) -> Any:
+        if mode == "append" and "inflight" in payload:
+            await asyncio.sleep(WAIT)  # never answers within the budget of the turn
+        return await append(writer, mode, payload, **options)
+
+    monkeypatch.setattr(TurnEventWriter, "_run", slow_append)
+    agent = ScriptedAgent(said("inflight "), ToolCallStartEvent(tool_call_id="c", tool_call_name="inflight"))
+    async with stage.running(stage.worker(agent, time_budget=0.3, cancel_grace=0.5)):
+        done = await stage.ended(turn)
+
+    assert outcome(done) == ("failed", "turn_timeout")
+    events = await stage.events(turn)
+    assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_ERROR"], "nothing of the answer was streamed"
+    rows = await stage.sql("SELECT id, content, status FROM messages WHERE turn_id = :t", t=turn)
+    assert [tuple(row)[1:] for row in rows] == [("inflight ", "incomplete")], "the stored answer has it"
+    assert done.last_seq == 3, "the terminal event skipped a number"
+
+    async def view() -> TurnView:
+        return TurnView(TurnPhase.ENDED, done.last_seq)
+
+    read = [item async for item in read_events(stage.redis, turn_keys(organization, turn), 0, view)]
+    assert [getattr(item, "seq", item) for item in read] == [1, Resync(ResyncReason.GAP)]

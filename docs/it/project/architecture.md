@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: 46584c581c10
+source_hash: 23f3e455658a
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -107,7 +107,11 @@ con la #131.
   stream con la stessa regola (`streamed_transcript`), quindi salva anche il ragionamento e le
   chiamate agli strumenti, per intero o per nulla. Una volta finito un segmento, niente di ciò
   che il suo agente dice entra nella risposta o nello stream: un agente abbandonato non può
-  rendere il testo salvato diverso da quello trasmesso.
+  rendere il testo salvato diverso da quello trasmesso. Il worker registra un evento nella
+  risposta prima di aggiungerlo allo stream, quindi la risposta salvata non dice mai meno
+  dello stream; un'aggiunta annullata mentre è in corso (il budget di tempo, uno stop, un
+  lease perso) conta come evento perso, l'evento terminale lascia un buco, e chi legge si
+  risincronizza sulla risposta salvata.
 - **Consumo.** Le chiamate al modello di un segmento sono misurate sotto l'id del turno e
   scritte prima della scrittura terminale, quelle ancora in corso stimate. La misurazione del
   turno poi si chiude: una chiamata riportata da un agente abbandonato non viene scritta una
@@ -134,10 +138,14 @@ con la #131.
   all'agente.
 - **Sweep.** Ogni cinque secondi, ed esposto per l'API (`end_expired`): lease scaduti
   (`turn_interrupted`), attese scadute e turni mai presi in carico entro
-  `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` (`turn_not_started`, con l'avvio del turno ritirato). Il
-  testo parziale di un turno il cui worker non c'è più è ricostruito dal suo Redis Stream e
-  salvato come messaggio incompleto, intero o per niente: se lo stream non c'è più, non è
-  leggibile o contiene più di 200.000 caratteri, non viene salvato alcun messaggio. Un turno
+  `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` (`turn_not_started`, con l'avvio del turno ritirato). La
+  risposta di un turno il cui worker non c'è più è ricostruita dal suo Redis Stream e salvata
+  come messaggio incompleto, intera o per niente: se lo stream non c'è più, non è leggibile, o
+  contiene più testo, ragionamento, argomenti e risultati degli strumenti di
+  `SWEEP_TRANSCRIPT_MAX_CHARACTERS`, non viene salvato alcun messaggio
+  (`turn_sweep_transcript_dropped`). Quel limite è una protezione della memoria dello sweep,
+  che tiene in memoria ciò che ricostruisce, non un limite di una risposta: il worker di un
+  segmento salva senza di esso. Un turno
   che non si riesce a chiudere viene registrato nei log (`turn_sweep_failed`) e non ferma gli
   altri. Una continuazione rimessa in coda dopo un'attesa non ha ancora un timeout di coda
   (#134).
