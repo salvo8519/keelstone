@@ -1,0 +1,113 @@
+---
+source: concepts/turn-worker.md
+source_hash: e55e7d6e11fb
+---
+# Worker dei turni
+
+Il worker dei turni esegue i turni degli agenti. L'API ammette un turno e le sue route WebSocket e
+SSE leggono gli eventi del turno; il worker prende il turno da PostgreSQL, esegue l'agente e
+scrive gli eventi in uno Stream di Redis. È un solo processo asyncio, indipendente dalla coda
+dei task, e gira come servizio a sé con ogni coda dei task.
+
+```bash
+python -m app.worker.turn_worker
+```
+
+## Avvio e arresto
+
+- **Avvio.** Il worker rifiuta un database indietro rispetto al suo codice, come l'API e i
+  worker dei task, poi attende i nuovi turni (`LISTEN`) con il login applicativo e interroga il
+  database ogni secondo.
+- **Presa in carico.** Un processo esegue `AGENT_TURN_WORKER_CONCURRENCY` turni alla volta.
+  Un'organizzazione esegue `AGENT_TURN_ORGANIZATION_CONCURRENCY` turni alla volta su tutti i
+  worker.
+- **Lease.** Un turno preso in carico tiene un lease di 30 secondi, rinnovato ogni 10. Un worker
+  che muore lascia un lease che scade; lo sweep, ogni 5 secondi, chiude il turno come
+  `turn_interrupted`. Un turno preso in carico non viene mai eseguito di nuovo.
+- **Arresto.** Un segnale di terminazione (`SIGTERM`, `SIGINT`) ferma le prese in carico; i
+  turni in esecuzione terminano. Un agente che ignora la cancellazione viene lasciato indietro
+  dopo il tempo di grazia della cancellazione (5 secondi), e il processo esce senza di lui.
+
+Lease, interrogazione, sweep e tempo di grazia della cancellazione sono costanti di
+`app/core/turns.py`.
+
+## Impostazioni
+
+I valori predefiniti sono nel [riferimento delle impostazioni](../reference/settings.md).
+
+| Impostazione | Effetto |
+| --- | --- |
+| `AGENT_TURN_TIME_BUDGET_SECONDS` | Tempo di esecuzione di un turno, sommato sui suoi segmenti; poi `turn_timeout` |
+| `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` | Un turno non preso in carico entro questo tempo fallisce con `turn_not_started` |
+| `AGENT_TURN_WORKER_CONCURRENCY` | Turni che un processo worker esegue alla volta |
+| `AGENT_TURN_ORGANIZATION_CONCURRENCY` | Turni in esecuzione di un'organizzazione, su tutti i worker |
+
+## Periodo di grazia
+
+Un deploy o un arresto attende i turni in esecuzione. Il periodo di grazia del worker,
+`stop_grace_period` in Compose e `terminationGracePeriodSeconds` in Kubernetes, è il budget di
+tempo più il tempo di grazia della cancellazione più un margine per la seconda attesa e le
+ultime scritture. Un turno ancora in esecuzione quando scade viene fermato con il processo, e lo
+sweep lo chiude come `turn_interrupted`.
+
+I manifest impostano `AGENT_TURN_TIME_BUDGET_SECONDS` sul worker accanto al suo periodo di
+grazia. Per cambiare il budget, cambiate i due valori insieme in `docker-compose.yml`,
+`docker-compose.dev.yml`, `docker-compose.prod.yml` e `kubernetes/deployment.yaml`;
+`backend/tests/test_turn_worker_deployment.py` fallisce quando non concordano.
+
+## Deploy
+
+- **Compose.** Il servizio `turn_worker` di ogni stack. `make prod` e `make prod-local` lo
+  avviano con l'API.
+- **Kubernetes.** Il Deployment `<name>-turn-worker`, una replica con la strategia `Recreate`:
+  un deploy ferma il vecchio pod, che termina i suoi turni entro il periodo di grazia, prima che
+  il nuovo prenda in carico turni. Un deploy dell'API chiude le connessioni dei client; i turni
+  proseguono nel worker, e i client riprendono quando l'API torna disponibile. Più repliche
+  dell'API e più worker dei turni sono previsti dal progetto, non dai manifest predefiniti.
+- **PgBouncer.** `LISTEN` non funziona dietro PgBouncer in modalità transaction.
+  L'interrogazione sì: un nuovo turno viene preso in carico entro un secondo.
+
+## Segreti
+
+Il worker riceve i login del database, Redis, i provider di modelli, embedding e strumenti, il
+vector store, l'object storage, `DATA_ENCRYPTION_KEYS` (le credenziali salvate degli strumenti
+MCP), `CHANNEL_ENCRYPTION_KEY` (per decifrare i valori scritti prima delle chiavi dei dati),
+`LOG_REFERENCE_KEY` (i riferimenti ai valori nei suoi log) e i token di osservabilità. Non
+riceve la chiave di firma dei token `SECRET_KEY`, `AUDIT_PSEUDONYM_KEY`, il provider e-mail né i
+segreti dei client OAuth e del single sign-on (`OIDC_PROVIDERS`).
+
+- `APP_PROCESS=turn_worker`, impostato dai suoi manifest, fa sì che un worker in deploy verifichi
+  solo i segreti che riceve (`TURN_WORKER_SECRETS` in `app/core/config.py`). Ogni punto di
+  ingresso verifica per primo il suo processo (`require_process`): l'API, i worker dei task, gli
+  scheduler e la riga di comando si avviano solo con `api`, il worker dei turni solo con
+  `turn_worker`.
+- Su un worker in deploy ogni lettura di `SECRET_KEY` solleva un errore: il suo valore lì
+  sarebbe quello predefinito pubblicato.
+- Un worker in deploy decifra i segreti salvati solo con `DATA_ENCRYPTION_KEYS` e
+  `CHANNEL_ENCRYPTION_KEY`, mai con `SECRET_KEY` o con un valore predefinito di sviluppo
+  (`app/core/crypto.py`). Un valore che nessuna chiave del worker apre solleva
+  `UndecryptableSecret`; va ricifrato sull'API con `rotate_secret`.
+- **Compose.** Lo stack di produzione dà al worker `backend/.env` con ogni altro segreto
+  impostato a un valore vuoto, che le impostazioni leggono come non impostato. Gli stack di
+  sviluppo gli danno `backend/.env` intero, come a ogni processo, quindi in sviluppo il worker
+  verifica e decifra come l'API.
+- **Kubernetes.** Il worker legge la ConfigMap e, dal Secret, solo le chiavi della sua lista e
+  il login proprietario `POSTGRES_USER`. La ConfigMap non contiene segreti: `OIDC_PROVIDERS`,
+  che porta i segreti dei client, va nel Secret.
+
+`backend/tests/test_turn_worker_deployment.py` confronta ogni manifest con la lista, e le
+impostazioni lette dal codice del worker con la lista.
+
+## Limiti noti
+
+- Il limite di turni in esecuzione per organizzazione viene letto alla presa in carico senza
+  lock. Worker che prendono in carico nello stesso istante possono superarlo del numero di
+  worker meno uno, per un momento.
+- Un worker Taskiq avviato con l'`APP_PROCESS` sbagliato non esce: il suo supervisore riavvia i
+  processi figli, che si fermano di nuovo al controllo, quindi nessun task viene eseguito. La
+  protezione delle migrazioni si comporta allo stesso modo.
+- Flower e un Alembic lanciato a mano non chiamano `require_process`. Nessuno dei due gira con
+  l'ambiente del worker dei turni: Flower riceve solo il broker, e le migrazioni girano con il
+  login proprietario dell'API.
+- `LOG_REFERENCE_KEY` è una chiave a sé: un ambiente in deploy la rifiuta se uguale a
+  `SECRET_KEY`, ad `AUDIT_PSEUDONYM_KEY` o a una chiave di cifratura dei dati.

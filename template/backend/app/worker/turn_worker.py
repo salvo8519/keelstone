@@ -58,7 +58,7 @@ from sqlalchemy.event import listen
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import telemetry_context
-from app.core.config import settings
+from app.core.config import require_process, settings
 from app.core.turns import (
     TURN_CANCEL_GRACE_SECONDS,
     TURN_LEASE_RENEW_SECONDS,
@@ -443,6 +443,7 @@ async def serve(
     event loop closes, asyncio cancels the tasks left and waits for them without a limit. With
     such agents left after the cleanup, the process therefore logs their number and exits at
     once (``os._exit``): its turns have ended and nothing of its own is left to flush."""
+    require_process("turn_worker")
     left_behind = 0
     declare_home_loop()
     await ensure_migrated()

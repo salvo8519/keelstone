@@ -755,3 +755,15 @@ def test_a_transcript_keeps_the_text_of_a_tool_result_in_parts_and_ignores_unkno
     (call,) = transcript.tool_calls.values()
     assert (call.name, call.args, call.result) == ("chart", {}, "first\nsecond")
     assert (transcript.content, transcript.thinking) == ("", None)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [{"maxmemory-policy": "noeviction"}, ["maxmemory-policy", "noeviction"]],
+    ids=["mapping", "flat list"],
+)
+def test_the_configuration_reply_is_read_in_either_shape(reply: object) -> None:
+    """redis-py 5.3.1 (the ARQ answer) returns CONFIG GET as a flat list."""
+    from tests.redis_server import _config_value
+
+    assert _config_value(reply, "maxmemory-policy") == "noeviction"

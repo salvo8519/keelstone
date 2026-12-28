@@ -708,9 +708,9 @@ def _environment(service: dict[str, Any]) -> dict[str, str]:
 
 # Qdrant with each worker answer: the API and every worker service must send the key.
 QDRANT_WORKERS = {
-    "taskiq": {"taskiq_worker", "taskiq_scheduler"},
-    "celery": {"celery_worker", "celery_beat"},
-    "arq": {"arq_worker"},
+    "taskiq": {"taskiq_worker", "taskiq_scheduler", "turn_worker"},
+    "celery": {"celery_worker", "celery_beat", "turn_worker"},
+    "arq": {"arq_worker", "turn_worker"},
 }
 
 
@@ -1115,11 +1115,13 @@ def test_kubernetes_broker_urls_carry_the_redis_password(render: Render, task_ba
     for deployment in _deployments(kubernetes):
         env = deployment["spec"]["template"]["spec"]["containers"][0].get("env", [])
         defined: dict[str, int] = {entry["name"]: n for n, entry in enumerate(env)}
-        assert set(names) <= set(defined), deployment["metadata"]["name"]
         for n, entry in enumerate(env):
             for reference in re.findall(r"\$\((\w+)\)", entry.get("value", "")):
                 # Kubernetes expands only variables defined earlier in the same list.
                 assert defined.get(reference, n) < n, (deployment["metadata"]["name"], entry)
+        if deployment["metadata"]["name"].endswith("-turn-worker"):
+            continue  # not a client of the task queue (test_turn_worker_runs_in_every_stack)
+        assert set(names) <= set(defined), deployment["metadata"]["name"]
         secret_ref = {"name": secret["metadata"]["name"], "key": "REDIS_PASSWORD"}
         if names:
             source = env[defined["REDIS_PASSWORD"]]["valueFrom"]["secretKeyRef"]
@@ -1385,7 +1387,12 @@ def test_development_mail_goes_to_mailpit(render: Render, case: str, stack: str)
         "SMTP_USER": "",
         "SMTP_PASSWORD": "",
     }
-    senders = {name for name in services if name == "app" or name.endswith("_worker")}
+    # The turn worker sends no e-mail and does not receive the provider (record 0006).
+    senders = {
+        name
+        for name in services
+        if name == "app" or (name.endswith("_worker") and name != "turn_worker")
+    }
     assert "app" in senders and len(senders) >= 2, senders
     for name in senders:
         env_files = services[name]["env_file"]
@@ -1474,3 +1481,104 @@ def test_author_address_is_published_only_when_real(
     security = (tmp_path / "SECURITY.md").read_text(encoding="utf-8")
     assert (f'"email": "{author_email}"' in main) is published
     assert (f"Email: **{author_email}**" in security) is published
+
+
+# --- The turn worker (issue 131, record 0006) ---------------------------------------------------
+
+TURN_WORKER_COMMAND = "python -m app.worker.turn_worker"
+COMPOSE_STACKS = ["docker-compose.yml", "docker-compose.dev.yml", "docker-compose.prod.yml"]
+
+
+def _turn_worker_grace() -> int:
+    """The grace period of copier.yml, and the sum it stands for."""
+    budget, cancel, margin = (
+        int(_template_default(name))
+        for name in (
+            "turn_time_budget_seconds",
+            "turn_cancel_grace_seconds",
+            "turn_shutdown_margin_seconds",
+        )
+    )
+    questions = next(yaml.safe_load_all((ROOT / "copier.yml").read_text(encoding="utf-8")))
+    assert "turn_time_budget_seconds" in questions["turn_worker_grace_seconds"]["default"]
+    return budget + cancel + margin
+
+
+@pytest.mark.parametrize("task_backend", ["taskiq", "celery", "arq"])
+def test_turn_worker_runs_in_every_stack(render: Render, task_backend: str) -> None:
+    """Every task backend answer renders the turn worker, with the grace period of copier.yml."""
+    project = render({"project_name": "acme_service", "task_backend": task_backend})
+    grace = _turn_worker_grace()
+    budget = _template_default("turn_time_budget_seconds")
+    # The cancel grace of copier.yml is the worker's (the generated project checks the sum).
+    turns = (project / "backend" / "app" / "core" / "turns.py").read_text(encoding="utf-8")
+    cancel = float(_template_default("turn_cancel_grace_seconds"))
+    assert f"TURN_CANCEL_GRACE_SECONDS = {cancel}" in turns
+    config = (project / "backend" / "app" / "core" / "config.py").read_text(encoding="utf-8")
+    assert f"AGENT_TURN_TIME_BUDGET_SECONDS: PositiveFloat = {float(budget)}" in config
+    for stack in COMPOSE_STACKS:
+        services = yaml.safe_load((project / stack).read_text(encoding="utf-8"))["services"]
+        worker = services["turn_worker"]
+        assert worker["command"] == TURN_WORKER_COMMAND, stack
+        assert worker["stop_grace_period"] == f"{grace}s", stack
+        environment = _environment(worker)
+        assert environment["APP_PROCESS"] == "turn_worker", stack
+        assert environment["AGENT_TURN_TIME_BUDGET_SECONDS"] == budget, stack
+        assert {"db", "redis"} <= set(worker["depends_on"]), stack
+    overlay = yaml.safe_load(
+        (project / "docker-compose.prod-local.yml").read_text(encoding="utf-8")
+    )
+    assert "./.env.prod-local" in overlay["services"]["turn_worker"]["env_file"]
+    # One replica, replaced rather than rolled: a deploy waits for the turns of the old pod.
+    workers = [
+        doc
+        for doc in _deployments(project / "kubernetes")
+        if doc["metadata"]["name"] == "acme-service-turn-worker"
+    ]
+    assert len(workers) == 1
+    spec = workers[0]["spec"]
+    assert spec["replicas"] == 1 and spec["strategy"] == {"type": "Recreate"}
+    pod = spec["template"]["spec"]
+    assert pod["terminationGracePeriodSeconds"] == grace
+    (container,) = pod["containers"]
+    assert container["command"] == TURN_WORKER_COMMAND.split()
+    env = {entry["name"]: entry for entry in container["env"]}
+    assert env["APP_PROCESS"]["value"] == "turn_worker"
+    assert env["AGENT_TURN_TIME_BUDGET_SECONDS"]["value"] == budget
+    # The ConfigMap whole, the Secret key by key: the list of copier.yml and nothing else.
+    assert container["envFrom"] == [{"configMapRef": {"name": "acme-service-config"}}]
+    secrets = {
+        name: entry["valueFrom"]["secretKeyRef"]
+        for name, entry in env.items()
+        if "secretKeyRef" in entry.get("valueFrom", {})
+    }
+    questions = next(yaml.safe_load_all((ROOT / "copier.yml").read_text(encoding="utf-8")))
+    # The owner login, which the Secret keeps with its password, is not optional.
+    assert secrets.pop("POSTGRES_USER") == {"name": "acme-service-secrets", "key": "POSTGRES_USER"}
+    assert sorted(secrets) == sorted(questions["turn_worker_secrets"]["default"])
+    for name, ref in secrets.items():
+        # ARQ reads the Redis password apart, from the same key (one value to rotate).
+        key = "REDIS_PASSWORD" if name == "ARQ_REDIS_PASSWORD" else name
+        assert ref == {"name": "acme-service-secrets", "key": key, "optional": True}, name
+
+
+@pytest.mark.parametrize("task_backend", ["taskiq", "celery", "arq"])
+def test_every_process_with_the_settings_reaches_the_database_service(
+    render: Render, task_backend: str
+) -> None:
+    """A service that loads the application settings sets POSTGRES_HOST: backend/.env names
+    localhost, for a backend run on the host, and the workers and schedulers check the
+    migrations at start (issue 131: the Celery worker, Celery beat and the Taskiq scheduler of
+    the production stack connected to localhost)."""
+    project = render({"project_name": "acme_service", "task_backend": task_backend})
+    for stack in COMPOSE_STACKS:
+        services = yaml.safe_load((project / stack).read_text(encoding="utf-8"))["services"]
+        # The Garage bootstrap reads its environment, not the settings (garage-init above).
+        with_settings = [
+            name
+            for name, service in services.items()
+            if "./backend/.env" in service.get("env_file", []) and name != "garage-init"
+        ]
+        assert "turn_worker" in with_settings and len(with_settings) > 2, stack
+        for name in with_settings:
+            assert _environment(services[name]).get("POSTGRES_HOST") == "db", (stack, name)

@@ -1,0 +1,48 @@
+
+
+  # Keelstone: the turn worker runs agent turns, with every task queue answer (record 0006;
+  # docs/en/concepts/turn-worker.md). In development it reads backend/.env as the other
+  # processes do: the production stack gives it its own secrets only. A stop waits for the
+  # running turns: turn_worker_grace_seconds of copier.yml.
+  turn_worker:
+    image: {{ project_slug }}_backend:dev
+    pull_policy: never
+    container_name: {{ project_slug }}_turn_worker
+    volumes:
+      - ./backend/app:/app/app:ro
+    command: python -m app.worker.turn_worker
+    env_file:
+      - ./backend/.env
+{%- if enable_file_storage and with_garage %}
+      - ./garage/storage.env
+      - ./garage/development.env
+{%- endif %}
+    environment:
+      - DEBUG=true
+      - APP_PROCESS=turn_worker
+      - AGENT_TURN_TIME_BUDGET_SECONDS={{ turn_time_budget_seconds }}
+      - POSTGRES_HOST=db
+      - REDIS_HOST=redis
+{%- if use_qdrant %}
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+{%- endif %}
+{%- if use_milvus %}
+      - MILVUS_HOST=milvus
+      - MILVUS_PORT=19530
+{%- endif %}
+    stop_grace_period: {{ turn_worker_grace_seconds }}s
+    networks:
+      - backend
+    depends_on:
+      app:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+{%- if use_qdrant %}
+      qdrant:
+        condition: service_healthy
+{%- endif %}
+    restart: unless-stopped

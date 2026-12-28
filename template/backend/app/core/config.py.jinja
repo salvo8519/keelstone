@@ -6,7 +6,7 @@ import ipaddress
 import re
 import socket
 from pathlib import Path
-from typing import Annotated, Literal, get_args
+from typing import Annotated, Any, Literal, get_args
 from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -112,6 +112,8 @@ SECRETS_WHEN_DEPLOYED = (
     "QDRANT_API_KEY",
     # Derives the pseudonyms of deleted accounts in the audit log (app/services/account_deletion.py).
     "AUDIT_PSEUDONYM_KEY",
+    # Keys the references to values in the logs (app/core/log_privacy.py).
+    "LOG_REFERENCE_KEY",
     "POSTGRES_PASSWORD",
     "POSTGRES_APP_PASSWORD",
     "CHANNEL_ENCRYPTION_KEY",
@@ -120,6 +122,20 @@ SECRETS_WHEN_DEPLOYED = (
     # The metrics endpoint is served on the API port: without a token anyone reaching the API
     # reads it, so a deployed environment needs one (Prometheus sends it as a bearer token).
     "PROMETHEUS_AUTH_TOKEN",
+)
+# Keelstone: the processes of the application, named by the manifests in APP_PROCESS.
+AppProcess = Literal["api", "turn_worker"]
+# Keelstone: the secrets the turn worker receives (turn_worker_secrets of copier.yml; record 0006,
+# Operations). Not the token signing key, the e-mail provider or the OAuth client secrets: a
+# deployed turn worker checks only these, and the defaults of the others stay unused there.
+# tests/test_turn_worker_deployment.py compares the list with every manifest and with the
+# settings that the code of the worker reads.
+# Keelstone: the settings a deployed turn worker does not hold at all: a read raises.
+WITHHELD_FROM_THE_TURN_WORKER = frozenset({"SECRET_KEY"})
+TURN_WORKER_SECRETS = (
+{%- for name in turn_worker_secrets %}
+    "{{ name }}",
+{%- endfor %}
 )
 # Keelstone: a deployed access token lives at most this long. It is checked against its session
 # (the user's token version and the session's row) on every request, so an ended session stops
@@ -236,6 +252,9 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     DB_ECHO: bool = False  # Set DB_ECHO=true to log SQL queries (latency + log-noise drain by default)
     ENVIRONMENT: Environment = "local"
+    # Keelstone: the process these settings start, set by the manifests: a deployed turn worker
+    # checks only the secrets it receives (TURN_WORKER_SECRETS).
+    APP_PROCESS: AppProcess = "api"
     # Keelstone: the IANA zone of the hours of the scheduled jobs (maintenance at 04:15-04:45,
     # reminders at 09:00), on every task queue; checked at start (validate_timezone).
     TIMEZONE: str = "{{ timezone }}"
@@ -334,6 +353,19 @@ class Settings(BaseSettings):
     # (0: no limit). A request stuck on a lock fails instead of holding its connection forever.
     DB_LOCK_TIMEOUT_MS: int = Field(default=10_000, ge=0)
     DB_STATEMENT_TIMEOUT_MS: int = Field(default=60_000, ge=0)
+
+    # Keelstone: key of the references to values in the logs (app/core/log_privacy.py), so a
+    # reader of the logs cannot confirm a guessed value. Every process that logs receives it, the
+    # turn worker included. Never rotated: a new key breaks the correlation with older logs.
+    # Generate with: openssl rand -hex 32
+    LOG_REFERENCE_KEY: str = "change-me-in-production-use-openssl-rand-hex-32"
+
+    @field_validator("LOG_REFERENCE_KEY")
+    @classmethod
+    def validate_log_reference_key(cls, v: str) -> str:
+        if len(v) < MIN_SIGNING_KEY_LENGTH:
+            raise ValueError(f"LOG_REFERENCE_KEY must be at least {MIN_SIGNING_KEY_LENGTH} characters long")
+        return v
 
 
 
@@ -637,7 +669,7 @@ class Settings(BaseSettings):
     # does not count), after which it fails with turn_timeout; how long a turn may stay queued
     # before it fails with turn_not_started; the turns one worker process runs at once; the
     # turns of one organization that run at once, over all the workers.
-    AGENT_TURN_TIME_BUDGET_SECONDS: PositiveFloat = 300.0
+    AGENT_TURN_TIME_BUDGET_SECONDS: PositiveFloat = {{ turn_time_budget_seconds }}.0
     AGENT_TURN_QUEUE_TIMEOUT_SECONDS: PositiveInt = 60
     AGENT_TURN_WORKER_CONCURRENCY: PositiveInt = 20
     AGENT_TURN_ORGANIZATION_CONCURRENCY: PositiveInt = 5
@@ -1131,15 +1163,21 @@ class Settings(BaseSettings):
         """Keelstone: a deployed environment starts only with real secrets and without debug."""
         if self.ENVIRONMENT not in DEPLOYED_ENVIRONMENTS:
             return self
+        # The turn worker does not receive every secret: it checks those it does.
+        worker = self.APP_PROCESS == "turn_worker"
         weak = [
             name
             for name in SECRETS_WHEN_DEPLOYED
-            if isinstance(value := getattr(self, name, None), str) and is_weak_secret(value)
+            if not (worker and name not in TURN_WORKER_SECRETS)
+            and isinstance(value := getattr(self, name, None), str)
+            and is_weak_secret(value)
         ]
         weak += [
             name
             for name in OPTIONAL_SECRETS_WHEN_DEPLOYED
-            if (value := getattr(self, name, None)) and is_weak_deployed(name, value)
+            if not (worker and name not in TURN_WORKER_SECRETS)
+            and (value := getattr(self, name, None))
+            and is_weak_deployed(name, value)
         ]
         if any(is_weak_secret(key) for key in getattr(self, "DATA_ENCRYPTION_KEYS", [])):
             weak.append("DATA_ENCRYPTION_KEYS")
@@ -1150,7 +1188,7 @@ class Settings(BaseSettings):
         if getattr(self, "RATE_LIMITS_DISABLED", False):
             raise ValueError(f"RATE_LIMITS_DISABLED must be false in {self.ENVIRONMENT}: it is for end-to-end test runs")
 {%- if enable_email %}
-        if self.EMAIL_PROVIDER not in EMAIL_DELIVERY_PROVIDERS:
+        if not worker and self.EMAIL_PROVIDER not in EMAIL_DELIVERY_PROVIDERS:
             # The log provider delivers nothing and writes the text of each e-mail, links
             # included, to the logs.
             raise ValueError(
@@ -1166,6 +1204,37 @@ class Settings(BaseSettings):
             )
         return self
 
+    @model_validator(mode="after")
+    def separate_log_reference_key(self) -> "Settings":
+        """Keelstone (record 0006): every process that logs holds LOG_REFERENCE_KEY, the turn
+        worker included, so a deployed environment refuses it equal to another key: a copy of
+        SECRET_KEY would hand the signing key to the worker."""
+        if self.ENVIRONMENT not in DEPLOYED_ENVIRONMENTS:
+            return self
+        key = self.LOG_REFERENCE_KEY
+        for other in ("SECRET_KEY", "AUDIT_PSEUDONYM_KEY", "DATA_ENCRYPTION_KEYS"):
+            value = self.__dict__.get(other)
+            if key == value or (isinstance(value, list) and key in value):
+                raise ValueError(f"LOG_REFERENCE_KEY must differ from {other} in {self.ENVIRONMENT} (openssl rand -hex 32)")
+        return self
+
+    @model_validator(mode="after")
+    def withhold_the_signing_key(self) -> "Settings":
+        """Keelstone (record 0006): a deployed turn worker does not receive SECRET_KEY, so its
+        value here would be the published default. It is removed, and a read raises
+        (``__getattr__``) instead of signing or hashing with a publicly known key. By design this
+        includes ``hasattr(settings, "SECRET_KEY")`` and ``getattr`` with a default: they raise
+        too, so no code can take the absence for a value."""
+        if self.APP_PROCESS == "turn_worker" and self.ENVIRONMENT in DEPLOYED_ENVIRONMENTS:
+            self.__dict__.pop("SECRET_KEY", None)
+        return self
+
+    def __getattr__(self, name: str) -> Any:
+        if name in WITHHELD_FROM_THE_TURN_WORKER:
+            raise RuntimeError(f"{name} is not given to the turn worker (APP_PROCESS=turn_worker)")
+        # Pydantic defines __getattr__ outside type checking (private attributes, extras).
+        return super().__getattr__(name)  # ty: ignore[missing-attribute]
+
 {%- if enable_rag %}
 # Rebuild Settings to resolve RAGSettings forward reference
 from app.services.rag.config import DocumentExtensions, EmbeddingsConfig, PdfParser, RAGSettings
@@ -1174,3 +1243,17 @@ Settings.model_rebuild()
 
 
 settings = Settings()
+
+
+class ProcessMismatch(SystemExit):
+    """A process started with the APP_PROCESS of another. An exit, so that the start-up hooks
+    that only log an error (Celery's signals, Taskiq's events) stop the process too."""
+
+
+def require_process(expected: AppProcess) -> None:
+    """Keelstone (record 0006): the first call of every entrypoint. APP_PROCESS=turn_worker
+    spares a deployed process the checks of the secrets the turn worker does not receive, so the
+    API, the task workers, the schedulers and the command line run with ``api`` only, and the
+    turn worker with ``turn_worker`` only."""
+    if settings.APP_PROCESS != expected:
+        raise ProcessMismatch(f"this process runs with APP_PROCESS={expected}, not {settings.APP_PROCESS}")
