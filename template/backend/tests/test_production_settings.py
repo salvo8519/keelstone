@@ -716,3 +716,36 @@ def test_the_pseudonym_key_needs_its_length_in_every_environment() -> None:
     short = secrets.token_hex(MIN_SIGNING_KEY_LENGTH // 2 - 1)
     with pytest.raises(ValidationError, match="AUDIT_PSEUDONYM_KEY must be at least"):
         _production("local", AUDIT_PSEUDONYM_KEY=short)
+
+
+def _turn_worker(**overrides: object) -> Settings:
+    """A deployed turn worker with the secrets it receives, and the defaults of the others."""
+    values: dict[str, object] = {
+        "ENVIRONMENT": "production",
+        "APP_PROCESS": "turn_worker",
+        "AUDIT_PSEUDONYM_KEY": secrets.token_hex(32),
+        "POSTGRES_PASSWORD": secrets.token_hex(24),
+        "POSTGRES_APP_PASSWORD": secrets.token_hex(24),
+        "DATA_ENCRYPTION_KEYS": [secrets.token_hex(32)],
+        "CORS_ORIGINS": ["https://app.example.com"],
+        **overrides,
+    }
+    if "QDRANT_API_KEY" in Settings.model_fields:
+        values.setdefault("QDRANT_API_KEY", secrets.token_hex(32))
+    return Settings(_env_file=None, **values)  # type: ignore[call-arg]
+
+
+def test_a_deployed_turn_worker_starts_without_the_secrets_it_does_not_receive() -> None:
+    """Record 0006: the worker gets no signing key, e-mail provider or OAuth client secret, so
+    their development defaults stay in its settings, unused, and do not stop its start."""
+    worker = _turn_worker()
+    assert worker.SECRET_KEY == Settings.model_fields["SECRET_KEY"].default
+    # The same values stop the API.
+    with pytest.raises(ValidationError, match="SECRET_KEY"):
+        _turn_worker(APP_PROCESS="api")
+
+
+@pytest.mark.parametrize("name", ["POSTGRES_APP_PASSWORD", "AUDIT_PSEUDONYM_KEY"])
+def test_a_deployed_turn_worker_refuses_a_weak_secret_it_receives(name: str) -> None:
+    with pytest.raises(ValidationError, match=name):
+        _turn_worker(**{name: "change-me-in-production-use-openssl-rand-hex-32"})

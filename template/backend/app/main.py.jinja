@@ -157,6 +157,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[{% if enable_redis or enable_
 {%- if enable_redis or enable_rag or use_telegram or use_slack %}
     state: LifespanState = {}
 {%- endif %}
+    # Keelstone (record 0006): a process other than the API checks only the secrets it receives
+    # (TURN_WORKER_SECRETS), so the API never starts with its setting.
+    if settings.APP_PROCESS != "api":
+        raise RuntimeError("APP_PROCESS names another process: the API runs with APP_PROCESS=api")
 {%- if use_postgresql %}
     # Keelstone (#88): this loop lives as long as the API: its sessions keep a pool.
     declare_home_loop()

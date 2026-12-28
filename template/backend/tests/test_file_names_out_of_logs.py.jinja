@@ -55,8 +55,11 @@ def test_a_file_reference_is_a_stable_keyed_hash(monkeypatch: pytest.MonkeyPatch
     # Keyed: hashing a guessed path does not confirm it.
     assert ref.removeprefix("file-") != hashlib.sha256(path.encode()).hexdigest()[:16]
     assert file_ref("s3://bucket/a.pdf") != file_ref("s3://bucket/b.pdf")
+    # Keyed with AUDIT_PSEUDONYM_KEY, which the turn worker receives, and not with SECRET_KEY.
     monkeypatch.setattr(settings, "SECRET_KEY", settings.SECRET_KEY + "-rotated")
-    assert file_ref(path) != ref, "another SECRET_KEY, another reference"
+    assert file_ref(path) == ref, "the signing key plays no part"
+    monkeypatch.setattr(settings, "AUDIT_PSEUDONYM_KEY", settings.AUDIT_PSEUDONYM_KEY + "-rotated")
+    assert file_ref(path) != ref, "another AUDIT_PSEUDONYM_KEY, another reference"
 
 
 @pytest.mark.parametrize(

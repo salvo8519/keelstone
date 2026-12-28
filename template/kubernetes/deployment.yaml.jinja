@@ -419,6 +419,70 @@ spec:
 {{- media_volumes() }}
       restartPolicy: Always
 {%- endif %}
+---
+# Keelstone: the turn worker runs agent turns, with every task queue answer (record 0006;
+# docs/en/concepts/turn-worker.md). One replica, replaced rather than rolled: a deploy stops its
+# claims and waits for its turns up to the grace period (turn_worker_grace_seconds of
+# copier.yml), which covers the time budget pinned below. Several turn workers are supported by
+# the design and exercised by the release suite, not by these manifests. It receives the
+# ConfigMap and, from the Secret, only turn_worker_secrets of copier.yml, each optional since a
+# project lacks some; the settings check those only (APP_PROCESS).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ dns_name }}-turn-worker
+  namespace: {{ dns_name }}
+  labels:
+    app.kubernetes.io/name: {{ dns_name }}
+    app.kubernetes.io/component: turn-worker
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ dns_name }}
+      app.kubernetes.io/component: turn-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ dns_name }}
+        app.kubernetes.io/component: turn-worker
+    spec:
+      terminationGracePeriodSeconds: {{ turn_worker_grace_seconds }}
+      containers:
+        - name: turn-worker
+          image: {{ project_slug }}:latest
+          imagePullPolicy: Always
+          command: ["python", "-m", "app.worker.turn_worker"]
+          envFrom:
+            - configMapRef:
+                name: {{ dns_name }}-config
+          env:
+            - name: APP_PROCESS
+              value: "turn_worker"
+            - name: AGENT_TURN_TIME_BUDGET_SECONDS
+              value: "{{ turn_time_budget_seconds }}"
+{%- for name in turn_worker_secrets %}
+            - name: {{ name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ dns_name }}-secrets
+                  key: {{ "REDIS_PASSWORD" if name == "ARQ_REDIS_PASSWORD" else name }}
+                  optional: true
+{%- endfor %}
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: {{ container_uid }}
+            allowPrivilegeEscalation: false
+      restartPolicy: Always
 {%- else %}
 # Kubernetes is disabled for this project
 {%- endif %}

@@ -1,0 +1,86 @@
+# Turn worker
+
+The turn worker runs agent turns. The API admits a turn and its WebSocket and SSE routes read
+the events of the turn; the worker claims the turn from PostgreSQL, runs the agent and writes
+the events to a Redis Stream. It is one asyncio process, independent of the task queue, and runs
+as a service of its own with every task queue.
+
+```bash
+python -m app.worker.turn_worker
+```
+
+## Start and stop
+
+- **Start.** The worker refuses a database behind its code, as the API and the task workers do,
+  then listens for new turns (`LISTEN`) with the application login and polls every second.
+- **Claim.** A process runs `AGENT_TURN_WORKER_CONCURRENCY` turns at once. An organization runs
+  `AGENT_TURN_ORGANIZATION_CONCURRENCY` turns at once over all workers.
+- **Lease.** A claimed turn holds a lease of 30 seconds, renewed every 10. A worker that dies
+  leaves a lease that expires; the sweep, every 5 seconds, ends the turn as
+  `turn_interrupted`. A claimed turn is never run again.
+- **Stop.** A termination signal (`SIGTERM`, `SIGINT`) stops the claims; the turns that run
+  finish. An agent that ignores its cancellation is left behind after the cancel grace (5
+  seconds), and the process exits without it.
+
+The lease, the poll, the sweep and the cancel grace are constants of `app/core/turns.py`.
+
+## Settings
+
+The defaults are in the [settings reference](../reference/settings.md).
+
+| Setting | Effect |
+| --- | --- |
+| `AGENT_TURN_TIME_BUDGET_SECONDS` | Running time of a turn, summed over its segments; then `turn_timeout` |
+| `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` | A turn not claimed within it fails with `turn_not_started` |
+| `AGENT_TURN_WORKER_CONCURRENCY` | Turns one worker process runs at once |
+| `AGENT_TURN_ORGANIZATION_CONCURRENCY` | Running turns of one organization, over all workers |
+
+## Grace period
+
+A deploy or a stop waits for the running turns. The grace period of the worker,
+`stop_grace_period` in Compose and `terminationGracePeriodSeconds` in Kubernetes, is the time
+budget plus the cancel grace plus a margin for the second wait and the last writes. A turn still running when it ends is stopped with the process, and the sweep
+ends it as `turn_interrupted`.
+
+The manifests set `AGENT_TURN_TIME_BUDGET_SECONDS` on the worker next to its grace period. To
+change the budget, change both together in `docker-compose.yml`, `docker-compose.dev.yml`,
+`docker-compose.prod.yml` and `kubernetes/deployment.yaml`;
+`backend/tests/test_turn_worker_deployment.py` fails when they disagree.
+
+## Deployment
+
+- **Compose.** The service `turn_worker` of every stack. `make prod` and `make prod-local` start
+  it with the API.
+- **Kubernetes.** The Deployment `<name>-turn-worker`, one replica with the `Recreate` strategy:
+  a deploy stops the old pod, which finishes its turns within the grace period, before the new
+  one claims. A deploy of the API closes the connections of the clients; the turns go on in the
+  worker, and the clients resume when the API is back. Several API replicas and several turn
+  workers are supported by the design, not by the default manifests.
+- **PgBouncer.** `LISTEN` does not work behind PgBouncer in transaction mode. The poll does: a
+  new turn is claimed within one second.
+
+## Secrets
+
+The worker receives the database logins, Redis, the model, embedding and tool providers, the
+vector store, object storage, `DATA_ENCRYPTION_KEYS` (the stored credentials of the MCP tools),
+`AUDIT_PSEUDONYM_KEY` (the references to values in its logs) and the observability tokens. It
+does not receive the token signing key `SECRET_KEY`, the e-mail provider or the OAuth client
+secrets.
+
+- `APP_PROCESS=turn_worker`, set by its manifests, makes a deployed worker check only the
+  secrets it receives (`TURN_WORKER_SECRETS` in `app/core/config.py`). The API refuses to start
+  with any value other than `api`.
+- **Compose.** The production stack gives the worker `backend/.env` with every other secret
+  set to an empty value, which the settings read as unset. The development stacks give it
+  `backend/.env` whole, as they do to every process.
+- **Kubernetes.** The worker reads the ConfigMap and, from the Secret, only the keys of its
+  list.
+
+`backend/tests/test_turn_worker_deployment.py` compares every manifest with the list, and the
+settings that the code of the worker reads with the list.
+
+## Known limits
+
+- The limit of running turns per organization is read at the claim without a lock. Workers
+  that claim at the same instant can exceed it by the number of workers minus one, for a
+  moment.

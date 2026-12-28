@@ -118,6 +118,7 @@ docker compose --env-file backend/.env -f docker-compose.prod.yml exec db sh -c 
 | `API_V1_STR` | `/api/v1` | API version prefix |
 | `DEBUG` | `false` | Enable debug mode (verbose errors, auto-reload) |
 | `ENVIRONMENT` | `local` | One of: `development`, `local`, `staging`, `production` |
+| `APP_PROCESS` | `api` | `api` or `turn_worker`, set by the manifests of the turn worker: a deployed worker checks only the secrets it receives; the API refuses `turn_worker` |
 | `TIMEZONE` | `{{ timezone }}` | IANA time zone of the hours of the scheduled jobs (e.g. `UTC`, `Europe/Rome`, `America/New_York`); an unknown zone stops the start |
 {%- if local_models %}
 | `MODELS_CACHE_DIR` | `./models_cache` | Directory for cached ML models |
@@ -137,7 +138,7 @@ docker compose --env-file backend/.env -f docker-compose.prod.yml exec db sh -c 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SECRET_KEY` | (insecure default) | Signs the session tokens and keys the HMAC of the secrets of API keys, of invitation tokens and of public link tokens. **Must** be changed in production. Rotating it ends every session and invalidates every API key, every invitation link already sent and every public link of a conversation. Generate with: `openssl rand -hex 32` |
-| `AUDIT_PSEUDONYM_KEY` | (insecure default) | Key of the pseudonyms that replace a deleted account in the audit log. **Must** be changed in production, and never rotated afterwards. Generate with: `openssl rand -hex 32` |
+| `AUDIT_PSEUDONYM_KEY` | (insecure default) | Key of the pseudonyms that replace a deleted account in the audit log, and of the references to values in the logs. **Must** be changed in production, and never rotated afterwards. Generate with: `openssl rand -hex 32` |
 | `DATA_ENCRYPTION_KEYS` | (empty) | Keys for secrets stored in the database (connector credentials, MCP tokens), newest first, comma separated. Required in production; separate from `SECRET_KEY`. To rotate, put a new key in front: older values still decrypt |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Access token lifetime |
 | `REFRESH_TOKEN_EXPIRE_MINUTES` | `10080` | Idle lifetime of a session and lifetime of each refresh token (7 days) |
@@ -255,7 +256,7 @@ Computed properties:
 {%- if use_pydantic_ai %}
 | `AGENT_ASK_USER_TIMEOUT_SECONDS` | `600` | How long a chat turn waits for the answers to the agent's questions; then it ends with a `complete` event whose `reason` is `ask_user_timeout` |
 {%- endif %}
-| `AGENT_TURN_TIME_BUDGET_SECONDS` | `300` | Running time of a durable agent turn, summed over its segments (waiting for the user does not count); beyond it the turn fails with `turn_timeout` and its partial text is kept |
+| `AGENT_TURN_TIME_BUDGET_SECONDS` | `{{ turn_time_budget_seconds }}` | Running time of a durable agent turn, summed over its segments (waiting for the user does not count); beyond it the turn fails with `turn_timeout` and its partial text is kept; the manifests set it on the turn worker next to its grace period |
 | `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` | `60` | How long a turn may stay queued without being claimed by a turn worker; then it fails with `turn_not_started` and does not count toward the daily quota |
 | `AGENT_TURN_WORKER_CONCURRENCY` | `20` | Turns one turn worker process (`python -m app.worker.turn_worker`) runs at once |
 | `AGENT_TURN_ORGANIZATION_CONCURRENCY` | `5` | Running turns of one organization, over all turn workers, so that one organization cannot take every slot. Approximate: workers that claim at the same instant can exceed it by the number of workers minus one for a moment |

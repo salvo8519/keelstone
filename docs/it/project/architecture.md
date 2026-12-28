@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: b0ff6caaa6bc
+source_hash: fdc2f5e1072c
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -68,8 +68,8 @@ turni, nel segmento che delega, e non attraversa alcuna coda.
 
 Nel template dalla #129: `app/worker/turn_worker.py` (`python -m app.worker.turn_worker`) e
 `app/services/turns.py`. Nessun framework gira ancora sul worker (`no_agent` fa fallire un
-turno preso in carico con `turn_failed`); i servizi Compose e i manifest Kubernetes arrivano
-con la #131.
+turno preso in carico con `turn_failed`). Gira in ogni stack Compose e nei manifest Kubernetes
+dalla #131 (`docs/it/concepts/turn-worker.md` di un progetto generato).
 
 - **Presa in carico.** `LISTEN` sul canale `keelstone_turns`, su una connessione del login
   applicativo, e un poll ogni secondo; il poll da solo basta. Un processo esegue al più `AGENT_TURN_WORKER_CONCURRENCY` turni insieme (un
@@ -112,6 +112,18 @@ con la #131.
   (#134).
 - **Arresto.** Un segnale di terminazione ferma le prese in carico; i turni in esecuzione
   finiscono e il processo esce.
+- **Deploy** (#131). Una replica con la strategia `Recreate` su Kubernetes. Il periodo di grazia
+  del worker (`stop_grace_period`, `terminationGracePeriodSeconds`) è il budget di tempo più il
+  tempo di grazia della cancellazione più un margine, `turn_worker_grace_seconds` di
+  `copier.yml`; i manifest fissano `AGENT_TURN_TIME_BUDGET_SECONDS` del worker alla stessa
+  fonte.
+- **Segreti** (#131). Il worker riceve `turn_worker_secrets` di `copier.yml`, e un worker in
+  deploy verifica solo quelli (`APP_PROCESS=turn_worker`, `TURN_WORKER_SECRETS`); non riceve
+  `SECRET_KEY`, il provider e-mail né i segreti dei client OAuth. I riferimenti nei log sono
+  calcolati con `AUDIT_PSEUDONYM_KEY`, che riceve. Lo stack Compose di produzione trattiene gli
+  altri segreti di `backend/.env` con valori vuoti; Kubernetes passa solo le chiavi elencate del
+  Secret. `tests/test_turn_worker_deployment.py` confronta ogni manifest, e le impostazioni lette
+  dal codice del worker, con la lista.
 
 ### Violazioni dei livelli misurate
 

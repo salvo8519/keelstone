@@ -14,6 +14,7 @@ group is for and which are required vs optional.
 | `PROJECT_NAME` | optional | `{{ project_name }}` | Used in logs, OpenAPI title, email templates |
 | `DEBUG` | optional | `false` | When `true`, FastAPI returns full tracebacks; refused in staging and production |
 | `ENVIRONMENT` | optional | `local` | `local`, `development`, `staging` or `production`; the last two refuse development secrets and debug |
+| `APP_PROCESS` | optional | `api` | `turn_worker` in the manifests of the turn worker, which then checks only the secrets it receives; the API refuses it |
 | `FORWARDED_ALLOW_IPS` | optional | `127.0.0.1` | Addresses whose `X-Forwarded-*` headers Uvicorn trusts; the production Compose stack sets it to the proxy network (`PROXY_NETWORK_SUBNET`, default `{{ proxy_network_subnet }}`) |
 | `TIMEZONE` | optional | `{{ timezone }}` | IANA time zone of the hours of the scheduled jobs (e.g. `Europe/Rome`); an unknown zone stops the start |
 | `FRONTEND_URL` | optional | `http://localhost:{{ frontend_port }}` | Used by password-reset / magic-link emails |
@@ -37,7 +38,7 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `SECRET_KEY` | **required in prod** | (generated) | Signs the session tokens and keys the HMAC of the secrets of API keys, of invitation tokens and of public link tokens. Rotating it ends every session and invalidates every API key, every invitation link already sent (the pending invitations stay pending: revoke them by id, then invite again) and every public link of a conversation (create them again) |
-| `AUDIT_PSEUDONYM_KEY` | **required in prod** | (generated) | Key of the pseudonyms (HMAC-SHA256) that replace a deleted account in the audit log and in the invitations it received. Never rotate it: a new key gives the same person a new pseudonym. See `docs/en/concepts/data-lifecycle.md` |
+| `AUDIT_PSEUDONYM_KEY` | **required in prod** | (generated) | Key of the pseudonyms (HMAC-SHA256) that replace a deleted account in the audit log and in the invitations it received, and of the references to values in the logs (`app/core/log_privacy.py`). Never rotate it: a new key gives the same person a new pseudonym. See `docs/en/concepts/data-lifecycle.md` |
 | `API_KEY_HEADER` | optional | `X-API-Key` | Header of the organization API keys |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | optional | `30` | JWT access token lifetime |
 | `REFRESH_TOKEN_EXPIRE_MINUTES` | optional | `10080` | JWT refresh token lifetime (7 days) |

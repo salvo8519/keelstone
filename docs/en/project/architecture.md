@@ -63,7 +63,8 @@ the segment that delegates, and crosses no queue.
 
 In the template since #129: `app/worker/turn_worker.py` (`python -m app.worker.turn_worker`)
 and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a claimed turn with
-`turn_failed`); the Compose services and the Kubernetes manifests come with #131.
+`turn_failed`). It runs in every Compose stack and in the Kubernetes manifests since #131
+(`docs/en/concepts/turn-worker.md` of a generated project).
 
 - **Claim.** `LISTEN` on the channel `keelstone_turns`, on a connection of the application
   login, and a poll every second; the poll alone is enough. A process runs `AGENT_TURN_WORKER_CONCURRENCY` turns at once (a count of its
@@ -101,6 +102,17 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
   again after a wait has no queue timeout yet (#134).
 - **Shutdown.** A termination signal stops the claims; the running turns finish and the process
   exits.
+- **Deployment** (#131). One replica with the `Recreate` strategy on Kubernetes. The grace
+  period of the worker (`stop_grace_period`, `terminationGracePeriodSeconds`) is the time budget
+  plus the cancel grace plus a margin, `turn_worker_grace_seconds` of `copier.yml`; the
+  manifests pin `AGENT_TURN_TIME_BUDGET_SECONDS` of the worker to the same source.
+- **Secrets** (#131). The worker receives `turn_worker_secrets` of `copier.yml`, and a deployed
+  worker checks only those (`APP_PROCESS=turn_worker`, `TURN_WORKER_SECRETS`); it does not
+  receive `SECRET_KEY`, the e-mail provider or the OAuth client secrets. Log references are keyed
+  with `AUDIT_PSEUDONYM_KEY`, which it receives. The production Compose stack withholds the
+  other secrets of `backend/.env` with empty values; Kubernetes passes the listed keys of the
+  Secret only. `tests/test_turn_worker_deployment.py` compares every manifest, and the settings
+  that the worker's code reads, with the list.
 
 ### Layer violations measured
 
