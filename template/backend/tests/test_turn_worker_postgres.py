@@ -331,10 +331,21 @@ async def test_an_organization_at_its_limit_blocks_no_other_and_a_process_keeps_
 
 
 async def test_the_time_budget_is_summed_over_the_segments_of_a_turn(stage: Stage) -> None:
+    """Asserted on what the worker records, not on how long the test took: the running time of
+    the first segment is written to the row as an exact value, the budget of the continuation
+    is the time budget minus that value, and the running time of a turn stopped at its budget
+    has a lower bound only by the clock (it ran what was left). The one upper bound is the time
+    the test itself waits for a turn to end, which holds however loaded the machine is: a
+    margin of one second failed on a busy runner (#137)."""
+    budget = 5.0
     user, organization = await stage.member("a")
     left, spent, over = [await stage.admit(organization, user) for _ in range(3)]
-    for turn, ran in ((left, 1.0), (spent, 4.6), (over, 6.0)):
-        await stage.waited(turn, ran=ran)
+    ran = {left: 1.0, spent: 4.6, over: 6.0}
+    for turn, seconds in ran.items():
+        await stage.waited(turn, ran=seconds)
+        # What the first segment measured is at least ``seconds`` plus the time its two
+        # statements took; the exact value makes what is left independent of that time.
+        await stage.sql("UPDATE agent_turns SET running_seconds = :s WHERE id = :t", s=seconds, t=turn)
     budgets: dict[uuid.UUID, float] = {}
 
     async def work(turn: TurnContext) -> None:
@@ -343,16 +354,16 @@ async def test_the_time_budget_is_summed_over_the_segments_of_a_turn(stage: Stag
             await asyncio.Event().wait()  # longer than any budget
 
     agent = ScriptedAgent(said("so far"), work, said(", and the rest"))
-    async with stage.running(stage.worker(agent, time_budget=5.0)):
+    async with stage.running(stage.worker(agent, time_budget=budget)):
         states = {turn: await stage.ended(turn) for turn in (left, spent, over)}
 
     # A continuation gets what is left of the budget, and completes within it.
-    assert outcome(states[left]) == ("completed", None) and 3.5 < budgets[left] <= 4.0
-    assert (states[left].attempt, states[left].segment) == (2, 1) and states[left].running_seconds >= 1.0
+    assert outcome(states[left]) == ("completed", None) and budgets[left] == budget - ran[left]
+    assert (states[left].attempt, states[left].segment) == (2, 1) and states[left].running_seconds >= ran[left]
     assert await stage.messages(left) == [("assistant", "so far, and the rest", "complete")]
     # One that outlasts what is left fails when the sum reaches the budget, its text kept.
-    assert outcome(states[spent]) == ("failed", "turn_timeout") and 0 < budgets[spent] <= 0.4
-    assert 5.0 <= states[spent].running_seconds < 6.0
+    assert outcome(states[spent]) == ("failed", "turn_timeout") and budgets[spent] == budget - ran[spent]
+    assert budget <= states[spent].running_seconds < budget + len(ran) * WAIT
     assert await stage.messages(spent) == [("assistant", "so far", "incomplete")]
     assert (await stage.events(spent))[-1]["code"] == "turn_timeout"
     # A turn already over the budget is not run at all.
