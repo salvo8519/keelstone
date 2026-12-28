@@ -663,6 +663,32 @@ msgstr ""
 "Hai avviato i turni con l'agente consentiti al giorno in questa "
 "organizzazione. I nuovi turni ripartono dal {resets_at}."
 
+msgid "This idempotency key was used with another message. Send it with a new key."
+msgstr ""
+"Questa chiave di idempotenza è stata usata con un altro messaggio. Invialo "
+"con una nuova chiave."
+
+msgid "This conversation has a turn in progress. Send the message when it ends."
+msgstr ""
+"Questa conversazione ha un turno in corso. Invia il messaggio quando è "
+"terminato."
+
+msgid "Too many turns of this organization are waiting to start. Try again shortly."
+msgstr ""
+"Troppi turni di questa organizzazione sono in attesa di partire. Riprova "
+"tra poco."
+
+msgid "Too many turns are waiting to start. Try again shortly."
+msgstr "Troppi turni sono in attesa di partire. Riprova tra poco."
+
+msgid "An idempotency key is accepted only for a message to an existing conversation."
+msgstr ""
+"Una chiave di idempotenza è accettata solo per un messaggio a una "
+"conversazione esistente."
+
+msgid "An idempotency key has 1 to {max_length} characters."
+msgstr "Una chiave di idempotenza ha da 1 a {max_length} caratteri."
+
 msgid "You have created the organizations allowed per day"
 msgstr "Hai creato le organizzazioni consentite al giorno"
 

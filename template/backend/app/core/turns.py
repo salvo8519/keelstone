@@ -6,6 +6,8 @@ fenced writes (app/repositories/agent_turn.py), the turn worker (app/worker/turn
 the events of the agent read them here.
 """
 
+import hashlib
+import json
 import math
 import uuid
 from enum import StrEnum
@@ -214,6 +216,18 @@ class TurnOptions(BaseModel):
         if not model_offered(model):
             raise ValueError("the deployment does not offer this model")
         return model
+
+
+def request_hash(conversation_id: uuid.UUID, content: str, options: TurnOptions) -> str:
+    """What an idempotency key is compared with (``agent_turns.request_hash``): the SHA-256 of the
+    conversation, the prompt and the options of a request, without its trace context, which is
+    new with every request. The same key with another request is ``idempotency_key_reused``."""
+    body = {
+        "conversation_id": str(conversation_id),
+        "content": content,
+        "options": options.model_dump(mode="json", exclude={"trace_context"}),
+    }
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def sql_list(values: type[StrEnum] | frozenset[StrEnum]) -> str:
