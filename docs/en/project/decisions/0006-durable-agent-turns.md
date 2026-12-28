@@ -354,6 +354,16 @@ whatever deletes it (security review of #149). The
 conversations deleted with their project are not covered: the project chat has no durable turn
 in 0.2.0.
 
+Precision (#137): one kind of outbox event removes keys (`turns.remove_keys`). The deletion of
+an organization names the organization, and the worker finds its keys by their namespace with
+`SCAN`; on a Redis Cluster a scan reads one node, so the worker needs a cluster client there.
+The purge of an account names the turns it cancelled. A trigger on `agent_turns` names every
+turn deleted with its conversation whose keys may still exist (not terminal, or ended within
+the retention of the stream), so a conversation deleted by a request leaves nothing in Redis
+either. A turn cancelled by a deletion ends as `principal_revoked`; one that never ran gives
+its turn start back. Once its keys are gone, a worker still writing to the turn is refused by
+the append script, which finds no owner.
+
 ### Operations
 
 - **Metrics**: queued turns and the age of the oldest, running turns per organization, time

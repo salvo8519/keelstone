@@ -89,8 +89,10 @@ from app.core.api_keys import Scope as KeyScope
 from app.core.turns import (
     ADMISSION_LOCK,
     ADMISSION_LOCK_TIMEOUT,
+    EVENTS_RETENTION_SECONDS,
     IDEMPOTENCY_KEY_HOURS,
     TRANSITIONS,
+    TURN_KEYS_REMOVAL,
     TURN_NOTIFY_CHANNEL,
     AdmissionRefusal,
     MessageStatus,
@@ -180,6 +182,12 @@ KEY_LINEAGE_LOCK_TRIGGER = f"{POLICY_PREFIX}key_deletion_locks_lineage"
 # the conversations that name it: they lose that name with the key (``ON DELETE SET NULL``), which
 # locks them, whatever deletes the key.
 KEY_TURN_LOCK_TRIGGER = f"{POLICY_PREFIX}key_deletion_locks_turns"
+# Keelstone (0006, #137): the trigger on agent_turns that queues, when turns are deleted by anything
+# (their conversation, an organization, an account, a lineage), the outbox event that removes
+# their keys from Redis, for the turns whose keys may still exist: those that were not terminal,
+# and those that ended within the retention of the event log.
+TURN_KEYS_TRIGGER = f"{POLICY_PREFIX}deleted_turns_lose_their_keys"
+TURN_KEYS_FUNCTION = "queue_turn_keys_removal()"
 # Keelstone (block C, #70, k0025): the trigger that lets only an owner loosen the maximum age of
 # an organization's API keys (raise or remove it; app/core/api_keys.py, ``loosens``); an
 # administrator may tighten it. The system (no acting user) is not limited. Its function, dropped
@@ -986,13 +994,13 @@ MEMBERSHIP_END_TRIGGER = f"{POLICY_PREFIX}membership_end_drops_shares"
 POPULATED_TRIGGER = f"{POLICY_PREFIX}first_membership_populates"
 
 
-def definer_clause(schema: str, volatility: str = "STABLE") -> str:
+def definer_clause(schema: str, volatility: str = "STABLE", language: str = "sql") -> str:
     """The clause of every SECURITY DEFINER function: it runs as the owner, so its search path
     names the schemas it reads, with ``pg_temp`` last. Left implicit, ``pg_temp`` comes first,
     and a temporary table of the application login named like a table of the schema (for
     example ``organization_members``) would be read in its place, with the owner's rights.
     Keelstone (issue #13 review): the path had no ``pg_temp``."""
-    return f'LANGUAGE sql {volatility} SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp'
+    return f'LANGUAGE {language} {volatility} SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp'
 
 
 def _functions(schema: str) -> list[str]:
@@ -1004,6 +1012,8 @@ def _functions(schema: str) -> list[str]:
         f" WHERE m.organization_id = org AND m.user_id = {S}.current_user_id())"
     )
     definer = definer_clause(schema)
+    # The clause of the definer functions written in PL/pgSQL, which change rows.
+    definer_plpgsql = definer_clause(schema, "VOLATILE", "plpgsql")
 
     def _t(table: str) -> str:
         """``table`` of the application's schema, never a temporary table of the caller
@@ -1083,8 +1093,7 @@ def _functions(schema: str) -> list[str]:
             END $$""",
         # Keelstone (0006, #137): trigger of KEY_TURN_LOCK_TRIGGER. It runs with the owner's rights:
         # a request that deletes a key reads neither every conversation of the key nor a lock.
-        f"""CREATE OR REPLACE FUNCTION {S}.lock_turns_of_key() RETURNS trigger LANGUAGE plpgsql
-            SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+        f"""CREATE OR REPLACE FUNCTION {S}.lock_turns_of_key() RETURNS trigger {definer_plpgsql} AS
             $$ BEGIN
                 PERFORM {S}.{TURN_LOCK_FUNCTION}(ARRAY(SELECT c.id FROM {_t('conversations')} c WHERE c.api_key_id = OLD.id));
                 RETURN OLD;
@@ -1093,8 +1102,8 @@ def _functions(schema: str) -> list[str]:
         # with no key left are reached by nobody: they are deleted with its last key, whatever
         # deletes it (the purge of its creator, the deletion of the organization). Their turns
         # are locked first (#137).
-        f"""CREATE OR REPLACE FUNCTION {S}.drop_conversations_of_ended_lineages() RETURNS trigger LANGUAGE plpgsql
-            SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+        f"""CREATE OR REPLACE FUNCTION {S}.drop_conversations_of_ended_lineages() RETURNS trigger
+            {definer_plpgsql} AS
             $$ DECLARE ended uuid[]; BEGIN
                 SELECT array_agg(c.id) INTO ended FROM {_t('conversations')} c
                  WHERE c.{KEY_LINEAGE_COLUMN} IN (SELECT DISTINCT g.lineage_id FROM gone g)
@@ -1263,8 +1272,7 @@ def _functions(schema: str) -> list[str]:
         # change that removes the last reader does it in its own transaction; it deletes only
         # rows nobody can read. Their turns are locked first (#137): the conversations are read
         # once, their turns locked, and those still unread deleted.
-        f"""CREATE OR REPLACE FUNCTION {S}.drop_unread_kept_conversations() RETURNS integer LANGUAGE plpgsql
-            VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+        f"""CREATE OR REPLACE FUNCTION {S}.drop_unread_kept_conversations() RETURNS integer {definer_plpgsql} AS
             $$ DECLARE kept uuid[]; gone integer; BEGIN
                 SELECT array_agg(c.id) INTO kept FROM conversations c WHERE {unread};
                 PERFORM {S}.{TURN_LOCK_FUNCTION}(kept);
@@ -1832,7 +1840,10 @@ def _turn_trigger_statements(schema: str) -> list[str]:
     """
     pairs = ", ".join(f"('{source}', '{target}')" for source, target in sorted(TRANSITIONS))
     function = f"{S}.{TURN_TRANSITION_FUNCTION}"
-    always = (TURN_TRANSITION_TRIGGER, *(_never_decreases(c) for c in NON_DECREASING_COLUMNS["agent_turns"]))
+    keys = f"{S}.{TURN_KEYS_FUNCTION}"
+    always = (
+        TURN_TRANSITION_TRIGGER, TURN_KEYS_TRIGGER, *(_never_decreases(c) for c in NON_DECREASING_COLUMNS["agent_turns"])
+    )
     return [
         _resolve(statement, schema)
         for statement in (
@@ -1855,6 +1866,24 @@ def _turn_trigger_statements(schema: str) -> list[str]:
             f'GRANT EXECUTE ON FUNCTION {function} TO "{TENANT_ROLE}"',
             f'CREATE OR REPLACE TRIGGER {TURN_TRANSITION_TRIGGER} BEFORE INSERT OR UPDATE OF status ON "agent_turns"'
             f" FOR EACH ROW EXECUTE FUNCTION {function}",
+            # TURN_KEYS_TRIGGER: one event per statement, naming each turn with its organization
+            # (the namespace of its keys); the worker removes the keys once the deletion is
+            # committed, and a rollback queues nothing (app/services/turn_deletion.py).
+            f"""CREATE OR REPLACE FUNCTION {keys} RETURNS trigger {definer_clause(schema, "VOLATILE", "plpgsql")} AS
+            $$ BEGIN
+                INSERT INTO "{schema}".outbox_events (id, kind, payload, idempotency_key)
+                SELECT gen_random_uuid(), '{TURN_KEYS_REMOVAL}',
+                       jsonb_build_object('turns', jsonb_agg(jsonb_build_array(g.organization_id, g.id) ORDER BY g.id)),
+                       '{TURN_KEYS_REMOVAL}:' || gen_random_uuid()
+                  FROM gone g
+                 WHERE g.finished_at IS NULL OR g.finished_at > now() - make_interval(secs => {EVENTS_RETENTION_SECONDS})
+                HAVING count(*) > 0;
+                RETURN NULL;
+            END $$""",
+            f"REVOKE EXECUTE ON FUNCTION {keys} FROM PUBLIC",
+            f'GRANT EXECUTE ON FUNCTION {keys} TO "{TENANT_ROLE}"',
+            f'CREATE OR REPLACE TRIGGER {TURN_KEYS_TRIGGER} AFTER DELETE ON "agent_turns"'
+            f" REFERENCING OLD TABLE AS gone FOR EACH STATEMENT EXECUTE FUNCTION {keys}",
             *(f'ALTER TABLE "agent_turns" ENABLE ALWAYS TRIGGER {trigger}' for trigger in always),
         )
     ]
@@ -2020,6 +2049,11 @@ def _key_lineage_triggers_statement(schema: str) -> str:
                 CREATE TRIGGER {KEY_LINEAGE_END_TRIGGER} AFTER DELETE ON "api_keys"
                     REFERENCING OLD TABLE AS gone
                     FOR EACH STATEMENT EXECUTE FUNCTION {S}.drop_conversations_of_ended_lineages();
+                -- Keelstone (#137): a session in replica mode skips ordinary triggers; the rules
+                -- of the deletion of a key hold there too, as those of a turn do.
+                ALTER TABLE "api_keys" ENABLE ALWAYS TRIGGER {KEY_LINEAGE_LOCK_TRIGGER};
+                ALTER TABLE "api_keys" ENABLE ALWAYS TRIGGER {KEY_TURN_LOCK_TRIGGER};
+                ALTER TABLE "api_keys" ENABLE ALWAYS TRIGGER {KEY_LINEAGE_END_TRIGGER};
             END IF;
         END $$
         """,

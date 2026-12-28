@@ -113,6 +113,14 @@ class MessageStatus(StrEnum):
 # references. The purge of an account excludes it only in the organizations the account still
 # belongs to, whose rows it holds: not for its conversations and keys in an organization it left.
 
+# The keys of a turn's event log (app/services/turn_events.py) expire as a whole this long after
+# a wait or a terminal state (0006, Retention).
+EVENTS_RETENTION_SECONDS = 15 * 60
+# The outbox event that removes the keys of turns from Redis once a deletion is committed
+# (app/services/turn_deletion.py): written by the deletion of an organization and the purge of an
+# account, and by the trigger of deleted turns (``TURN_KEYS_TRIGGER`` in app/db/tenancy.py).
+TURN_KEYS_REMOVAL = "turns.remove_keys"
+
 # The lease of a running turn, and how often its worker renews it (maintainer decision, 0006).
 TURN_LEASE_SECONDS = 30
 TURN_LEASE_RENEW_SECONDS = 10

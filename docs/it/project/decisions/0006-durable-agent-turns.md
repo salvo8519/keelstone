@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: 1118872c362b
+source_hash: af32f299709b
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -388,6 +388,17 @@ con essa (`ON DELETE SET NULL`), il che blocca la conversazione: un trigger su `
 i turni di quelle conversazioni prima che la chiave sia eliminata, qualunque cosa la elimini
 (revisione di sicurezza di #149). Le conversazioni eliminate con il loro
 progetto non sono coperte: la chat di progetto non ha turni durevoli nella 0.2.0.
+
+Precisazione (#137): un solo tipo di evento di outbox rimuove le chiavi (`turns.remove_keys`).
+L'eliminazione di un'organizzazione nomina l'organizzazione, e il worker trova le sue chiavi dal
+loro prefisso con `SCAN`; su un Redis Cluster una scansione legge un solo nodo, quindi lì il
+worker ha bisogno di un client cluster. La purga di un account nomina i turni che ha annullato.
+Un trigger su `agent_turns` nomina ogni turno eliminato con la sua conversazione le cui chiavi
+possono esistere ancora (non terminale, o terminato entro la conservazione dello stream), così
+anche una conversazione eliminata da una richiesta non lascia nulla in Redis. Un turno annullato
+da un'eliminazione finisce come `principal_revoked`; uno mai eseguito restituisce il suo avvio.
+Una volta rimosse le chiavi, un worker che scrive ancora nel turno è rifiutato dallo script di
+append, che non trova un proprietario.
 
 ### Operatività
 
