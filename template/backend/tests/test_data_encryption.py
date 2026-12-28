@@ -1,5 +1,7 @@
 """Secrets stored in the database: separate keys and rotation (Keelstone)."""
 
+from types import SimpleNamespace
+
 import pytest
 from cryptography.fernet import InvalidToken
 
@@ -49,13 +51,17 @@ def test_a_value_that_is_not_encrypted_is_encrypted_by_rotation(monkeypatch: pyt
 
 def test_values_of_the_legacy_channel_key_still_decrypt(monkeypatch: pytest.MonkeyPatch) -> None:
     """Renders with channels encrypted with ``CHANNEL_ENCRYPTION_KEY`` before the data keys."""
-    from types import SimpleNamespace
-
     from app.core import config
 
     legacy_key = "c" * 64
     stored = crypto.encrypt_value("bot-token", legacy_key)
-    stub = SimpleNamespace(DATA_ENCRYPTION_KEYS=[NEW], CHANNEL_ENCRYPTION_KEY=legacy_key, SECRET_KEY=OLD)
+    stub = SimpleNamespace(
+        DATA_ENCRYPTION_KEYS=[NEW],
+        CHANNEL_ENCRYPTION_KEY=legacy_key,
+        SECRET_KEY=OLD,
+        APP_PROCESS="api",
+        ENVIRONMENT="local",
+    )
     monkeypatch.setattr(config, "settings", stub)
     assert crypto.decrypt_secret(stored) == "bot-token"
 
@@ -74,3 +80,51 @@ def test_the_single_key_helpers_round_trip_and_pass_plain_text_through() -> None
     assert crypto.decrypt_value("value", OLD) == "value"
     with pytest.raises(InvalidToken):
         crypto.decrypt_value(stored, NEW)
+
+
+DEVELOPMENT_SECRET_KEY = type(settings).model_fields["SECRET_KEY"].default
+CHANNEL = "c" * 64
+
+
+def _process(monkeypatch: pytest.MonkeyPatch, process: str, environment: str = "production") -> None:
+    """The settings of a process, the channel key included where the project has none."""
+    values = {name: getattr(settings, name) for name in type(settings).model_fields}
+    values.update(
+        APP_PROCESS=process,
+        ENVIRONMENT=environment,
+        DATA_ENCRYPTION_KEYS=[NEW],
+        CHANNEL_ENCRYPTION_KEY=CHANNEL,
+        # The worker does not receive SECRET_KEY: its settings hold the development default.
+        SECRET_KEY=DEVELOPMENT_SECRET_KEY if process == "turn_worker" else OLD,
+    )
+    monkeypatch.setattr("app.core.config.settings", SimpleNamespace(**values))
+
+
+def test_a_deployed_turn_worker_opens_the_data_and_channel_keys_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    under_data = crypto.encrypt_value("data", NEW)
+    under_channel = crypto.encrypt_value("channel", CHANNEL)
+    under_default = crypto.encrypt_value("default", DEVELOPMENT_SECRET_KEY)
+    _process(monkeypatch, "turn_worker")
+    assert crypto.decrypt_secret(under_data) == "data"
+    assert crypto.decrypt_secret(under_channel) == "channel"
+    # A publicly known key is not in its list: the value is refused, with the reason.
+    with pytest.raises(crypto.UndecryptableSecret, match="SECRET_KEY"):
+        crypto.decrypt_secret(under_default)
+    # It writes with the newest data key, never with the default.
+    assert crypto.decrypt_value(crypto.encrypt_secret("x"), NEW) == "x"
+
+
+def test_the_api_keeps_its_signing_key_for_older_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    legacy = crypto.encrypt_value("token", OLD)
+    _process(monkeypatch, "api")
+    assert crypto.decrypt_secret(legacy) == "token"
+    with pytest.raises(InvalidToken) as refused:
+        crypto.decrypt_secret(crypto.encrypt_value("token", "d" * 64))
+    assert type(refused.value) is InvalidToken
+
+
+def test_a_turn_worker_in_development_keeps_the_keys_of_the_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In development it reads backend/.env whole, SECRET_KEY included."""
+    legacy = crypto.encrypt_value("token", DEVELOPMENT_SECRET_KEY)
+    _process(monkeypatch, "turn_worker", environment="local")
+    assert crypto.decrypt_secret(legacy) == "token"

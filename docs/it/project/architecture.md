@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: fdc2f5e1072c
+source_hash: b6c1e490abc9
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -120,7 +120,8 @@ dalla #131 (`docs/it/concepts/turn-worker.md` di un progetto generato).
 - **Segreti** (#131). Il worker riceve `turn_worker_secrets` di `copier.yml`, e un worker in
   deploy verifica solo quelli (`APP_PROCESS=turn_worker`, `TURN_WORKER_SECRETS`); non riceve
   `SECRET_KEY`, il provider e-mail né i segreti dei client OAuth. I riferimenti nei log sono
-  calcolati con `AUDIT_PSEUDONYM_KEY`, che riceve. Lo stack Compose di produzione trattiene gli
+  calcolati con `AUDIT_PSEUDONYM_KEY`, che riceve. Un worker in deploy decifra i segreti salvati
+  solo con `DATA_ENCRYPTION_KEYS` e `CHANNEL_ENCRYPTION_KEY` (`app/core/crypto.py`). Lo stack Compose di produzione trattiene gli
   altri segreti di `backend/.env` con valori vuoti; Kubernetes passa solo le chiavi elencate del
   Secret. `tests/test_turn_worker_deployment.py` confronta ogni manifest, e le impostazioni lette
   dal codice del worker, con la lista.

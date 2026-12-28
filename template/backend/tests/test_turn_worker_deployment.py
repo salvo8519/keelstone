@@ -33,6 +33,7 @@ NEVER_RECEIVED = {"SECRET_KEY", "SMTP_PASSWORD", "RESEND_API_KEY", "GOOGLE_CLIEN
 # worker never runs the code that reads it. A new one fails the test until it is listed here or
 # the secret joins TURN_WORKER_SECRETS.
 IMPORTED_NOT_RUN = {
+    "app.core.crypto": "SECRET_KEY outside a deployed turn worker only (_keys)",
     "app.core.security": "issues and reads session tokens: requests of the API",
     "app.repositories.conversation_share": "hashes the tokens of shared conversations: the API",
     "app.repositories.invitation": "hashes the tokens of invitations: the API",

@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: e41024c71857
+source_hash: f04e0f79168b
 ---
 # Worker dei turni
 
@@ -71,16 +71,22 @@ grazia. Per cambiare il budget, cambiate i due valori insieme in `docker-compose
 
 Il worker riceve i login del database, Redis, i provider di modelli, embedding e strumenti, il
 vector store, l'object storage, `DATA_ENCRYPTION_KEYS` (le credenziali salvate degli strumenti
-MCP), `AUDIT_PSEUDONYM_KEY` (i riferimenti ai valori nei suoi log) e i token di osservabilità.
+MCP), `CHANNEL_ENCRYPTION_KEY` (per decifrare i valori scritti prima delle chiavi dei dati),
+`AUDIT_PSEUDONYM_KEY` (i riferimenti ai valori nei suoi log) e i token di osservabilità.
 Non riceve la chiave di firma dei token `SECRET_KEY`, il provider e-mail né i segreti dei client
 OAuth.
 
 - `APP_PROCESS=turn_worker`, impostato dai suoi manifest, fa sì che un worker in deploy verifichi
   solo i segreti che riceve (`TURN_WORKER_SECRETS` in `app/core/config.py`). L'API rifiuta di
   avviarsi con un valore diverso da `api`.
+- Un worker in deploy decifra i segreti salvati solo con `DATA_ENCRYPTION_KEYS` e
+  `CHANNEL_ENCRYPTION_KEY`, mai con `SECRET_KEY` o con un valore predefinito di sviluppo
+  (`app/core/crypto.py`). Un valore che nessuna chiave del worker apre solleva
+  `UndecryptableSecret`; va ricifrato sull'API con `rotate_secret`.
 - **Compose.** Lo stack di produzione dà al worker `backend/.env` con ogni altro segreto
   impostato a un valore vuoto, che le impostazioni leggono come non impostato. Gli stack di
-  sviluppo gli danno `backend/.env` intero, come a ogni processo.
+  sviluppo gli danno `backend/.env` intero, come a ogni processo, quindi in sviluppo il worker
+  verifica e decifra come l'API.
 - **Kubernetes.** Il worker legge la ConfigMap e, dal Secret, solo le chiavi della sua lista.
 
 `backend/tests/test_turn_worker_deployment.py` confronta ogni manifest con la lista, e le

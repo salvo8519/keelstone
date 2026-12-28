@@ -418,7 +418,8 @@ turn_worker_secrets:
     - POSTGRES_PASSWORD
     - POSTGRES_APP_PASSWORD
     - REDIS_PASSWORD
-    # The same password, read apart by the ARQ client (Kubernetes: the key REDIS_PASSWORD).
+    # The Redis password again, read apart by the ARQ client the worker imports (Kubernetes:
+    # the key REDIS_PASSWORD).
     - ARQ_REDIS_PASSWORD
     - OPENAI_API_KEY
     - ANTHROPIC_API_KEY
@@ -426,14 +427,19 @@ turn_worker_secrets:
     - OPENROUTER_API_KEY
     - OPENAI_COMPATIBLE_API_KEY
     - VOYAGE_API_KEY
+    # The reranker of the retrieval tool.
     - COHERE_API_KEY
+    # The download of the local embedding and reranking models.
     - HF_TOKEN
+    # The web search tool of the agents.
     - TAVILY_API_KEY
     - QDRANT_API_KEY
     - MILVUS_TOKEN
     - S3_ACCESS_KEY
     - S3_SECRET_KEY
     - DATA_ENCRYPTION_KEYS
+    # Decryption only: values encrypted before DATA_ENCRYPTION_KEYS (app/core/crypto.py).
+    - CHANNEL_ENCRYPTION_KEY
     - AUDIT_PSEUDONYM_KEY
     - LOGFIRE_TOKEN
     - SENTRY_DSN
@@ -449,7 +455,6 @@ turn_worker_withheld_secrets:
   default:
     - SECRET_KEY
     - API_KEY
-    - CHANNEL_ENCRYPTION_KEY
     - PROMETHEUS_AUTH_TOKEN
     - GOOGLE_CLIENT_SECRET
     - IDP_SHARED_SECRET

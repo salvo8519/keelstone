@@ -63,6 +63,7 @@ change the budget, change both together in `docker-compose.yml`, `docker-compose
 
 The worker receives the database logins, Redis, the model, embedding and tool providers, the
 vector store, object storage, `DATA_ENCRYPTION_KEYS` (the stored credentials of the MCP tools),
+`CHANNEL_ENCRYPTION_KEY` (to decrypt values written before the data keys),
 `AUDIT_PSEUDONYM_KEY` (the references to values in its logs) and the observability tokens. It
 does not receive the token signing key `SECRET_KEY`, the e-mail provider or the OAuth client
 secrets.
@@ -70,9 +71,14 @@ secrets.
 - `APP_PROCESS=turn_worker`, set by its manifests, makes a deployed worker check only the
   secrets it receives (`TURN_WORKER_SECRETS` in `app/core/config.py`). The API refuses to start
   with any value other than `api`.
+- A deployed worker decrypts stored secrets with `DATA_ENCRYPTION_KEYS` and
+  `CHANNEL_ENCRYPTION_KEY` only, never with `SECRET_KEY` or a development default
+  (`app/core/crypto.py`). A value no key of the worker opens raises `UndecryptableSecret`;
+  re-encrypt it on the API with `rotate_secret`.
 - **Compose.** The production stack gives the worker `backend/.env` with every other secret
   set to an empty value, which the settings read as unset. The development stacks give it
-  `backend/.env` whole, as they do to every process.
+  `backend/.env` whole, as they do to every process, so in development the worker checks and
+  decrypts as the API does.
 - **Kubernetes.** The worker reads the ConfigMap and, from the Secret, only the keys of its
   list.
 
