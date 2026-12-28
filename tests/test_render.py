@@ -225,6 +225,16 @@ def test_backend_lock_holds_the_versions_of_the_cutoff(render: Render, tmp_path:
     assert _locked_versions(tmp_path / "uv.lock") == _locked_versions(backend / "uv.lock")
 
 
+def test_pydantic_deep_keeps_its_history_tests(render: Render) -> None:
+    """The tests of a framework live in a branch of a template file: one written after the
+    branch is rendered for no answer (#152). The Pydantic Deep project has the test that no
+    history file is written by a failed run; the default project has no such file."""
+    test_file = Path("backend") / "tests" / "test_pydantic_deep_history.py"
+    deep = render({**answers("defaults"), "ai_framework": "pydantic_deep"}) / test_file
+    assert "def test_a_failed_run_leaves_no_history_file(" in deep.read_text(encoding="utf-8")
+    assert not (render(answers("defaults")) / test_file).exists()
+
+
 @pytest.mark.parametrize(
     ("case", "present", "absent"),
     [

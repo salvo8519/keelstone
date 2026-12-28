@@ -103,6 +103,14 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
   never says less than the stream; an append cancelled while in flight (the time budget, a
   stop, a lost lease) counts as a lost event, the terminal event leaves a gap, and readers
   resync to the stored answer.
+- **Incomplete messages in the API.** Every answer that returns a message says whether it is
+  incomplete: `MessageRead`, `MessageReadSimple` and the messages of a public link have
+  `status` (`ReadMessageStatus` in `app/schemas/conversation.py`), and the conversation export
+  marks each message. A client that rebuilds a history from the API leaves the incomplete ones
+  out. The field is additive in the contract, optional with the default `complete`: a client
+  generated before it reads the same answers and ignores it. Pydantic Deep is given a path for
+  a history archive (`messages.json`); at the pinned version nothing writes that file, and a
+  test fails if a release starts to.
 - **Usage.** The model calls of a segment are metered under the turn id and are written before
   the terminal write, the calls still running estimated. The metering of a turn then closes: a
   call reported by an agent left behind is not written a second time, and a new call of that
