@@ -11,7 +11,9 @@ in a declared system session, in this order:
    ``app/services/vector_cleanup.py``): a rollback deletes no vector;
 2. every conversation of the organization: its members' (private or shared), its former
    members', its API keys', and those kept after an earlier member's deletion; their messages,
-   shares and attachments go with them;
+   shares and attachments go with them, and so do their agent turns, cancelled first when they
+   are not terminal; the keys of the turns in Redis are removed by the worker once the
+   transaction is committed (``app/services/turn_deletion.py``);
 3. the avatar file, removed by the worker once the transaction is committed (outbox event
    ``AVATAR_KIND``): a rollback keeps it;
 4. the organization row; memberships, invitations, API keys, stored objects (their bytes are
@@ -53,6 +55,7 @@ from app.repositories import account_deletion_repo, member_repo, organization_re
 from app.services import vector_cleanup
 {%- endif %}
 from app.services.file_storage import avatar_folder, delete_avatar
+from app.services import turn_deletion
 from app.services.outbox import Delivery, EventKind, Send, enqueue
 
 logger = logging.getLogger(__name__)
@@ -120,6 +123,9 @@ async def delete_with_data(db: AsyncSession, organizations: Sequence[Organizatio
 {%- if enable_rag %}
     await delete_knowledge(db, await account_deletion_repo.organization_knowledge_bases(db, ids), ids)
 {%- endif %}
+    # Keelstone (0006, #137): the turns that are not terminal are cancelled here, and every key of
+    # the organizations in Redis is removed by the worker once the transaction is committed.
+    await turn_deletion.forget_organizations(db, ids)
     await account_deletion_repo.delete_organization_conversations(db, ids)
     # Keelstone (#88): the projects go with the organizations by cascade; their workspaces through
     # the outbox, written here, in the same transaction.

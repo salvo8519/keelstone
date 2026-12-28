@@ -12,14 +12,23 @@ for the terminal write (``lock``); the sweep reads the turns to end (``expired``
 locks the turns of its conversations first (``lock_of_conversations``, ``lock_for_deletion``).
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import ColumnElement, Row, and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
-from app.core.turns import TERMINAL_STATUSES, TRANSITIONS, TurnErrorCode, TurnStatus, WaitKind
+from app.core.turns import (
+    TERMINAL_STATUSES,
+    TRANSITIONS,
+    TURN_RETENTION_BATCH,
+    TurnErrorCode,
+    TurnStatus,
+    WaitKind,
+)
 from app.db.models.agent_turn import AgentTurn, AgentTurnData
 from app.db.models.conversation import Conversation
 from app.db.results import affected_rows
@@ -30,6 +39,7 @@ from app.db.tenancy import (
     TURN_ADMISSION_FUNCTION,
     TURN_LOCK_FUNCTION,
     security_schema,
+    turn_keys_alive_sql,
 )
 
 # What a status may carry as its error code: required, optional or none.
@@ -235,6 +245,45 @@ async def lock_for_deletion(db: AsyncSession, conversation_id: UUID) -> int:
         return await lock_of_conversations(db, Conversation.id == conversation_id)
     security = getattr(func, security_schema(await db.scalar(text("SELECT current_schema()")) or "public"))
     return int(await db.scalar(select(getattr(security, OWNER_TURN_LOCK_FUNCTION)(conversation_id))) or 0)
+
+
+async def open_turns(db: AsyncSession, turns: ColumnElement[bool]) -> list[Row[Any]]:
+    """The turns among ``turns`` that are not terminal, locked in the order of their ids: what a
+    deletion cancels in its own transaction (app/services/turn_deletion.py)."""
+    query = select(*_COLUMNS).where(turns, AgentTurn.status.not_in([status.value for status in TERMINAL_STATUSES]))
+    result: Any = await db.execute(query.order_by(AgentTurn.id).with_for_update())
+    return list(result)
+
+
+async def with_keys(db: AsyncSession, turns: ColumnElement[bool]) -> list[Row[Any]]:
+    """The turns among ``turns`` whose keys of the event log may still exist, by the rule of the
+    trigger of deleted turns (``turn_keys_alive_sql`` in app/db/tenancy.py), for turns that are
+    kept."""
+    alive = text(turn_keys_alive_sql(f"{AgentTurn.__tablename__}."))
+    query = select(AgentTurn.organization_id, AgentTurn.id).where(turns, alive)
+    result: Any = await db.execute(query.order_by(AgentTurn.id))
+    return list(result)
+
+
+async def organizations_with_turns(db: AsyncSession, organization_ids: Sequence[UUID]) -> list[UUID]:
+    """Those of the organizations that have a turn, in any status: the only ones that can have a
+    key of the event log in Redis."""
+    query = select(AgentTurn.organization_id).where(AgentTurn.organization_id.in_(organization_ids)).distinct()
+    return list(await db.scalars(query.order_by(AgentTurn.organization_id)))
+
+
+async def delete_finished(
+    db: AsyncSession | AsyncConnection, *, before: datetime, limit: int = TURN_RETENTION_BATCH
+) -> int:
+    """Delete terminal turns that ended before ``before`` (the retention task, with
+    ``AGENT_TURN_RETENTION_DAYS``), ``limit`` of them at most; the number deleted, so the caller
+    goes on while a batch is full. Their messages stay, without the turn (``ON DELETE SET
+    NULL``): the turn first, then its messages, the order a deleted conversation waits for
+    (app/core/turns.py). A turn another transaction holds (a deletion in progress) is left to it."""
+    finished = AgentTurn.status.in_([status.value for status in TERMINAL_STATUSES])
+    batch = select(AgentTurn.id).where(finished, AgentTurn.finished_at < before).limit(limit)
+    batch = batch.with_for_update(skip_locked=True)
+    return affected_rows(await db.execute(delete(AgentTurn).where(AgentTurn.id.in_(batch))))
 
 
 async def expired(

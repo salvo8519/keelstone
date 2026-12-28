@@ -300,11 +300,25 @@ lifetime) for `SESSION_RETENTION_DAYS` after its end, then the task deletes it. 
 deletes the conversations of an API key lineage none of whose keys could be used for
 `INTEGRATION_CONVERSATION_RETENTION_DAYS`.
 
+An agent turn holds no content once it has ended: its options, questions and stored state are
+deleted when it completes, fails or is cancelled, and its answer is a message of the
+conversation. The row that is left (status, error code, times) is kept for
+`AGENT_TURN_RETENTION_DAYS` after the end of the turn, then the task deletes it; the messages
+stay. A turn is deleted earlier with its conversation. Deleting an organization or purging an
+account cancels its turns that have not ended, in the same transaction: the turns of a purged
+account on a conversation that is kept stay without the person, as its messages do. The events
+of a turn that clients read live are in Redis and expire 15 minutes after the turn ends or waits
+for the user; after a deletion the worker removes them at once, through the outbox
+(`turns.remove_keys`). The keys of an organization are found with `SCAN` by its prefix: on a
+Redis Cluster a scan reads one node, so the client of the worker must be a cluster client;
+until then the keys of a deleted organization on the other nodes go when they expire.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `USAGE_RETENTION_MONTHS` | `13` | Months token usage is kept (1 to 120) |
 | `SESSION_RETENTION_DAYS` | `30` | Days an ended session is kept (1 to 3650) |
 | `INTEGRATION_CONVERSATION_RETENTION_DAYS` | `30` | Days the conversations of an API key lineage are kept once none of its keys can be used (1 to 3650) |
+| `AGENT_TURN_RETENTION_DAYS` | `30` | Days an ended agent turn is kept; its messages stay (1 to 3650) |
 
 ## Budgets and quotas {#budgets}
 
