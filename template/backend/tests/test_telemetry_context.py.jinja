@@ -217,6 +217,25 @@ async def test_each_turn_has_an_id_in_its_events_logs_and_spans(
     )
 
 
+def test_a_durable_turn_names_its_id_and_continues_the_trace_of_its_request() -> None:
+    """The turn worker runs a turn under its own id, in the trace of the request that admitted
+    it (decision record 0006); a carrier that names no trace starts one."""
+    spans = global_spans()
+    with trace.get_tracer(__name__).start_as_current_span("request") as request:
+        admitted = telemetry_context.carrier()
+    turn_id = str(uuid4())
+    for carrier in (admitted, {"traceparent": "not a trace"}, None):
+        with telemetry_context.agent_turn(turn_id, carrier) as named:
+            assert named == turn_id == telemetry_context.current().turn_id
+    assert telemetry_context.current().turn_id is None
+    turns = [span for span in spans.get_finished_spans() if span.name == telemetry_context.TURN_SPAN]
+    assert [_attributes(span)[SPAN_ATTRIBUTES["turn_id"]] for span in turns] == [turn_id] * 3
+    continued, *own = turns
+    assert continued.context.trace_id == request.get_span_context().trace_id
+    assert continued.parent is not None and continued.parent.span_id == request.get_span_context().span_id
+    assert all(span.parent is None for span in own)
+
+
 # Jobs -----------------------------------------------------------------------------------------
 
 

@@ -6,7 +6,13 @@ fenced writes (app/repositories/agent_turn.py), the turn worker (app/worker/turn
 the events of the agent read them here.
 """
 
+import uuid
 from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.core.config import ThinkingEffort
 
 
 class TurnStatus(StrEnum):
@@ -94,6 +100,24 @@ class MessageStatus(StrEnum):
 # admission waits for a turn that is ending for ``ADMISSION_LOCK_TIMEOUT`` at most: the row is
 # held while the final event is written to Redis, so a Redis that stalls fails the admission
 # with an error the client may retry.
+#
+# Deletions follow the same order (#137). A deleted conversation takes its turns with it
+# (``ON DELETE CASCADE``), and the purge of an account changes the conversations it keeps, then
+# takes the person from their turns: the conversation first, the turn second, which deadlocked
+# with the end of a turn. Whatever deletes or changes conversations therefore locks their turns
+# first, terminal ones included and in the order of their ids, through one statement
+# (``TURN_LOCK_FUNCTION`` in app/db/tenancy.py): a conversation deleted by a request, by the
+# deletion of an organization, by the purge of an account, with the last key of its lineage, as
+# one nobody reads any more, and by the retention task; and a conversation that names an API key,
+# before that key is deleted by anything, since it loses the name with the key
+# (``KEY_TURN_LOCK_TRIGGER``). Terminal turns too, because their retention deletes a turn and
+# then takes it from its messages, while a deleted conversation deletes its messages and then
+# its turns. A deletion waits for a turn that is ending and holds nothing meanwhile. Not
+# covered: a turn admitted and ended while a deletion is between the two locks, and the
+# conversations deleted with their project, which have no durable turn. The deletion of an
+# organization excludes that window, since it holds the organization's row, which a new turn
+# references. The purge of an account excludes it only in the organizations the account still
+# belongs to, whose rows it holds: not for its conversations and keys in an organization it left.
 
 # The lease of a running turn, and how often its worker renews it (maintainer decision, 0006).
 TURN_LEASE_SECONDS = 30
@@ -110,6 +134,40 @@ TURN_CANCEL_GRACE_SECONDS = 5.0
 # How long the turn worker waits for Redis: beyond it a write is refused as unavailable, so a
 # Redis that does not answer never holds the lock of a turn row.
 TURN_REDIS_TIMEOUT_SECONDS = 5.0
+
+
+# The metadata of every event of a turn, beside its sequence number (app/services/turn_events.py).
+TURN_ID_METADATA_KEY = "turnId"
+SEGMENT_METADATA_KEY = "segment"
+
+
+def turn_metadata(turn_id: uuid.UUID, segment: int) -> dict[str, Any]:
+    """What every event of a segment says of its turn (0006, Events)."""
+    return {TURN_ID_METADATA_KEY: str(turn_id), SEGMENT_METADATA_KEY: segment}
+
+
+def segment_run_id(turn_id: uuid.UUID, segment: int) -> str:
+    """The AG-UI run of a segment of a turn: one run per segment, derived from the turn and the
+    segment, so the run of the previous segment (``parentRunId``) needs no storage. A run id is
+    an identifier, not a secret: whoever reads a turn may know it."""
+    return str(uuid.uuid5(turn_id, f"segment:{segment}"))
+
+
+class TurnOptions(BaseModel):
+    """What a turn runs with, as ``agent_turn_data.options`` holds it. The one definition of its
+    keys, for both sides: admission stores it (``usage_limits.admit_turn``) and the turn worker
+    reads it; a key it does not name is ignored. ``model`` and ``thinking_effort`` are the names
+    of the client's contract. ``knowledge_base_ids`` and ``language`` are the contract of the
+    frameworks that move to the worker: nothing reads them until the first one does."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    model: str | None = None
+    thinking_effort: ThinkingEffort | None = None
+    knowledge_base_ids: list[uuid.UUID] | None = None  # None: those of the conversation
+    language: str | None = None
+    # The W3C trace context of the request that admitted the turn: its span continues that trace.
+    trace_context: dict[str, str] = Field(default_factory=dict)
 
 
 def sql_list(values: type[StrEnum] | frozenset[StrEnum]) -> str:

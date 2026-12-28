@@ -28,6 +28,7 @@ from app.db.tenancy import (
     POLICIES,
     READ_ONLY_TABLES,
     TENANT_ROLE,
+    TURN_LOCK_FUNCTION,
     UNCHANGEABLE_TABLES,
     Principal,
     login_statements,
@@ -231,6 +232,9 @@ async def test_only_the_application_login_executes_the_security_functions(world:
     system_only = {
         "hand_over_projects", "queue_workspace_removal", "drop_project_members_outside_organization",
         "organization_successor", "drop_project_shares_of",
+        # Keelstone (0006, #137): the lock of the turns of any conversations; a request locks those
+        # of a conversation it owns through lock_conversation_turns.
+        TURN_LOCK_FUNCTION,
 {%- if enable_email %}
         # Keelstone (block C): the notice to the owners when the creator of keys leaves or is demoted.
         "queue_key_creator_notices",
@@ -253,6 +257,7 @@ async def test_only_the_application_login_executes_the_security_functions(world:
     ):
         await _refused(world, _user(world, world.c), call, o=world.org_a, u=world.c)
     await _refused(world, _user(world, world.c), f"SELECT {security}.queue_workspace_removal(:o)", o=world.org_a)
+    await _refused(world, _user(world, world.c), f"SELECT {security}.{TURN_LOCK_FUNCTION}(ARRAY[CAST(:o AS uuid)])", o=world.org_a)
 {%- if enable_email %}
     await _refused(world, _user(world, world.a1, world.org_a),
                    f"SELECT {security}.queue_key_creator_notices(:o, :u, 'left')", o=world.org_a, u=world.a2)

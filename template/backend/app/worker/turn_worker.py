@@ -13,6 +13,16 @@ It is independent of the task backend (Taskiq, Celery, ARQ) and started as its o
   share a principal. It holds a lease, renewed every ``TURN_LEASE_RENEW_SECONDS`` while the
   segment is within its budget; the renewal also reads the stop flag. Every write names the attempt of the claim: one that changes no row
   means the turn belongs to someone else, and the worker stops and writes nothing more.
+- **A segment** is one AG-UI run, whose id is derived from the turn and the segment
+  (``segment_run_id``), so a continuation names the run before it (``parentRunId``). Its events
+  carry the turn and the segment in their metadata. It runs with the options stored at
+  admission (``TurnOptions``), under a span that continues the trace of the request.
+- **The answer** is what the segment streamed (``Transcript``): text, thinking and tool calls,
+  stored as one message, complete or incomplete. Once the segment has ended nothing more
+  enters the answer or the stream, so an agent left behind cannot make them differ.
+- **Usage.** The model calls of a segment are metered under the turn id
+  (app/services/usage_metering.py) and written before the terminal write; the metering then
+  closes, so an agent left behind writes no second row for a call already recorded.
 - **The end** is the terminal write of app/services/turns.py. The running time of a turn is
   bounded by ``AGENT_TURN_TIME_BUDGET_SECONDS``, summed over its segments: at the budget the run
   is cancelled and the turn ends, also when the agent ignores its cancellation. Such an agent
@@ -24,7 +34,7 @@ It is independent of the task backend (Taskiq, Celery, ARQ) and started as its o
 - **Shutdown.** A termination signal stops the claims; the turns that run finish.
 
 No framework runs on the worker yet: each moves to it in a slice of its own, and replaces
-``no_agent``. Logs carry the turn, the attempt, the segment and codes, never content.
+``no_agent``. Logs and spans carry the turn, the attempt, the segment and codes, never content.
 """
 
 import asyncio
@@ -33,20 +43,21 @@ import logging
 import os
 import signal
 import time
-import uuid
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
 import asyncpg
-from ag_ui.core import BaseEvent, TextMessageContentEvent
+from ag_ui.core import BaseEvent, RunStartedEvent
+from pydantic import ValidationError
 from redis import asyncio as aioredis
 from sqlalchemy import Row
 from sqlalchemy.event import listen
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import telemetry_context
 from app.core.config import DEPLOYED_ENVIRONMENTS, require_process, settings
 from app.core.turns import (
     TURN_CANCEL_GRACE_SECONDS,
@@ -58,7 +69,9 @@ from app.core.turns import (
     TURN_REDIS_TIMEOUT_SECONDS,
     TURN_SWEEP_SECONDS,
     TurnErrorCode,
+    TurnOptions,
     TurnStatus,
+    segment_run_id,
 )
 from app.db.migration_state import ensure_migrated
 from app.db.session import (
@@ -72,8 +85,9 @@ from app.db.session import (
 )
 from app.db.tenancy import forget_principal
 from app.repositories import agent_turn_repo
+from app.services import usage_metering
 from app.services.stream_memory import check_stream_memory
-from app.services.turn_events import TurnEventWriter, WriteRefusal, turn_keys
+from app.services.turn_events import Transcript, TurnEventWriter, WriteRefusal
 from app.services.turns import bind_turn_principal, end_expired, end_turn
 from app.worker.telemetry import setup_worker, shutdown_worker
 
@@ -134,9 +148,23 @@ class TurnContext:
     organization_id: UUID
     conversation_id: UUID
     segment: int
-    run_id: str  # the AG-UI run of this segment
     budget_seconds: float  # what is left of the turn's time budget
     sessions: SessionFactory  # of the application login, as the principal of the turn, for this segment
+    options: TurnOptions = field(default_factory=TurnOptions)  # what the turn was admitted with
+
+    @property
+    def run_id(self) -> str:
+        """The AG-UI run of this segment."""
+        return segment_run_id(self.id, self.segment)
+
+    def run_started(self) -> RunStartedEvent:
+        """The first event of the segment: its run, in the thread of the conversation, after
+        the run of the previous segment."""
+        return RunStartedEvent(
+            thread_id=str(self.conversation_id),
+            run_id=self.run_id,
+            parent_run_id=segment_run_id(self.id, self.segment - 1) if self.segment else None,
+        )
 
 
 # An agent yields the events of one segment, ``RUN_STARTED`` included, and not its end: the
@@ -266,22 +294,22 @@ class TurnWorker:
         """One claimed turn, in its own task: its segment, then its terminal write."""
         details = {"turn_id": str(turn.id), "attempt": turn.attempt, "segment": turn.segment}
         logger.info("turn_claimed", extra=details)
-        writer = TurnEventWriter(self.redis, turn_keys(turn.organization_id, turn.id), turn.attempt)
+        writer = TurnEventWriter.for_turn(self.redis, turn, turn.attempt)
         left = self.time_budget - turn.running_seconds
-        text: list[str] = []
-        run_id = str(uuid.uuid4())
+        answer = Transcript()
         try:
             ending = None
             # Keys held by a higher token: another writer is ending this turn. No agent runs.
             if await writer.start(turn.last_seq, max(left, 0.0)) is not WriteRefusal.NOT_OWNER:
-                ending = await self._segment(turn, writer, text, run_id, left)
+                # The calls still pending when the segment ends are written here, estimated,
+                # before the terminal write below.
+                async with usage_metering.metered_turn(turn.id):
+                    ending = await self._segment(turn, writer, answer, left)
             if ending is not None:
                 async with self.system() as db:
                     locked = await agent_turn_repo.lock(db, turn.id, attempt=turn.attempt)
                     if locked is not None:
-                        await end_turn(
-                            db, self.redis, locked, *ending, writer=writer, text="".join(text), run_id=run_id
-                        )
+                        await end_turn(db, self.redis, locked, *ending, writer=writer, answer=answer)
                         return
             logger.info("turn_lost", extra=details)
         except Exception as error:
@@ -292,10 +320,11 @@ class TurnWorker:
             self._wake.set()
 
     async def _segment(
-        self, turn: Row[Any], writer: TurnEventWriter, text: list[str], run_id: str, left: float
+        self, turn: Row[Any], writer: TurnEventWriter, answer: Transcript, left: float
     ) -> Ending | None:
         """Run the agent for one segment. How the turn ends, or None when it is no longer ours."""
         async with self.system() as db:
+            stored = await agent_turn_repo.options(db, turn.id)
             # A stop that arrived before the writer started, which cleared the stop key of Redis.
             if await agent_turn_repo.stop_requested(db, turn.id):
                 return TurnStatus.CANCELLED, None
@@ -303,14 +332,31 @@ class TurnWorker:
                 return TurnStatus.CANCELLED, TurnErrorCode.PRINCIPAL_REVOKED
         if left <= 0:
             return TurnStatus.FAILED, TurnErrorCode.TURN_TIMEOUT
+        try:
+            options = TurnOptions.model_validate(stored)
+        except ValidationError:
+            # Never run with other options than those admitted (another model, another effort).
+            logger.error("turn_options_invalid", extra={"turn_id": str(turn.id), "attempt": turn.attempt})
+            return TurnStatus.FAILED, TurnErrorCode.TURN_FAILED
+        answer.model_name = options.model or settings.AI_MODEL
         sessions = SegmentSessions(self.requests)
-        context = TurnContext(
-            turn.id, turn.organization_id, turn.conversation_id, turn.segment, run_id, left, sessions
-        )
+        context = TurnContext(turn.id, turn.organization_id, turn.conversation_id, turn.segment, left, sessions, options)
+        with telemetry_context.agent_turn(str(turn.id), options.trace_context):
+            telemetry_context.bind(
+                organization_id=turn.organization_id, conversation_id=turn.conversation_id, user_id=turn.user_id
+            )
+            return await self._supervise(turn, context, sessions, writer, answer)
+
+    async def _supervise(
+        self, turn: Row[Any], context: TurnContext, sessions: SegmentSessions, writer: TurnEventWriter, answer: Transcript
+    ) -> Ending | None:
+        """Run the agent of ``context`` under the lease and the budget of its turn."""
+        left = context.budget_seconds
+        ended = asyncio.Event()  # set when the segment ends: its agent adds nothing after it
         stopped: list[Ending | None] = []  # set by the renewal when it stops the run
         # The context of the run is kept, to take its principal away if it is left behind.
         own = contextvars.copy_context()
-        run = asyncio.create_task(self._events(context, writer, text), context=own)
+        run = asyncio.create_task(self._events(context, writer, answer, ended), context=own)
         run.add_done_callback(lambda task: task.cancelled() or task.exception())  # never unread
         renewal = asyncio.create_task(self._renew(turn, stopped))
         try:
@@ -338,6 +384,8 @@ class TurnWorker:
                 return TurnStatus.FAILED, TurnErrorCode.TURN_FAILED
             return run.result()
         finally:
+            # Before anything is awaited: what the answer and the stream hold now is the segment.
+            ended.set()
             await sessions.close()
             renewal.cancel()
             if run not in self._abandoned:
@@ -348,11 +396,16 @@ class TurnWorker:
         self._abandoned.discard(run)
         self._wake.set()
 
-    async def _events(self, context: TurnContext, writer: TurnEventWriter, text: list[str]) -> Ending | None:
+    async def _events(
+        self, context: TurnContext, writer: TurnEventWriter, answer: Transcript, ended: asyncio.Event
+    ) -> Ending | None:
         async with aclosing(self.agent(context)) as events:
             async for event in events:
-                if isinstance(event, TextMessageContentEvent):
-                    text.append(event.delta)
+                if ended.is_set():
+                    # The segment ended without this agent (left behind): the stored answer is
+                    # what was streamed before, and neither takes anything more.
+                    return None
+                answer.add(event)
                 refusal = await writer.emit(event)
                 if refusal is WriteRefusal.NOT_OWNER:
                     return None

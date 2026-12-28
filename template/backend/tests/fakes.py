@@ -153,10 +153,10 @@ class ScriptedAgent:
     async def __call__(self, turn: Any) -> Any:
         import asyncio
 
-        from ag_ui.core import BaseEvent, RunStartedEvent
+        from ag_ui.core import BaseEvent
 
         self.calls.append(turn.id)
-        yield RunStartedEvent(thread_id=str(turn.conversation_id), run_id=turn.run_id)
+        yield turn.run_started()
         for step in self.script:
             if isinstance(step, BaseEvent):
                 yield step

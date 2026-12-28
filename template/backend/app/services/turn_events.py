@@ -29,6 +29,13 @@ the result; the stream is a view of it, and a turn completes without it.
 - **Expiry.** A running segment gives the keys a safety expiry (the time budget left, a margin
   and the retention), renewed by each write; the wait or terminal event sets the retention.
 - **Batching.** Deltas are joined per part (``DeltaBatcher``), never dropped or cut.
+- **Metadata.** Every event a writer stores carries the turn and the segment
+  (``turn_metadata`` in app/core/turns.py); a reader adds the sequence number.
+- **The answer.** ``Transcript`` reads the text, the thinking and the tool calls of a segment
+  from the events it wrote, whatever framework produced them: what is stored is what was
+  streamed. The worker records an event before it appends it, so the stored answer never says
+  less than the stream; an append that was cancelled is a lost event, and its gap makes
+  readers resync to the stored answer.
 - **Failures.** A server that refuses a write (``noeviction`` on a full instance) or cannot be
   reached, or any other error, never raises into the turn: the writer reports
   ``WriteRefusal.UNAVAILABLE`` and stops writing for the segment. If it dropped events, its
@@ -44,13 +51,28 @@ import math
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from typing import Any
 from uuid import UUID
 
 import redis.exceptions
-from ag_ui.core import BaseEvent, CustomEvent, EventType
+from ag_ui.core import (
+    BaseEvent,
+    CustomEvent,
+    Event,
+    EventType,
+    ReasoningMessageContentEvent,
+    ReasoningMessageStartEvent,
+    TextMessageContentEvent,
+    ToolCallArgsEvent,
+    ToolCallResultEvent,
+    ToolCallStartEvent,
+)
+from pydantic import TypeAdapter
 from redis import asyncio as aioredis
+
+from app.core.turns import turn_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +93,12 @@ SUBSCRIBE_BLOCK_SECONDS = 5.0
 # Entries returned by one read at most.
 READ_COUNT = 100
 RESYNC_EVENT_NAME = "keelstone.resync"
-# The partial text the sweep rebuilds from a stream is stored whole or not at all: above this
-# length none is stored.
-PARTIAL_TEXT_MAX_CHARACTERS = 200_000
+# A memory guard of the sweep, not a limit of an answer: what it rebuilds from a stream (text,
+# thinking, tool arguments and results) is held in memory, so above this many characters it
+# stores nothing, never a part. The worker of a segment stores its answer without this bound.
+SWEEP_TRANSCRIPT_MAX_CHARACTERS = 200_000
+# An entry of a stream read back as the AG-UI event it is, or refused.
+_EVENT = TypeAdapter[BaseEvent](Event)
 # The metadata field of an event that carries its sequence number.
 SEQ_METADATA_KEY = "seq"
 # The field of a stream entry that holds the event.
@@ -222,8 +247,74 @@ class DeltaBatcher:
         return batches
 
 
-def _payload(event: BaseEvent) -> str:
-    return event.model_dump_json(by_alias=True, exclude_none=True)
+@dataclass
+class ToolCallRecord:
+    """A tool call of a segment: its arguments as they were streamed, and its result once it
+    returned (the sources of a knowledge base answer are the result of its search)."""
+
+    name: str
+    started_at: datetime
+    arguments: list[str] = field(default_factory=list)
+    result: str | None = None
+    completed_at: datetime | None = None
+
+    @property
+    def args(self) -> dict[str, Any]:
+        """The arguments, when they are whole and a JSON object, as a tool call stores them: a
+        call cut by the end of its segment has none, and neither has one whose arguments are
+        any other JSON value (a list, a string, a number)."""
+        try:
+            parsed = json.loads("".join(self.arguments) or "{}")
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+
+@dataclass
+class Transcript:
+    """What a segment said, read from its events: the text, the thinking and the tool calls of
+    the main agent (a subagent's are its own). ``content`` is the concatenation of the text
+    deltas, so the stored message is the text the stream carried."""
+
+    model_name: str | None = None
+    text: list[str] = field(default_factory=list)
+    reasoning: list[str] = field(default_factory=list)
+    tool_calls: dict[str, ToolCallRecord] = field(default_factory=dict)
+    characters: int = 0  # of everything kept: what the sweep's memory guard measures
+
+    @property
+    def content(self) -> str:
+        return "".join(self.text)
+
+    @property
+    def thinking(self) -> str | None:
+        return "".join(self.reasoning) or None
+
+    def add(self, event: BaseEvent) -> None:
+        if getattr(event, "subagent_run_id", None) is not None:
+            return
+        self.characters += len(getattr(event, "delta", None) or "")
+        if isinstance(event, TextMessageContentEvent):
+            self.text.append(event.delta)
+        elif isinstance(event, ReasoningMessageStartEvent):
+            if self.reasoning:
+                self.reasoning.append("\n\n")  # one paragraph per reasoning message
+        elif isinstance(event, ReasoningMessageContentEvent):
+            self.reasoning.append(event.delta)
+        elif isinstance(event, ToolCallStartEvent):
+            self.tool_calls[event.tool_call_id] = ToolCallRecord(event.tool_call_name, datetime.now(UTC))
+        elif isinstance(event, ToolCallArgsEvent | ToolCallResultEvent):
+            call = self.tool_calls.get(event.tool_call_id)
+            if call is None:
+                return
+            if isinstance(event, ToolCallArgsEvent):
+                call.arguments.append(event.delta)
+            else:
+                content = event.content
+                if not isinstance(content, str):  # a result in parts: its text, not its files
+                    content = "\n".join(part.text for part in content if part.type == "text")
+                call.result, call.completed_at = content, datetime.now(UTC)
+                self.characters += len(content)
 
 
 class TurnEventWriter:
@@ -242,11 +333,13 @@ class TurnEventWriter:
         keys: TurnKeys,
         token: int,
         *,
+        metadata: dict[str, Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._script = client.register_script(_SCRIPT)
         self._keys = keys
         self._token = token
+        self._metadata = metadata or {}
         self._clock = clock
         self._expiry = KEYS_EXPIRY_MARGIN_SECONDS + EVENTS_RETENTION_SECONDS
         self._batcher = DeltaBatcher()
@@ -256,6 +349,14 @@ class TurnEventWriter:
         self._last_seq: int | None = None
         self._held: list[BaseEvent] = []  # refused by a stop: written with the terminal event
         self._lost = False  # events dropped: the terminal event leaves a gap
+
+    @classmethod
+    def for_turn(cls, client: aioredis.Redis, turn: Any, token: int) -> "TurnEventWriter":
+        """The writer of a segment of ``turn`` (its row): the keys of the turn, and the turn and
+        the segment in the metadata of every event. The one constructor of the worker and of
+        whoever ends a turn, so no event of a turn is written without them."""
+        keys = turn_keys(turn.organization_id, turn.id)
+        return cls(client, keys, token, metadata=turn_metadata(turn.id, turn.segment))
 
     @property
     def refusal(self) -> WriteRefusal | None:
@@ -280,12 +381,21 @@ class TurnEventWriter:
         return self._refusal
 
     async def emit(self, event: BaseEvent) -> WriteRefusal | None:
-        async with self._lock:
-            try:
-                await self._write(self._batcher.add(event, self._clock()))
-                self._arm()
-            except Exception:
-                self._fail()
+        """Append ``event``. The caller records what it emits before this call (the answer of
+        the segment), so a call that is cancelled (the time budget, a stop, a lost lease), while
+        it waits for the lock or with its append in flight, leaves an event that may not be in
+        the stream: the writer then counts it as lost, and the terminal event leaves a gap, so a
+        reader resyncs and reads the stored answer instead of a stream that says less."""
+        try:
+            async with self._lock:
+                try:
+                    await self._write(self._batcher.add(event, self._clock()))
+                    self._arm()
+                except Exception:
+                    self._fail()
+        except asyncio.CancelledError:
+            self._lost = True
+            raise
         return self._refusal
 
     async def finish(self, event: BaseEvent) -> int | WriteRefusal:
@@ -309,6 +419,11 @@ class TurnEventWriter:
         async with self._lock:
             await self._stop_timer()
 
+    def _payload(self, event: BaseEvent) -> str:
+        if self._metadata:
+            event = event.model_copy(update={"metadata": {**(event.metadata or {}), **self._metadata}})
+        return event.model_dump_json(by_alias=True, exclude_none=True)
+
     async def _finish(self, event: BaseEvent) -> int | WriteRefusal:
         if self._refusal is WriteRefusal.NOT_OWNER:
             return self._refusal
@@ -320,14 +435,14 @@ class TurnEventWriter:
             self._lost = self._lost or bool(pending)
         else:
             for item in pending:
-                result = await self._run("force", _payload(item))
+                result = await self._run("force", self._payload(item))
                 if result is WriteRefusal.NOT_OWNER:
                     return result
                 if isinstance(result, WriteRefusal):
                     self._lost = True  # nothing after a lost event: the gap comes where it is
                     break
                 self._last_seq = result
-        return await self._run("final", _payload(event), skip=int(self._lost))
+        return await self._run("final", self._payload(event), skip=int(self._lost))
 
     def _record(self, result: int | WriteRefusal) -> None:
         if isinstance(result, WriteRefusal):
@@ -346,7 +461,7 @@ class TurnEventWriter:
     async def _write(self, events: list[BaseEvent]) -> None:
         for event in events:
             if self._refusal is None:
-                result = await self._run("append", _payload(event))
+                result = await self._run("append", self._payload(event))
                 if not isinstance(result, WriteRefusal):
                     self._last_seq = result
                     continue
@@ -414,38 +529,41 @@ async def request_cancel(client: aioredis.Redis, keys: TurnKeys) -> bool:
     return True
 
 
-async def streamed_text(client: aioredis.Redis, keys: TurnKeys) -> str:
-    """The text of the last run in the stream, as its readers received it: what the sweep
-    stores as an incomplete message for a turn whose worker is gone. Read after ``start`` took
-    the keys, so nothing is appended later, in pages of ``READ_COUNT`` entries.
+async def streamed_transcript(client: aioredis.Redis, keys: TurnKeys) -> Transcript:
+    """What the last run in the stream said, as its readers received it: what the sweep stores
+    as an incomplete message for a turn whose worker is gone. Each entry is read as the AG-UI
+    event it is and added to a ``Transcript``, the one rule of what a segment said, which the
+    worker of a segment applies to the events it writes. Read after ``start`` took the keys, so
+    nothing is appended later, in pages of ``READ_COUNT`` entries.
 
     Whole or nothing: it is empty when the stream is missing, when it or one of its entries
-    cannot be read, and when the text of that run is longer than ``PARTIAL_TEXT_MAX_CHARACTERS``
-    (logged as ``turn_partial_text_dropped``). A cut text is never returned."""
-    pieces: list[str] = []
-    size, first = 0, "-"
+    cannot be read, and when that run holds more than ``SWEEP_TRANSCRIPT_MAX_CHARACTERS``, the
+    memory guard of the sweep (logged as ``turn_sweep_transcript_dropped``). A cut text is never
+    returned."""
+    transcript, too_long, first = Transcript(), False, "-"
     try:
         while True:
             entries: Any = await client.xrange(keys.events, min=first, count=READ_COUNT)
             if not entries:
                 break
             for _, fields in entries:
-                event = json.loads(fields.get(_EVENT_FIELD, fields.get(_EVENT_FIELD.encode())))
-                if event["type"] == EventType.RUN_STARTED.value:
-                    pieces, size = [], 0  # an earlier run, however long, does not count
-                elif event["type"] == EventType.TEXT_MESSAGE_CONTENT.value:
-                    size += len(event["delta"])
-                    if size <= PARTIAL_TEXT_MAX_CHARACTERS:
-                        pieces.append(event["delta"])
+                event = _EVENT.validate_json(fields.get(_EVENT_FIELD, fields.get(_EVENT_FIELD.encode())))
+                if event.type == EventType.RUN_STARTED:
+                    # An earlier run, however long, does not count.
+                    transcript = Transcript()
+                    too_long = False
+                if not too_long:
+                    transcript.add(event)
+                    too_long = transcript.characters > SWEEP_TRANSCRIPT_MAX_CHARACTERS
             milliseconds, _, sequence = _text(entries[-1][0]).partition("-")
             first = f"{milliseconds}-{int(sequence) + 1}"
     except (redis.exceptions.RedisError, OSError, ValueError, TypeError, AttributeError, LookupError) as error:
-        logger.warning("turn_partial_text_dropped", extra={"key": keys.events, "reason": type(error).__name__})
-        return ""
-    if size > PARTIAL_TEXT_MAX_CHARACTERS:
-        logger.warning("turn_partial_text_dropped", extra={"key": keys.events, "reason": "too_long"})
-        return ""
-    return "".join(pieces)
+        logger.warning("turn_sweep_transcript_dropped", extra={"key": keys.events, "reason": type(error).__name__})
+        return Transcript()
+    if too_long:
+        logger.warning("turn_sweep_transcript_dropped", extra={"key": keys.events, "reason": "too_long"})
+        return Transcript()
+    return transcript
 
 
 class TurnPhase(Enum):

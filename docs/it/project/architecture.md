@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: 6dea614d1c84
+source_hash: 6284b83f57d9
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -82,6 +82,41 @@ dalla #131 (`docs/it/concepts/turn-worker.md` di un progetto generato).
   Un turno preso in carico non viene mai eseguito di nuovo. Uno stop richiesto prima che
   l'agente parta, o chiavi già tenute da un altro scrittore, chiudono o lasciano il turno
   senza alcuna chiamata all'agente.
+- **Un run per segmento.** Un segmento è un run AG-UI. Il suo `runId` è derivato dall'id del
+  turno e dal numero del segmento (`segment_run_id` in `app/core/turns.py`, un UUID versione
+  5), quindi il `parentRunId` di una continuazione si calcola e nessun run id viene salvato.
+  Un run id è un identificatore, non un segreto: chi può leggere un turno può calcolarlo.
+  `threadId` è la conversazione; ogni evento porta `turnId` e `segment` nei metadata, scritti
+  in un solo punto da chi scrive lo stream, e chi legge aggiunge `seq`.
+- **Opzioni.** `TurnOptions` (`app/core/turns.py`) è l'unica definizione di ciò che contiene
+  `agent_turn_data.options`: modello, livello di ragionamento (`thinking_effort`, il nome del
+  contratto del client), knowledge base, lingua e il contesto di traccia della richiesta.
+  L'ammissione le salva (`usage_limits.admit_turn` riceve un `TurnOptions`) e il worker le
+  legge in una sessione di sistema; opzioni
+  che non si possono leggere fanno fallire il turno prima che il suo agente parta. Lo span di
+  un turno continua la traccia della richiesta che lo ha ammesso.
+- **La risposta salvata.** Il worker legge il testo, il ragionamento e le chiamate agli
+  strumenti di un segmento dagli eventi che scrive (`Transcript` in
+  `app/services/turn_events.py`), qualunque framework li abbia prodotti, e li salva come un
+  solo messaggio con la scrittura terminale: completo quando il turno è completato, incompleto
+  altrimenti. Il testo salvato è la concatenazione dei delta di testo dello stream. Le fonti
+  di una risposta da knowledge base sono il risultato della sua chiamata allo strumento
+  `search_documents`; non esiste una tabella separata. Una chiamata a uno strumento che non è
+  mai tornata viene salvata come fallita, senza argomenti troncati; argomenti che non sono un
+  oggetto JSON vengono salvati come `{}`. Un turno chiuso dalla scansione viene letto dal suo
+  stream con la stessa regola (`streamed_transcript`), quindi salva anche il ragionamento e le
+  chiamate agli strumenti, per intero o per nulla. Una volta finito un segmento, niente di ciò
+  che il suo agente dice entra nella risposta o nello stream: un agente abbandonato non può
+  rendere il testo salvato diverso da quello trasmesso. Il worker registra un evento nella
+  risposta prima di aggiungerlo allo stream, quindi la risposta salvata non dice mai meno
+  dello stream; un'aggiunta annullata mentre è in corso (il budget di tempo, uno stop, un
+  lease perso) conta come evento perso, l'evento terminale lascia un buco, e chi legge si
+  risincronizza sulla risposta salvata.
+- **Consumo.** Le chiamate al modello di un segmento sono misurate sotto l'id del turno e
+  scritte prima della scrittura terminale, quelle ancora in corso stimate. La misurazione del
+  turno poi si chiude: una chiamata riportata da un agente abbandonato non viene scritta una
+  seconda volta, e una nuova chiamata di quell'agente non ha chi la paga e viene rifiutata
+  (`usage_unattributed_call`, motivo `turn_ended`).
 - **Budget di tempo.** A `AGENT_TURN_TIME_BUDGET_SECONDS`, sommato sui segmenti, l'esecuzione
   viene annullata e il turno finisce con `turn_timeout`. Un agente che ignora l'annullamento
   viene abbandonato dopo cinque secondi (`turn_agent_abandoned`): tiene il suo posto nel
@@ -97,16 +132,24 @@ dalla #131 (`docs/it/concepts/turn-worker.md` di un progetto generato).
   salvano la risposta; una richiesta chiama `admit_turn` prima di salvare il prompt
   (`admit_prompt`). Un'ammissione aspetta fino a tre secondi un turno che sta finendo, la cui
   riga è tenuta mentre l'evento finale viene scritto su Redis, e fallisce con un errore
-  ritentabile se Redis resta fermo più a lungo.
+  ritentabile se Redis resta fermo più a lungo. Le eliminazioni seguono lo stesso ordine: tutto
+  ciò che elimina o modifica conversazioni blocca prima i loro turni, con
+  `app_security.lock_turns` (`agent_turn_repo.lock_of_conversations`); una richiesta, il cui
+  login non può bloccare un turno, con `app_security.lock_conversation_turns`, solo per il
+  proprietario della conversazione (`agent_turn_repo.lock_for_deletion`).
 - **Principal.** Riletto a ogni presa in carico e associato nel task del turno. Se non è più
   in vigore, il turno finisce `cancelled` con `principal_revoked`, senza alcuna chiamata
   all'agente.
 - **Sweep.** Ogni cinque secondi, ed esposto per l'API (`end_expired`): lease scaduti
   (`turn_interrupted`), attese scadute e turni mai presi in carico entro
-  `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` (`turn_not_started`, con l'avvio del turno ritirato). Il
-  testo parziale di un turno il cui worker non c'è più è ricostruito dal suo Redis Stream e
-  salvato come messaggio incompleto, intero o per niente: se lo stream non c'è più, non è
-  leggibile o contiene più di 200.000 caratteri, non viene salvato alcun messaggio. Un turno
+  `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` (`turn_not_started`, con l'avvio del turno ritirato). La
+  risposta di un turno il cui worker non c'è più è ricostruita dal suo Redis Stream e salvata
+  come messaggio incompleto, intera o per niente: se lo stream non c'è più, non è leggibile, o
+  contiene più testo, ragionamento, argomenti e risultati degli strumenti di
+  `SWEEP_TRANSCRIPT_MAX_CHARACTERS`, non viene salvato alcun messaggio
+  (`turn_sweep_transcript_dropped`). Quel limite è una protezione della memoria dello sweep,
+  che tiene in memoria ciò che ricostruisce, non un limite di una risposta: il worker di un
+  segmento salva senza di esso. Un turno
   che non si riesce a chiudere viene registrato nei log (`turn_sweep_failed`) e non ferma gli
   altri. Una continuazione rimessa in coda dopo un'attesa non ha ancora un timeout di coda
   (#134).
@@ -154,7 +197,7 @@ tabella. Diventano errori quando esiste il test del contratto dei livelli della 
 | Passi di conservazione | `app/services/usage_metering.py` (`maintain` `:372`, `_retain` `:437`: partizioni dei consumi, totali giornalieri, sessioni concluse, conversazioni di lineage di chiavi concluse), `app/services/outbox.py` (potatura), `app/services/account_deletion.py` (purge), `app/worker/tasks/storage_tasks.py` (pulizia dello storage), `app/services/rag/stale_jobs.py` (job rimasti a metà) | Tabella di lease `retention_runs`, chiusa | `tests/test_usage_postgres.py`, `test_pruning_counts_the_retention_from_when_an_event_finished`, `tests/test_rag_stale_jobs_postgres.py`, `tests/test_account_deletion_postgres.py` |
 | Registrazione dei task e limiti | Un modulo per famiglia di task sotto `app/worker/tasks/`, ciascuno scritto tre volte (Taskiq, Celery, ARQ); pianificazioni in `app/worker/tasks/schedules.py` (Taskiq), `app/worker/celery_app.py:53` (`beat_schedule`), `app/worker/arq_app.py` (`functions`, `cron_jobs`); limiti in `app/worker/limits.py` | Nessuno | `tests/test_worker_taskiq.py`, `tests/test_task_dispatch.py`, `tests/test_rag_time_limits.py`, `tests/test_schedule_timezone.py` |
 | Misura dei consumi | `app/services/usage_metering.py` (conteggio per turno e per chiamata, scritture in sessioni di sistema), `app/agents/usage.py`, `app/repositories/usage_events.py`, `app/services/usage_report.py`, `app/services/usage_limits.py` (budget e quota dei nuovi turni, avvii dei turni, avvisi sul budget) | `usage_events`, `usage_daily`, `turn_starts`, `budget_warnings` in sola lettura per il login applicativo | `tests/test_usage_postgres.py`, `tests/test_usage_reads_postgres.py`, `tests/test_budget_warnings_postgres.py` |
-| Turni dell'agente e loro eventi (pianificato: blocco F, decision record 0006) | Oggi `app/services/agent_session.py` e `app/api/routes/v1/agent.py` eseguono un turno dentro l'handler del WebSocket. Nel template: il registro degli eventi (`app/services/turn_events.py`, #128) e il worker dei turni (`app/worker/turn_worker.py`, `app/services/turns.py`, #129: presa in carico, lease, scansione, budget di tempo, il principal di ogni turno), ancora senza alcun framework. Pianificato: un servizio dei turni che ammette, annulla e risponde; i framework sul worker; WebSocket e SSE come sottoscrittori | Nel template da `k0050` (#126): `agent_turns` in sola lettura per il login applicativo, `agent_turn_data` chiusa, `messages.turn_id` e `messages.status` (i messaggi incompleti restano fuori dalla cronologia inviata al modello), stati, transizioni e codici di errore in `app/core/turns.py`, le scritture con fencing in `app/repositories/agent_turn.py`. Da `k0051` (#127): la funzione definer `app_security.admit_turn` (`app/db/tenancy.py`) contiene la regola di budget e quota e ammette un turno nella transazione del suo prompt; `app/services/usage_limits.py` legge i limiti e la chiama | `tests/test_agent_turns_postgres.py`, `tests/test_turn_admission_postgres.py`, `tests/test_turn_events.py`, `tests/test_turn_worker_postgres.py` e i test dei turni di `tests/test_segregation_postgres.py`; poi i test indicati dalle slice del decision record 0006 |
+| Turni dell'agente e loro eventi (pianificato: blocco F, decision record 0006) | Oggi `app/services/agent_session.py` e `app/api/routes/v1/agent.py` eseguono un turno dentro l'handler del WebSocket. Nel template: il registro degli eventi (`app/services/turn_events.py`, #128) e il worker dei turni (`app/worker/turn_worker.py`, `app/services/turns.py`, #129: presa in carico, lease, scansione, budget di tempo, il principal di ogni turno; #130: un run per segmento, la risposta salvata con ragionamento e chiamate agli strumenti, consumo misurato sotto l'id del turno), ancora senza alcun framework. Pianificato: un servizio dei turni che ammette, annulla e risponde; i framework sul worker; WebSocket e SSE come sottoscrittori | Nel template da `k0050` (#126): `agent_turns` in sola lettura per il login applicativo, `agent_turn_data` chiusa, `messages.turn_id` e `messages.status` (i messaggi incompleti restano fuori dalla cronologia inviata al modello), stati, transizioni e codici di errore in `app/core/turns.py`, le scritture con fencing in `app/repositories/agent_turn.py`. Da `k0051` (#127): la funzione definer `app_security.admit_turn` (`app/db/tenancy.py`) contiene la regola di budget e quota e ammette un turno nella transazione del suo prompt; `app/services/usage_limits.py` legge i limiti e la chiama | `tests/test_agent_turns_postgres.py`, `tests/test_turn_admission_postgres.py`, `tests/test_turn_events.py`, `tests/test_turn_worker_postgres.py` e i test dei turni di `tests/test_segregation_postgres.py`; poi i test indicati dalle slice del decision record 0006 |
 | Riservatezza dei log | `app/core/log_privacy.py`, `app/core/logging.py` (oscuramento, record JSON), `app/core/telemetry_context.py`, `app/core/audit.py`, `app/worker/telemetry.py` | Tabella di audit in sola aggiunta | `tests/test_log_trap.py`, `tests/test_file_names_out_of_logs.py`, `tests/test_audit_secrets.py`, `tests/test_model_repr.py` |
 | Impostazioni | `app/core/config.py` (96 impostazioni nel render predefinito), `app/core/secret_rules.py`, `.env.example`, decision record 0005 | Nessuno | `tests/test_settings.py`, `tests/test_production_settings.py` |
 
