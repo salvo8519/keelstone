@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/api-reference-and-observability.md source_hash: b189c3ed8910 -->
+<!-- i18n source: concepts/api-reference-and-observability.md source_hash: 18f7bf97c4d0 -->
 # Riferimento API e osservabilità
 
 ## Riferimento API
@@ -37,12 +37,13 @@ esterno sono sostituiti da `[REDACTED]`.
 Ingestione e sincronizzazione non scrivono mai nei log il nome di un
 file, che spesso è un dato personale (un CV, un contratto): le loro righe indicano il documento
 con il suo id, o un file senza documento con un riferimento al suo percorso (`file-` e 16 cifre
-esadecimali di un HMAC-SHA256 con chiave derivata da `SECRET_KEY`, così chi legge i log non può
-confermare un nome ipotizzato). I loro errori sono registrati come tipo e frame dell'eccezione,
-senza il messaggio, e i task del worker terminano con un errore che indica solo il documento o
-la sincronizzazione. Lo stesso percorso mantiene lo stesso riferimento finché `SECRET_KEY` non
-cambia: ruotare `SECRET_KEY` interrompe la correlazione con i log precedenti. La riga di comando
-continua a mostrare i nomi sul terminale di chi la usa.
+esadecimali di un HMAC-SHA256 con chiave derivata da `LOG_REFERENCE_KEY`, così chi legge i log
+non può confermare un nome ipotizzato). I loro errori sono registrati come tipo e frame
+dell'eccezione, senza il messaggio, e i task del worker terminano con un errore che indica solo
+il documento o la sincronizzazione. Lo stesso percorso mantiene lo stesso riferimento finché
+`LOG_REFERENCE_KEY` non cambia: una chiave nuova interrompe la correlazione con i log
+precedenti. Ogni processo che scrive log la riceve, compreso il worker dei turni, che non riceve
+`SECRET_KEY`. La riga di comando continua a mostrare i nomi sul terminale di chi la usa.
 
 Ogni record indica anche il lavoro a cui appartiene, con i campi noti in quel momento:
 `organization_id`, `user_id`, `principal_type` (`user`, `api_key` o `workload`),

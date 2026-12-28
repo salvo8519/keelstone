@@ -504,6 +504,7 @@ services:
     environment:
       - DEBUG=false
       - ENVIRONMENT=production
+      - POSTGRES_HOST=db
 {%- if enable_file_storage %}
       - S3_BUCKET={{ s3_bucket }}
 {%- endif %}
@@ -558,6 +559,7 @@ services:
     environment:
       - DEBUG=false
       - ENVIRONMENT=production
+      - POSTGRES_HOST=db
 {%- if enable_redis %}
       - REDIS_HOST=redis
 {%- endif %}
@@ -709,6 +711,7 @@ services:
     environment:
       - DEBUG=false
       - ENVIRONMENT=production
+      - POSTGRES_HOST=db
 {%- if enable_redis %}
       - REDIS_HOST=redis
 {%- endif %}
@@ -809,6 +812,80 @@ services:
           cpus: '0.5'
           memory: 256M
 {%- endif %}
+
+
+  # Keelstone: the turn worker runs agent turns, with every task queue answer (record 0006;
+  # docs/en/concepts/turn-worker.md). backend/.env holds every secret: the empty entries below
+  # withhold those it does not receive (the signing key, the e-mail provider, the OAuth clients,
+  # the channels and the other processes' own), since the settings read an empty variable as
+  # unset. It receives turn_worker_secrets of copier.yml and checks only those (APP_PROCESS);
+  # backend/tests/test_turn_worker_deployment.py compares this service with the list. A stop
+  # waits for the running turns: turn_worker_grace_seconds of copier.yml.
+  turn_worker:
+    image: {{ project_slug }}_backend:prod
+    pull_policy: never
+    container_name: {{ project_slug }}_turn_worker
+    command: python -m app.worker.turn_worker
+    env_file:
+      - ./backend/.env
+{%- if enable_file_storage %}
+      # Keelstone: documents in the Garage service (S3 keys in backend/.env).
+      - ./garage/storage.env
+{%- endif %}
+    environment:
+      - DEBUG=false
+      - ENVIRONMENT=production
+      - APP_PROCESS=turn_worker
+      - AGENT_TURN_TIME_BUDGET_SECONDS={{ turn_time_budget_seconds }}
+{%- if enable_file_storage %}
+      - S3_BUCKET={{ s3_bucket }}
+{%- endif %}
+      - POSTGRES_HOST=db
+      - REDIS_HOST=redis
+{%- if use_milvus %}
+      - MILVUS_HOST=milvus
+      - MILVUS_PORT=19530
+{%- endif %}
+{%- if use_qdrant %}
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      - QDRANT_API_KEY={{ qdrant_api_key }}
+{%- endif %}
+{%- if use_arq %}
+      - ARQ_REDIS_HOST=redis
+      - ARQ_REDIS_PORT=6379
+      - ARQ_REDIS_DB=2
+      - ARQ_REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+{%- endif %}
+{%- for name in turn_worker_withheld_secrets %}
+      - {{ name }}=
+{%- endfor %}
+    stop_grace_period: {{ turn_worker_grace_seconds }}s
+    networks:
+      - backend-internal
+{%- if use_qdrant %}
+      - vector-store
+{%- endif %}
+    depends_on:
+      app:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+{%- if use_qdrant %}
+      qdrant:
+        condition: service_healthy
+{%- endif %}
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 256M
 
 {%- if use_frontend %}
 

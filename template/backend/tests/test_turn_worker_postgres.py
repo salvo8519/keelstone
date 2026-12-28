@@ -863,7 +863,7 @@ async def test_the_worker_process_stops_claiming_on_sigterm_and_exits_once_its_t
         with log.open("wb") as output:
             process = await asyncio.create_subprocess_exec(
                 sys.executable, "-c", PROCESS, str(gate), agent, cwd=Path(__file__).resolve().parents[1],
-                env={**os.environ, "POSTGRES_DB": name}, stdout=output, stderr=output,
+                env={**os.environ, "POSTGRES_DB": name, "APP_PROCESS": "turn_worker"}, stdout=output, stderr=output,
             )
         try:
             first = await stage.admit(organization, user)

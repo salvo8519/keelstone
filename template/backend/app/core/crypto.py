@@ -19,7 +19,7 @@ Usage:
 import base64
 import hashlib
 
-from cryptography.fernet import Fernet, MultiFernet
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 _PREFIX = "enc:"
 
@@ -53,14 +53,36 @@ def is_encrypted(value: object) -> bool:
 # and SECRET_KEY used before, still decrypt, so rotating means adding a key in front; values
 # are re-encrypted with the newest key when written again (or by ``rotate_secret``). With no
 # key configured (development) SECRET_KEY is used, as upstream did.
+#
+# A deployed turn worker (APP_PROCESS=turn_worker, record 0006) does not receive SECRET_KEY: its
+# settings hold the published development default there. Its keys are DATA_ENCRYPTION_KEYS and
+# CHANNEL_ENCRYPTION_KEY, both checked at its start, and never SECRET_KEY: a publicly known key
+# must not open, or write, a stored secret. A value it cannot open raises UndecryptableSecret.
+# Production data has always been under DATA_ENCRYPTION_KEYS (required since 0.1.0); in
+# development the worker reads backend/.env whole and keeps the keys of the API.
+
+
+class UndecryptableSecret(InvalidToken):
+    """A stored secret that no key of this process opens. An ``InvalidToken``, so the callers that
+    handle a wrong key handle it too."""
+
+
+def _without_signing_key() -> bool:
+    from app.core.config import DEPLOYED_ENVIRONMENTS, settings
+
+    return settings.APP_PROCESS == "turn_worker" and settings.ENVIRONMENT in DEPLOYED_ENVIRONMENTS
 
 
 def _keys() -> list[str]:
+    """The keys of this process, newest first: the one place that chooses them."""
     from app.core.config import settings
 
     keys = [key for key in settings.DATA_ENCRYPTION_KEYS if key]
     legacy = getattr(settings, "CHANNEL_ENCRYPTION_KEY", None)
-    return [*keys, *([legacy] if legacy else []), settings.SECRET_KEY]
+    keys += [legacy] if legacy else []
+    if _without_signing_key():
+        return keys
+    return [*keys, settings.SECRET_KEY]
 
 
 def _multi() -> MultiFernet:
@@ -76,7 +98,15 @@ def decrypt_secret(value: str) -> str:
     """Decrypt with any configured key; a value that is not encrypted is returned unchanged."""
     if not value.startswith(_PREFIX):
         return value
-    return _multi().decrypt(value[len(_PREFIX) :].encode()).decode()
+    try:
+        return _multi().decrypt(value[len(_PREFIX) :].encode()).decode()
+    except InvalidToken:
+        if _without_signing_key():
+            raise UndecryptableSecret(
+                "no key of the turn worker opens this secret: it holds DATA_ENCRYPTION_KEYS and "
+                "CHANNEL_ENCRYPTION_KEY, not SECRET_KEY; re-encrypt it with rotate_secret on the API"
+            ) from None
+        raise
 
 
 def rotate_secret(value: str) -> str:

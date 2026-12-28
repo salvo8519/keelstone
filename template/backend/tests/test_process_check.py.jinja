@@ -1,0 +1,90 @@
+"""Every entrypoint checks the process it is, before anything else (Keelstone, record 0006).
+
+``APP_PROCESS`` spares a deployed turn worker the checks of the secrets it does not receive, so
+any other process started with the worker's value would run without them; and the worker started
+as another process would hold secrets it must not. One check, ``require_process``.
+"""
+
+import pytest
+from click.testing import CliRunner
+
+from app.core.config import ProcessMismatch, require_process, settings
+
+
+@pytest.fixture
+def as_turn_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "APP_PROCESS", "turn_worker")
+
+
+def test_the_check_names_the_expected_and_the_given_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    require_process("api")
+    with pytest.raises(ProcessMismatch, match="APP_PROCESS=turn_worker, not api") as refused:
+        require_process("turn_worker")
+    # An exit, not an error: Celery's signals and Taskiq's events would only log an error.
+    assert isinstance(refused.value, SystemExit)
+    monkeypatch.setattr(settings, "APP_PROCESS", "turn_worker")
+    require_process("turn_worker")
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("as_turn_worker")
+async def test_the_api_refuses_the_turn_worker_setting() -> None:
+    from app.main import app, lifespan
+
+    with pytest.raises(ProcessMismatch):
+        async with lifespan(app):
+            pass
+
+
+@pytest.mark.usefixtures("as_turn_worker")
+def test_the_command_line_refuses_the_turn_worker_setting() -> None:
+    from cli.commands import cli
+
+    result = CliRunner().invoke(cli, ["server", "--help"])
+    assert isinstance(result.exception, ProcessMismatch), result.output
+
+
+@pytest.mark.anyio
+async def test_the_turn_worker_refuses_the_api_setting() -> None:
+    from app.worker.turn_worker import serve
+
+    assert settings.APP_PROCESS == "api"
+    with pytest.raises(ProcessMismatch, match="APP_PROCESS=turn_worker"):
+        await serve()
+{%- if use_celery %}
+
+
+@pytest.mark.usefixtures("as_turn_worker")
+@pytest.mark.parametrize("signal", ["worker_init", "beat_init"])
+def test_the_celery_worker_and_beat_refuse_the_turn_worker_setting(signal: str) -> None:
+    from celery import signals
+
+    import app.worker.celery_app  # noqa: F401 - connects the receivers
+
+    with pytest.raises(ProcessMismatch):
+        getattr(signals, signal).send(sender=None)
+{%- endif %}
+{%- if use_taskiq %}
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("as_turn_worker")
+async def test_the_taskiq_worker_and_scheduler_refuse_the_turn_worker_setting() -> None:
+    from app.worker.taskiq_worker import refuse_unmigrated, scheduler
+
+    with pytest.raises(ProcessMismatch):
+        await refuse_unmigrated(None)  # type: ignore[arg-type]
+    with pytest.raises(ProcessMismatch):
+        await scheduler.startup()
+{%- endif %}
+{%- if use_arq %}
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("as_turn_worker")
+async def test_the_arq_worker_refuses_the_turn_worker_setting() -> None:
+    from app.worker.arq_app import startup
+
+    with pytest.raises(ProcessMismatch):
+        await startup({})
+{%- endif %}

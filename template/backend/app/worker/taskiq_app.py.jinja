@@ -13,7 +13,7 @@ from taskiq import TaskiqScheduler
 from taskiq.schedule_sources import LabelScheduleSource
 from taskiq_redis import ListQueueBroker, RedisAsyncResultBackend
 
-from app.core.config import settings
+from app.core.config import require_process, settings
 from app.db.migration_state import ensure_migrated
 from app.db.session import close_db, declare_home_loop
 from app.worker.telemetry import TelemetryMiddleware, setup_worker, shutdown_worker
@@ -92,6 +92,8 @@ class WorkerScheduler(TaskiqScheduler):
     (app/worker/telemetry.py). Only the scheduler command starts and stops it."""
 
     async def startup(self) -> None:
+        # Keelstone (record 0006): the process check of every entrypoint (app/core/config.py).
+        require_process("api")
         # Keelstone (#88): the scheduler's loop lives as long as the process.
         declare_home_loop()
         # Keelstone (#108): not on a database behind the code (app/db/migration_state.py).
