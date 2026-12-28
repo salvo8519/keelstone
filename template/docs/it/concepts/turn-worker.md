@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: 670ae6796f20
+source_hash: 728cea4a27d2
 ---
 # Worker dei turni
 
@@ -41,6 +41,14 @@ I valori predefiniti sono nel [riferimento delle impostazioni](../reference/sett
 | `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` | Un turno non preso in carico entro questo tempo fallisce con `turn_not_started` |
 | `AGENT_TURN_WORKER_CONCURRENCY` | Turni che un processo worker esegue alla volta |
 | `AGENT_TURN_ORGANIZATION_CONCURRENCY` | Turni in esecuzione di un'organizzazione, su tutti i worker |
+| `AGENT_TURN_SUBSCRIBERS_PER_PROCESS` | Sottoscrizioni ai turni che un processo dell'API serve alla volta; oltre questo numero una sottoscrizione è rifiutata con `503` e `Retry-After` |
+| `AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL` | Tra queste, le sottoscrizioni di un utente o di una linea di chiavi API in un processo; oltre questo numero lo stesso rifiuto, così un client non può prendere la capacità degli altri. Deve essere minore di `AGENT_TURN_SUBSCRIBERS_PER_PROCESS`, altrimenti l'API non si avvia |
+
+Il tetto per principal lascia due limiti. Tutte le credenziali di workload di un'organizzazione
+senza chiave API condividono un solo conteggio. Il tetto è per principal, non per
+organizzazione, quindi molti membri o molte chiavi di una stessa organizzazione possono ancora
+riempire insieme il tetto di un processo. Un tetto per organizzazione è stato valutato e non
+scelto per la beta (2026-12-28).
 
 ## Periodo di grazia
 
@@ -263,9 +271,21 @@ e una raccolta ne legge uno). Le righe nominano il turno, mai la sua organizzazi
 | `turn_event_write_refused`, `turn_event_write_failed` | lo scrittore di un segmento | `turn_id`, `mode`, `reason` o `error` |
 | `turn_event_write_error` | lo scrittore di un segmento, per un errore che non prevedeva | `turn_id` e lo stack trace |
 | `turn_sweep_transcript_dropped` | la pulizia, per una trascrizione che non ha potuto conservare | `turn_id`, `reason` |
+| `turn_subscription_opened` | l'API, quando un sottoscrittore supera i suoi controlli | `turn_id`, `transport`, `subscribers` |
+| `turn_subscription_closed` | l'API, quando una sottoscrizione termina | `turn_id`, `transport`, `reason`, `duration_seconds`, `subscribers` |
+| `turn_subscription_refused` | l'API, per una sottoscrizione rifiutata all'apertura | `transport`, `reason`: `process_capacity` o `principal_capacity` (il limite raggiunto), oppure `not_found` con `turn_id` |
+| `turn_subscription_check_unavailable` | l'API, per un controllo fallito durante una sottoscrizione | `turn_id`, `error_type` |
 
 `seconds_since_admission` confronta l'orologio del worker con quello del database, e include
 ogni tentativo precedente del segmento fallito prima del suo primo evento.
+
+I sottoscrittori di un processo sono contati nelle sue righe di log (`subscribers`, dopo la
+variazione), non in una metrica: ogni processo dell'API ha il proprio limite
+(`AGENT_TURN_SUBSCRIBERS_PER_PROCESS`) e il proprio pool di connessioni Redis per loro. Il
+`reason` di una sottoscrizione chiusa è `ended` (dopo un evento terminale o di attesa), `resync`
+(il client ha ricevuto `keelstone.resync`), `access_revoked` (la sessione, l'appartenenza o
+l'accesso alla conversazione sono terminati; controllati ogni 30 secondi, e la riga del turno tra
+due letture bloccanti e ogni 50 eventi), `check_unavailable` o `client_gone`.
 
 Ogni transizione è una riga: `turn_admitted` (in coda), `turn_claimed` (in esecuzione) e
 `turn_ended` con `from`, `to` e `code` (un'attesa o una fine). `turn_admitted` e `turn_ended`
