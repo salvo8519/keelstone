@@ -11,8 +11,9 @@ time, so several scrapers do not multiply the queries.
   grow with the tenants and copy their ids to the monitoring system); the most turns one
   organization runs, and how many organizations run their limit.
 - **The last ``TURN_METRICS_WINDOW_SECONDS``**: the time from admission to claim (first segments),
-  the duration of the segments that ended, and the ends by status and error code (expired leases
-  end as ``turn_interrupted``). Labels come from closed enums only.
+  the running time of the turns that ended (``running_seconds``, summed over their segments,
+  waits and queues not counted), and the ends by status and error code (expired leases end as
+  ``turn_interrupted``). Labels come from closed enums only.
 
 The open turns are read through the index of open turns, the ended ones through the index of
 ``finished_at`` (k0054): a turn claimed in the window is either still open or ended in it.
@@ -30,7 +31,12 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.turns import TURN_METRICS_CACHE_SECONDS, TURN_METRICS_WINDOW_SECONDS, TurnStatus
+from app.core.turns import (
+    TURN_METRICS_CACHE_SECONDS,
+    TURN_METRICS_STATEMENT_TIMEOUT_MS,
+    TURN_METRICS_WINDOW_SECONDS,
+    TurnStatus,
+)
 from app.db.models.agent_turn import OPEN_TURNS
 from app.db.session import system_session
 
@@ -66,9 +72,9 @@ SELECT percentile_cont(CAST(:quantiles AS float8[])) WITHIN GROUP (ORDER BY dela
      AND claimed_at >= now() - make_interval(secs => :window)
 ) AS claims
 """)  # noqa: S608 - constant names and enum values
-_SEGMENTS = text("""
-SELECT percentile_cont(CAST(:quantiles AS float8[])) WITHIN GROUP (ORDER BY extract(epoch FROM finished_at - claimed_at))
-  FROM agent_turns WHERE finished_at >= now() - make_interval(secs => :window) AND claimed_at IS NOT NULL
+_RUNNING_TIME = text("""
+SELECT percentile_cont(CAST(:quantiles AS float8[])) WITHIN GROUP (ORDER BY running_seconds)
+  FROM agent_turns WHERE finished_at >= now() - make_interval(secs => :window)
 """)
 _ENDS = text("""
 SELECT status, coalesce(error_code, '') AS error_code, count(*) AS turns FROM agent_turns
@@ -88,7 +94,7 @@ class TurnMeasures:
     busiest_organization: int = 0
     organizations_at_limit: int = 0
     claim_delay: dict[float, float] = field(default_factory=dict)  # quantile -> seconds
-    segment_seconds: dict[float, float] = field(default_factory=dict)
+    running_seconds: dict[float, float] = field(default_factory=dict)
     ends: dict[tuple[str, str], int] = field(default_factory=dict)  # (status, error code) -> turns
 
 
@@ -99,15 +105,16 @@ def _quantiles(values: list[Any] | None) -> dict[float, float]:
     return dict(zip(QUANTILES, (float(value) for value in values), strict=True))
 
 
-async def read_turn_measures(
-    db: AsyncSession, *, organization_limit: int, window_seconds: int = TURN_METRICS_WINDOW_SECONDS
-) -> TurnMeasures:
-    """Every measure, read with the owner login (``db``): the turns of all organizations."""
-    window = {"window": window_seconds, "quantiles": list(QUANTILES)}
+async def read_turn_measures(db: AsyncSession, *, organization_limit: int) -> TurnMeasures:
+    """Every measure, read with the owner login (``db``): the turns of all organizations. A
+    statement that waits for a lock or runs slow ends at ``TURN_METRICS_STATEMENT_TIMEOUT_MS``,
+    below the usual scrape timeout, so the scrape gets ``agent_turn_metrics_up 0`` in time."""
+    await db.execute(text(f"SET LOCAL statement_timeout = {TURN_METRICS_STATEMENT_TIMEOUT_MS}"))
+    window = {"window": TURN_METRICS_WINDOW_SECONDS, "quantiles": list(QUANTILES)}
     now = (await db.execute(_OPEN)).one()
     organizations = (await db.execute(_ORGANIZATIONS, {"limit": organization_limit})).one()
     claims = (await db.execute(_CLAIM_DELAY, window)).scalar()
-    segments = (await db.execute(_SEGMENTS, window)).scalar()
+    running = (await db.execute(_RUNNING_TIME, window)).scalar()
     ends = {(row.status, row.error_code): row.turns for row in await db.execute(_ENDS, window)}
     return TurnMeasures(
         queued=now.queued,
@@ -118,7 +125,7 @@ async def read_turn_measures(
         busiest_organization=organizations.busiest,
         organizations_at_limit=organizations.at_limit,
         claim_delay=_quantiles(claims),
-        segment_seconds=_quantiles(segments),
+        running_seconds=_quantiles(running),
         ends=ends,
     )
 
@@ -173,9 +180,9 @@ class TurnMetrics:
             f"Time from admission to claim of first segments, {window}",
             ("quantile",),
         )
-        self.segments = gauge(
-            "agent_turn_segment_seconds",
-            f"Duration of the segments that ended, {window}",
+        self.running_time = gauge(
+            "agent_turn_running_seconds",
+            f"Running time of the turns that ended, summed over their segments, {window}",
             ("quantile",),
         )
         self.ends = gauge(
@@ -215,7 +222,7 @@ class TurnMetrics:
         self.at_limit.set(measures.organizations_at_limit)
         for gauge, values in (
             (self.claim_delay, measures.claim_delay),
-            (self.segments, measures.segment_seconds),
+            (self.running_time, measures.running_seconds),
         ):
             gauge.clear()
             for quantile, seconds in values.items():

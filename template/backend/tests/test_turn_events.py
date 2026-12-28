@@ -771,15 +771,34 @@ def test_the_configuration_reply_is_read_in_either_shape(reply: object) -> None:
 async def test_the_first_event_of_a_writer_is_one_log_line(
     server: aioredis.Redis, keys: TurnKeys, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The time from the claim (the writer is built right after it) to the first event appended:
-    a log line, once per writer (record 0006, Operations)."""
-    writer = await started(server, keys)
+    """The time from the admission and from the claim (the writer is built right after it) to the
+    first event appended: a log line, once per writer, naming the turn and not its organization
+    (record 0006, Operations)."""
+    from datetime import UTC, datetime, timedelta
+
+    writer = TurnEventWriter(server, keys, 1, admitted_at=datetime.now(UTC) - timedelta(seconds=3))
+    assert await writer.start(last_seq=0, budget_seconds=BUDGET) is None
     with caplog.at_level("INFO", logger="app.services.turn_events"):
         for delta in ("a", "b"):
             assert await writer.emit(RunStartedEvent(thread_id="t", run_id=delta)) is None
     await writer.aclose()
     lines = [record for record in caplog.records if record.getMessage() == "turn_first_event"]
-    assert len(lines) == 1 and lines[0].key == keys.events and lines[0].seconds >= 0
+    assert len(lines) == 1
+    assert lines[0].turn_id == keys.turn_id and keys.turn_id in keys.events
+    assert 0 <= lines[0].seconds_since_claim < lines[0].seconds_since_admission
+    assert lines[0].seconds_since_admission >= 3
+    assert "key" not in lines[0].__dict__
+
+
+async def test_the_writer_of_a_continuation_has_no_admission_time(server: aioredis.Redis) -> None:
+    """The admission starts the first segment only: a continuation was answered later."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    turn = SimpleNamespace(organization_id=namespace(), id=namespace(), created_at=datetime.now(UTC))
+    first = TurnEventWriter.for_turn(server, SimpleNamespace(**vars(turn), segment=0), 1)
+    later = TurnEventWriter.for_turn(server, SimpleNamespace(**vars(turn), segment=1), 1)
+    assert first._admitted_at == turn.created_at and later._admitted_at is None
 
 
 async def test_every_resync_is_one_log_line(
@@ -791,4 +810,4 @@ async def test_every_resync_is_one_log_line(
         items = await collect(server, keys, after=99, last_seq=1)
     assert [item.reason for item in items if isinstance(item, Resync)] == [ResyncReason.AHEAD]
     lines = [record for record in caplog.records if record.getMessage() == "turn_resync"]
-    assert [(line.key, line.reason) for line in lines] == [(keys.events, "ahead")]
+    assert [(line.turn_id, line.reason) for line in lines] == [(keys.turn_id, "ahead")]

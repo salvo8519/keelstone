@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: 7fbe0c720a0b
+source_hash: 081fe956dfe7
 ---
 # Worker dei turni
 
@@ -173,7 +173,9 @@ segreto propri, e nessun contatore tenuto da un worker. Una lettura serve le rac
 cinque secondi successivi (`TURN_METRICS_CACHE_SECONDS`), e una sola lettura alla volta è in
 corso. Le misure recenti coprono gli ultimi cinque minuti (`TURN_METRICS_WINDOW_SECONDS`, in
 `app/core/turns.py`); i turni terminati vengono letti tramite un indice di `finished_at`
-(migrazione `k0054`).
+(migrazione `k0054`). Una lettura che attende più di `TURN_METRICS_STATEMENT_TIMEOUT_MS` (un
+lock, un database lento) termina, e la raccolta risponde con `agent_turn_metrics_up 0` prima di
+un normale timeout di raccolta.
 
 | Metrica | Significato |
 | --- | --- |
@@ -184,7 +186,7 @@ corso. Le misure recenti coprono gli ultimi cinque minuti (`TURN_METRICS_WINDOW_
 | `agent_turns_running_per_organization_max` | Il massimo di turni che un'organizzazione esegue |
 | `agent_turns_organizations_at_running_limit` | Organizzazioni che eseguono `AGENT_TURN_ORGANIZATION_CONCURRENCY` turni |
 | `agent_turn_claim_delay_seconds{quantile}` | Tempo dall'ammissione alla presa in carico dei primi segmenti, 0,5 e 0,95, recente |
-| `agent_turn_segment_seconds{quantile}` | Durata dei segmenti terminati, 0,5 e 0,95, recente |
+| `agent_turn_running_seconds{quantile}` | Tempo di esecuzione dei turni terminati (`running_seconds`, sommato sui segmenti, senza il tempo in coda o in attesa), 0,5 e 0,95, recente |
 | `agent_turns_ended{status,error_code}` | Turni terminati di recente; i lease scaduti terminano come `turn_interrupted` |
 | `agent_turn_metrics_up` | 0 quando l'ultima lettura di PostgreSQL è fallita; l'endpoint risponde comunque |
 
@@ -193,21 +195,26 @@ tenant e copierebbe i loro id nel sistema di monitoraggio. L'organizzazione più
 numero di quelle al limite rispondono alla domanda di equità. Le etichette di
 `agent_turns_ended` vengono dalle liste chiuse di stati e codici di errore.
 
-Tre misure sono righe di log, una riga strutturata ciascuna, non metriche: PostgreSQL non le
-contiene, e un contatore vivrebbe in un solo processo (l'API esegue più processi Uvicorn, e una
-raccolta ne legge uno).
+Il tempo al primo evento, le ammissioni rifiutate, i resync e le scritture dello stream
+rifiutate o fallite sono righe di log, una riga strutturata ciascuna, non metriche: PostgreSQL
+non le contiene, e un contatore vivrebbe in un solo processo (l'API esegue più processi Uvicorn,
+e una raccolta ne legge uno). Le righe nominano il turno, mai la sua organizzazione.
 
 | Riga di log | Scritta da | Campi |
 | --- | --- | --- |
-| `turn_first_event` | il worker, al primo evento di un segmento | `key`, `seconds` dalla presa in carico |
+| `turn_first_event` | il worker, al primo evento di un segmento | `turn_id`, `seconds_since_claim`, e `seconds_since_admission` per un primo segmento |
 | `turn_admission_refused` | l'API, per ogni ammissione rifiutata | `reason`: `organization_queue_full` e `platform_queue_full` sono la pressione della coda |
-| `turn_resync` | l'API, per ogni sottoscrittore a cui invia `keelstone.resync` | `key`, `reason` |
+| `turn_resync` | l'API, per ogni sottoscrittore a cui invia `keelstone.resync` | `turn_id`, `reason` |
 | `turn_event_write_refused`, `turn_event_write_failed` | lo scrittore di un segmento | `key`, `mode`, `reason` o `error` |
 
 Ogni transizione è una riga: `turn_admitted` (in coda), `turn_claimed` (in esecuzione) e
-`turn_ended` con `from`, `to` e `code` (un'attesa o una fine). Le cancellazioni che la
-cancellazione di una conversazione, di un'organizzazione o di un account esegue dentro
-PostgreSQL non ne scrivono.
+`turn_ended` con `from`, `to` e `code` (un'attesa o una fine). `turn_admitted` e `turn_ended`
+sono scritte prima del commit della loro transazione, quindi un rollback successivo lascia una
+riga per una modifica non salvata. Due eccezioni: la cancellazione di una conversazione, di
+un'organizzazione o di un account annulla i suoi turni aperti con una riga sola,
+`turns_cancelled_by_deletion` con il loro numero; e un turno in attesa che un nuovo prompt della
+stessa persona sostituisce termina dentro `admit_turn`, in PostgreSQL, senza una riga propria
+(è contato in `agent_turns_ended{error_code="superseded"}`).
 
 ## Limiti noti
 

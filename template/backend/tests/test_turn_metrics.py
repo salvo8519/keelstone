@@ -25,7 +25,7 @@ MEASURES = TurnMeasures(
     busiest_organization=3,
     organizations_at_limit=1,
     claim_delay={0.5: 0.4, 0.95: 1.2},
-    segment_seconds={0.5: 3.0, 0.95: 9.0},
+    running_seconds={0.5: 3.0, 0.95: 9.0},
     ends={("completed", ""): 5, ("failed", "turn_interrupted"): 1},
 )
 
@@ -57,7 +57,7 @@ async def test_the_gauges_hold_one_read_and_no_organization() -> None:
         "agent_turns_running_per_organization_max 3.0",
         "agent_turns_organizations_at_running_limit 1.0",
         'agent_turn_claim_delay_seconds{quantile="0.95"} 1.2',
-        'agent_turn_segment_seconds{quantile="0.5"} 3.0',
+        'agent_turn_running_seconds{quantile="0.5"} 3.0',
         'agent_turns_ended{error_code="turn_interrupted",status="failed"} 1.0',
     ):
         assert line in body, line
@@ -133,3 +133,73 @@ async def test_a_refused_admission_is_one_log_line(
     assert admission.refusal is refusal
     lines = [record for record in caplog.records if record.getMessage() == "turn_admission_refused"]
     assert [line.reason for line in lines] == [refusal.value]
+
+
+async def test_an_admitted_turn_is_one_log_line(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Into queued; a replayed admission and a turn bound to its connection write none."""
+    import uuid
+    from datetime import UTC, datetime
+
+    from app.services import usage_limits
+
+    turn = uuid.uuid4()
+    rows = iter(
+        [
+            SimpleNamespace(refusal=None, turn=turn, replayed=False, decided_at=datetime.now(UTC)),
+            SimpleNamespace(refusal=None, turn=turn, replayed=True, decided_at=datetime.now(UTC)),
+            SimpleNamespace(refusal=None, turn=None, replayed=False, decided_at=datetime.now(UTC)),
+        ]
+    )
+
+    async def admitted(*_: Any, **__: Any) -> Any:
+        return next(rows)
+
+    monkeypatch.setattr(usage_limits.agent_turn_repo, "admit", admitted)
+    with caplog.at_level(logging.INFO, logger="app.services.usage_limits"):
+        for _ in range(3):
+            await usage_limits.admit_turn(None)  # type: ignore[arg-type]
+    lines = [record for record in caplog.records if record.getMessage() == "turn_admitted"]
+    assert [line.turn_id for line in lines] == [str(turn)]
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "code"),
+    [("running", "completed", None), ("waiting_for_user", "cancelled", "superseded"), ("queued", "failed", "turn_not_started")],
+)
+async def test_an_ended_turn_names_its_transition(
+    source: str, target: str, code: str | None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import uuid
+
+    from app.core.turns import TurnErrorCode, TurnStatus
+    from app.services import turns
+
+    class Writer:
+        async def finish(self, _event: Any) -> int:
+            return 7
+
+    async def transition(*_: Any, **__: Any) -> bool:
+        return True
+
+    async def nothing(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(turns.agent_turn_repo, "transition", transition)
+    monkeypatch.setattr(turns.usage_event_repo, "withdraw_turn_start", nothing)
+    row = SimpleNamespace(
+        id=uuid.uuid4(), conversation_id=uuid.uuid4(), status=source, attempt=1, segment=0, last_seq=3
+    )
+    with caplog.at_level(logging.INFO, logger="app.services.turns"):
+        ended = await turns.end_turn(
+            None,  # type: ignore[arg-type]
+            None,  # type: ignore[arg-type]
+            row,  # type: ignore[arg-type]
+            TurnStatus(target),
+            TurnErrorCode(code) if code else None,
+            writer=Writer(),  # type: ignore[arg-type]
+        )
+    assert ended
+    (line,) = [record for record in caplog.records if record.getMessage() == "turn_ended"]
+    assert (line.__dict__["from"], line.to, line.code) == (source, target, code or target)

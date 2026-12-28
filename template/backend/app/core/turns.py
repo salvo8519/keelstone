@@ -158,6 +158,9 @@ TURN_CANCEL_GRACE_SECONDS = 5.0
 # segments, ends), and how long the gauges computed for one scrape serve the next ones.
 TURN_METRICS_WINDOW_SECONDS = 300
 TURN_METRICS_CACHE_SECONDS = 5.0
+# The statement timeout of that read: a slow database or a lock ends it as unavailable before a
+# usual scrape timeout (10 seconds).
+TURN_METRICS_STATEMENT_TIMEOUT_MS = 2000
 # How long the turn worker waits for Redis: beyond it a write is refused as unavailable, so a
 # Redis that does not answer never holds the lock of a turn row.
 TURN_REDIS_TIMEOUT_SECONDS = 5.0

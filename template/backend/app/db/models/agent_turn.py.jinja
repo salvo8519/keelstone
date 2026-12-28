@@ -65,6 +65,7 @@ MESSAGE_STATUS_CHECK = f"status IN {sql_list(MessageStatus)}"
 # The turns that ended, by when: what the metrics of the recent ends and the batches of the
 # retention task read (k0054).
 FINISHED_TURN_INDEX = "agent_turns_finished_idx"
+ENDED_TURNS = "finished_at IS NOT NULL"
 # One turn per conversation that is not terminal: the index refuses a second one.
 OPEN_TURN_INDEX = "agent_turns_open_conversation_idx"
 # What the composite references name, so that the structure refuses, to every login that is not a
@@ -95,7 +96,7 @@ class AgentTurn(Base):
         Index(OPEN_TURN_INDEX, "conversation_id", unique=True, postgresql_where=text(OPEN_TURNS)),
         # What the claim and the sweep read: the turns that are not terminal, oldest first.
         Index("agent_turns_open_idx", "status", "created_at", postgresql_where=text(OPEN_TURNS)),
-        Index(FINISHED_TURN_INDEX, "finished_at", postgresql_where=text("finished_at IS NOT NULL")),
+        Index(FINISHED_TURN_INDEX, "finished_at", postgresql_where=text(ENDED_TURNS)),
         Index("agent_turns_conversation_idx", "conversation_id"),
         Index("agent_turns_organization_idx", "organization_id"),
         Index("agent_turns_user_idx", "user_id", postgresql_where=text("user_id IS NOT NULL")),

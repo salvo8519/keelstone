@@ -147,8 +147,10 @@ async def admit_turn(
     )
     if row.refusal is None:
         if row.turn is not None and not row.replayed:
-            # Keelstone (record 0006): one line per transition, here into queued; the caller
-            # commits it with its prompt.
+            # Keelstone (record 0006): one line per transition, here into queued. It precedes the
+            # commit of the caller (the turn with its prompt): a rollback after it leaves a line
+            # for a turn that was never stored. A waiting turn of the same principal that this
+            # admission supersedes ends inside admit_turn, in PostgreSQL, without a line of its own.
             logger.info("turn_admitted", extra={"turn_id": str(row.turn)})
         return Admission(turn_id=row.turn, replayed=row.replayed)
     refusal = AdmissionRefusal(row.refusal)

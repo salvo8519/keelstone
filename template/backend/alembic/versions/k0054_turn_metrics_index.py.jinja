@@ -7,14 +7,14 @@ Create Date: 2026-12-28T12:00:00+00:00
 
 The metrics endpoint reads the turns that ended in its window (app/services/turn_metrics.py) at
 every scrape: without an index on finished_at that read scans every terminal turn. A partial
-index of the ended turns. The retention task, which deletes the turns that ended before its
-cutoff in batches (agent_turn_repo.delete_finished), reads its batches through it too. No row
-changes.
+index of the ended turns. The batches of the retention task (agent_turn_repo.delete_finished)
+read through it too while few turns are past its cutoff, the usual case; when most are, a
+sequential scan is the planner's right choice. No row changes.
 """
 
 from alembic import op
 
-from app.db.models.agent_turn import FINISHED_TURN_INDEX
+from app.db.models.agent_turn import ENDED_TURNS, FINISHED_TURN_INDEX
 
 revision = "k0054_turn_metrics_index"
 down_revision = "k0053_turn_keys_removal"
@@ -23,9 +23,7 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.create_index(
-        FINISHED_TURN_INDEX, "agent_turns", ["finished_at"], postgresql_where="finished_at IS NOT NULL"
-    )
+    op.create_index(FINISHED_TURN_INDEX, "agent_turns", ["finished_at"], postgresql_where=ENDED_TURNS)
 
 
 def downgrade() -> None:

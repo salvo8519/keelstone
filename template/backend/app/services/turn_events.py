@@ -155,6 +155,11 @@ class TurnKeys:
     seq: str
     cancel: str
 
+    @property
+    def turn_id(self) -> str:
+        """The turn of these keys: what a log line names, without the organization."""
+        return self.events.split(":turn:", 1)[1].split("}", 1)[0]
+
 
 def turn_keys(organization_id: UUID, turn_id: UUID) -> TurnKeys:
     """The keys of a turn, namespaced by its organization, in one slot."""
@@ -350,6 +355,7 @@ class TurnEventWriter:
         *,
         metadata: dict[str, Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        admitted_at: datetime | None = None,
     ) -> None:
         self._script = client.register_script(_SCRIPT)
         self._keys = keys
@@ -365,8 +371,10 @@ class TurnEventWriter:
         self._held: list[BaseEvent] = []  # refused by a stop: written with the terminal event
         self._lost = False  # events dropped: the terminal event leaves a gap
         # The worker builds its writer right after the claim: the first event it appends gives
-        # the time from claim to first event, one log line (not a metric: a per-process counter).
+        # the time from admission (``admitted_at``, first segments) and from the claim to the
+        # first event, one log line (record 0006, Operations: not a metric).
         self._created = clock()
+        self._admitted_at = admitted_at
         self._first_written = False
 
     @classmethod
@@ -375,7 +383,9 @@ class TurnEventWriter:
         the segment in the metadata of every event. The one constructor of the worker and of
         whoever ends a turn, so no event of a turn is written without them."""
         keys = turn_keys(turn.organization_id, turn.id)
-        return cls(client, keys, token, metadata=turn_metadata(turn.id, turn.segment))
+        # The admission is the start of the first segment only: a continuation was answered later.
+        admitted_at = getattr(turn, "created_at", None) if turn.segment == 0 else None
+        return cls(client, keys, token, metadata=turn_metadata(turn.id, turn.segment), admitted_at=admitted_at)
 
     @property
     def refusal(self) -> WriteRefusal | None:
@@ -469,6 +479,15 @@ class TurnEventWriter:
             if self._refusal is not WriteRefusal.NOT_OWNER:
                 self._refusal = None
 
+    def _log_first_event(self) -> None:
+        details: dict[str, Any] = {
+            "turn_id": self._keys.turn_id,
+            "seconds_since_claim": round(self._clock() - self._created, 3),
+        }
+        if self._admitted_at is not None:
+            details["seconds_since_admission"] = round((datetime.now(UTC) - self._admitted_at).total_seconds(), 3)
+        logger.info("turn_first_event", extra=details)
+
     def _fail(self) -> None:
         logger.exception("turn_event_write_error", extra={"key": self._keys.events})
         if self._refusal is not WriteRefusal.NOT_OWNER:
@@ -483,8 +502,7 @@ class TurnEventWriter:
                     self._last_seq = result
                     if not self._first_written:
                         self._first_written = True
-                        seconds = round(self._clock() - self._created, 3)
-                        logger.info("turn_first_event", extra={"key": self._keys.events, "seconds": seconds})
+                        self._log_first_event()
                     continue
                 self._refusal = result
             if self._refusal is WriteRefusal.CANCELLED and len(self._held) < MAX_HELD_EVENTS:
@@ -653,7 +671,7 @@ def _closing(view: TurnView, last: int) -> Resync | bool:
 
 def _resync(reason: ResyncReason, keys: TurnKeys) -> Resync:
     """A resync for the reader, with its one log line (the stream key and the reason)."""
-    logger.info("turn_resync", extra={"key": keys.events, "reason": reason.value})
+    logger.info("turn_resync", extra={"turn_id": keys.turn_id, "reason": reason.value})
     return Resync(reason)
 
 
