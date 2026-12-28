@@ -15,14 +15,23 @@ import signal
 import sys
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import astuple, dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
-from ag_ui.core import RunStartedEvent, TextMessageContentEvent, ToolCallStartEvent
+from ag_ui.core import (
+    ReasoningMessageContentEvent,
+    ReasoningMessageStartEvent,
+    RunStartedEvent,
+    TextMessageContentEvent,
+    ToolCallArgsEvent,
+    ToolCallResultEvent,
+    ToolCallStartEvent,
+)
 from redis import asyncio as aioredis
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -30,15 +39,24 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.core.api_keys import Scope, effective_scopes
 from app.core.config import settings
-from app.core.turns import TERMINAL_STATUSES, TURN_NOTIFY_CHANNEL, TurnErrorCode, TurnStatus, WaitKind
+from app.core.turns import (
+    TERMINAL_STATUSES,
+    TURN_NOTIFY_CHANNEL,
+    TurnErrorCode,
+    TurnStatus,
+    WaitKind,
+    segment_run_id,
+    turn_metadata,
+)
 from app.db.session import SessionFactory, _managed_session, application_dsn
 from app.db.tenancy import Principal, current_principal
 from app.repositories import agent_turn_repo, conversation_repo
 from app.repositories.agent_turn import Wait
-from app.services import turn_events
+from app.services import turn_events, usage_limits, usage_metering
 from app.services import turns as turns_service
-from app.services.turn_events import TurnEventWriter, turn_keys
+from app.services.turn_events import TurnEventWriter, TurnPhase, TurnView, read_events, turn_keys
 from app.services.turns import admit_prompt, end_expired, end_turn
+from app.worker import turn_worker
 from app.worker.turn_worker import TurnContext, TurnWorker, serve
 from tests.fakes import ScriptedAgent
 from tests.postgres import (
@@ -211,6 +229,25 @@ class Stage:
     async def messages(self, turn: uuid.UUID) -> list[tuple[str, str, str]]:
         rows = await self.sql("SELECT role, content, status FROM messages WHERE turn_id = :t", t=turn)
         return [tuple(row) for row in rows]
+
+    async def usage(self, turn: uuid.UUID) -> list[tuple[Any, ...]]:
+        """The model calls recorded for the turn: tokens in and out, and whether estimated."""
+        rows = await self.sql(
+            "SELECT input_tokens, output_tokens, estimated FROM usage_events WHERE turn_id = :t ORDER BY estimated", t=turn
+        )
+        return [tuple(row) for row in rows]
+
+    @contextmanager
+    def metering(self) -> Iterator[None]:
+        """Metering's system sessions, and those of its budget check, on the throwaway schema."""
+
+        @asynccontextmanager
+        async def system(reason: str) -> AsyncIterator[AsyncSession]:
+            async with self.system() as session:
+                yield session
+
+        with patch.object(usage_metering, "system_session", system), patch.object(usage_limits, "system_session", system):
+            yield
 
 
 @pytest.fixture
@@ -881,3 +918,175 @@ async def test_the_worker_process_stops_claiming_on_sigterm_and_exits_once_its_t
                 await process.wait()
             for turn, owner in stage.organizations.items():
                 await redis.delete(*astuple(turn_keys(owner, turn)))
+
+
+# --- The run of a segment, the stored answer and the usage of a turn (#130) ---------------------
+
+
+async def test_a_continuation_names_the_run_before_it_and_every_event_its_turn_and_segment(stage: Stage) -> None:
+    user, organization = await stage.member("a")
+    first, continued = [await stage.admit(organization, user) for _ in range(2)]
+    await stage.waited(continued, ran=1)  # its second segment is queued
+    async with stage.running(stage.worker(ScriptedAgent(said("Hello")))):
+        done = [await stage.ended(turn) for turn in (first, continued)]
+
+    for turn, state, parent in ((first, done[0], None), (continued, done[1], segment_run_id(continued, 0))):
+        events = await stage.events(turn)
+        run = segment_run_id(turn, state.segment)
+        assert [events[0]["type"], events[-1]["type"]] == ["RUN_STARTED", "RUN_FINISHED"]
+        assert (events[0]["runId"], events[-1]["runId"], events[0].get("parentRunId")) == (run, run, parent)
+        assert events[0]["threadId"] == str(state.conversation_id)
+        assert all(event["metadata"] == turn_metadata(turn, state.segment) for event in events), events
+
+        async def view(state: Any = state) -> TurnView:
+            return TurnView(TurnPhase.ENDED, state.last_seq)
+
+        read = [item async for item in read_events(stage.redis, turn_keys(organization, turn), 0, view)]
+        assert [item.event["metadata"] for item in read] == [  # type: ignore[union-attr]
+            {**turn_metadata(turn, state.segment), "seq": number} for number in range(1, len(events) + 1)
+        ]
+    assert done[1].segment == 1 and segment_run_id(continued, 1) != segment_run_id(continued, 0)
+    assert segment_run_id(first, 0) != segment_run_id(continued, 0), "a run belongs to one turn"
+
+
+async def test_the_answer_is_stored_with_its_thinking_and_its_tool_calls(stage: Stage) -> None:
+    """What is stored is what was streamed: the text deltas joined, the thinking, each tool call
+    with its result. A failed segment stores the same as an incomplete message."""
+    user, organization = await stage.member("a")
+    completed, failed = [await stage.admit(organization, user) for _ in range(2)]
+    options = json.dumps({"model": "model-of-the-turn", "a key of a later version": 1})
+    await stage.sql("UPDATE agent_turn_data SET options = CAST(:o AS jsonb) WHERE turn_id = :t", o=options, t=completed)
+
+    async def fail_the_second(turn: TurnContext) -> None:
+        if turn.id == failed:
+            raise RuntimeError("a private detail")
+
+    agent = ScriptedAgent(
+        ReasoningMessageStartEvent(message_id="r1"),
+        ReasoningMessageContentEvent(message_id="r1", delta="First, the sources."),
+        said("Hello, "),
+        ToolCallStartEvent(tool_call_id="c1", tool_call_name="search_documents"),
+        ToolCallArgsEvent(tool_call_id="c1", delta='{"query": '),
+        ToolCallArgsEvent(tool_call_id="c1", delta='"returns"}'),
+        ToolCallResultEvent(message_id="t1", tool_call_id="c1", content="returns-policy.md: 30 days"),
+        ToolCallStartEvent(tool_call_id="c2", tool_call_name="never_returned"),
+        ToolCallArgsEvent(tool_call_id="c2", delta='{"cut": '),
+        TextMessageContentEvent(message_id="other", delta="a subagent", subagent_run_id="s"),
+        ReasoningMessageStartEvent(message_id="r2"),
+        ReasoningMessageContentEvent(message_id="r2", delta="Then the answer."),
+        fail_the_second,
+        said("world"),
+    )
+    async with stage.running(stage.worker(agent)):
+        states = [await stage.ended(turn) for turn in (completed, failed)]
+
+    assert [outcome(state) for state in states] == [("completed", None), ("failed", "turn_failed")]
+    thinking = "First, the sources.\n\nThen the answer."
+    calls = [("search_documents", {"query": "returns"}, "returns-policy.md: 30 days", "completed"), ("never_returned", {}, "", "failed")]
+    expected = {
+        completed: ("Hello, world", thinking, "model-of-the-turn", "complete"),
+        failed: ("Hello, ", thinking, settings.AI_MODEL, "incomplete"),
+    }
+    for turn, stored in expected.items():
+        rows = await stage.sql("SELECT id, content, thinking, model_name, status FROM messages WHERE turn_id = :t", t=turn)
+        assert [tuple(row)[1:] for row in rows] == [stored]
+        streamed = [e["delta"] for e in await stage.events(turn) if e["type"] == "TEXT_MESSAGE_CONTENT" and "subagentRunId" not in e]
+        assert "".join(streamed) == stored[0], "the stored text is the text of the stream"
+        tools = await stage.sql(
+            "SELECT tool_name, args, result, status FROM tool_calls WHERE message_id = :m ORDER BY tool_call_id", m=rows[0].id
+        )
+        assert [tuple(row) for row in tools] == calls
+
+
+async def test_a_segment_that_only_called_tools_stores_them_and_one_that_said_nothing_stores_nothing(stage: Stage) -> None:
+    user, organization = await stage.member("a")
+    silent, tools_only = [await stage.admit(organization, user) for _ in range(2)]
+
+    async def call_a_tool(turn: TurnContext) -> None:
+        if turn.id == silent:
+            raise RuntimeError("before anything")
+
+    agent = ScriptedAgent(call_a_tool, ToolCallStartEvent(tool_call_id="c", tool_call_name="current_datetime"), RuntimeError())
+    async with stage.running(stage.worker(agent)):
+        assert [outcome(await stage.ended(turn)) for turn in (silent, tools_only)] == [("failed", "turn_failed")] * 2
+    assert await stage.messages(silent) == []
+    assert await stage.messages(tools_only) == [("assistant", "", "incomplete")]
+
+
+async def test_options_that_cannot_be_read_fail_the_turn_before_its_agent(stage: Stage) -> None:
+    user, organization = await stage.member("a")
+    turn = await stage.admit(organization, user)
+    await stage.sql("""UPDATE agent_turn_data SET options = '{"model": ["not", "a", "name"]}' WHERE turn_id = :t""", t=turn)
+    agent = ScriptedAgent(said("never"))
+    async with stage.running(stage.worker(agent)):
+        assert outcome(await stage.ended(turn)) == ("failed", "turn_failed")
+    assert agent.calls == [] and await stage.messages(turn) == []
+
+
+async def test_usage_is_written_under_the_turn_before_its_end_and_counted_once(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call that ended is written with the counts of its provider, one still running when the
+    segment ends is estimated; both are in the database when the terminal write begins."""
+    user, organization = await stage.member("a")
+    turn = await stage.admit(organization, user)
+    found_at_the_end: list[list[tuple[Any, ...]]] = []
+
+    async def model_calls(context: TurnContext) -> None:
+        usage_metering.start_call("ended", provider="p", model="m", input_characters=400)
+        usage_metering.end_call("ended", provider="p", model="m", input_tokens=10, output_tokens=5)
+        usage_metering.start_call("running", provider="p", model="m", input_characters=400)
+        usage_metering.add_output("running", 40)
+
+    async def ending(db: Any, redis: Any, row: Any, *args: Any, **options: Any) -> bool:
+        found_at_the_end.append(await stage.usage(row.id))
+        return await end_turn(db, redis, row, *args, **options)
+
+    monkeypatch.setattr(turn_worker, "end_turn", ending)
+    with stage.metering():
+        async with stage.running(stage.worker(ScriptedAgent(model_calls, said("done")))):
+            done = await stage.ended(turn)
+        await usage_metering.finish_writes()
+
+    assert outcome(done) == ("completed", None)
+    assert found_at_the_end == [[(10, 5, False), (100, 10, True)]], "written before the terminal write"
+    assert await stage.usage(turn) == found_at_the_end[0], "and nothing more after it"
+    named = await stage.sql("SELECT DISTINCT organization_id, user_id, conversation_id FROM usage_events WHERE turn_id = :t", t=turn)
+    assert [tuple(row) for row in named] == [(organization, user, done.conversation_id)]
+    assert await stage.sql("SELECT turn_id FROM turn_starts") == [(turn,)], "one turn start, admitted"
+
+
+async def test_an_agent_left_behind_writes_no_second_row_for_a_call_already_recorded(stage: Stage) -> None:
+    """The call still running at the time budget is recorded, estimated, before the turn ends.
+    When the agent that ignored its cancellation ends it later, nothing more is written."""
+    user, organization = await stage.member("a")
+    turn = await stage.admit(organization, user)
+    release = asyncio.Event()
+    late: list[str] = []
+
+    async def stubborn(context: TurnContext) -> None:
+        usage_metering.start_call("slow", provider="p", model="m", input_characters=400)
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()  # swallows the cancellation and goes on
+        usage_metering.end_call("slow", provider="p", model="m", input_tokens=999, output_tokens=999)
+        usage_metering.start_call("another", provider="p", model="m", input_characters=400)
+        usage_metering.end_call("another", provider="p", model="m", input_tokens=7, output_tokens=7)
+        try:
+            usage_metering.require_payer()
+        except usage_metering.UnattributedUsageError:
+            late.append("refused")
+
+    worker = stage.worker(ScriptedAgent(stubborn), time_budget=0.3, cancel_grace=0.1)
+    with stage.metering():
+        async with stage.running(worker):
+            assert outcome(await stage.ended(turn)) == ("failed", "turn_timeout")
+            recorded = await stage.usage(turn)
+            release.set()
+            await until(lambda: worker.idle)
+        await usage_metering.finish_writes()
+
+    assert recorded == [(100, 0, True)]
+    assert late == ["refused"], "a model call of an agent whose turn ended has no payer"
+    assert await stage.usage(turn) == recorded

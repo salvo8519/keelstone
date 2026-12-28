@@ -29,6 +29,11 @@ the result; the stream is a view of it, and a turn completes without it.
 - **Expiry.** A running segment gives the keys a safety expiry (the time budget left, a margin
   and the retention), renewed by each write; the wait or terminal event sets the retention.
 - **Batching.** Deltas are joined per part (``DeltaBatcher``), never dropped or cut.
+- **Metadata.** Every event a writer stores carries the turn and the segment
+  (``turn_metadata`` in app/core/turns.py); a reader adds the sequence number.
+- **The answer.** ``Transcript`` reads the text, the thinking and the tool calls of a segment
+  from the events it wrote, whatever framework produced them: what is stored is what was
+  streamed.
 - **Failures.** A server that refuses a write (``noeviction`` on a full instance) or cannot be
   reached, or any other error, never raises into the turn: the writer reports
   ``WriteRefusal.UNAVAILABLE`` and stops writing for the segment. If it dropped events, its
@@ -44,12 +49,23 @@ import math
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from typing import Any
 from uuid import UUID
 
 import redis.exceptions
-from ag_ui.core import BaseEvent, CustomEvent, EventType
+from ag_ui.core import (
+    BaseEvent,
+    CustomEvent,
+    EventType,
+    ReasoningMessageContentEvent,
+    ReasoningMessageStartEvent,
+    TextMessageContentEvent,
+    ToolCallArgsEvent,
+    ToolCallResultEvent,
+    ToolCallStartEvent,
+)
 from redis import asyncio as aioredis
 
 logger = logging.getLogger(__name__)
@@ -222,8 +238,69 @@ class DeltaBatcher:
         return batches
 
 
-def _payload(event: BaseEvent) -> str:
-    return event.model_dump_json(by_alias=True, exclude_none=True)
+@dataclass
+class ToolCallRecord:
+    """A tool call of a segment: its arguments as they were streamed, and its result once it
+    returned (the sources of a knowledge base answer are the result of its search)."""
+
+    name: str
+    started_at: datetime
+    arguments: list[str] = field(default_factory=list)
+    result: str | None = None
+    completed_at: datetime | None = None
+
+    @property
+    def args(self) -> dict[str, Any]:
+        """The arguments, when they are whole: a call cut by the end of its segment has none."""
+        try:
+            parsed = json.loads("".join(self.arguments) or "{}")
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+
+@dataclass
+class Transcript:
+    """What a segment said, read from its events: the text, the thinking and the tool calls of
+    the main agent (a subagent's are its own). ``content`` is the concatenation of the text
+    deltas, so the stored message is the text the stream carried."""
+
+    model_name: str | None = None
+    text: list[str] = field(default_factory=list)
+    reasoning: list[str] = field(default_factory=list)
+    tool_calls: dict[str, ToolCallRecord] = field(default_factory=dict)
+
+    @property
+    def content(self) -> str:
+        return "".join(self.text)
+
+    @property
+    def thinking(self) -> str | None:
+        return "".join(self.reasoning) or None
+
+    def add(self, event: BaseEvent) -> None:
+        if getattr(event, "subagent_run_id", None) is not None:
+            return
+        if isinstance(event, TextMessageContentEvent):
+            self.text.append(event.delta)
+        elif isinstance(event, ReasoningMessageStartEvent):
+            if self.reasoning:
+                self.reasoning.append("\n\n")  # one paragraph per reasoning message
+        elif isinstance(event, ReasoningMessageContentEvent):
+            self.reasoning.append(event.delta)
+        elif isinstance(event, ToolCallStartEvent):
+            self.tool_calls[event.tool_call_id] = ToolCallRecord(event.tool_call_name, datetime.now(UTC))
+        elif isinstance(event, ToolCallArgsEvent | ToolCallResultEvent):
+            call = self.tool_calls.get(event.tool_call_id)
+            if call is None:
+                return
+            if isinstance(event, ToolCallArgsEvent):
+                call.arguments.append(event.delta)
+            else:
+                content = event.content
+                if not isinstance(content, str):  # a result in parts: its text, not its files
+                    content = "\n".join(part.text for part in content if part.type == "text")
+                call.result, call.completed_at = content, datetime.now(UTC)
 
 
 class TurnEventWriter:
@@ -242,11 +319,13 @@ class TurnEventWriter:
         keys: TurnKeys,
         token: int,
         *,
+        metadata: dict[str, Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._script = client.register_script(_SCRIPT)
         self._keys = keys
         self._token = token
+        self._metadata = metadata or {}
         self._clock = clock
         self._expiry = KEYS_EXPIRY_MARGIN_SECONDS + EVENTS_RETENTION_SECONDS
         self._batcher = DeltaBatcher()
@@ -309,6 +388,11 @@ class TurnEventWriter:
         async with self._lock:
             await self._stop_timer()
 
+    def _payload(self, event: BaseEvent) -> str:
+        if self._metadata:
+            event = event.model_copy(update={"metadata": {**(event.metadata or {}), **self._metadata}})
+        return event.model_dump_json(by_alias=True, exclude_none=True)
+
     async def _finish(self, event: BaseEvent) -> int | WriteRefusal:
         if self._refusal is WriteRefusal.NOT_OWNER:
             return self._refusal
@@ -320,14 +404,14 @@ class TurnEventWriter:
             self._lost = self._lost or bool(pending)
         else:
             for item in pending:
-                result = await self._run("force", _payload(item))
+                result = await self._run("force", self._payload(item))
                 if result is WriteRefusal.NOT_OWNER:
                     return result
                 if isinstance(result, WriteRefusal):
                     self._lost = True  # nothing after a lost event: the gap comes where it is
                     break
                 self._last_seq = result
-        return await self._run("final", _payload(event), skip=int(self._lost))
+        return await self._run("final", self._payload(event), skip=int(self._lost))
 
     def _record(self, result: int | WriteRefusal) -> None:
         if isinstance(result, WriteRefusal):
@@ -346,7 +430,7 @@ class TurnEventWriter:
     async def _write(self, events: list[BaseEvent]) -> None:
         for event in events:
             if self._refusal is None:
-                result = await self._run("append", _payload(event))
+                result = await self._run("append", self._payload(event))
                 if not isinstance(result, WriteRefusal):
                     self._last_seq = result
                     continue

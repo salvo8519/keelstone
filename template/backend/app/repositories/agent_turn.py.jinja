@@ -194,6 +194,12 @@ async def stop_requested(db: AsyncSession, turn_id: UUID) -> bool:
     return bool(await db.scalar(query))
 
 
+async def options(db: AsyncSession, turn_id: UUID) -> dict[str, Any]:
+    """What the turn runs with (``agent_turn_data.options``, a closed table: a system session);
+    empty once the turn has ended."""
+    return await db.scalar(select(AgentTurnData.options).where(AgentTurnData.turn_id == turn_id)) or {}
+
+
 async def lock(db: AsyncSession, turn_id: UUID, *, attempt: int) -> Row[Any] | None:
     """Lock the row of the turn the caller runs at ``attempt`` (``FOR UPDATE`` with the fencing
     condition) for its wait or terminal write; None when it no longer owns the turn."""

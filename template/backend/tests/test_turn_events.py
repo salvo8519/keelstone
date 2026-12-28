@@ -734,3 +734,24 @@ async def test_an_end_whose_commit_failed_is_followed_by_the_sweep(
     assert await sweep.finish(RunErrorEvent(message="interrupted", code="turn_interrupted")) == 2
     items = await collect(server, keys, 1, TurnPhase.ENDED, last_seq=2)
     assert [item.event["type"] for item in items if isinstance(item, StreamEvent)] == ["RUN_ERROR"]
+
+
+def test_a_transcript_keeps_the_text_of_a_tool_result_in_parts_and_ignores_unknown_calls() -> None:
+    from ag_ui.core import ToolCallArgsEvent, ToolCallResultEvent, ToolCallStartEvent
+
+    parts = [
+        {"type": "text", "text": "first"},
+        {"type": "image", "source": {"type": "url", "value": "https://example.com/chart.png"}},
+        {"type": "text", "text": "second"},
+    ]
+    transcript = turn_events.Transcript()
+    for event in (
+        ToolCallArgsEvent(tool_call_id="unknown", delta="{}"),
+        ToolCallStartEvent(tool_call_id="c", tool_call_name="chart"),
+        ToolCallArgsEvent(tool_call_id="c", delta="[1, 2]"),  # whole, and not the arguments of a call
+        ToolCallResultEvent(message_id="m", tool_call_id="c", content=parts),
+    ):
+        transcript.add(event)
+    (call,) = transcript.tool_calls.values()
+    assert (call.name, call.args, call.result) == ("chart", {}, "first\nsecond")
+    assert (transcript.content, transcript.thinking) == ("", None)
