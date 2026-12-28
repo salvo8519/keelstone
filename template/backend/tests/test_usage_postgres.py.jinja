@@ -1339,7 +1339,6 @@ async def test_counts_of_zero_are_not_reported_counts_and_attachments_and_tools_
 
 # The model calls of each turn: a tool call and an answer, then an answer.
 CALLS_PER_TURN = (2, 1)
-STOP_AFTER_SECONDS = 0.3
 
 
 class _Turns:
@@ -1355,6 +1354,7 @@ class _Turns:
         # handshake binds it when none is named (#88).
         self.in_company = in_company
         self.events: list[tuple[str, Any, Any]] = []
+        self.streaming = asyncio.Event()  # set by the first text delta of a turn
 
     async def __aenter__(self) -> "_Turns":
         from contextlib import ExitStack
@@ -1392,6 +1392,8 @@ class _Turns:
 
         async def send_event(websocket: Any, event_type: str, data: Any) -> bool:
             self.events.append((event_type, data, telemetry_context.current()))
+            if event_type == "text_delta":
+                self.streaming.set()
             return True
 
         self.session = AgentSession(AsyncMock(), self.user)
@@ -1410,12 +1412,16 @@ class _Turns:
     async def __aexit__(self, *args: object) -> None:
         self._stack.close()
 
-    async def turn(self, data: dict[str, Any], *, stop_after: float | None = None) -> None:
+    async def turn(self, data: dict[str, Any], *, stop_while_streaming: bool = False) -> None:
+        """Run a turn; with ``stop_while_streaming`` the user stops it once its answer streams,
+        whatever time the turn took to get there (a fixed wait raced the start of the model call
+        on a slow machine: a stop before it left no usage row)."""
+        self.streaming.clear()
         await self.session.handle_frame(data)
         task = self.session._turn_task
         assert task is not None
-        if stop_after is not None:
-            await asyncio.sleep(stop_after)
+        if stop_while_streaming:
+            await asyncio.wait_for(self.streaming.wait(), timeout=30)
             await self.session.handle_frame({"type": "stop"})
         await asyncio.gather(task, return_exceptions=True)
         await usage_metering.finish_writes()
@@ -1463,7 +1469,7 @@ async def test_a_stream_stopped_by_the_user_is_recorded_as_estimated(
 ) -> None:
     _fake_model(monkeypatch, slow=True)
     async with _Turns(database, monkeypatch) as turns:
-        await turns.turn({"message": "tell me a long story"}, stop_after=STOP_AFTER_SECONDS)
+        await turns.turn({"message": "tell me a long story"}, stop_while_streaming=True)
         rows = await turns.rows()
 
     assert [event_type for event_type, data, _ in turns.events if event_type == "complete" and data.get("stopped")]
