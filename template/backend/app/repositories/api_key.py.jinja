@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, case, delete, exists, func, literal_column, or_, select, text
+from sqlalchemy import ARRAY, ColumnElement, Uuid, and_, any_, bindparam, case, delete, exists, func, literal_column, or_, select, text
 from sqlalchemy import update as update_statement
 from sqlalchemy.dialects.postgresql import aggregate_order_by, insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
@@ -18,6 +18,7 @@ from app.db.models.outbox_event import OutboxEvent
 from app.db.results import affected_rows
 from app.db.models.user import User
 from app.db.tenancy import ROTATED_LINEAGE_SETTING
+from app.repositories.agent_turn import lock_of_conversations
 from app.repositories.member import in_force
 
 
@@ -114,9 +115,13 @@ async def delete_conversations_unheld_since(db: AsyncSession | AsyncConnection, 
         ApiKey.organization_id == Conversation.organization_id,
         text(usable_key_sql(":before", f"{ApiKey.__tablename__}.")).bindparams(before=before),
     )
-    result = await db.execute(
-        delete(Conversation).where(Conversation.api_key_lineage_id.is_not(None), ~held.exists())
-    )
+    unheld = and_(Conversation.api_key_lineage_id.is_not(None), ~held.exists())
+    # Keelstone (0006, #137): the turns first, then the conversations (app/core/turns.py). The
+    # conversations are read once, their turns locked, and those still unheld deleted.
+    found = bindparam("found", list((await db.execute(select(Conversation.id).where(unheld))).scalars()), ARRAY(Uuid))
+    of_found = Conversation.id == any_(found)
+    await lock_of_conversations(db, of_found)
+    result = await db.execute(delete(Conversation).where(of_found, unheld))
     return affected_rows(result)
 
 

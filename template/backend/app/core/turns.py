@@ -100,6 +100,24 @@ class MessageStatus(StrEnum):
 # admission waits for a turn that is ending for ``ADMISSION_LOCK_TIMEOUT`` at most: the row is
 # held while the final event is written to Redis, so a Redis that stalls fails the admission
 # with an error the client may retry.
+#
+# Deletions follow the same order (#137). A deleted conversation takes its turns with it
+# (``ON DELETE CASCADE``), and the purge of an account changes the conversations it keeps, then
+# takes the person from their turns: the conversation first, the turn second, which deadlocked
+# with the end of a turn. Whatever deletes or changes conversations therefore locks their turns
+# first, terminal ones included and in the order of their ids, through one statement
+# (``TURN_LOCK_FUNCTION`` in app/db/tenancy.py): a conversation deleted by a request, by the
+# deletion of an organization, by the purge of an account, with the last key of its lineage, as
+# one nobody reads any more, and by the retention task; and a conversation that names an API key,
+# before that key is deleted by anything, since it loses the name with the key
+# (``KEY_TURN_LOCK_TRIGGER``). Terminal turns too, because their retention deletes a turn and
+# then takes it from its messages, while a deleted conversation deletes its messages and then
+# its turns. A deletion waits for a turn that is ending and holds nothing meanwhile. Not
+# covered: a turn admitted and ended while a deletion is between the two locks, and the
+# conversations deleted with their project, which have no durable turn. The deletion of an
+# organization excludes that window, since it holds the organization's row, which a new turn
+# references. The purge of an account excludes it only in the organizations the account still
+# belongs to, whose rows it holds: not for its conversations and keys in an organization it left.
 
 # The lease of a running turn, and how often its worker renews it (maintainer decision, 0006).
 TURN_LEASE_SECONDS = 30

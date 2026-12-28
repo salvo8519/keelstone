@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: 14de3796cc9d
+source_hash: bb31a194862d
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -369,6 +369,29 @@ avvio. Un turno è contato una volta, qualunque sia il numero di segmenti e di s
 - Un turno terminale non tiene contenuto: la sua riga in `agent_turn_data` è eliminata alla
   transizione terminale. I turni terminali sono eliminati dal task giornaliero di conservazione
   dopo `AGENT_TURN_RETENTION_DAYS`; i loro messaggi restano.
+
+Precisazione (revisione di sicurezza di #145, #137): un'eliminazione segue l'ordine dei lock
+dell'Ammissione. Una conversazione eliminata porta con sé i suoi turni, e la purga di un account
+modifica le conversazioni che tiene e poi toglie la persona dai loro turni: prima la
+conversazione, poi il turno, il che andava in deadlock con la fine di un turno. Tutto ciò che
+elimina o modifica conversazioni blocca prima i loro turni, nell'ordine dei loro id, con una sola
+istruzione (`app_security.lock_turns`): la richiesta che elimina una conversazione,
+l'eliminazione di un'organizzazione, la purga di un account, l'eliminazione dell'ultima chiave di
+un lineage, la rimozione delle conversazioni che nessuno legge più e il task di conservazione. Il
+login applicativo non può bloccare un turno, quindi una richiesta chiama
+`app_security.lock_conversation_turns`, che blocca solo i turni di una conversazione di cui il
+chiamante è proprietario. Anche i turni terminali sono bloccati: la loro conservazione elimina
+un turno e poi lo toglie dai suoi messaggi, mentre una conversazione eliminata elimina i suoi
+messaggi e poi i suoi turni. Rischio residuo: un turno ammesso e concluso mentre l'eliminazione
+di una singola conversazione è tra i due lock può ancora andare in deadlock con essa;
+l'eliminazione fallisce e può essere ripetuta, e nessuna risposta va persa. L'eliminazione di
+un'organizzazione lo esclude, perché tiene la riga dell'organizzazione, a cui un nuovo turno fa
+riferimento; la purga di un account lo esclude solo nelle organizzazioni di cui l'account fa
+ancora parte. Una conversazione creata da una chiave API nomina quella chiave e perde il nome
+con essa (`ON DELETE SET NULL`), il che blocca la conversazione: un trigger su `api_keys` blocca
+i turni di quelle conversazioni prima che la chiave sia eliminata, qualunque cosa la elimini
+(revisione di sicurezza di #149). Le conversazioni eliminate con il loro
+progetto non sono coperte: la chat di progetto non ha turni durevoli nella 0.2.0.
 
 ### Operatività
 

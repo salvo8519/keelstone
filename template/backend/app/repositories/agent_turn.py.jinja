@@ -8,20 +8,29 @@ more. Leases and expiries are computed with PostgreSQL's ``now()``, never with a
 Run in a system session: the application login only reads turns (app/db/tenancy.py). A turn
 begins in ``admit``, the one write a request's session makes, through the definer function.
 The turn worker claims a turn (``claim``), renews its lease (``renew_lease``) and locks its row
-for the terminal write (``lock``); the sweep reads the turns to end (``expired``).
+for the terminal write (``lock``); the sweep reads the turns to end (``expired``). A deletion
+locks the turns of its conversations first (``lock_of_conversations``, ``lock_for_deletion``).
 """
 
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Row, and_, delete, func, or_, select, text, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import ColumnElement, Row, and_, delete, func, or_, select, text, update
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.core.turns import TERMINAL_STATUSES, TRANSITIONS, TurnErrorCode, TurnStatus, WaitKind
 from app.db.models.agent_turn import AgentTurn, AgentTurnData
+from app.db.models.conversation import Conversation
 from app.db.results import affected_rows
-from app.db.tenancy import TURN_ADMISSION_ARGUMENTS, TURN_ADMISSION_FUNCTION, security_schema
+from app.db.session import REQUEST_SESSION
+from app.db.tenancy import (
+    OWNER_TURN_LOCK_FUNCTION,
+    TURN_ADMISSION_ARGUMENTS,
+    TURN_ADMISSION_FUNCTION,
+    TURN_LOCK_FUNCTION,
+    security_schema,
+)
 
 # What a status may carry as its error code: required, optional or none.
 _CODE_REQUIRED = frozenset({TurnStatus.FAILED})
@@ -206,6 +215,26 @@ async def lock(db: AsyncSession, turn_id: UUID, *, attempt: int) -> Row[Any] | N
     query = select(*_COLUMNS).where(AgentTurn.id == turn_id, AgentTurn.attempt == attempt, _RUNNING)
     result: Any = await db.execute(query.with_for_update())
     return result.first()
+
+
+async def lock_of_conversations(db: AsyncSession | AsyncConnection, conversations: ColumnElement[bool]) -> int:
+    """Lock the turns, terminal ones included, of the conversations that meet ``conversations``,
+    in the order of their ids, until the end of the transaction; how many. Whatever deletes or
+    changes conversations in a system session calls it first: the turn, then the conversation
+    (the lock order of app/core/turns.py), through the one statement of ``TURN_LOCK_FUNCTION``."""
+    security = getattr(func, security_schema(await db.scalar(text("SELECT current_schema()")) or "public"))
+    lock = getattr(security, TURN_LOCK_FUNCTION)
+    return int(await db.scalar(select(lock(func.array_agg(Conversation.id))).where(conversations)) or 0)
+
+
+async def lock_for_deletion(db: AsyncSession, conversation_id: UUID) -> int:
+    """Lock the turns of the conversation ``db`` is about to delete; how many. A request's session
+    cannot lock a turn (the application login only reads them): it calls
+    ``OWNER_TURN_LOCK_FUNCTION``, which locks them for the owner of the conversation alone."""
+    if not db.info.get(REQUEST_SESSION):
+        return await lock_of_conversations(db, Conversation.id == conversation_id)
+    security = getattr(func, security_schema(await db.scalar(text("SELECT current_schema()")) or "public"))
+    return int(await db.scalar(select(getattr(security, OWNER_TURN_LOCK_FUNCTION)(conversation_id))) or 0)
 
 
 async def expired(
