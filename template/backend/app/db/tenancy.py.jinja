@@ -2056,13 +2056,15 @@ _TURN_OF_PRINCIPAL = "t.user_id IS NOT DISTINCT FROM person AND t.api_key_lineag
 
 def _turn_principal_refused(schema: str) -> str:
     """The principal of ``_TURN_PRINCIPAL`` may not act on turns: no organization, not exactly one
-    of a person and a lineage, outside its organization, or a lineage without a usable key that may
-    run the agent. A lineage is counted while one of its keys is usable in the organization: a
-    forged lineage would otherwise start a quota of its own (security review of #127, defence in
-    depth)."""
+    of a person and a lineage, outside its organization, or a key that is not usable in its
+    lineage or may not run the agent. The key of the transaction must be usable itself, in the
+    lineage it names: a forged lineage would otherwise start a quota of its own (security review
+    of #127), and a revoked key would act through another usable key of its lineage (security
+    review of #162). A rotated key acts until the end of its grace period, as it authenticates."""
     usable_key = (
         f'{_key_holds(KeyScope.AGENT_RUN)} AND EXISTS (SELECT 1 FROM "{schema}".api_keys k'
-        f" WHERE k.lineage_id = lineage AND k.organization_id = org AND {usable_key_sql('now()', 'k.')}"
+        f" WHERE k.id = {S}.current_api_key_id() AND k.lineage_id = lineage AND k.organization_id = org"
+        f" AND {usable_key_sql('now()', 'k.')}"
         f" AND '{KeyScope.AGENT_RUN.value}' = ANY (k.scopes))"
     )
     return (

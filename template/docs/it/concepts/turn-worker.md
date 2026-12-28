@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: 8bc8a8440afd
+source_hash: 670ae6796f20
 ---
 # Worker dei turni
 
@@ -212,7 +212,11 @@ detto che il turno non esiste. Fermare un turno già terminato non cambia nulla.
   le chiamate al modello che ha fatto sono addebitate, e conta come un turno della quota. Un
   arresto che arriva dopo l'ultimo evento della risposta lascia che il turno si completi.
 - **Un turno che l'arresto non ha potuto chiudere** (il database ha fallito nel frattempo)
-  conserva il suo flag, e lo sweep lo chiude come `cancelled`.
+  conserva il suo flag, e lo sweep lo chiude come `cancelled`. L'arresto lo dice
+  (`StopOutcome.DEFERRED`): fino ad allora la conversazione ha ancora un turno in corso.
+- **Un turno in esecuzione il cui worker è morto** termina come `turn_interrupted` alla
+  scadenza del lease, che l'arresto sia stato richiesto o no: l'interruzione viene contata e
+  registrata nei log.
 
 ## Metriche e log
 
@@ -254,6 +258,7 @@ e una raccolta ne legge uno). Le righe nominano il turno, mai la sua organizzazi
 | `turn_first_event` | il worker, al primo evento di un segmento | `turn_id`, `seconds_since_claim`, e `seconds_since_admission` per un primo segmento |
 | `turn_admission_refused` | l'API, per ogni ammissione rifiutata | `reason`: `organization_queue_full` e `platform_queue_full` sono la pressione della coda |
 | `turn_resync` | l'API, per ogni sottoscrittore a cui invia `keelstone.resync` | `turn_id`, `reason` |
+| `turn_stop_requested` | l'API, per ogni arresto che registra | `turn_id`, `state`, `principal` (`person` o `key`), `impersonated` |
 | `turn_stop_deferred` | l'API, per un arresto lasciato allo sweep | `turn_id`, `error_type` |
 | `turn_event_write_refused`, `turn_event_write_failed` | lo scrittore di un segmento | `turn_id`, `mode`, `reason` o `error` |
 | `turn_event_write_error` | lo scrittore di un segmento, per un errore che non prevedeva | `turn_id` e lo stack trace |

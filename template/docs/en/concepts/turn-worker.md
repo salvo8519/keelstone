@@ -194,7 +194,10 @@ that the turn does not exist. A stop of a turn that has ended changes nothing.
   turn of the quota. A stop that arrives after the last event of the answer lets the turn
   complete.
 - **A turn the stop could not end** (the database failed meanwhile) keeps its flag, and the
-  sweep ends it as `cancelled`.
+  sweep ends it as `cancelled`. The stop says so (`StopOutcome.DEFERRED`): until then the
+  conversation still has a turn in progress.
+- **A running turn whose worker died** ends as `turn_interrupted` when its lease expires, its
+  stop requested or not: the interruption is counted and logged.
 
 ## Metrics and logs
 
@@ -238,6 +241,7 @@ reads one of them). The lines name the turn, never its organization.
 | `turn_event_write_refused`, `turn_event_write_failed` | the writer of a segment | `turn_id`, `mode`, `reason` or `error` |
 | `turn_event_write_error` | the writer of a segment, for an error it did not expect | `turn_id` and the traceback |
 | `turn_sweep_transcript_dropped` | the sweep, for a transcript it could not keep | `turn_id`, `reason` |
+| `turn_stop_requested` | the API, for every stop it records | `turn_id`, `state`, `principal` (`person` or `key`), `impersonated` |
 | `turn_stop_deferred` | the API, for a stop it left to the sweep | `turn_id`, `error_type` |
 
 `seconds_since_admission` compares the clock of the worker with the clock of the database, and

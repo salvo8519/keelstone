@@ -297,7 +297,7 @@ async def test_a_key_lineage_starts_its_daily_turns_and_not_one_more(world: Worl
     rows = await world.sql("SELECT DISTINCT user_id, api_key_lineage_id FROM agent_turns")
     assert [tuple(row) for row in rows] == [(None, key.api_key_lineage)]
     # A rotation continues the lineage and its count; another lineage and a person have their own.
-    assert (await world.admit(replace(key, api_key=uuid.uuid4()))).refusal == QUOTA
+    assert (await world.admit(await world.key(lineage_id=key.api_key_lineage))).refusal == QUOTA
     assert (await world.admit(await world.key())).refusal is None
     assert (await world.admit(world.owner)).refusal is None
 
@@ -469,6 +469,32 @@ async def test_a_refused_turn_leaves_an_untitled_conversation_as_it_was_and_an_a
             await agent_service.persist_user_turn(user, "one too many", [], str(refused), None)
     assert refusal.value.code == QUOTA.value
     assert await stored(admitted) == ("the first prompt", 1) and await stored(refused) == (None, 0)
+
+
+async def test_a_revoked_key_of_a_live_lineage_neither_starts_nor_stops_a_turn(world: World) -> None:
+    """Keelstone (#132, security review of #162): the key of the transaction must be usable
+    itself; another usable key of its lineage does not stand in for it. A rotated key in its
+    grace period still acts."""
+    old = await world.key()
+    new = await world.key(lineage_id=old.api_key_lineage)
+    chat = await world.conversation(old)
+    turn = (await world.admit(old, chat)).turn_id
+
+    async def stop(principal: Principal) -> Any:
+        with acting_as(principal):
+            async with world.db.app() as session:
+                found = await agent_turn_repo.request_stop(session, turn)
+                await session.rollback()
+        return found
+
+    await world.sql("UPDATE api_keys SET revoked_at = now() + interval '1 hour' WHERE id = :k", k=old.api_key)
+    assert (await stop(old)).state == "queued", "a key in its rotation grace period acts"
+    await world.sql("UPDATE api_keys SET revoked_at = now() WHERE id = :k", k=old.api_key)
+    assert await stop(old) is None
+    with pytest.raises(DBAPIError, match="agent turn: "):
+        await world.admit(old, await world.conversation(old))
+    assert (await stop(new)).state == "queued"
+    assert (await world.admit(new, await world.conversation(new))).refusal is None
 {%- if use_pydantic_deep and use_jwt %}
 
 

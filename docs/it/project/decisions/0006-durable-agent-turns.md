@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: 74c957f1eb21
+source_hash: c9e1d7162edc
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -110,9 +110,11 @@ unico:
    che quindi non possono essere falsificati dai dati di una richiesta. Precisazione (revisione
    di sicurezza di #127): un login applicativo compromesso è fuori dal modello di minaccia, come
    per tutta la row level security del template; in profondità, il mese e il giorno sono quelli
-   dell'orologio del database, e la discendenza di una chiave è contata solo finché una delle
-   sue chiavi è utilizzabile nell'organizzazione (non ancora revocata, compreso il periodo di
-   tolleranza di una rotazione, e non scaduta). I limiti della piattaforma sono argomenti
+   dell'orologio del database, e la discendenza di una chiave è contata solo finché la chiave
+   della transazione è utilizzabile in quella discendenza e organizzazione (non ancora
+   revocata, compreso il periodo di tolleranza di una rotazione, e non scaduta; revisione di
+   sicurezza di #162: un'altra chiave utilizzabile della discendenza non sostituisce una chiave
+   revocata). I limiti della piattaforma sono argomenti
    forniti dall'applicazione: un rischio accettato nello stesso modello di fiducia del
    principal, perché sono configurazione dell'applicazione e non hanno una fonte nel database.
    Sotto il lock dell'organizzazione applica le

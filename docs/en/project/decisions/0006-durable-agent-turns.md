@@ -94,9 +94,10 @@ Admission is one transaction on the request's session, and it is a one-way door:
    transaction (`current_user_id()`, `current_organization_id()`, the key lineage), so request
    input cannot forge them. Precision (security review of #127): a compromised application
    login is outside the threat model, as for all row level security of the template; in depth,
-   the month and the day are the database clock's, and a key lineage is counted only while one
-   of its keys is usable in the organization (not yet revoked, the grace period of a rotation
-   included, and not expired). The platform limits are arguments supplied by the application:
+   the month and the day are the database clock's, and a key lineage is counted only while the
+   key of the transaction is usable in that lineage and organization (not yet revoked, the
+   grace period of a rotation included, and not expired; security review of #162: another
+   usable key of the lineage does not stand in for a revoked one). The platform limits are arguments supplied by the application:
    an accepted risk under the same trust model as the principal, since they are configuration
    of the application and have no source in the database. Under the organization's lock it
    applies the rules below, records the turn

@@ -62,7 +62,7 @@ from app.repositories.agent_turn import Wait
 from app.services import turn_events, usage_limits, usage_metering
 from app.services import turns as turns_service
 from app.services.turn_events import Resync, ResyncReason, TurnEventWriter, TurnPhase, TurnView, read_events, turn_keys
-from app.services.turns import admit_prompt, end_expired, end_turn
+from app.services.turns import StopOutcome, TurnStop, admit_prompt, end_expired, end_turn
 from app.worker import turn_worker
 from app.worker.turn_worker import TurnContext, TurnWorker, serve
 from tests.fakes import ScriptedAgent
@@ -206,7 +206,7 @@ class Stage:
         await self.sql("UPDATE agent_turns SET lease_expires_at = now() - interval '1 second' WHERE id = :t", t=turn)
         return turn
 
-    async def stop(self, principal: Principal, turn: uuid.UUID, redis: aioredis.Redis | None = None) -> TurnStatus:
+    async def stop(self, principal: Principal, turn: uuid.UUID, redis: aioredis.Redis | None = None) -> TurnStop:
         """The stop control as a request uses it: the request's session of ``principal``, which the
         service commits, and the system sessions of the stage."""
         with acting_as(principal):
@@ -1247,6 +1247,8 @@ async def test_a_whole_turn_leaves_no_content_in_its_logs_or_its_spans(stage: St
             await usage_metering.finish_writes()
         swept = await stage.interrupted(organization, user, *said_all)
         assert await stage.sweep() == 1
+        stopped = await stage.prompt(organization, user, content=canary["text"])
+        await stage.stop(Principal(user_id=user, organization_id=organization), stopped)
     finally:
         setup_logging()
 
@@ -1254,7 +1256,14 @@ async def test_a_whole_turn_leaves_no_content_in_its_logs_or_its_spans(stage: St
     stored = await stage.sql("SELECT content, thinking FROM messages WHERE turn_id = ANY(:t) ORDER BY turn_id", t=[completed, failed, swept])
     assert [tuple(row) for row in stored] == [(canary["text"], canary["thinking"])] * 3, "the content was there to leak"
     logs = written.getvalue()
-    for line in ("turn_claimed", "turn_ended", "turn_agent_failed", "turn_options_invalid"):
+    requested = [json.loads(line) for line in logs.splitlines() if fmt == "json" and "turn_stop_requested" in line]
+    if fmt == "json":
+        # The stop names the turn, its state and the kind of principal: no organization, no user.
+        assert [{k: v for k, v in line.items() if k in ("turn_id", "state", "principal", "impersonated")} for line in requested] == [
+            {"turn_id": str(stopped), "state": "queued", "principal": "person", "impersonated": False}
+        ]
+        assert not {"organization_id", "user_id"} & set(requested[0])
+    for line in ("turn_claimed", "turn_ended", "turn_agent_failed", "turn_options_invalid", "turn_stop_requested"):
         assert line in logs, f"{line} was not logged: the trap would pass vacuously"
     turn_spans = [span for span in spans.get_finished_spans() if span.name == telemetry_context.TURN_SPAN]
     assert len(turn_spans) == 2, "a span for each turn whose agent ran"
@@ -1307,13 +1316,14 @@ async def test_a_stop_of_a_queued_turn_ends_it_and_gives_its_start_back(stage: S
     user, organization = await stage.member("a")
     me = Principal(user_id=user, organization_id=organization)
     turn = await stage.prompt(organization, user)
-    assert await stage.stop(me, turn) is QUEUED
+    assert await stage.stop(me, turn) == TurnStop(QUEUED, StopOutcome.ENDED)
     state = await stage.state(turn)
     assert (*outcome(state), state.attempt) == ("cancelled", None, 0) and state.cancel_requested_at is not None
     assert [(event["type"], event["code"]) for event in await stage.events(turn)] == [("RUN_ERROR", "cancelled")]
     assert await stage.sql("SELECT turn_id FROM turn_starts") == [], "a turn never claimed counts for nothing"
     # A turn that has ended is not changed by a second stop, and no worker claims it.
-    assert await stage.stop(me, turn) is TurnStatus.CANCELLED and await stage.state(turn) == state
+    assert await stage.stop(me, turn) == TurnStop(TurnStatus.CANCELLED, StopOutcome.ALREADY_ENDED)
+    assert await stage.state(turn) == state
     agent = ScriptedAgent(said("never"))
     async with stage.running(stage.worker(agent)):
         await asyncio.sleep(0.2)
@@ -1345,7 +1355,7 @@ async def test_a_stop_of_a_running_turn_keeps_its_partial_answer_bills_its_calls
     with stage.metering():
         async with stage.running(stage.worker(agent, renew_seconds=3 * WAIT)):
             await until(lambda: _streamed(stage, turn, "so far"))
-            assert await stage.stop(me, turn) is RUNNING
+            assert await stage.stop(me, turn) == TurnStop(RUNNING, StopOutcome.SIGNALLED)
             gate.set()
             done = await stage.ended(turn)
         await usage_metering.finish_writes()
@@ -1367,7 +1377,7 @@ async def test_with_redis_unavailable_a_stop_reaches_the_worker_at_its_next_leas
     try:
         async with stage.running(stage.worker(ScriptedAgent(said("so far"), asyncio.Event()), renew_seconds=renew)):
             await until(lambda: _streamed(stage, turn, "so far"))
-            assert await stage.stop(me, turn, unreachable) is RUNNING
+            assert await stage.stop(me, turn, unreachable) == TurnStop(RUNNING, StopOutcome.SIGNALLED)
             stopped_at = time.monotonic()
             done = await stage.ended(turn)
             elapsed = time.monotonic() - stopped_at
@@ -1390,7 +1400,7 @@ async def test_a_stop_and_a_claim_at_once_end_the_turn_once_whichever_comes_firs
         stop = asyncio.create_task(stage.stop(me, claimed))
         await asyncio.sleep(0.3)
         assert not stop.done(), "the stop waits for the claim"
-    assert await stop is RUNNING
+    assert await stop == TurnStop(RUNNING, StopOutcome.SIGNALLED)
     async with stage.system() as session:
         assert await agent_turn_repo.renew_lease(session, claimed, attempt=1, lease_seconds=30) is True
     # The stop holds the row first: the flag is committed before the claim, which skips the turn.
@@ -1406,7 +1416,7 @@ async def test_a_stop_and_a_claim_at_once_end_the_turn_once_whichever_comes_firs
         return found
 
     with patch.object(agent_turn_repo, "request_stop", claim_in_between):
-        assert await stage.stop(me, stopped) is QUEUED
+        assert await stage.stop(me, stopped) == TurnStop(QUEUED, StopOutcome.ENDED)
     assert claims == [None]
     assert outcome(await stage.state(stopped)) == ("cancelled", None)
 
@@ -1444,8 +1454,44 @@ async def test_only_the_principal_that_started_a_turn_stops_it(stage: Stage) -> 
     theirs = await stage.prompt(organization, editor, chat, content="mine")
     with pytest.raises(NotFoundError):
         await stage.stop(Principal(user_id=owner, organization_id=organization), theirs)
-    assert await stage.stop(Principal(user_id=editor, organization_id=organization), theirs) is QUEUED
+    assert (await stage.stop(Principal(user_id=editor, organization_id=organization), theirs)).outcome is StopOutcome.ENDED
 
 
 async def _streamed(stage: Stage, turn: uuid.UUID, text: str) -> bool:
     return text in "".join(event.get("delta", "") for event in await stage.events(turn))
+
+
+async def test_a_stop_that_cannot_end_its_turn_says_so_and_the_sweep_ends_it(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The conversation keeps its turn in progress until the sweep: the caller is told the stop
+    was deferred, not that it ended the turn."""
+    user, organization = await stage.member("a")
+    turn = await stage.prompt(organization, user)
+
+    async def failing(*args: Any, **options: Any) -> bool:
+        raise RuntimeError("the database went away")
+
+    monkeypatch.setattr(turns_service, "end_turn", failing)
+    with caplog.at_level("INFO"):
+        stopped = await stage.stop(Principal(user_id=user, organization_id=organization), turn)
+    assert stopped == TurnStop(QUEUED, StopOutcome.DEFERRED)
+    assert "turn_stop_deferred" in {record.message for record in caplog.records}
+    state = await stage.state(turn)
+    assert state.status == "queued" and state.cancel_requested_at is not None
+    monkeypatch.setattr(turns_service, "end_turn", end_turn)
+    assert await stage.sweep() == 1
+    assert outcome(await stage.state(turn)) == ("cancelled", None)
+
+
+async def test_a_running_turn_whose_stop_was_requested_and_whose_lease_expired_ends_as_interrupted(
+    stage: Stage,
+) -> None:
+    """Record 0006: an expired lease is a worker that died; the sweep ends it as
+    ``turn_interrupted`` whatever the flag, so the interruption is counted and logged."""
+    user, organization = await stage.member("a")
+    turn = await stage.interrupted(organization, user, "so far")
+    await stage.sql("UPDATE agent_turns SET cancel_requested_at = now() WHERE id = :t", t=turn)
+    assert await stage.sweep() == 1
+    assert outcome(await stage.state(turn)) == ("failed", "turn_interrupted")
+    assert await stage.messages(turn) == [("assistant", "so far", "incomplete")]
