@@ -767,3 +767,29 @@ def test_the_configuration_reply_is_read_in_either_shape(reply: object) -> None:
     from tests.redis_server import config_value
 
     assert config_value(reply, "maxmemory-policy") == "noeviction"
+
+
+async def test_the_first_event_of_a_writer_is_one_log_line(
+    server: aioredis.Redis, keys: TurnKeys, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The time from the claim (the writer is built right after it) to the first event appended:
+    a log line, once per writer (record 0006, Operations)."""
+    writer = await started(server, keys)
+    with caplog.at_level("INFO", logger="app.services.turn_events"):
+        for delta in ("a", "b"):
+            assert await writer.emit(RunStartedEvent(thread_id="t", run_id=delta)) is None
+    await writer.aclose()
+    lines = [record for record in caplog.records if record.getMessage() == "turn_first_event"]
+    assert len(lines) == 1 and lines[0].key == keys.events and lines[0].seconds >= 0
+
+
+async def test_every_resync_is_one_log_line(
+    server: aioredis.Redis, keys: TurnKeys, caplog: pytest.LogCaptureFixture
+) -> None:
+    writer = await started(server, keys)
+    await writer.finish(RunFinishedEvent(thread_id="t", run_id="r"))
+    with caplog.at_level("INFO", logger="app.services.turn_events"):
+        items = await collect(server, keys, after=99, last_seq=1)
+    assert [item.reason for item in items if isinstance(item, Resync)] == [ResyncReason.AHEAD]
+    lines = [record for record in caplog.records if record.getMessage() == "turn_resync"]
+    assert [(line.key, line.reason) for line in lines] == [(keys.events, "ahead")]

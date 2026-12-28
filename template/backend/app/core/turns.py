@@ -131,6 +131,10 @@ TURN_LISTEN_RETRY_SECONDS = 30.0
 # How long a run that was cancelled (the time budget, a stop) may take to end before the worker
 # ends the turn without it; an agent that ignores its cancellation is left behind, refused.
 TURN_CANCEL_GRACE_SECONDS = 5.0
+# The metrics of the turns (app/services/turn_metrics.py): the window of the recent ones (claims,
+# segments, ends), and how long the gauges computed for one scrape serve the next ones.
+TURN_METRICS_WINDOW_SECONDS = 300
+TURN_METRICS_CACHE_SECONDS = 5.0
 # How long the turn worker waits for Redis: beyond it a write is refused as unavailable, so a
 # Redis that does not answer never holds the lock of a turn row.
 TURN_REDIS_TIMEOUT_SECONDS = 5.0

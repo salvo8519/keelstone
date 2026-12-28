@@ -349,6 +349,10 @@ class TurnEventWriter:
         self._last_seq: int | None = None
         self._held: list[BaseEvent] = []  # refused by a stop: written with the terminal event
         self._lost = False  # events dropped: the terminal event leaves a gap
+        # The worker builds its writer right after the claim: the first event it appends gives
+        # the time from claim to first event, one log line (not a metric: a per-process counter).
+        self._created = clock()
+        self._first_written = False
 
     @classmethod
     def for_turn(cls, client: aioredis.Redis, turn: Any, token: int) -> "TurnEventWriter":
@@ -464,6 +468,10 @@ class TurnEventWriter:
                 result = await self._run("append", self._payload(event))
                 if not isinstance(result, WriteRefusal):
                     self._last_seq = result
+                    if not self._first_written:
+                        self._first_written = True
+                        seconds = round(self._clock() - self._created, 3)
+                        logger.info("turn_first_event", extra={"key": self._keys.events, "seconds": seconds})
                     continue
                 self._refusal = result
             if self._refusal is WriteRefusal.CANCELLED and len(self._held) < MAX_HELD_EVENTS:
@@ -630,6 +638,12 @@ def _closing(view: TurnView, last: int) -> Resync | bool:
     return False
 
 
+def _resync(reason: ResyncReason, keys: TurnKeys) -> Resync:
+    """A resync for the reader, with its one log line (the stream key and the reason)."""
+    logger.info("turn_resync", extra={"key": keys.events, "reason": reason.value})
+    return Resync(reason)
+
+
 async def read_events(
     client: aioredis.Redis,
     keys: TurnKeys,
@@ -654,16 +668,16 @@ async def read_events(
         raise ValueError("after must be zero or more")
     newest = await _last_number(client, keys)
     if newest is not None and after > newest:
-        yield Resync(ResyncReason.AHEAD)
+        yield _resync(ResyncReason.AHEAD, keys)
         return
     if newest is None or after == newest:
         view = await state()
         if newest is None and after > view.last_seq:
-            yield Resync(ResyncReason.AHEAD)
+            yield _resync(ResyncReason.AHEAD, keys)
             return
         closing = _closing(view, after)
         if isinstance(closing, Resync):
-            yield closing
+            yield _resync(closing.reason, keys)
         if closing is not False:
             return
     last, missing_once = after, False
@@ -679,7 +693,7 @@ async def read_events(
         for entry_id, fields in entries:
             seq = int(_text(entry_id).split("-")[0])
             if seq != last + 1:
-                yield Resync(ResyncReason.GAP)
+                yield _resync(ResyncReason.GAP, keys)
                 return
             raw = fields.get(_EVENT_FIELD, fields.get(_EVENT_FIELD.encode()))
             event = json.loads(raw)
@@ -696,11 +710,11 @@ async def read_events(
             continue
         closing = _closing(view, last)
         if isinstance(closing, Resync):
-            yield closing
+            yield _resync(closing.reason, keys)
         if closing is not False:
             return
         if view.phase is TurnPhase.ACTIVE and await _last_number(client, keys) is None:
             if missing_once:
-                yield Resync(ResyncReason.MISSING)
+                yield _resync(ResyncReason.MISSING, keys)
                 return
             missing_once = True

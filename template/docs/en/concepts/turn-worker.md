@@ -152,6 +152,48 @@ sees it; it is never sent to a model as history.
 - **Compatibility.** The field is optional in the contract and defaults to `complete`. A client
   generated before it reads the same responses and ignores the field.
 
+## Metrics and logs
+
+The API computes the metrics of the turns from PostgreSQL when Prometheus reads the metrics
+endpoint, after its token check (`PROMETHEUS_AUTH_TOKEN`): no port and no secret of their own,
+and no counter kept by a worker. One read serves the scrapes of the next five seconds
+(`TURN_METRICS_CACHE_SECONDS`), and one read runs at a time. The recent measures cover the last
+five minutes (`TURN_METRICS_WINDOW_SECONDS`, in `app/core/turns.py`); the turns that ended are
+read through an index of `finished_at` (migration `k0054`).
+
+| Metric | Meaning |
+| --- | --- |
+| `agent_turns_queued` | Turns waiting for a turn worker |
+| `agent_turns_queued_oldest_age_seconds` | Age of the oldest queued turn |
+| `agent_turns_running`, `agent_turns_waiting` | Turns a worker runs; turns waiting for the user |
+| `agent_turns_lease_expired` | Running turns whose lease expired and that the sweep has not ended yet |
+| `agent_turns_running_per_organization_max` | Most turns one organization runs |
+| `agent_turns_organizations_at_running_limit` | Organizations that run `AGENT_TURN_ORGANIZATION_CONCURRENCY` turns |
+| `agent_turn_claim_delay_seconds{quantile}` | Time from admission to claim of first segments, 0.5 and 0.95, recent |
+| `agent_turn_segment_seconds{quantile}` | Duration of the segments that ended, 0.5 and 0.95, recent |
+| `agent_turns_ended{status,error_code}` | Turns that ended recently; expired leases end as `turn_interrupted` |
+| `agent_turn_metrics_up` | 0 when the last read of PostgreSQL failed; the endpoint still answers |
+
+No label names an organization: one series per organization would grow with the tenants and
+copy their ids to the monitoring system. The busiest organization and the count of those at
+their limit answer the question of fairness. The labels of `agent_turns_ended` come from the
+closed lists of statuses and error codes.
+
+Three measures are log lines, one structured line each, not metrics: PostgreSQL does not hold
+them, and a counter would live in one process (the API runs several Uvicorn processes, and a
+scrape reads one of them).
+
+| Log line | Written by | Fields |
+| --- | --- | --- |
+| `turn_first_event` | the worker, at the first event of a segment | `key`, `seconds` since the claim |
+| `turn_admission_refused` | the API, for every refused admission | `reason`: `organization_queue_full` and `platform_queue_full` are the queue pressure |
+| `turn_resync` | the API, for every subscriber sent `keelstone.resync` | `key`, `reason` |
+| `turn_event_write_refused`, `turn_event_write_failed` | the writer of a segment | `key`, `mode`, `reason` or `error` |
+
+Every transition is one line: `turn_admitted` (queued), `turn_claimed` (running) and
+`turn_ended` with `from`, `to` and `code` (a wait or an end). The cancellations that the
+deletion of a conversation, an organization or an account makes inside PostgreSQL write none.
+
 ## Known limits
 
 - The limit of running turns per organization is read at the claim without a lock. Workers

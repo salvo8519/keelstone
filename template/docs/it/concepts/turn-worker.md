@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: ab78a1b2d849
+source_hash: 7fbe0c720a0b
 ---
 # Worker dei turni
 
@@ -164,6 +164,50 @@ incompleto. Chi legge lo vede; non viene mai inviato a un modello come cronologi
   tagliato.
 - **Compatibilità.** Il campo è facoltativo nel contratto e ha come default `complete`. Un
   client generato prima legge le stesse risposte e ignora il campo.
+
+## Metriche e log
+
+L'API calcola le metriche dei turni da PostgreSQL quando Prometheus legge l'endpoint delle
+metriche, dopo il controllo del suo token (`PROMETHEUS_AUTH_TOKEN`): nessuna porta e nessun
+segreto propri, e nessun contatore tenuto da un worker. Una lettura serve le raccolte dei
+cinque secondi successivi (`TURN_METRICS_CACHE_SECONDS`), e una sola lettura alla volta è in
+corso. Le misure recenti coprono gli ultimi cinque minuti (`TURN_METRICS_WINDOW_SECONDS`, in
+`app/core/turns.py`); i turni terminati vengono letti tramite un indice di `finished_at`
+(migrazione `k0054`).
+
+| Metrica | Significato |
+| --- | --- |
+| `agent_turns_queued` | Turni in attesa di un worker dei turni |
+| `agent_turns_queued_oldest_age_seconds` | Età del turno in coda più vecchio |
+| `agent_turns_running`, `agent_turns_waiting` | Turni che un worker esegue; turni in attesa dell'utente |
+| `agent_turns_lease_expired` | Turni in esecuzione con lease scaduto, non ancora chiusi dallo sweep |
+| `agent_turns_running_per_organization_max` | Il massimo di turni che un'organizzazione esegue |
+| `agent_turns_organizations_at_running_limit` | Organizzazioni che eseguono `AGENT_TURN_ORGANIZATION_CONCURRENCY` turni |
+| `agent_turn_claim_delay_seconds{quantile}` | Tempo dall'ammissione alla presa in carico dei primi segmenti, 0,5 e 0,95, recente |
+| `agent_turn_segment_seconds{quantile}` | Durata dei segmenti terminati, 0,5 e 0,95, recente |
+| `agent_turns_ended{status,error_code}` | Turni terminati di recente; i lease scaduti terminano come `turn_interrupted` |
+| `agent_turn_metrics_up` | 0 quando l'ultima lettura di PostgreSQL è fallita; l'endpoint risponde comunque |
+
+Nessuna etichetta nomina un'organizzazione: una serie per organizzazione crescerebbe con i
+tenant e copierebbe i loro id nel sistema di monitoraggio. L'organizzazione più carica e il
+numero di quelle al limite rispondono alla domanda di equità. Le etichette di
+`agent_turns_ended` vengono dalle liste chiuse di stati e codici di errore.
+
+Tre misure sono righe di log, una riga strutturata ciascuna, non metriche: PostgreSQL non le
+contiene, e un contatore vivrebbe in un solo processo (l'API esegue più processi Uvicorn, e una
+raccolta ne legge uno).
+
+| Riga di log | Scritta da | Campi |
+| --- | --- | --- |
+| `turn_first_event` | il worker, al primo evento di un segmento | `key`, `seconds` dalla presa in carico |
+| `turn_admission_refused` | l'API, per ogni ammissione rifiutata | `reason`: `organization_queue_full` e `platform_queue_full` sono la pressione della coda |
+| `turn_resync` | l'API, per ogni sottoscrittore a cui invia `keelstone.resync` | `key`, `reason` |
+| `turn_event_write_refused`, `turn_event_write_failed` | lo scrittore di un segmento | `key`, `mode`, `reason` o `error` |
+
+Ogni transizione è una riga: `turn_admitted` (in coda), `turn_claimed` (in esecuzione) e
+`turn_ended` con `from`, `to` e `code` (un'attesa o una fine). Le cancellazioni che la
+cancellazione di una conversazione, di un'organizzazione o di un account esegue dentro
+PostgreSQL non ne scrivono.
 
 ## Limiti noti
 
