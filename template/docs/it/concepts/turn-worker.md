@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: 76f189eaf235
+source_hash: 28e84ae53778
 ---
 # Worker dei turni
 
@@ -92,9 +92,11 @@ dei limiti di frequenza dell'API, la coda del backend dei task e i suoi risultat
   avviarsi con una politica diversa da `noeviction`, e con `maxmemory 0`: senza limite
   `noeviction` non si applica mai, e l'istanza cresce finché l'out-of-memory killer la termina e
   ogni chiave va persa. `maxmemory 0` è il valore predefinito di Valkey, quindi un Valkey
-  avviato senza configurazione viene rifiutato. Una risposta mancante o illeggibile viene
-  registrata come avviso (`stream_memory_unknown`), e un worker in sviluppo dà solo un avviso
-  (`stream_memory_evicts`, `stream_memory_unlimited`).
+  avviato senza configurazione viene rifiutato. Una password sbagliata o una connessione
+  rifiutata vengono rifiutate anch'esse: sono un errore di configurazione. Una risposta mancante
+  o illeggibile viene registrata come avviso (`stream_memory_unknown`), e un worker in sviluppo
+  dà solo un avviso (`stream_memory_evicts`, `stream_memory_unlimited`,
+  `stream_memory_unreachable`).
 - **Servizi gestiti.** ElastiCache, Azure Cache for Redis e Memorystore usano per impostazione
   predefinita `volatile-lru`: un worker in deploy li rifiuta finché il parameter group (o
   l'equivalente) non imposta `noeviction`.

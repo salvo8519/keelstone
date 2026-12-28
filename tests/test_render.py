@@ -1590,7 +1590,8 @@ def test_valkey_runs_with_a_memory_limit_and_no_eviction(render: Render, stack: 
     if stack == "docker-compose.prod.yml":
         command = " ".join(redis["command"])
         # Written to the configuration file with the password, not on the command line.
-        assert "maxmemory %s" in command and f'"{limit}"' in command, command
+        assert "maxmemory %s" in command and '"$$VALKEY_MAXMEMORY"' in command, command
+        assert _environment(redis)["VALKEY_MAXMEMORY"] == limit
         assert f"maxmemory-policy {policy}" in command, command
         # Below the memory of the container, which also holds the process, its buffers and the
         # copy-on-write pages of the fork of an RDB snapshot.
@@ -1610,6 +1611,34 @@ def test_valkey_runs_with_a_memory_limit_and_no_eviction(render: Render, stack: 
     assert f'REQUIRED_POLICY = "{policy}"' in worker_policy
 
 
+def _default_limit() -> str:
+    limit, _ = _valkey_defaults()
+    return limit.removeprefix("${VALKEY_MAXMEMORY:-").removesuffix("}")
+
+
+def _start_valkey(
+    project: Path, tmp_path: Path, password: str, limit: str
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """The start command of the production Valkey, run up to its configuration file, with the
+    password in place of the Compose secret and the limit in the environment of the service."""
+    redis = _production(project)["services"]["redis"]
+    assert _environment(redis)["VALKEY_MAXMEMORY"] == _valkey_defaults()[0]
+    script = redis["command"][2].replace("$$", "$").split(" && chown ")[0]
+    secret, conf = tmp_path / "redis_password", tmp_path / "valkey.conf"
+    secret.write_text(password, encoding="utf-8")
+    script = script.replace("/run/secrets/redis_password", str(secret))
+    script = script.replace("/tmp/valkey.conf", str(conf))
+    result = subprocess.run(
+        ["sh", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=tmp_path,
+        env={"PATH": "/usr/bin:/bin", "VALKEY_MAXMEMORY": limit},
+    )
+    return result, conf
+
+
 @pytest.mark.parametrize(
     ("password", "starts"),
     [
@@ -1617,41 +1646,58 @@ def test_valkey_runs_with_a_memory_limit_and_no_eviction(render: Render, stack: 
         ("Aa0._~-" * 5, True),
         ("pass word" * 4, False),
         ("a@b:c/d" * 5, False),
+        ('ab"cd' * 8, False),
+        ("abcd\nefgh" * 4, False),
+        ("abcd\\nefgh" * 4, False),
         ("", False),
     ],
+    ids=["hex", "unreserved", "space", "url", "quote", "newline", "backslash-n", "empty"],
 )
 def test_production_valkey_refuses_a_password_outside_the_safe_characters(
     render: Render, tmp_path: Path, password: str, starts: bool
 ) -> None:
-    """The start command of the production Valkey, run up to its configuration file: a password
-    outside redis_password_characters (copier.yml) stops it before the file is written."""
-    project = render(answers("defaults"))
-    redis = _production(project)["services"]["redis"]
-    script = redis["command"][2].replace("$$", "$")
-    script = script.split(" && chown ")[0]
-    secret, conf = tmp_path / "redis_password", tmp_path / "valkey.conf"
-    secret.write_text(password, encoding="utf-8")
-    script = script.replace("/run/secrets/redis_password", str(secret)).replace(
-        "/tmp/valkey.conf", str(conf)
-    )
-    result = subprocess.run(
-        ["sh", "-c", script],
-        capture_output=True,
-        text=True,
-        check=False,
-        env={"PATH": "/usr/bin:/bin"},
-    )
+    """A password outside redis_password_characters (copier.yml) stops the start before the
+    configuration file is written."""
+    result, conf = _start_valkey(render(answers("defaults")), tmp_path, password, _default_limit())
     assert (result.returncode == 0) is starts, result.stderr
     if starts:
-        limit, policy = _valkey_defaults()
-        default = limit.removeprefix("${VALKEY_MAXMEMORY:-").removesuffix("}")
         lines = conf.read_text(encoding="utf-8").splitlines()
         assert lines == [
             f'requirepass "{password}"',
-            f"maxmemory {default}",
-            f"maxmemory-policy {policy}",
+            f"maxmemory {_default_limit()}",
+            f"maxmemory-policy {_valkey_defaults()[1]}",
         ]
     else:
         assert not conf.exists()
         characters = _template_default("redis_password_characters")
         assert f"REDIS_PASSWORD may hold only the characters {characters}" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("limit", "starts"),
+    [
+        ("256mb", True),
+        ("1GB", True),
+        ("1073741824", True),
+        ("512k", True),
+        ("$(touch injected)", False),
+        ('256mb"', False),
+        ("256mb\nmaxmemory-policy allkeys-lru", False),
+        ("mb", False),
+        ("", False),
+    ],
+    ids=["mb", "GB", "bytes", "k", "command", "quote", "newline", "unit only", "empty"],
+)
+def test_production_valkey_refuses_a_limit_that_is_not_a_size(
+    render: Render, tmp_path: Path, limit: str, starts: bool
+) -> None:
+    """VALKEY_MAXMEMORY reaches the command as a variable of the service, never as text of the
+    script, and must be a size (digits with an optional k, kb, m, mb, g or gb unit)."""
+    result, conf = _start_valkey(render(answers("defaults")), tmp_path, "0123abcdef" * 4, limit)
+    assert (result.returncode == 0) is starts, result.stderr
+    assert not (tmp_path / "injected").exists(), "the value ran as a command"
+    if starts:
+        assert f"maxmemory {limit}" in conf.read_text(encoding="utf-8").splitlines()
+    else:
+        assert not conf.exists()
+        assert "VALKEY_MAXMEMORY must be a size" in result.stderr

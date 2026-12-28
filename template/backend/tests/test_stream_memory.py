@@ -45,12 +45,21 @@ async def test_a_limited_instance_without_eviction_starts_quietly(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(("memory", "reason"), [(EVICTING, "allkeys-lru"), (UNLIMITED, "maxmemory 0")])
-async def test_a_deployed_worker_refuses_eviction_and_no_limit(
-    memory: dict[str, Any], reason: str, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    ("fake", "reason"),
+    [
+        (FakeRedis(EVICTING), "allkeys-lru"),
+        (FakeRedis(UNLIMITED), "maxmemory 0"),
+        (FakeRedis(error=redis.exceptions.AuthenticationError("invalid password")), "AuthenticationError"),
+        (FakeRedis(error=redis.exceptions.ConnectionError("refused")), "ConnectionError"),
+    ],
+    ids=["evicts", "no limit", "wrong password", "refused connection"],
+)
+async def test_a_deployed_worker_refuses_eviction_no_limit_and_no_access(
+    fake: FakeRedis, reason: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     with caplog.at_level(logging.ERROR), pytest.raises(StreamMemoryRefused, match=reason) as refused:
-        await check_stream_memory(FakeRedis(memory), deployed=True)
+        await check_stream_memory(fake, deployed=True)
     assert isinstance(refused.value, SystemExit)
     assert [record.getMessage() for record in caplog.records] == ["stream_memory_refused"]
 
@@ -64,9 +73,10 @@ async def test_a_deployed_worker_refuses_eviction_and_no_limit(
         (FakeRedis({"maxmemory": 201326592}), True, "stream_memory_unknown"),
         (FakeRedis({"maxmemory_policy": REQUIRED_POLICY}), True, "stream_memory_unknown"),
         (FakeRedis(error=redis.exceptions.ResponseError("unknown command")), True, "stream_memory_unknown"),
-        (FakeRedis(error=redis.exceptions.ConnectionError("refused")), True, "stream_memory_unknown"),
+        (FakeRedis(error=redis.exceptions.TimeoutError("timeout")), True, "stream_memory_unknown"),
+        (FakeRedis(error=redis.exceptions.AuthenticationError("invalid password")), False, "stream_memory_unreachable"),
     ],
-    ids=["development evicts", "development no limit", "no policy", "no limit field", "INFO refused", "unreachable"],
+    ids=["development evicts", "development no limit", "no policy", "no limit field", "INFO refused", "timeout", "development wrong password"],
 )
 async def test_other_answers_only_warn(
     fake: FakeRedis, deployed: bool, event: str, caplog: pytest.LogCaptureFixture
@@ -135,3 +145,18 @@ async def test_the_answer_of_a_live_server_is_read() -> None:
         async with server_settings(connection, maxmemory="0", maxmemory_policy=REQUIRED_POLICY):
             with pytest.raises(StreamMemoryRefused, match="maxmemory 0"):
                 await check_stream_memory(connection, deployed=True)
+
+
+@pytest.mark.anyio
+async def test_a_wrong_password_on_a_live_server_is_refused_when_deployed() -> None:
+    """The error a real client raises for a wrong password stops a deployed worker."""
+    from redis import asyncio as aioredis
+
+    async with live_redis("stream memory") as connection:
+        kwargs = connection.connection_pool.connection_kwargs
+        wrong = aioredis.from_url(f"redis://:wrong-password@{kwargs['host']}:{kwargs['port']}/0")
+        try:
+            with pytest.raises(StreamMemoryRefused, match="AuthenticationError"):
+                await check_stream_memory(wrong, deployed=True)
+        finally:
+            await wrong.aclose()

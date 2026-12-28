@@ -50,7 +50,9 @@ def test_a_queue_url_that_is_set_is_kept() -> None:
 
 @pytest.mark.anyio
 async def test_a_live_server_accepts_the_encoded_password() -> None:
-    """The server set with that password: a client from REDIS_URL signs in."""
+    """The server set with that password: a client from REDIS_URL signs in. It changes the
+    password of the shared server for a moment, so it runs serially, never next to another test
+    of that server (pytest-xdist would need a group of its own)."""
     from redis import asyncio as aioredis
 
     async with live_redis("redis url") as connection, server_settings(connection, requirepass=PASSWORD):
@@ -61,3 +63,22 @@ async def test_a_live_server_accepts_the_encoded_password() -> None:
             assert await client.ping()
         finally:
             await client.aclose()
+{%- if use_celery or use_taskiq %}
+
+
+QUEUE_URLS = ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND", "TASKIQ_BROKER_URL", "TASKIQ_RESULT_BACKEND")
+
+
+def test_env_example_leaves_the_queue_urls_to_the_derivation() -> None:
+    """A URL in backend/.env would bypass the password: .env.example leaves them unset (a
+    comment documents them), and the settings it gives build them with the password."""
+    from pathlib import Path
+
+    env_example = Path(__file__).resolve().parents[1] / ".env.example"
+    assigned = {line.split("=", 1)[0] for line in env_example.read_text(encoding="utf-8").splitlines() if "=" in line and not line.startswith("#")}
+    assert not assigned & set(QUEUE_URLS)
+    settings = Settings(_env_file=env_example, REDIS_PASSWORD=PASSWORD)  # type: ignore[call-arg]
+    for name in QUEUE_URLS:
+        if name in Settings.model_fields:
+            assert parse_url(getattr(settings, name))["password"] == PASSWORD, name
+{%- endif %}

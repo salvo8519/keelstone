@@ -83,8 +83,10 @@ counters of the API, the queue of the task backend and its results, and the cach
   policy other than `noeviction`, and with `maxmemory 0`: without a limit `noeviction` never
   applies, and the instance grows until the out-of-memory killer ends it and every key is lost.
   `maxmemory 0` is Valkey's default, so a Valkey started without a configuration is refused. A
+  wrong password or a refused connection is refused too: it is a configuration error. A
   missing or unreadable answer is logged as a warning (`stream_memory_unknown`), and a
-  development worker only warns (`stream_memory_evicts`, `stream_memory_unlimited`).
+  development worker only warns (`stream_memory_evicts`, `stream_memory_unlimited`,
+  `stream_memory_unreachable`).
 - **Managed services.** ElastiCache, Azure Cache for Redis and Memorystore default to
   `volatile-lru`: a deployed worker refuses them until the parameter group (or its equivalent)
   sets `noeviction`.

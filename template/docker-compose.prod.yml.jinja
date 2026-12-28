@@ -306,7 +306,11 @@ services:
     # The same file sets the memory limit (VALKEY_MAXMEMORY) and no eviction (record 0006,
     # Memory): a full instance refuses new writes and keeps every key. A password outside the
     # characters of redis_password_characters (copier.yml) stops the start: this file and the
-    # broker URLs of this stack carry it as it is.
+    # broker URLs of this stack carry it as it is. VALKEY_MAXMEMORY reaches the script as a
+    # variable of the service, never as its text, and must be a size (digits, then an optional
+    # k, kb, m, mb, g or gb, the units Valkey reads).
+    environment:
+      - VALKEY_MAXMEMORY={{ valkey_maxmemory }}
     command:
       - sh
       - -c
@@ -316,7 +320,12 @@ services:
         case "$$password" in
         ''|*[!{{ redis_password_characters }}]*) echo "REDIS_PASSWORD may hold only the characters {{ redis_password_characters }} (openssl rand -hex 32)" >&2; exit 1;;
         esac &&
-        printf 'requirepass "%s"\nmaxmemory %s\nmaxmemory-policy {{ valkey_eviction_policy }}\n' "$$password" "{{ valkey_maxmemory }}" > /tmp/valkey.conf &&
+        digits="$${VALKEY_MAXMEMORY%[kKmMgG][bB]}" &&
+        digits="$${digits%[kKmMgG]}" &&
+        case "$$digits" in
+        ''|*[!0-9]*) echo "VALKEY_MAXMEMORY must be a size: digits with an optional k, kb, m, mb, g or gb" >&2; exit 1;;
+        esac &&
+        printf 'requirepass "%s"\nmaxmemory %s\nmaxmemory-policy {{ valkey_eviction_policy }}\n' "$$password" "$$VALKEY_MAXMEMORY" > /tmp/valkey.conf &&
         chown valkey:valkey /tmp/valkey.conf &&
         exec docker-entrypoint.sh valkey-server /tmp/valkey.conf
     secrets:
