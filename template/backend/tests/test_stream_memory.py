@@ -149,10 +149,14 @@ async def test_the_answer_of_a_live_server_is_read() -> None:
 
 @pytest.mark.anyio
 async def test_a_wrong_password_on_a_live_server_is_refused_when_deployed() -> None:
-    """The error a real client raises for a wrong password stops a deployed worker."""
+    """The error a real client raises for a wrong password stops a deployed worker. The server
+    gets a password of its own for a moment, whatever it runs with (CI's has none): a server
+    without one accepts any password. It changes the shared server, so it runs serially."""
+    import secrets
+
     from redis import asyncio as aioredis
 
-    async with live_redis("stream memory") as connection:
+    async with live_redis("stream memory") as connection, server_settings(connection, requirepass=secrets.token_hex(16)):
         kwargs = connection.connection_pool.connection_kwargs
         wrong = aioredis.from_url(f"redis://:wrong-password@{kwargs['host']}:{kwargs['port']}/0")
         try:

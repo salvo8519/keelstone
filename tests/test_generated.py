@@ -41,7 +41,9 @@ def test_default_project_backend_passes_its_checks(render: Render) -> None:
     # The type check of the generated CI (lint job): a break of it once reached a release.
     _run(["uv", "run", "ty", "check"], backend)
     _run(["uv", "run", "python", "-m", "app.core.i18n_catalog", "check"], backend)
-    pytest = ["uv", "run", "pytest", "-q", "-rs", "-p", "no:cacheprovider"]
+    # -rfEs: the short summary names every failure, error and skip, so a failing test is named
+    # even when the output is cut to its end.
+    pytest = ["uv", "run", "pytest", "-q", "-rfEs", "-p", "no:cacheprovider"]
     selected = backend_tests_from_env()  # the pull request gate (scripts/affected.py)
     if selected is None:
         # With coverage, as the generated CI runs it: its threshold (fail_under) is a gate too.
