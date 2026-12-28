@@ -6,7 +6,13 @@ fenced writes (app/repositories/agent_turn.py), the turn worker (app/worker/turn
 the events of the agent read them here.
 """
 
+import uuid
 from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.core.config import ThinkingEffort
 
 
 class TurnStatus(StrEnum):
@@ -128,6 +134,40 @@ TURN_CANCEL_GRACE_SECONDS = 5.0
 # How long the turn worker waits for Redis: beyond it a write is refused as unavailable, so a
 # Redis that does not answer never holds the lock of a turn row.
 TURN_REDIS_TIMEOUT_SECONDS = 5.0
+
+
+# The metadata of every event of a turn, beside its sequence number (app/services/turn_events.py).
+TURN_ID_METADATA_KEY = "turnId"
+SEGMENT_METADATA_KEY = "segment"
+
+
+def turn_metadata(turn_id: uuid.UUID, segment: int) -> dict[str, Any]:
+    """What every event of a segment says of its turn (0006, Events)."""
+    return {TURN_ID_METADATA_KEY: str(turn_id), SEGMENT_METADATA_KEY: segment}
+
+
+def segment_run_id(turn_id: uuid.UUID, segment: int) -> str:
+    """The AG-UI run of a segment of a turn: one run per segment, derived from the turn and the
+    segment, so the run of the previous segment (``parentRunId``) needs no storage. A run id is
+    an identifier, not a secret: whoever reads a turn may know it."""
+    return str(uuid.uuid5(turn_id, f"segment:{segment}"))
+
+
+class TurnOptions(BaseModel):
+    """What a turn runs with, as ``agent_turn_data.options`` holds it. The one definition of its
+    keys, for both sides: admission stores it (``usage_limits.admit_turn``) and the turn worker
+    reads it; a key it does not name is ignored. ``model`` and ``thinking_effort`` are the names
+    of the client's contract. ``knowledge_base_ids`` and ``language`` are the contract of the
+    frameworks that move to the worker: nothing reads them until the first one does."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    model: str | None = None
+    thinking_effort: ThinkingEffort | None = None
+    knowledge_base_ids: list[uuid.UUID] | None = None  # None: those of the conversation
+    language: str | None = None
+    # The W3C trace context of the request that admitted the turn: its span continues that trace.
+    trace_context: dict[str, str] = Field(default_factory=dict)
 
 
 def sql_list(values: type[StrEnum] | frozenset[StrEnum]) -> str:

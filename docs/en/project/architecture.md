@@ -75,6 +75,38 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
   attempt of the claim, and one that changes no row stops the turn. A claimed turn is never run
   again. A stop requested before the agent starts, or keys already held by another writer, end or
   leave the turn without a call to the agent.
+- **One run per segment.** A segment is one AG-UI run. Its `runId` is derived from the turn id
+  and the segment number (`segment_run_id` in `app/core/turns.py`, a version 5 UUID), so the
+  `parentRunId` of a continuation is computed and no run id is stored. A run id is an
+  identifier, not a secret: whoever may read a turn may compute it. `threadId` is the
+  conversation; every event carries `turnId` and `segment` in its metadata, written in one
+  place by the stream writer, and a reader adds `seq`.
+- **Options.** `TurnOptions` (`app/core/turns.py`) is the one definition of what
+  `agent_turn_data.options` holds: model, thinking effort (`thinking_effort`, the name of the
+  client's contract), knowledge bases, language and the trace context of the request.
+  Admission stores it (`usage_limits.admit_turn` takes a `TurnOptions`) and the worker reads
+  it in a system session; options that cannot
+  be read fail the turn before its agent runs. The span of a turn continues the trace of the
+  request that admitted it.
+- **The stored answer.** The worker reads the text, the thinking and the tool calls of a
+  segment from the events it writes (`Transcript` in `app/services/turn_events.py`), whatever
+  framework produced them, and stores them as one message with the terminal write: complete
+  when the turn completed, incomplete otherwise. The stored text is the concatenation of the
+  text deltas of the stream. The sources of a knowledge base answer are the result of its
+  `search_documents` tool call; there is no separate table. A tool call that never returned is
+  stored as failed, without arguments that were cut; arguments that are not a JSON object are
+  stored as `{}`. A turn ended by the sweep is read from its stream by the same rule
+  (`streamed_transcript`), so it stores its thinking and its tool calls too, whole or not at
+  all. Once a segment has ended, nothing its agent says enters the answer or the stream: an
+  agent left behind cannot make the stored text differ from the streamed one. The worker
+  records an event in the answer before it appends it to the stream, so the stored answer
+  never says less than the stream; an append cancelled while in flight (the time budget, a
+  stop, a lost lease) counts as a lost event, the terminal event leaves a gap, and readers
+  resync to the stored answer.
+- **Usage.** The model calls of a segment are metered under the turn id and are written before
+  the terminal write, the calls still running estimated. The metering of a turn then closes: a
+  call reported by an agent left behind is not written a second time, and a new call of that
+  agent has no payer and is refused (`usage_unattributed_call`, reason `turn_ended`).
 - **Time budget.** At `AGENT_TURN_TIME_BUDGET_SECONDS`, summed over the segments, the run is
   cancelled and the turn ends with `turn_timeout`. An agent that ignores its cancellation is
   left behind after five seconds (`turn_agent_abandoned`): it keeps its slot of the process
@@ -98,10 +130,13 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
   agent.
 - **Sweep.** Every five seconds, and exposed for the API (`end_expired`): expired leases
   (`turn_interrupted`), expired waits, and turns never claimed within
-  `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` (`turn_not_started`, the turn start withdrawn). The partial
-  text of a turn whose worker is gone is rebuilt from its Redis Stream and stored as an
-  incomplete message, whole or not at all: when the stream is gone, cannot be read or holds
-  more than 200,000 characters, no message is stored. A turn that cannot be ended is logged
+  `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` (`turn_not_started`, the turn start withdrawn). The
+  answer of a turn whose worker is gone is rebuilt from its Redis Stream and stored as an
+  incomplete message, whole or not at all: when the stream is gone, cannot be read, or holds
+  more text, thinking, tool arguments and results than `SWEEP_TRANSCRIPT_MAX_CHARACTERS`, no
+  message is stored (`turn_sweep_transcript_dropped`). That bound is a memory guard of the
+  sweep, which holds what it rebuilds in memory, not a limit of an answer: the worker of a
+  segment stores without it. A turn that cannot be ended is logged
   (`turn_sweep_failed`) and stops no other. A continuation queued
   again after a wait has no queue timeout yet (#134).
 - **Shutdown.** A termination signal stops the claims; the running turns finish and the process
@@ -147,7 +182,7 @@ above. They become errors once the layer contract test of slice 3 exists.
 | Retention steps | `app/services/usage_metering.py` (`maintain` `:372`, `_retain` `:437`: usage partitions, daily totals, ended sessions, conversations of ended key lineages), `app/services/outbox.py` (prune), `app/services/account_deletion.py` (purge), `app/worker/tasks/storage_tasks.py` (storage cleanup), `app/services/rag/stale_jobs.py` (stale jobs) | `retention_runs` lease table, closed | `tests/test_usage_postgres.py`, `test_pruning_counts_the_retention_from_when_an_event_finished`, `tests/test_rag_stale_jobs_postgres.py`, `tests/test_account_deletion_postgres.py` |
 | Task registration and limits | One module per task family under `app/worker/tasks/`, each written three times (Taskiq, Celery, ARQ); schedules in `app/worker/tasks/schedules.py` (Taskiq), `app/worker/celery_app.py:53` (`beat_schedule`), `app/worker/arq_app.py` (`functions`, `cron_jobs`); limits in `app/worker/limits.py` | None | `tests/test_worker_taskiq.py`, `tests/test_task_dispatch.py`, `tests/test_rag_time_limits.py`, `tests/test_schedule_timezone.py` |
 | Metering | `app/services/usage_metering.py` (turn and call accounting, writes in system sessions), `app/agents/usage.py`, `app/repositories/usage_events.py`, `app/services/usage_report.py`, `app/services/usage_limits.py` (budget and quota of new turns, turn starts, budget warnings) | `usage_events`, `usage_daily`, `turn_starts`, `budget_warnings` read-only for the application login | `tests/test_usage_postgres.py`, `tests/test_usage_reads_postgres.py`, `tests/test_budget_warnings_postgres.py` |
-| Agent turns and their events (planned: block F, decision record 0006) | Today `app/services/agent_session.py` and `app/api/routes/v1/agent.py` run a turn inside the WebSocket handler. In the template: the event log (`app/services/turn_events.py`, #128) and the turn worker (`app/worker/turn_worker.py`, `app/services/turns.py`, #129: claim, lease, sweep, time budget, the principal of each turn), with no framework on it yet. Planned: a turn service that admits, cancels and answers; the frameworks on the worker; WebSocket and SSE as subscribers | In the template since `k0050` (#126): `agent_turns` read-only for the application login, `agent_turn_data` closed, `messages.turn_id` and `messages.status` (incomplete messages are left out of the model history), the statuses, transitions and error codes in `app/core/turns.py`, the fenced writes in `app/repositories/agent_turn.py`. Since `k0051` (#127): the definer function `app_security.admit_turn` (`app/db/tenancy.py`) holds the budget and quota rule and admits a turn in the transaction of its prompt; `app/services/usage_limits.py` reads the limits and calls it | `tests/test_agent_turns_postgres.py`, `tests/test_turn_admission_postgres.py`, `tests/test_turn_events.py`, `tests/test_turn_worker_postgres.py` and the turn tests of `tests/test_segregation_postgres.py`; then the tests named by the slices of decision record 0006 |
+| Agent turns and their events (planned: block F, decision record 0006) | Today `app/services/agent_session.py` and `app/api/routes/v1/agent.py` run a turn inside the WebSocket handler. In the template: the event log (`app/services/turn_events.py`, #128) and the turn worker (`app/worker/turn_worker.py`, `app/services/turns.py`, #129: claim, lease, sweep, time budget, the principal of each turn; #130: one run per segment, the stored answer with its thinking and tool calls, usage metered under the turn id), with no framework on it yet. Planned: a turn service that admits, cancels and answers; the frameworks on the worker; WebSocket and SSE as subscribers | In the template since `k0050` (#126): `agent_turns` read-only for the application login, `agent_turn_data` closed, `messages.turn_id` and `messages.status` (incomplete messages are left out of the model history), the statuses, transitions and error codes in `app/core/turns.py`, the fenced writes in `app/repositories/agent_turn.py`. Since `k0051` (#127): the definer function `app_security.admit_turn` (`app/db/tenancy.py`) holds the budget and quota rule and admits a turn in the transaction of its prompt; `app/services/usage_limits.py` reads the limits and calls it | `tests/test_agent_turns_postgres.py`, `tests/test_turn_admission_postgres.py`, `tests/test_turn_events.py`, `tests/test_turn_worker_postgres.py` and the turn tests of `tests/test_segregation_postgres.py`; then the tests named by the slices of decision record 0006 |
 | Logging privacy | `app/core/log_privacy.py`, `app/core/logging.py` (redaction, JSON records), `app/core/telemetry_context.py`, `app/core/audit.py`, `app/worker/telemetry.py` | Audit table append-only | `tests/test_log_trap.py`, `tests/test_file_names_out_of_logs.py`, `tests/test_audit_secrets.py`, `tests/test_model_repr.py` |
 | Settings | `app/core/config.py` (96 settings in the default render), `app/core/secret_rules.py`, `.env.example`, decision record 0005 | None | `tests/test_settings.py`, `tests/test_production_settings.py` |
 

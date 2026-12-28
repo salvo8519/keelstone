@@ -175,6 +175,9 @@ class TurnUsage:
     writes: set[asyncio.Task[None]] = field(default_factory=set)
     # The application's own work (``APPLICATION``): its calls run and are not written.
     application: bool = False
+    # The scope has ended (``_finish``): what it left pending was written, estimated, and a call
+    # reported afterwards (an agent that outlived its turn) is not written a second time.
+    closed: bool = False
 
     def event(self, call: ModelCall) -> UsageEvent:
         if self.organization_id is None:
@@ -203,20 +206,21 @@ _writes: set[asyncio.Task[None]] = set()
 
 
 def current_turn() -> TurnUsage | None:
-    """The turn in progress, metered; None outside a turn."""
-    return _turn.get()
+    """The turn in progress, metered; None outside a turn, and once its metering has ended."""
+    scope = _turn.get()
+    return None if scope is None or scope.closed else scope
 
 
 def start_call(key: Hashable, *, provider: str | None, model: str | None, input_characters: int) -> None:
     """A model call of the turn in progress started; ``key`` names it until it ends."""
-    turn = _turn.get()
+    turn = current_turn()
     if turn is not None:
         turn.pending[key] = _Pending(provider, model, input_characters)
 
 
 def add_output(key: Hashable, characters: int) -> None:
     """The call ``key`` streamed ``characters`` more characters."""
-    turn = _turn.get()
+    turn = current_turn()
     pending = turn.pending.get(key) if turn is not None else None
     if pending is not None:
         pending.output_characters += characters
@@ -235,7 +239,7 @@ def end_call(
     """The call ``key`` ended with the counts of the provider, written at once. Without counts
     (``input_tokens`` and ``output_tokens`` None) its tokens are estimated, from
     ``output_characters`` when the call streamed nothing."""
-    turn = _turn.get()
+    turn = current_turn()
     if turn is None:
         return
     pending = turn.pending.pop(key, None) or _Pending(provider, model, 0)
@@ -250,11 +254,14 @@ def end_call(
 
 def require_payer() -> None:
     """Refuse a model call with no organization to meter it to: outside a turn and outside
-    ``metered_work``, or in a turn not yet attributed. Logged as ``usage_unattributed_call``."""
+    ``metered_work``, in a turn not yet attributed, or in a turn whose metering has ended (an
+    agent that outlived its turn: reason ``turn_ended``). Logged as ``usage_unattributed_call``."""
     scope = _turn.get()
-    if scope is not None and (scope.organization_id is not None or scope.application):
+    ended = scope is not None and scope.closed
+    if scope is not None and not ended and (scope.organization_id is not None or scope.application):
         return
-    logger.error("usage_unattributed_call", extra={"in_turn": scope is not None})
+    details = {"in_turn": scope is not None, **({"reason": "turn_ended"} if ended else {})}
+    logger.error("usage_unattributed_call", extra=details)
     raise UnattributedUsageError("a model call with no organization to meter it to")
 
 
@@ -263,7 +270,7 @@ def record_call(*, provider: str | None, model: str | None, input_tokens: int | 
     once with the input tokens the provider reported, or estimated from ``input_characters``
     when it reported none, or 0 for a text it was sent (a gateway that does not count). Nothing
     is written for the application's own work."""
-    scope = _turn.get()
+    scope = current_turn()
     if scope is None or scope.application:
         return
     if input_tokens is None or (input_tokens <= 0 and input_characters > 0):
@@ -276,7 +283,7 @@ def record_call(*, provider: str | None, model: str | None, input_tokens: int | 
 def fail_call(key: Hashable) -> None:
     """The call ``key`` failed: what it streamed before failing is recorded, estimated; a call
     refused before any output (most provider errors) is not."""
-    turn = _turn.get()
+    turn = current_turn()
     pending = turn.pending.pop(key, None) if turn is not None else None
     if turn is not None and pending is not None and pending.output_characters:
         _write_soon(turn, [pending.estimate()])
@@ -292,7 +299,7 @@ def attribute(
 ) -> None:
     """Name who the turn in progress belongs to (identifiers already verified by the caller);
     ``actor_user_id`` is the administrator who acts for ``user_id`` (an impersonation)."""
-    turn = _turn.get()
+    turn = current_turn()
     if turn is None:
         return
     turn.organization_id = _uuid(organization_id)
@@ -355,6 +362,7 @@ async def _write(turn: TurnUsage, calls: list[ModelCall]) -> None:
 async def _finish(turn: TurnUsage) -> None:
     calls = [pending.estimate() for pending in turn.pending.values()]
     turn.pending.clear()
+    turn.closed = True
     if calls:
         _write_soon(turn, calls)
     if turn.unwritten:
@@ -388,7 +396,7 @@ async def metered_work(
     identifiers verified by the caller), or name it the application's own work
     (``APPLICATION``). Inside a turn the calls stay the turn's. A ``payer`` of None is a job that
     names no organization: refused (``UnattributedUsageError``) before any call, and logged."""
-    current = _turn.get()
+    current = current_turn()
     if current is not None:
         yield current
         return

@@ -21,7 +21,7 @@ from sqlalchemy.exc import DBAPIError
 from app.core import usage_limits as limits
 from app.core.api_keys import Scope, effective_scopes
 from app.core.config import settings
-from app.core.turns import IDEMPOTENCY_KEY_HOURS, TURN_NOTIFY_CHANNEL, AdmissionRefusal, TurnStatus, WaitKind
+from app.core.turns import IDEMPOTENCY_KEY_HOURS, TURN_NOTIFY_CHANNEL, AdmissionRefusal, TurnOptions, TurnStatus, WaitKind
 from app.db.models.api_key import ApiKey, usable_key_sql
 from app.db.tenancy import (
     ROTATED_LINEAGE_SETTING,
@@ -45,6 +45,10 @@ IN_PROGRESS, REUSED = AdmissionRefusal.TURN_IN_PROGRESS, AdmissionRefusal.IDEMPO
 IN_FORCE = [(None, 2, 9), (3, 2, 9), (5, 2, 4)]
 WRITTEN = ("messages", "agent_turns", "agent_turn_data", "turn_starts")
 REQUEST = ("conversation", "idempotency", "body_hash", "turn_options")
+# The options of the turns admitted here, with every type a stored option has.
+OPTIONS = TurnOptions(
+    model="m", thinking_effort="high", knowledge_base_ids=[uuid.uuid4()], trace_context={"traceparent": "00-0-0-00"}
+)
 
 
 @dataclass
@@ -102,7 +106,7 @@ class World:
             async with self.db.app() as session:
                 admission = await usage_limits.admit_turn(
                     session, conversation_id=conversation, idempotency_key=key, request_hash=body if key else None,
-                    options={"model": "m"},
+                    options=OPTIONS,
                 )
                 if prompt:
                     await insert_row(session, "messages", conversation_id=conversation, role="user", content="hello")
@@ -172,8 +176,9 @@ async def test_the_prompt_the_turn_its_start_and_the_notification_commit_togethe
             " FROM agent_turns t JOIN agent_turn_data d ON d.turn_id = t.id JOIN turn_starts s ON s.turn_id = t.id"
         )
         assert [tuple(row) for row in turn] == [
-            (admitted.turn_id, "queued", 0, None, world.owner.user_id, world.org, {"model": "m"})
+            (admitted.turn_id, "queued", 0, None, world.owner.user_id, world.org, OPTIONS.model_dump(mode="json"))
         ]
+        assert TurnOptions.model_validate(turn[0].options) == OPTIONS, "what admission stores is what the worker reads"
         # A refusal writes nothing, even when its caller commits the transaction.
         assert (await world.admit(world.owner, chat, prompt=False)).refusal == IN_PROGRESS
         assert [await world.count(table) for table in WRITTEN] == [1] * len(WRITTEN)
