@@ -233,6 +233,13 @@ def _key_notices_present(schema: str) -> str:
 
 
 {%- endif %}
+# Keelstone (0006, #137): the one statement that locks the turns of conversations, terminal ones
+# included, in the order of their ids, before anything deletes or changes those conversations (the
+# lock order of app/core/turns.py). ``TURN_LOCK_FUNCTION`` takes any conversations and is the
+# system's (SYSTEM_FUNCTIONS); a request, whose login cannot lock a turn, calls
+# ``OWNER_TURN_LOCK_FUNCTION``, which locks only the turns of a conversation its caller may delete.
+TURN_LOCK_FUNCTION = "lock_turns"
+OWNER_TURN_LOCK_FUNCTION = "lock_conversation_turns"
 # Keelstone (#88): the prefix of the advisory lock that serialises the exits of one organization.
 EXIT_LOCK = "keelstone.membership_end:"
 # Keelstone (#88): functions of the security schema that only the system runs (the membership-end
@@ -240,6 +247,7 @@ EXIT_LOCK = "keelstone.membership_end:"
 # and check no principal: handing over, deleting and queueing are the end of a membership's work,
 # and the succession names members of any organization.
 SYSTEM_FUNCTIONS = (
+    f"{TURN_LOCK_FUNCTION}(uuid[])",
     "hand_over_projects(uuid, uuid)",
     "queue_workspace_removal(uuid)",
     "drop_project_members_outside_organization(uuid)",
@@ -996,6 +1004,11 @@ def _functions(schema: str) -> list[str]:
         f"""to_regclass('"{schema}".project_members') IS NULL OR to_regclass('"{schema}".projects') IS NULL"""
     )
     successor_managers = "(" + ", ".join(f"'{role}'" for role in ORG_WRITER_ROLES) + ")"
+    # A conversation kept after its author's deletion that no member of its organization reads.
+    unread = (
+        "c.author_deleted AND NOT EXISTS (SELECT 1 FROM conversation_shares s JOIN organization_members m"
+        " ON m.user_id = s.shared_with AND m.organization_id = c.organization_id WHERE s.conversation_id = c.id)"
+    )
     statements = [
         f'CREATE SCHEMA IF NOT EXISTS "{S}"',
         f"""CREATE OR REPLACE FUNCTION {S}.current_user_id() RETURNS uuid LANGUAGE sql STABLE AS
@@ -1046,16 +1059,29 @@ def _functions(schema: str) -> list[str]:
                 PERFORM pg_advisory_xact_lock(hashtextextended('{KEY_LINEAGE_LOCK}' || OLD.lineage_id::text, 0));
                 RETURN OLD;
             END $$""",
+        # Keelstone (0006, #137): TURN_LOCK_FUNCTION, the one lock of the turns of conversations
+        # about to be deleted or changed; how many it locked. Before k0050 there is no turn.
+        f"""CREATE OR REPLACE FUNCTION {S}.{TURN_LOCK_FUNCTION}(conversations uuid[]) RETURNS integer LANGUAGE plpgsql AS
+            $$ DECLARE locked integer := 0; BEGIN
+                IF to_regclass('{_t('agent_turns')}') IS NOT NULL THEN
+                    SELECT count(*) INTO locked FROM (SELECT t.id FROM {_t('agent_turns')} t
+                        WHERE t.conversation_id = ANY (conversations) ORDER BY t.id FOR UPDATE) held;
+                END IF;
+                RETURN locked;
+            END $$""",
         # Keelstone (block C): trigger of KEY_LINEAGE_END_TRIGGER. The conversations of a lineage
         # with no key left are reached by nobody: they are deleted with its last key, whatever
-        # deletes it (the purge of its creator, the deletion of the organization).
+        # deletes it (the purge of its creator, the deletion of the organization). Their turns
+        # are locked first (#137).
         f"""CREATE OR REPLACE FUNCTION {S}.drop_conversations_of_ended_lineages() RETURNS trigger LANGUAGE plpgsql
             SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
-            $$ BEGIN
-                DELETE FROM {_t('conversations')} c
+            $$ DECLARE ended uuid[]; BEGIN
+                SELECT array_agg(c.id) INTO ended FROM {_t('conversations')} c
                  WHERE c.{KEY_LINEAGE_COLUMN} IN (SELECT DISTINCT g.lineage_id FROM gone g)
                    AND NOT EXISTS (SELECT 1 FROM {_t('api_keys')} k
                                    WHERE k.lineage_id = c.{KEY_LINEAGE_COLUMN} AND k.organization_id = c.organization_id);
+                PERFORM {S}.{TURN_LOCK_FUNCTION}(ended);
+                DELETE FROM {_t('conversations')} c WHERE c.id = ANY (ended);
                 RETURN NULL;
             END $$""",
         # A user belongs to an organization through membership; an API key acts for its own.
@@ -1215,16 +1241,20 @@ def _functions(schema: str) -> list[str]:
         # purged, left, was removed or gave the share up (app/repositories/conversation.py,
         # drop_unread_kept_conversations). Callable by the application login so that the
         # change that removes the last reader does it in its own transaction; it deletes only
-        # rows nobody can read.
+        # rows nobody can read. Their turns are locked first (#137).
         f"""CREATE OR REPLACE FUNCTION {S}.drop_unread_kept_conversations() RETURNS integer
             {definer_clause(schema, "VOLATILE")} AS
-            $$ WITH gone AS (
-                DELETE FROM conversations c WHERE c.author_deleted AND NOT EXISTS (
-                    SELECT 1 FROM conversation_shares s JOIN organization_members m
-                      ON m.user_id = s.shared_with AND m.organization_id = c.organization_id
-                    WHERE s.conversation_id = c.id)
-                RETURNING 1)
+            $$ SELECT {S}.{TURN_LOCK_FUNCTION}(ARRAY(SELECT c.id FROM conversations c WHERE {unread}));
+               WITH gone AS (DELETE FROM conversations c WHERE {unread} RETURNING 1)
                SELECT count(*)::integer FROM gone $$""",
+        # Keelstone (0006, #137): OWNER_TURN_LOCK_FUNCTION. The application login reads turns and
+        # cannot lock one, so the request that deletes a conversation locks its turns here, with
+        # the owner's rights and under the rule of the delete policy of conversations: for anyone
+        # but the conversation's owner it locks nothing. How many turns it locked.
+        f"""CREATE OR REPLACE FUNCTION {S}.{OWNER_TURN_LOCK_FUNCTION}(conversation uuid) RETURNS integer
+            {definer_clause(schema, "VOLATILE")} AS
+            $$ SELECT CASE WHEN {S}.conversation_access(conversation) = 'owner'
+                           THEN {S}.{TURN_LOCK_FUNCTION}(ARRAY[conversation]) ELSE 0 END $$""",
         # Keelstone (issue #21): locks an organization the acting user belongs to (FOR SHARE) for
         # the rest of the transaction; whether it did. The changes of memberships take it before
         # the membership rows, so that they and the deletion of the organization (which locks it

@@ -1,0 +1,39 @@
+{%- if enable_teams and use_postgresql %}
+"""deletions lock the turns before their conversations (Keelstone, block F, decision record 0006, #137)
+
+Revision ID: k0052_turn_lock_order
+Revises: k0051_turn_admission
+Create Date: 2026-12-28T02:00:00+00:00
+
+Writes the functions of app/db/tenancy.py again. Two are new: lock_turns, the one statement that
+locks the turns of conversations before they are deleted or changed (the system's), and
+lock_conversation_turns, which a request calls before it deletes a conversation (the application
+login cannot lock a turn) and which locks only the turns of a conversation its caller owns. Two
+lock the turns first from now on: drop_unread_kept_conversations and the trigger that deletes the
+conversations of a key lineage with its last key. The other order deadlocked a deletion with the
+end of a turn (security review of #145). No table and no row changes.
+
+The downgrade does nothing: the functions of the security schema are written by every revision
+that applies the segregation statements, so a database upgraded to the revision before has them
+too, and the code of that revision does not call the new ones.
+"""
+
+from alembic import op
+
+from app.db.tenancy import segregation_statements
+
+revision = "k0052_turn_lock_order"
+down_revision = "k0051_turn_admission"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements(set()):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    pass
+{%- endif %}

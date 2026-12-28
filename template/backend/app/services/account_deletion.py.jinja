@@ -330,6 +330,8 @@ async def _purge(db: AsyncSession, user: User) -> None:
         db, await account_deletion_repo.personal_knowledge_bases(db, user_id), []
     )
 {%- endif %}
+    # Keelstone (0006, #137): the turns of the user's conversations, before the conversations.
+    await account_deletion_repo.lock_turns_of_conversations_of(db, user_id)
     await account_deletion_repo.delete_private_conversations(db, user_id)
     await account_deletion_repo.keep_shared_conversations(db, user_id)
     await account_deletion_repo.delete_api_keys_created_by(db, user_id)

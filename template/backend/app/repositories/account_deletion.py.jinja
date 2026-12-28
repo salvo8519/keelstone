@@ -26,6 +26,7 @@ from app.db.models.outbox_event import OutboxEvent
 from app.db.models.user import User
 from app.db.results import affected_rows
 from app.db.tenancy import security_schema
+from app.repositories.agent_turn import lock_of_conversations
 
 # --- The request -----------------------------------------------------------------------------
 
@@ -188,10 +189,18 @@ def _shared_with_others(user_id: UUID) -> Any:
     )
 
 
+async def lock_turns_of_conversations_of(db: AsyncSession, user_id: UUID) -> int:
+    """Keelstone (0006, #137): lock the turns of the user's conversations, before the purge deletes
+    the private ones, takes the author from those it keeps, and takes the person from the turns
+    (``delete_user``): the turn first, then the conversation (app/core/turns.py)."""
+    return await lock_of_conversations(db, Conversation.user_id == user_id)
+
+
 async def delete_private_conversations(db: AsyncSession, user_id: UUID) -> int:
     """Delete the user's conversations, except those of an organization shared with other
     members (kept without their author, ``keep_shared_conversations``). Run after the user's
-    organizations that go are deleted with their conversations."""
+    organizations that go are deleted with their conversations, and after
+    ``lock_turns_of_conversations_of``."""
     kept = and_(Conversation.organization_id.is_not(None), _shared_with_others(user_id))
     result = await db.execute(delete(Conversation).where(Conversation.user_id == user_id, not_(kept)))
     return affected_rows(result)
@@ -202,7 +211,10 @@ async def delete_organization_conversations(db: AsyncSession, organization_ids: 
     their API keys', and those kept after a member's deletion."""
     if not organization_ids:
         return 0
-    result = await db.execute(delete(Conversation).where(Conversation.organization_id.in_(organization_ids)))
+    of_organizations = Conversation.organization_id.in_(organization_ids)
+    # Keelstone (0006, #137): the turns first, then the conversations (app/core/turns.py).
+    await lock_of_conversations(db, of_organizations)
+    result = await db.execute(delete(Conversation).where(of_organizations))
     return affected_rows(result)
 
 
