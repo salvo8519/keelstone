@@ -169,7 +169,7 @@ The worker runs the agent of the project, `app/agents/turn_agent.py`.
   already attached to a message or one that does not exist refuses the turn with
   `attachment_not_available`, and nothing is stored. A prompt attaches 100 files at most
   (`too_many_attachments`), of 50 MB together at most (`too_many_attachment_bytes`). The
-  WebSocket route applies the same byte limit, and links no file already attached. The agent
+  WebSocket route applies the same limits, and links no file already attached. The agent
   reads them as the WebSocket route does: the parsed text of a file is added to the prompt, an
   image is sent to the model as it is. They are input to the model, never events of the
   stream, and they keep their own lifecycle: the retention of a turn leaves them with the

@@ -835,8 +835,8 @@ async def test_the_websocket_path_takes_no_attached_file_and_bounds_the_bytes_of
 ) -> None:
     """#156, security review: the turn bound to its connection follows the same rules. A file
     attached to an earlier message is not linked to the new prompt (dropped, as another
-    person's file is), and files over TURN_ATTACHMENTS_MAX_BYTES refuse the turn with nothing
-    written."""
+    person's file is), and files over TURN_ATTACHMENTS_MAX_BYTES, or more than
+    TURN_ATTACHMENTS_MAX of them, refuse the turn with nothing written."""
     from app.repositories import user_repo
     from tests.postgres import serving
 
@@ -853,11 +853,24 @@ async def test_the_websocket_path_takes_no_attached_file_and_bounds_the_bytes_of
         await chat.service.persist_user_turn(user, "again", [str(attached)], str(conversation), None)
         with pytest.raises(chat.service.TurnRefused) as refusal:
             await chat.service.persist_user_turn(user, "large", [str(large), "not-an-id"], str(conversation), None)
+        many = [str(uuid.uuid4()) for _ in range(TURN_ATTACHMENTS_MAX)]
+        with pytest.raises(chat.service.TurnRefused) as too_many:
+            await chat.service.persist_user_turn(user, "many", [*many, str(uuid.uuid4())], str(conversation), None)
+        with pytest.raises(chat.service.TurnRefused) as too_many_new:
+            await chat.service.persist_user_turn(user, "many", [*many, str(uuid.uuid4())], None, None)
+    for refused in (too_many.value, too_many_new.value):
+        assert (refused.code, refused.values) == (
+            chat.service.AgentError.TOO_MANY_ATTACHMENTS, {"max_count": str(TURN_ATTACHMENTS_MAX)}
+        )
+    with serving(chat.application, world.db), acting_as(world.owner):
+        # The limit itself, with repeats: files that do not exist are dropped, the prompt is stored.
+        await chat.service.persist_user_turn(user, "at the limit", [*many, many[0]], str(conversation), None)
     assert (refusal.value.code, refusal.value.values) == (
         chat.service.AgentError.TOO_MANY_ATTACHMENT_BYTES, {"max_mb": str(TURN_ATTACHMENTS_MAX_MB)}
     )
     files = await world.sql("SELECT id, message_id FROM chat_files")
     assert {tuple(row) for row in files} == {(attached, message), (large, None)}
     prompts = await world.sql("SELECT content FROM messages WHERE conversation_id = :c ORDER BY created_at", c=conversation)
-    assert [row[0] for row in prompts] == ["earlier", "again"]
+    assert [row[0] for row in prompts] == ["earlier", "again", "at the limit"]
+    assert await world.count("conversations") == 1, "a refused prompt creates no conversation"
 {%- endif %}

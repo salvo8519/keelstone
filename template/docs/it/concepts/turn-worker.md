@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: 88dc80135a40
+source_hash: 69a79b9ff503
 ---
 # Worker dei turni
 
@@ -184,7 +184,7 @@ Il worker esegue l'agente del progetto, `app/agents/turn_agent.py`.
   un'altra organizzazione, uno già allegato a un messaggio o uno che non esiste rifiuta il turno
   con `attachment_not_available`, e non viene salvato nulla. Un prompt allega al massimo 100
   file (`too_many_attachments`), di 50 MB in tutto al massimo (`too_many_attachment_bytes`). La
-  route WebSocket applica lo stesso limite di byte e non collega nessun file già allegato.
+  route WebSocket applica gli stessi limiti e non collega nessun file già allegato.
   L'agente li legge come la route WebSocket: il testo estratto da un file viene aggiunto al
   prompt, un'immagine viene inviata al modello così com'è. Sono input del modello, mai eventi
   dello stream, e mantengono il proprio ciclo di vita: la conservazione di un turno li lascia

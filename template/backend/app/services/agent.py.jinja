@@ -55,7 +55,7 @@ from app.schemas.conversation import (
 )
 from app.db.session import SessionFactory, get_db_context
 {%- if use_jwt %}
-from app.core.turns import TURN_ATTACHMENTS_MAX_BYTES, TURN_ATTACHMENTS_MAX_MB
+from app.core.turns import TURN_ATTACHMENTS_MAX, TURN_ATTACHMENTS_MAX_BYTES, TURN_ATTACHMENTS_MAX_MB
 from app.repositories import chat_file_repo
 {%- endif %}
 {%- if use_pydantic_ai %}
@@ -86,7 +86,6 @@ from app.core.i18n import current_language
 from app.core.telemetry_context import trace_context
 from app.core.turns import (
     IDEMPOTENCY_KEY_LENGTH,
-    TURN_ATTACHMENTS_MAX,
     TURN_KNOWLEDGE_BASES_MAX,
     TurnOptions,
     request_hash,
@@ -439,7 +438,9 @@ async def persist_user_turn(
             they may continue it (named in ``details``), the user is no longer a member of the
             turn's organization or is suspended there, the turn's usage cannot be attributed, or
             (Keelstone, #69) the organization's monthly token budget or the user's turns of the
-            day are used up (``resets_at`` in ``details``).
+            day are used up (``resets_at`` in ``details``). Keelstone (#156): the prompt names
+            more than TURN_ATTACHMENTS_MAX files, or files of more than
+            TURN_ATTACHMENTS_MAX_BYTES together.
     """
 
     async def admit(db: Any, conv_service: Any, conversation_id: str) -> "TurnRefused | None":
@@ -465,6 +466,12 @@ async def persist_user_turn(
         await _persist_prompt(conv_service, conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
         return None
 
+{%- if use_jwt %}
+    # Keelstone (#156): the number of files, the rule of the durable path, before anything is read
+    # or written.
+    if isinstance(file_ids, list) and (too_many := attachment_count_refusal({str(f) for f in file_ids})) is not None:
+        raise too_many
+{%- endif %}
     try:
         conversation_id, newly_created, organization_id = await resolve_turn_conversation(
 {%- if websocket_auth_jwt %}
@@ -801,8 +808,8 @@ async def admit_chat_turn(
         attached = {UUID(str(file_id)) for file_id in file_ids or ()}
     except ValueError:
         raise TurnRefused(AgentError.ATTACHMENT_NOT_AVAILABLE) from None
-    if len(attached) > TURN_ATTACHMENTS_MAX:
-        raise TurnRefused(AgentError.TOO_MANY_ATTACHMENTS, values={"max_count": str(TURN_ATTACHMENTS_MAX)})
+    if (too_many := attachment_count_refusal(attached)) is not None:
+        raise too_many
     options = TurnOptions(
         model=model,
         thinking_effort=thinking_effort,
@@ -909,6 +916,15 @@ async def _persist_prompt(
         except Exception as e:
             logger.warning("Failed to link files: %s", e)
 {%- if use_jwt %}
+
+
+def attachment_count_refusal(file_ids: set[Any]) -> "TurnRefused | None":
+    """Keelstone (#156): the refusal of a prompt that names more than TURN_ATTACHMENTS_MAX files
+    (``file_ids``, without repeats): the one rule of both paths, checked before anything is
+    read or written."""
+    if len(file_ids) <= TURN_ATTACHMENTS_MAX:
+        return None
+    return TurnRefused(AgentError.TOO_MANY_ATTACHMENTS, values={"max_count": str(TURN_ATTACHMENTS_MAX)})
 
 
 async def attachment_bytes_refusal(db: Any, file_ids: list[Any]) -> "TurnRefused | None":
