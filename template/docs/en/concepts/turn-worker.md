@@ -34,6 +34,7 @@ The defaults are in the [settings reference](../reference/settings.md).
 | `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` | A turn not claimed within it fails with `turn_not_started` |
 | `AGENT_TURN_WORKER_CONCURRENCY` | Turns one worker process runs at once |
 | `AGENT_TURN_ORGANIZATION_CONCURRENCY` | Running turns of one organization, over all workers |
+| `AGENT_TURN_SUBSCRIBERS_PER_PROCESS` | Subscriptions to turns one API process serves at once; above it a subscription is refused with `503` and `Retry-After` |
 
 ## Grace period
 
@@ -220,9 +221,20 @@ reads one of them). The lines name the turn, never its organization.
 | `turn_event_write_refused`, `turn_event_write_failed` | the writer of a segment | `turn_id`, `mode`, `reason` or `error` |
 | `turn_event_write_error` | the writer of a segment, for an error it did not expect | `turn_id` and the traceback |
 | `turn_sweep_transcript_dropped` | the sweep, for a transcript it could not keep | `turn_id`, `reason` |
+| `turn_subscription_opened` | the API, when a subscriber passes its checks | `turn_id`, `transport`, `subscribers` |
+| `turn_subscription_closed` | the API, when a subscription ends | `turn_id`, `transport`, `reason`, `duration_seconds`, `subscribers` |
+| `turn_subscription_refused` | the API, for a subscription refused at its open | `transport`, `reason`: `capacity` (the cap of the process), or `not_found` with `turn_id` |
+| `turn_subscription_check_unavailable` | the API, for a check that failed during a subscription | `turn_id`, `error_type` |
 
 `seconds_since_admission` compares the clock of the worker with the clock of the database, and
 it includes any earlier attempt of the segment that failed before its first event.
+
+The subscribers of a process are counted in its log lines (`subscribers`, after the change), not
+in a metric: each API process has its own cap (`AGENT_TURN_SUBSCRIBERS_PER_PROCESS`) and its own
+pool of Redis connections for them. The `reason` of a closed subscription is `ended` (after a
+terminal or wait event), `resync` (the client was sent `keelstone.resync`), `access_revoked` (the
+session, the membership or the access to the conversation ended; checked every 30 seconds, and
+the turn row between two blocking reads and every 50 events), `check_unavailable` or `client_gone`.
 
 Every transition is one line: `turn_admitted` (queued), `turn_claimed` (running) and
 `turn_ended` with `from`, `to` and `code` (a wait or an end). `turn_admitted` and `turn_ended`

@@ -472,6 +472,9 @@ msgstr "Troppe richieste"
 msgid "Tool call not found"
 msgstr "Chiamata al tool non trovata"
 
+msgid "Turn not found"
+msgstr "Turno non trovato"
+
 msgid "Transfer ownership before leaving the organization"
 msgstr "Trasferisci la proprietà prima di lasciare l'organizzazione"
 

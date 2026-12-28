@@ -693,11 +693,14 @@ class Settings(BaseSettings):
     # (app/worker/turn_worker.py). The running time of a turn, summed over its segments (waiting
     # does not count), after which it fails with turn_timeout; how long a turn may stay queued
     # before it fails with turn_not_started; the turns one worker process runs at once; the
-    # turns of one organization that run at once, over all the workers.
+    # turns of one organization that run at once, over all the workers; the subscriptions to
+    # turns one API process serves at once (app/services/turn_subscription.py), each holding one
+    # blocking Redis connection.
     AGENT_TURN_TIME_BUDGET_SECONDS: PositiveFloat = {{ turn_time_budget_seconds }}.0
     AGENT_TURN_QUEUE_TIMEOUT_SECONDS: PositiveInt = 60
     AGENT_TURN_WORKER_CONCURRENCY: PositiveInt = 20
     AGENT_TURN_ORGANIZATION_CONCURRENCY: PositiveInt = 5
+    AGENT_TURN_SUBSCRIBERS_PER_PROCESS: PositiveInt = 100
 {%- if use_all_providers %}
     AI_AVAILABLE_MODELS: list[str] = [
         "openai/gpt-5.5",

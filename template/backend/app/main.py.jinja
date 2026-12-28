@@ -74,6 +74,7 @@ from app.core.cache import setup_cache
 {%- if enable_redis or enable_rag %}
 {%- if enable_redis %}
 from app.clients.redis import RedisClient
+from app.services.turn_subscription import TurnSubscribers
 {%- endif %}
 {%- if enable_rag %}
 from app.services.rag.embeddings import EmbeddingService
@@ -124,6 +125,7 @@ class LifespanState(TypedDict, total=False):
 
 {%- if enable_redis %}
     redis: RedisClient
+    turn_subscribers: TurnSubscribers
 {%- endif %}
 {%- if enable_rag %}
     embedding_service: EmbeddingService
@@ -189,6 +191,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[{% if enable_redis or enable_
     redis_client = RedisClient()
     await redis_client.connect()
     state["redis"] = redis_client
+    # Keelstone (record 0006): the subscriptions to turns of this process, with their cap and
+    # their Redis connections (app/services/turn_subscription.py).
+    state["turn_subscribers"] = TurnSubscribers()
 {%- endif %}
 {%- if use_taskiq %}
     # Keelstone: the API process enqueues tasks (kiq), so it starts the broker as a producer.
@@ -335,6 +340,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[{% if enable_redis or enable_
         await close_memory_pool()
 {%- endif %}
 {%- if enable_redis %}
+    if "turn_subscribers" in state:
+        await state["turn_subscribers"].aclose()
     if "redis" in state:
         await state["redis"].close()
 {%- endif %}
