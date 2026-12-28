@@ -177,11 +177,41 @@ async def test_recorded_responses_become_the_expected_events_the_stored_answer_a
     assert await stage.sql("SELECT turn_id FROM turn_starts") == [(turn,)], "one turn start for both segments"
 
 
-async def test_text_interleaved_with_thinking_is_stored_as_the_stream_carried_it(stage: Stage, recorded: Recorded) -> None:
+def well_formed(events: list[dict[str, Any]]) -> None:
+    """The messages of a stream as an AG-UI client builds them: each id started exactly once,
+    every delta and every end inside its open message, and none left open."""
+    started: list[str] = []
+    open_now: set[str] = set()
+    for event in events:
+        kind, message = event["type"], event.get("messageId")
+        if kind in ("TEXT_MESSAGE_START", "REASONING_MESSAGE_START"):
+            assert message not in started, f"{message} started twice"
+            started.append(message)
+            open_now.add(message)
+        elif kind in ("TEXT_MESSAGE_END", "REASONING_MESSAGE_END"):
+            assert message in open_now, f"{kind} without an open start: {message}"
+            open_now.discard(message)
+        elif kind in ("TEXT_MESSAGE_CONTENT", "REASONING_MESSAGE_CONTENT"):
+            assert message in open_now, event
+    assert open_now == set(), "every message is closed"
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        [["A1 ", thought("T1"), "B1 ", thought("T2"), "C1"]],
+        [["A1 ", thought("T1"), "B1 ", search("returns")], ["C1"]],
+        [[search("returns")], ["A1 ", thought("T1"), "B1 ", thought("T2"), "C1"]],
+    ],
+    ids=["alternation", "text, thinking, tool", "tool, then alternation"],
+)
+async def test_text_interleaved_with_thinking_is_stored_as_the_stream_carried_it(
+    stage: Stage, recorded: Recorded, responses: list[list[Any]]
+) -> None:
     """A response whose text and thinking alternate: the library ends the text message at the
     thinking and goes on with a message it does not start. The stream opens it, so a client shows
-    it, and the stored message is the text the stream carried, all of it."""
-    recorded.responses += [["A1 ", thought("T1"), "B1 ", thought("T2"), "C1"]]
+    it, starts no message twice, and the stored message is the text the stream carried."""
+    recorded.responses += responses
     user, organization = await stage.member("a")
     turn = await stage.prompt(organization, user)
     async with stage.running(stage.worker(project_agent())):
@@ -191,15 +221,7 @@ async def test_text_interleaved_with_thinking_is_stored_as_the_stream_carried_it
     text = "".join(event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT")
     assert text == "A1 B1 C1"
     assert await stage.messages(turn) == [("assistant", text, "complete")]
-    started: set[str] = set()
-    for event in events:  # every delta in a message open at that point, as AG-UI requires
-        if event["type"] in ("TEXT_MESSAGE_START", "REASONING_MESSAGE_START"):
-            started.add(event["messageId"])
-        elif event["type"] in ("TEXT_MESSAGE_END", "REASONING_MESSAGE_END"):
-            started.discard(event["messageId"])
-        elif event["type"] in ("TEXT_MESSAGE_CONTENT", "REASONING_MESSAGE_CONTENT"):
-            assert event["messageId"] in started, event
-    assert started == set(), "every message is closed"
+    well_formed(events)
 
 
 @pytest.mark.parametrize("error", [RuntimeError, RunCancelled], ids=["error", "cancelled by the application"])

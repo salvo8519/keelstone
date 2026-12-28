@@ -63,8 +63,10 @@ from ag_ui.core import (
     Event,
     EventType,
     ReasoningMessageContentEvent,
+    ReasoningMessageEndEvent,
     ReasoningMessageStartEvent,
     TextMessageContentEvent,
+    TextMessageEndEvent,
     TextMessageStartEvent,
     ToolCallArgsEvent,
     ToolCallResultEvent,
@@ -299,10 +301,10 @@ class Transcript:
     deltas, so the stored message is the text the stream carried.
 
     Whatever framework wrote the stream, a text or thinking delta counts for a message of its
-    kind that a start opened in this run, after its end too (Pydantic AI goes on with the same
-    message id after a thinking, without a new start) and side by side with another; a delta of
-    a message never opened is dropped, and a call keeps its first result. The events a tool
-    returns are filtered where the stream is written (app/agents/turn_agent.py).
+    kind that is open: a start opened it and no end has closed it, side by side with another; a
+    delta outside its message is dropped, and a call keeps its first result. The stream of a
+    turn keeps every delta inside its message, and the events a tool returns are filtered where
+    it is written (app/agents/turn_agent.py).
     """
 
     model_name: str | None = None
@@ -310,8 +312,8 @@ class Transcript:
     reasoning: list[str] = field(default_factory=list)
     tool_calls: dict[str, ToolCallRecord] = field(default_factory=dict)
     characters: int = 0  # of everything kept: what the sweep's memory guard measures
-    _opened_text: set[str] = field(default_factory=set, repr=False)  # message ids a start opened
-    _opened_reasoning: set[str] = field(default_factory=set, repr=False)
+    _open_text: set[str] = field(default_factory=set, repr=False)  # the messages open now
+    _open_reasoning: set[str] = field(default_factory=set, repr=False)
 
     @property
     def content(self) -> str:
@@ -325,17 +327,21 @@ class Transcript:
         if getattr(event, "subagent_run_id", None) is not None:
             return
         if isinstance(event, TextMessageStartEvent):
-            self._opened_text.add(event.message_id)
+            self._open_text.add(event.message_id)
+        elif isinstance(event, TextMessageEndEvent):
+            self._open_text.discard(event.message_id)
         elif isinstance(event, TextMessageContentEvent):
-            if event.message_id in self._opened_text:
+            if event.message_id in self._open_text:
                 self.text.append(event.delta)
                 self.characters += len(event.delta)
         elif isinstance(event, ReasoningMessageStartEvent):
-            self._opened_reasoning.add(event.message_id)
+            self._open_reasoning.add(event.message_id)
             if self.reasoning:
                 self.reasoning.append("\n\n")  # one paragraph per reasoning message
+        elif isinstance(event, ReasoningMessageEndEvent):
+            self._open_reasoning.discard(event.message_id)
         elif isinstance(event, ReasoningMessageContentEvent):
-            if event.message_id in self._opened_reasoning:
+            if event.message_id in self._open_reasoning:
                 self.reasoning.append(event.delta)
                 self.characters += len(event.delta)
         elif isinstance(event, ToolCallStartEvent):

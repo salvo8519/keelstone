@@ -39,6 +39,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
+from uuid import uuid4
 
 from ag_ui.core import (
     BaseEvent,
@@ -70,11 +71,15 @@ WITHHELD_EVENTS = frozenset(
 )
 
 
-# The start and the end of a message of text or of thinking, by the type of its deltas.
-REOPENED: dict[EventType, tuple[Callable[..., BaseEvent], Callable[..., BaseEvent]]] = {
-    EventType.TEXT_MESSAGE_CONTENT: (partial(TextMessageStartEvent, role="assistant"), TextMessageEndEvent),
-    EventType.REASONING_MESSAGE_CONTENT: (partial(ReasoningMessageStartEvent, role="reasoning"), ReasoningMessageEndEvent),
+# The messages of text and of thinking: the type of the start, of the delta and of the end, and
+# how this stream starts one (``TurnEventStream.transform_stream``).
+STARTS = {EventType.TEXT_MESSAGE_START, EventType.REASONING_MESSAGE_START}
+ENDS = {EventType.TEXT_MESSAGE_END: TextMessageEndEvent, EventType.REASONING_MESSAGE_END: ReasoningMessageEndEvent}
+DELTAS: dict[EventType, Callable[..., BaseEvent]] = {
+    EventType.TEXT_MESSAGE_CONTENT: partial(TextMessageStartEvent, role="assistant"),
+    EventType.REASONING_MESSAGE_CONTENT: partial(ReasoningMessageStartEvent, role="reasoning"),
 }
+END_OF = {EventType.TEXT_MESSAGE_CONTENT: TextMessageEndEvent, EventType.REASONING_MESSAGE_CONTENT: ReasoningMessageEndEvent}
 
 
 @dataclass
@@ -92,32 +97,45 @@ class TurnEventStream(AGUIEventStream[Deps, str]):
         """The library's events, less those this stream does not let through: a run event other
         than its own start, which a tool can return as an AG-UI event (``ToolReturn`` metadata, a
         custom event) to end or fail the run in the middle of it, and the provider's signature of
-        a thinking or a tool call, which no client needs: the server rebuilds the history. A
-        delta of a message that is not open is preceded by its start and followed by its end."""
-        opened: set[str] = set()  # the messages open now
-        reopened: tuple[str, EventType] | None = None  # opened here, closed at the next other event
+        a thinking or a tool call, which no client needs: the server rebuilds the history. Each
+        message is started once, and every delta and every end falls inside its open message."""
+        started: set[str] = set()  # every message started in this stream: once each
+        open_now: dict[str, EventType] = {}  # the messages open now, by the type of their deltas
+        renamed: dict[str, str] = {}  # a message the library goes on with after its end
         async for event in super().transform_stream(*args, **kwargs):
             if event.type in WITHHELD_EVENTS and event is not self._started:
                 continue
             message: str = getattr(event, "message_id", None) or ""
-            if reopened is not None and (event.type, message) != (reopened[1], reopened[0]):
-                yield self._stamped(REOPENED[reopened[1]][1](message_id=reopened[0]))
-                opened.discard(reopened[0])
-                reopened = None
-            if event.type in REOPENED and message not in opened:
-                # The library goes on with text or thinking in a message it ended, or never
-                # started, after a part of the other kind (FunctionModel, Mistral): a client would
-                # drop it, and so would the answer (``Transcript``). Opened here, closed after it.
-                yield self._stamped(REOPENED[event.type][0](message_id=message))
-                opened.add(message)
-                reopened = (message, event.type)
-            elif event.type in (EventType.TEXT_MESSAGE_START, EventType.REASONING_MESSAGE_START):
-                opened.add(message)
-            elif event.type in (EventType.TEXT_MESSAGE_END, EventType.REASONING_MESSAGE_END):
-                opened.discard(message)
+            if event.type in STARTS:
+                if message in started:
+                    continue  # the library starts again a message it started (before a tool call)
+                started.add(message)
+                open_now[message] = (
+                    EventType.TEXT_MESSAGE_CONTENT
+                    if event.type == EventType.TEXT_MESSAGE_START
+                    else EventType.REASONING_MESSAGE_CONTENT
+                )
+            elif event.type in ENDS:
+                message = renamed.pop(message, message)
+                if open_now.pop(message, None) is None:
+                    continue  # the end of a start dropped above, or of a message already ended
+                event = ENDS[event.type](message_id=message, timestamp=event.timestamp)
+            elif event.type in DELTAS:
+                message = renamed.get(message, message)
+                if message not in open_now:
+                    # The library goes on with text or thinking after a part of the other kind, in
+                    # a message it never started or already ended (FunctionModel, Mistral): a
+                    # client would drop it, and so would the answer (``Transcript``). Started here,
+                    # under a new id if that one was used, and ended with the stream at the latest.
+                    if message in started:
+                        renamed[message] = message = str(uuid4())
+                    yield self._stamped(DELTAS[event.type](message_id=message))
+                    started.add(message)
+                    open_now[message] = event.type
+                event = event.model_copy(update={"message_id": message})
             yield event
-        if reopened is not None:
-            yield self._stamped(REOPENED[reopened[1]][1](message_id=reopened[0]))
+        for message, kind in open_now.items():
+            yield self._stamped(END_OF[kind](message_id=message))
 
     def _stamped(self, event: BaseEvent) -> BaseEvent:
         event.timestamp = self._get_timestamp()
