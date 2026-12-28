@@ -28,7 +28,7 @@ from app.api.router import api_router
 {%- if use_ai %}
 from app.api.routes.v1.agent import AGENT_WEBSOCKET_PATH
 {%- endif %}
-from app.core.config import settings
+from app.core.config import require_process, settings
 {%- if use_postgresql %}
 from app.db.migration_state import ensure_migrated
 {%- endif %}
@@ -157,6 +157,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[{% if enable_redis or enable_
 {%- if enable_redis or enable_rag or use_telegram or use_slack %}
     state: LifespanState = {}
 {%- endif %}
+    # Keelstone (record 0006): the first call of every entrypoint (app/core/config.py).
+    require_process("api")
 {%- if use_postgresql %}
     # Keelstone (#88): this loop lives as long as the API: its sessions keep a pool.
     declare_home_loop()

@@ -14,6 +14,7 @@ group is for and which are required vs optional.
 | `PROJECT_NAME` | optional | `{{ project_name }}` | Used in logs, OpenAPI title, email templates |
 | `DEBUG` | optional | `false` | When `true`, FastAPI returns full tracebacks; refused in staging and production |
 | `ENVIRONMENT` | optional | `local` | `local`, `development`, `staging` or `production`; the last two refuse development secrets and debug |
+| `APP_PROCESS` | optional | `api` | `turn_worker` in the manifests of the turn worker, which then checks only the secrets it receives; the API refuses it |
 | `FORWARDED_ALLOW_IPS` | optional | `127.0.0.1` | Addresses whose `X-Forwarded-*` headers Uvicorn trusts; the production Compose stack sets it to the proxy network (`PROXY_NETWORK_SUBNET`, default `{{ proxy_network_subnet }}`) |
 | `TIMEZONE` | optional | `{{ timezone }}` | IANA time zone of the hours of the scheduled jobs (e.g. `Europe/Rome`); an unknown zone stops the start |
 | `FRONTEND_URL` | optional | `http://localhost:{{ frontend_port }}` | Used by password-reset / magic-link emails |
@@ -24,7 +25,7 @@ With `ENVIRONMENT` set to `staging` or `production` the application refuses weak
 and names them. Each secret it checks needs at least 32 characters, 8 of them different, and
 must not be a stand-in, a value of `garage/development.env`, or be made mostly of well-known
 words, the project name, runs of neighbouring characters, one repeated piece or doubled
-characters; `SECRET_KEY`, `AUDIT_PSEUDONYM_KEY` and each `DATA_ENCRYPTION_KEYS` entry need 32 characters in every
+characters; `SECRET_KEY`, `AUDIT_PSEUDONYM_KEY`, `LOG_REFERENCE_KEY` and each `DATA_ENCRYPTION_KEYS` entry need 32 characters in every
 environment. Access key ids (`S3_ACCESS_KEY`, `S3_RAG_ACCESS_KEY`), whose format the storage
 service fixes, need at least 16 characters. The rule refuses typed and published values;
 it does not measure randomness. Generate every secret with `openssl rand -hex 32`. Details:
@@ -38,6 +39,7 @@ it does not measure randomness. Generate every secret with `openssl rand -hex 32
 |---|---|---|---|
 | `SECRET_KEY` | **required in prod** | (generated) | Signs the session tokens and keys the HMAC of the secrets of API keys, of invitation tokens and of public link tokens. Rotating it ends every session and invalidates every API key, every invitation link already sent (the pending invitations stay pending: revoke them by id, then invite again) and every public link of a conversation (create them again) |
 | `AUDIT_PSEUDONYM_KEY` | **required in prod** | (generated) | Key of the pseudonyms (HMAC-SHA256) that replace a deleted account in the audit log and in the invitations it received. Never rotate it: a new key gives the same person a new pseudonym. See `docs/en/concepts/data-lifecycle.md` |
+| `LOG_REFERENCE_KEY` | **required in prod** | (generated) | Key of the references to values in the logs (HMAC-SHA256, `app/core/log_privacy.py`), given to every process that logs, the turn worker included. A new key breaks the correlation with older logs. Never a copy of another key: a deployed environment refuses it equal to `SECRET_KEY`, `AUDIT_PSEUDONYM_KEY` or a `DATA_ENCRYPTION_KEYS` entry |
 | `API_KEY_HEADER` | optional | `X-API-Key` | Header of the organization API keys |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | optional | `30` | JWT access token lifetime |
 | `REFRESH_TOKEN_EXPIRE_MINUTES` | optional | `10080` | JWT refresh token lifetime (7 days) |

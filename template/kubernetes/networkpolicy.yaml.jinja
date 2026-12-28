@@ -1,5 +1,5 @@
 {%- if enable_kubernetes %}
-{%- set clients = ["backend"]
+{%- set clients = ["backend", "turn-worker"]
     + (["celery-worker", "celery-beat"] if use_celery else [])
     + (["taskiq-worker", "taskiq-scheduler"] if use_taskiq else [])
     + (["arq-worker"] if use_arq else []) %}

@@ -31,12 +31,12 @@ services:
     # Published on the loopback interface only: the rehearsal is not reachable from the network.
     ports:
       - "{{ local_bind_address }}:{{ backend_port }}:{{ backend_port }}"
-{%- for worker in (["celery_worker", "celery_beat"] if use_celery else []) + (["taskiq_worker", "taskiq_scheduler"] if use_taskiq else []) + (["arq_worker"] if use_arq else []) %}
+{%- for worker in (["celery_worker", "celery_beat"] if use_celery else []) + (["taskiq_worker", "taskiq_scheduler"] if use_taskiq else []) + (["arq_worker"] if use_arq else []) + ["turn_worker"] %}
 
   {{ worker }}:
     env_file:
       - ./backend/.env
-{%- if enable_file_storage and worker in ("celery_worker", "taskiq_worker", "arq_worker") %}
+{%- if enable_file_storage and worker in ("celery_worker", "taskiq_worker", "arq_worker", "turn_worker") %}
       - ./garage/storage.env
 {%- endif %}
       - ./.env.prod-local

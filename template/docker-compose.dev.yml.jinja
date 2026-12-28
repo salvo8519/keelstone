@@ -318,6 +318,7 @@ services:
       - ./backend/.env
     environment:
       - DEBUG=true
+      - POSTGRES_HOST=db
       - REDIS_HOST=redis
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
@@ -341,6 +342,7 @@ services:
       - ./backend/.env
     environment:
       - DEBUG=true
+      - POSTGRES_HOST=db
       - REDIS_HOST=redis
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
@@ -421,6 +423,7 @@ services:
       - ./backend/.env
     environment:
       - DEBUG=true
+      - POSTGRES_HOST=db
 {%- if enable_redis %}
       - REDIS_HOST=redis
 {%- endif %}
@@ -586,6 +589,8 @@ services:
       - garage
     restart: "no"
 {%- endif %}
+
+{%- with with_garage = true %}{% include "template/_includes/turn_worker_development_service.jinja" %}{% endwith %}
 
 networks:
   backend:
