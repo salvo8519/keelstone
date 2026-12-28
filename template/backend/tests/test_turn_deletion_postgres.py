@@ -204,54 +204,45 @@ async def test_a_deleted_conversation_and_the_retention_of_its_turns_lock_in_one
     assert await count(stage, "conversations", "id", conversation) == 0
 
 
-async def test_the_other_deletions_of_conversations_lock_the_turns_before_the_conversations(stage: Stage) -> None:
-    """The conversations no member reads any more, those of a key lineage left without a key, and
-    those the retention deletes with their lineage: while a turn is held, each waits for it and
-    has not touched its conversation, which another transaction can still lock."""
+@pytest.mark.parametrize("path", ["unread", "lineage", "key_retention"])
+async def test_the_other_deletions_of_conversations_lock_the_turns_before_the_conversations(
+    stage: Stage, path: str
+) -> None:
+    """The conversations no member reads any more (``unread``), those of a key lineage left without
+    a key (``lineage``), and those the retention deletes with their lineage (``key_retention``):
+    while a turn is held, each waits for it and has not touched its conversation, which another
+    transaction can still lock."""
     user, organization = await stage.member("a")
-
-    async def turn_of(lineage: uuid.UUID | None = None) -> tuple[uuid.UUID, uuid.UUID]:
-        turn = await stage.admit(organization, None, api_key_lineage_id=lineage)
-        of = (await stage.state(turn)).conversation_id
-        await stage.sql(
-            "UPDATE conversations SET api_key_lineage_id = :l, author_deleted = :d WHERE id = :c",
-            l=lineage, d=lineage is None, c=of,
+    lineage = None if path == "unread" else uuid.uuid4()
+    if path == "lineage":  # a first key is its own lineage
+        await stage.row(
+            "api_keys", id=lineage, organization_id=organization, created_by_user_id=user, name="k",
+            lineage_id=lineage, prefix=uuid.uuid4().hex[:8], secret_hash=uuid.uuid4().hex,
         )
-        return turn, of
-
-    lineage = uuid.uuid4()  # a first key is its own lineage
-    key = await stage.row(
-        "api_keys", id=lineage, organization_id=organization, created_by_user_id=user, name="k", lineage_id=lineage,
-        prefix=uuid.uuid4().hex[:8], secret_hash=uuid.uuid4().hex,
+    turn = await stage.admit(organization, None, api_key_lineage_id=lineage)
+    conversation = (await stage.state(turn)).conversation_id
+    await stage.sql(
+        "UPDATE conversations SET api_key_lineage_id = :l, author_deleted = :d WHERE id = :c",
+        l=lineage, d=lineage is None, c=conversation,
     )
 
-    async def unread_dropped(session: Any) -> Any:
-        return await conversation_repo.drop_unread_kept_conversations(session)
+    async def delete() -> None:
+        async with stage.system() as session:
+            if path == "unread":
+                await conversation_repo.drop_unread_kept_conversations(session)
+            elif path == "lineage":
+                await session.execute(text("DELETE FROM api_keys WHERE id = :k"), {"k": lineage})
+            else:
+                await api_key_repo.delete_conversations_unheld_since(session, before=datetime.now(UTC))
 
-    async def key_deleted(session: Any) -> Any:
-        return await session.execute(text("DELETE FROM api_keys WHERE id = :k"), {"k": key})
-
-    async def unheld_deleted(session: Any) -> Any:
-        return await api_key_repo.delete_conversations_unheld_since(session, before=datetime.now(UTC))
-
-    cases = (
-        (await turn_of(), unread_dropped),
-        (await turn_of(lineage), key_deleted),
-        (await turn_of(uuid.uuid4()), unheld_deleted),
-    )
-    for (turn, conversation), deletion in cases:
-
-        async def run(work: Callable[[Any], Awaitable[Any]] = deletion) -> None:
-            async with stage.system() as session:
-                await work(session)
-
-        async with stage.db.system() as holder:
-            await holder.execute(text("SELECT id FROM agent_turns WHERE id = :t FOR UPDATE"), {"t": turn})
-            running = asyncio.create_task(run())
-            await asyncio.sleep(BLOCKED)
-            assert not running.done(), f"{deletion.__name__} waits for the turn"
-            # Not yet deleted, nor locked: the deletion holds nothing the end of a turn needs.
-            await stage.sql("SELECT id FROM conversations WHERE id = :c FOR UPDATE NOWAIT", c=conversation)
-            await holder.rollback()
-        await asyncio.wait_for(running, WAIT)
-        assert await count(stage, "agent_turns", "id", turn) == 0, deletion.__name__
+    async with stage.db.system() as holder:
+        await holder.execute(text("SELECT id FROM agent_turns WHERE id = :t FOR UPDATE"), {"t": turn})
+        running = asyncio.create_task(delete())
+        await asyncio.sleep(BLOCKED)
+        assert not running.done(), "the deletion waits for the turn"
+        # Not yet deleted, nor locked: the deletion holds nothing the end of a turn needs.
+        await stage.sql("SELECT id FROM conversations WHERE id = :c FOR UPDATE NOWAIT", c=conversation)
+        await holder.rollback()
+    await asyncio.wait_for(running, WAIT)
+    assert await count(stage, "conversations", "id", conversation) == 0
+    assert await count(stage, "agent_turns", "id", turn) == 0

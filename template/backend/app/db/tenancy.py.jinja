@@ -382,11 +382,19 @@ def _never_populated(alias: str = "") -> str:
 PLATFORM_MESSAGE_COLUMNS = ("turn_id", "status")
 _MESSAGE_VISIBLE = "EXISTS (SELECT 1 FROM messages m WHERE m.id = message_id)"
 _CONVERSATION_WRITERS = f"{S}.conversation_access(conversation_id) IN ('owner', 'edit')"
+
+
+def _conversation_owner(conversation: str = "conversation_id") -> str:
+    """The acting principal owns the conversation ``conversation`` names (a column, or the argument
+    of a function): the one rule of who deletes it and its messages, shares it and locks its turns."""
+    return f"{S}.conversation_access({conversation}) = 'owner'"
+
+
 # Keelstone (block B, organization segregation): a share is written by the conversation's owner,
 # and a share with a user only with an active member of the conversation's organization. A public
 # link (no grantee) is valid only while its creator is one (ConversationShareService.get_by_token).
 _SHARE_WRITABLE = (
-    f"shared_by = {ME} AND {S}.conversation_access(conversation_id) = 'owner'"
+    f"shared_by = {ME} AND {_conversation_owner()}"
     f" AND (shared_with IS NULL OR {S}.conversation_member(conversation_id, shared_with))"
 )
 _ORG_ADMIN = f"{S}.has_org_role(organization_id, ARRAY['owner', 'admin'])"
@@ -693,7 +701,7 @@ POLICIES: dict[str, list[Policy]] = {
             using=f"{S}.conversation_access(id) IN ('owner', 'edit')",
             check=f"{S}.conversation_access(id) IN ('owner', 'edit')",
         ),
-        Policy("DELETE", using=f"{S}.conversation_access(id) = 'owner'"),
+        Policy("DELETE", using=_conversation_owner("id")),
     ],
     "conversation_shares": [
         Policy("SELECT", using=f"shared_by = {ME} OR shared_with = {ME}"),
@@ -712,7 +720,7 @@ POLICIES: dict[str, list[Policy]] = {
             requires=PLATFORM_MESSAGE_COLUMNS,
             check_before=_CONVERSATION_WRITERS,
         ),
-        Policy("DELETE", using=f"{S}.conversation_access(conversation_id) = 'owner'"),
+        Policy("DELETE", using=_conversation_owner()),
     ],
     # Readable with the message, writable by who may write the conversation.
     "tool_calls": [
@@ -1249,11 +1257,12 @@ def _functions(schema: str) -> list[str]:
                SELECT count(*)::integer FROM gone $$""",
         # Keelstone (0006, #137): OWNER_TURN_LOCK_FUNCTION. The application login reads turns and
         # cannot lock one, so the request that deletes a conversation locks its turns here, with
-        # the owner's rights and under the rule of the delete policy of conversations: for anyone
-        # but the conversation's owner it locks nothing. How many turns it locked.
+        # the owner's rights and under the rule of the delete policy of conversations
+        # (_conversation_owner): for anyone but the conversation's owner it locks nothing. How
+        # many turns it locked.
         f"""CREATE OR REPLACE FUNCTION {S}.{OWNER_TURN_LOCK_FUNCTION}(conversation uuid) RETURNS integer
             {definer_clause(schema, "VOLATILE")} AS
-            $$ SELECT CASE WHEN {S}.conversation_access(conversation) = 'owner'
+            $$ SELECT CASE WHEN {_conversation_owner("conversation")}
                            THEN {S}.{TURN_LOCK_FUNCTION}(ARRAY[conversation]) ELSE 0 END $$""",
         # Keelstone (issue #21): locks an organization the acting user belongs to (FOR SHARE) for
         # the rest of the transaction; whether it did. The changes of memberships take it before
@@ -1279,7 +1288,7 @@ def _functions(schema: str) -> list[str]:
         # missing a share committed meanwhile. Only the memberships conversation_member accepts.
         f"""CREATE OR REPLACE FUNCTION {S}.lock_conversation_member(conv uuid, member uuid) RETURNS boolean
             {definer_clause(schema, "VOLATILE")} AS
-            $$ SELECT {S}.conversation_access(conv) = 'owner' AND EXISTS (SELECT 1 FROM (
+            $$ SELECT {_conversation_owner("conv")} AND EXISTS (SELECT 1 FROM (
                 SELECT m.id FROM conversations c JOIN organization_members m
                     ON m.organization_id = c.organization_id
                 WHERE c.id = conv AND m.user_id = member AND {_in_force('m')}
