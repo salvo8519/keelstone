@@ -657,6 +657,7 @@ class ResyncReason(StrEnum):
     MISSING = "missing"  # the stream of a running turn is gone
     GAP = "gap"  # an entry is not the last plus one
     INCOMPLETE = "incomplete"  # the turn ended and its end cannot be read
+    UNAVAILABLE = "unavailable"  # the server of the stream cannot be read (app/services/turn_subscription.py)
 
 
 @dataclass(frozen=True)
@@ -687,6 +688,10 @@ async def _last_number(client: aioredis.Redis, keys: TurnKeys) -> int | None:
     return None if value is None else int(value)
 
 
+# The phases after a wait or terminal event: the row names that event's number.
+_SETTLED = frozenset({TurnPhase.WAITING, TurnPhase.ENDED})
+
+
 def _closing(view: TurnView, last: int) -> Resync | bool:
     """For a turn with nothing new after ``last``: True to end the read, a ``Resync`` when its
     end cannot be read, False to go on reading."""
@@ -697,7 +702,7 @@ def _closing(view: TurnView, last: int) -> Resync | bool:
     return False
 
 
-def _resync(reason: ResyncReason, keys: TurnKeys) -> Resync:
+def logged_resync(reason: ResyncReason, keys: TurnKeys) -> Resync:
     """A resync for the reader, with its one log line (the stream key and the reason)."""
     logger.info("turn_resync", extra={"turn_id": str(keys.turn_id), "reason": reason.value})
     return Resync(reason)
@@ -714,9 +719,10 @@ async def read_events(
     """The events after number ``after``: the backlog, then the live entries, with no window
     between them, until the end of a run. ``state`` is read between two blocking reads.
 
-    The terminal write puts the final event in Redis before the commit of the ended state (module
-    docstring), so an ended turn whose row names a number the client has not read has that event
-    in the stream; one read without blocking covers an end committed during a block. It ends with
+    The terminal write puts the final event in Redis before the commit of the wait or ended state
+    (module docstring), so a turn whose row names a number the client has not read has that event
+    in the stream; reads without blocking cover a wait or an end committed during a block, or
+    after the first read of the last number. It ends with
     a ``Resync`` when the client is ahead of the stream or of the row, when the stream of a
     running turn is still missing after one more block, at a gap, and when an ended turn's final
     event cannot be read. It ends without one when a waiting turn has nothing new, and when an
@@ -727,32 +733,36 @@ async def read_events(
         raise ValueError("after must be zero or more")
     newest = await _last_number(client, keys)
     if newest is not None and after > newest:
-        yield _resync(ResyncReason.AHEAD, keys)
+        yield logged_resync(ResyncReason.AHEAD, keys)
         return
+    last, missing_once = after, False
+    # A wait or an end whose final event the client has not read: then reads without blocking.
+    settled: TurnView | None = None
     if newest is None or after == newest:
         view = await state()
         if newest is None and after > view.last_seq:
-            yield _resync(ResyncReason.AHEAD, keys)
+            yield logged_resync(ResyncReason.AHEAD, keys)
             return
-        closing = _closing(view, after)
-        if isinstance(closing, Resync):
-            yield _resync(closing.reason, keys)
-        if closing is not False:
-            return
-    last, missing_once = after, False
-    ended: TurnView | None = None  # the ended state, once read: then one read without blocking
+        if view.phase in _SETTLED and after < view.last_seq:
+            settled = view  # committed after the read of the last number: its event is in the stream
+        else:
+            closing = _closing(view, after)
+            if isinstance(closing, Resync):
+                yield logged_resync(closing.reason, keys)
+            if closing is not False:
+                return
     while True:
         # [[key, [(id, {field: value})]]], or nothing after the block; bytes without decoding.
         reply: Any = await client.xread(
             {keys.events: f"{last}-0"},
             count=READ_COUNT,
-            block=None if ended else int(block_seconds * 1000),
+            block=None if settled else int(block_seconds * 1000),
         )
         entries: list[tuple[Any, dict[Any, Any]]] = reply[0][1] if reply else []
         for entry_id, fields in entries:
             seq = int(_text(entry_id).split("-")[0])
             if seq != last + 1:
-                yield _resync(ResyncReason.GAP, keys)
+                yield logged_resync(ResyncReason.GAP, keys)
                 return
             raw = fields.get(_EVENT_FIELD, fields.get(_EVENT_FIELD.encode()))
             event = json.loads(raw)
@@ -763,17 +773,17 @@ async def read_events(
                 return
         if entries:
             continue
-        view = ended or await state()
-        if view.phase is TurnPhase.ENDED and ended is None:
-            ended = view
+        view = settled or await state()
+        if view.phase in _SETTLED and settled is None and last < view.last_seq:
+            settled = view
             continue
         closing = _closing(view, last)
         if isinstance(closing, Resync):
-            yield _resync(closing.reason, keys)
+            yield logged_resync(closing.reason, keys)
         if closing is not False:
             return
         if view.phase is TurnPhase.ACTIVE and await _last_number(client, keys) is None:
             if missing_once:
-                yield _resync(ResyncReason.MISSING, keys)
+                yield logged_resync(ResyncReason.MISSING, keys)
                 return
             missing_once = True

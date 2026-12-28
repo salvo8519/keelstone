@@ -262,6 +262,7 @@ Computed properties:
 | `AGENT_TURN_QUEUE_TIMEOUT_SECONDS` | `60` | How long a turn may stay queued without being claimed by a turn worker; then it fails with `turn_not_started` and does not count toward the daily quota |
 | `AGENT_TURN_WORKER_CONCURRENCY` | `20` | Turns one turn worker process (`python -m app.worker.turn_worker`) runs at once |
 | `AGENT_TURN_ORGANIZATION_CONCURRENCY` | `5` | Running turns of one organization, over all turn workers, so that one organization cannot take every slot. Approximate: workers that claim at the same instant can exceed it by the number of workers minus one for a moment |
+| `AGENT_TURN_SUBSCRIBERS_PER_PROCESS` | `100` | Subscriptions to turns (the WebSocket and the event stream of a turn) one API process serves at once, each with one blocking Redis connection of a pool of their own; above it a subscription is refused with `503` and `Retry-After` |
 | `AI_AVAILABLE_MODELS` | (auto-configured) | JSON list of models shown in the UI model selector |
 | `LLM_PROVIDER` | `{{ llm_provider }}` | LLM provider (informational) |
 

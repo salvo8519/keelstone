@@ -578,6 +578,24 @@ async def test_an_ended_turn_without_its_end_event_gets_resync(
     assert seqs(items) == [1]
 
 
+@pytest.mark.parametrize("phase", [TurnPhase.ENDED, TurnPhase.WAITING])
+async def test_an_end_committed_after_the_read_of_the_last_number_is_delivered(
+    server: aioredis.Redis, keys: TurnKeys, phase: TurnPhase
+) -> None:
+    """The client has read every event; the final one is written and its state committed between
+    the read of the last number and the read of the row. The reader delivers it, no resync."""
+    writer = await started(server, keys)
+    await writer.emit(other())
+
+    async def committed_meanwhile() -> TurnView:
+        final = await writer.finish(END)
+        assert final == 2
+        return TurnView(phase, final)
+
+    items = [item async for item in read_events(server, keys, 1, committed_meanwhile, block_seconds=BLOCK)]
+    assert seqs(items) == [2] and len(items) == 1
+
+
 async def test_a_waiting_turn_ends_the_read_when_nothing_is_new(
     server: aioredis.Redis, keys: TurnKeys
 ) -> None:
