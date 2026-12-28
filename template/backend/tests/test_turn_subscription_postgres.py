@@ -26,7 +26,15 @@ from app.core.turns import turn_metadata
 from app.db.session import _managed_session
 from app.db.tenancy import Principal
 from app.services.turn_events import Resync, ResyncReason, StreamEvent, Transcript, turn_keys
-from app.services.turn_subscription import CloseReason, Subscription, SubscriptionRefused, TurnSubscribers
+from app.services import turn_subscription
+from app.services import turns as turns_service
+from app.services.turn_subscription import (
+    RECHECK_EVENTS,
+    CloseReason,
+    Subscription,
+    SubscriptionRefused,
+    TurnSubscribers,
+)
 from tests import test_turn_worker_postgres as worker_tests
 from tests.fakes import ScriptedAgent
 from tests.postgres import acting_as
@@ -51,7 +59,8 @@ async def always() -> bool:
 async def pool(stage: Stage, capacity: int = 10, **options: Any) -> AsyncIterator[TurnSubscribers]:
     """The subscribers of one process, on the throwaway schema."""
     requests = lambda: _managed_session(stage.db.app)  # noqa: E731 - a session factory
-    subscribers = TurnSubscribers(capacity, requests=requests, system=stage.system, block_seconds=BLOCK, **options)
+    options = {"system": stage.system, "block_seconds": BLOCK, **options}
+    subscribers = TurnSubscribers(capacity, requests=requests, **options)
     try:
         yield subscribers
     finally:
@@ -77,6 +86,11 @@ async def read(source: Subscription, count: int | None = None) -> list[Item]:
             if count is not None and len(items) == count:
                 break
     return items
+
+
+def in_use(subscribers: TurnSubscribers) -> int:
+    """The Redis connections of the pool held by a subscription now."""
+    return len(subscribers.redis.connection_pool._in_use_connections)  # type: ignore[attr-defined]
 
 
 async def stored(stage: Stage, turn: uuid.UUID) -> list[StreamEvent]:
@@ -309,3 +323,93 @@ async def test_a_stream_server_that_cannot_be_read_sends_a_resync(stage: Stage) 
     async with pool(stage, url=unreachable) as subscribers, subscription(subscribers, turn, me) as reading:
         assert await read(reading) == [Resync(ResyncReason.UNAVAILABLE)]
     assert reading.reason is CloseReason.RESYNC
+
+
+async def test_a_subscription_closed_from_another_task_than_its_reader_gives_back_all_it_holds(
+    stage: Stage, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A transport reads in a send task and leaves the block in its main task: the reader blocked
+    in its read is cancelled, then the subscription is closed, its slot, its connection and the
+    count of subscribers given back, and the close logged."""
+    user, organization = await stage.member("a")
+    turn = await stage.admit(organization, user)  # queued, no worker: the reader blocks
+    me = Principal(user_id=user, organization_id=organization)
+    delivered: list[Item] = []
+
+    async def reader(source: Subscription) -> None:
+        async for item in source:
+            delivered.append(item)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        async with pool(stage, 1) as subscribers:
+            async with subscription(subscribers, turn, me) as reading:
+                task = asyncio.create_task(reader(reading))
+                await until(lambda: in_use(subscribers) == 1)
+            assert task.cancelled()
+            assert (in_use(subscribers), subscribers._active, subscribers._slots.locked()) == (0, 0, False)
+            async with subscription(subscribers, turn, me) as again:
+                assert again.reason is None, "the slot was given back"
+    assert (reading.reason, delivered) == (CloseReason.CLIENT_GONE, [])
+    closed = [record for record in caplog.records if record.message == "turn_subscription_closed"]
+    assert [(line.reason, line.subscribers) for line in closed] == [  # type: ignore[attr-defined]
+        (CloseReason.CLIENT_GONE, 0),
+        (CloseReason.CLIENT_GONE, 0),
+    ]
+
+
+async def test_a_share_revoked_while_events_flow_closes_the_subscription_within_the_recheck_of_events(
+    stage: Stage,
+) -> None:
+    """A turn that emits without a pause never leaves a block empty: the row is read again every
+    ``RECHECK_EVENTS`` events as well, so a lost share closes the read before the turn ends."""
+    owner, organization = await stage.member("a")
+    colleague, _ = await stage.member("c", organization)
+    progress = [CustomEvent(name="acme.progress", value={"step": step}) for step in range(3 * RECHECK_EVENTS)]
+    turn = await stage.interrupted(organization, owner, *progress)
+    await stage.sql("UPDATE agent_turns SET lease_expires_at = now() + interval '1 hour' WHERE id = :t", t=turn)
+    conversation = (await stage.state(turn)).conversation_id
+    share = await stage.row(
+        "conversation_shares", conversation_id=conversation, shared_by=owner, shared_with=colleague, permission="view"
+    )
+    backlog = len(await stored(stage, turn))
+    reader = Principal(user_id=colleague, organization_id=organization)
+    async with pool(stage) as subscribers, subscription(subscribers, turn, reader) as reading:
+        before = await read(reading, 3)
+        await stage.sql("DELETE FROM conversation_shares WHERE id = :s", s=share)
+        after = await read(reading)
+    assert reading.reason is CloseReason.ACCESS_REVOKED
+    assert len(after) <= RECHECK_EVENTS < backlog - len(before)
+
+
+async def test_an_expired_turn_that_cannot_be_ended_is_swept_once_per_recheck(
+    stage: Stage, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A sweep that fails leaves the turn expired: the subscriber does not try it again at every
+    block, with a system session and an error line each time, but once per ``recheck_seconds``."""
+    user, organization = await stage.member("a")
+    turn = await stage.interrupted(organization, user, "so far")
+    backlog = len(await stored(stage, turn))
+    me = Principal(user_id=user, organization_id=organization)
+    sweeps = 0
+
+    async def counted(*args: Any, **kwargs: Any) -> int:
+        nonlocal sweeps
+        sweeps += 1
+        return await turns_service.end_expired(*args, **kwargs)
+
+    async def refused(*args: Any, **kwargs: Any) -> bool:
+        raise ConnectionError("the stream server refused the final event")
+
+    with (
+        patch.object(turn_subscription, "end_expired", counted),
+        patch.object(turns_service, "end_turn", refused),
+        caplog.at_level(logging.ERROR, logger="app.services.turns"),
+    ):
+        async with pool(stage) as subscribers, subscription(subscribers, turn, me) as reading:
+            assert len(await read(reading, backlog)) == backlog
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(6 * BLOCK):
+                    await read(reading)
+    failed = [record for record in caplog.records if record.message == "turn_sweep_failed"]
+    assert (sweeps, len(failed)) == (1, 1)
+    assert (await stage.state(turn)).status == "running"

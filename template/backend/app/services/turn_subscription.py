@@ -14,13 +14,19 @@ A transport (the WebSocket, the server-sent events) delivers the events of a tur
   (``agent_turn_repo.visible``). The policy of turns shows a row only in the active organization,
   to a member in force or a key of its lineage that may read the conversation. At the open a
   turn that does not exist, of another organization or without access, and a transport check
-  that refuses, are one ``NotFoundError``, the same for each. Between two blocks the row is read again, so a membership suspended or an
-  access to the conversation lost closes the subscription within a block as well.
+  that refuses, are one ``NotFoundError``, the same for each. The row is read again between two
+  blocks and every ``RECHECK_EVENTS`` events, so a membership suspended or an access to the
+  conversation lost closes the subscription within a block of a quiet turn, and within
+  ``RECHECK_EVENTS`` events of a turn that emits without a pause.
 - **Keys.** Built from the organization of the row, never from the client.
 - **Reading.** ``read_events`` reads the backlog then the live entries. Between two blocks the
   row gives the phase and the last number, and a turn the sweep would end (an expired lease, an
   expired wait, a turn never claimed) is ended here (``end_expired`` of that turn), so a turn
-  whose worker is gone ends with its final event. The read ends after a terminal or wait event.
+  whose worker is gone ends with its final event; a sweep that fails is tried again at most once
+  every ``recheck_seconds``. The read ends after a terminal or wait event.
+- **Closing.** A transport may read in one task and close in another: ``aclose`` cancels the
+  reader blocked in its read, then closes the read, so its Redis connection goes back to the
+  pool; the slot, the count and the close line do not depend on the outcome of ``aclose``.
 - **Failures.** A stream server that cannot be read sends ``keelstone.resync``
   (``ResyncReason.UNAVAILABLE``): the client reads the turn from PostgreSQL. A check that fails
   during the read (the database) closes the subscription (``CloseReason.CHECK_UNAVAILABLE``).
@@ -61,6 +67,10 @@ from app.services.turn_events import (
 from app.services.turns import end_expired
 
 logger = logging.getLogger(__name__)
+
+# The events a subscriber delivers between two reads of the turn row while a turn emits without
+# a pause (the row is also read between two blocks): the bound of a revocation mid-stream.
+RECHECK_EVENTS = 50
 
 # The phase of a turn a subscriber reads, by its status; a terminal status is ENDED.
 _PHASES = {
@@ -124,15 +134,22 @@ class Subscription:
         self._still_allowed = still_allowed
         self._recheck_seconds = recheck_seconds
         self._next_check = 0.0
+        self._next_sweep = 0.0
+        self._unchecked = 0  # events delivered since the row was last read
         self._keys: TurnKeys | None = None
         self._events: AsyncGenerator[StreamEvent | Resync] | None = None
+        self._reader: asyncio.Task[Any] | None = None
 
     def __aiter__(self) -> AsyncIterator[StreamEvent | Resync]:
-        if self._keys is None:
-            raise RuntimeError("a subscription is read after its open")
+        return self
+
+    async def __anext__(self) -> StreamEvent | Resync:
         if self._events is None:
+            if self._keys is None:
+                raise RuntimeError("a subscription is read after its open")
             self._events = self._read(self._keys)
-        return self._events
+            self._reader = asyncio.current_task()
+        return await self._events.__anext__()
 
     async def open(self) -> None:
         """The checks of the open; the keys from the row. Errors of the checks are raised."""
@@ -140,9 +157,17 @@ class Subscription:
         self._keys = turn_keys(row.organization_id, row.id)
 
     async def aclose(self) -> None:
-        if self._events is not None:
-            await self._events.aclose()
-        self.reason = self.reason or CloseReason.CLIENT_GONE
+        """Close the read; a reader in another task is cancelled and awaited first, since a read
+        that is running cannot be closed from outside it."""
+        try:
+            reader = self._reader
+            if reader is not None and reader is not asyncio.current_task() and not reader.done():
+                reader.cancel()
+                await asyncio.wait([reader])
+            if self._events is not None:
+                await self._events.aclose()
+        finally:
+            self.reason = self.reason or CloseReason.CLIENT_GONE
 
     async def _read(self, keys: TurnKeys) -> AsyncGenerator[StreamEvent | Resync]:
         subscribers = self._subscribers
@@ -153,6 +178,9 @@ class Subscription:
                     self.reason = CloseReason.RESYNC
                 elif time.monotonic() >= self._next_check:
                     await self._authorize()
+                elif self._unchecked >= RECHECK_EVENTS:
+                    await self._row()
+                self._unchecked += 1
                 yield item
         except _Closed as closed:
             self.reason = closed.reason
@@ -166,7 +194,9 @@ class Subscription:
     async def _state(self) -> TurnView:
         """The row between two blocks; a turn the sweep would end is ended first."""
         row = await (self._authorize() if time.monotonic() >= self._next_check else self._row())
-        if row.expired and TurnStatus(row.status) not in TERMINAL_STATUSES:
+        due = row.expired and TurnStatus(row.status) not in TERMINAL_STATUSES
+        if due and time.monotonic() >= self._next_sweep:  # a sweep that failed waits a recheck
+            self._next_sweep = time.monotonic() + self._recheck_seconds
             with _checked(self.turn_id):
                 subscribers = self._subscribers
                 await end_expired(subscribers.system, subscribers.redis, turn_id=row.id)
@@ -189,6 +219,7 @@ class Subscription:
                 )
         if row is None:
             raise _Closed(CloseReason.ACCESS_REVOKED)
+        self._unchecked = 0
         return row
 
 
@@ -266,13 +297,15 @@ class TurnSubscribers:
             try:
                 yield subscription
             finally:
-                await subscription.aclose()
-                self._active -= 1
-                closed = {
-                    "reason": subscription.reason,
-                    "duration_seconds": round(time.monotonic() - started, 3),
-                    "subscribers": self._active,
-                }
-                logger.info("turn_subscription_closed", extra={**details, **closed})
+                try:
+                    await subscription.aclose()
+                finally:
+                    self._active -= 1
+                    closed = {
+                        "reason": subscription.reason,
+                        "duration_seconds": round(time.monotonic() - started, 3),
+                        "subscribers": self._active,
+                    }
+                    logger.info("turn_subscription_closed", extra={**details, **closed})
         finally:
             self._slots.release()

@@ -234,7 +234,7 @@ in a metric: each API process has its own cap (`AGENT_TURN_SUBSCRIBERS_PER_PROCE
 pool of Redis connections for them. The `reason` of a closed subscription is `ended` (after a
 terminal or wait event), `resync` (the client was sent `keelstone.resync`), `access_revoked` (the
 session, the membership or the access to the conversation ended; checked every 30 seconds, and
-the turn row between two blocking reads), `check_unavailable` or `client_gone`.
+the turn row between two blocking reads and every 50 events), `check_unavailable` or `client_gone`.
 
 Every transition is one line: `turn_admitted` (queued), `turn_claimed` (running) and
 `turn_ended` with `from`, `to` and `code` (a wait or an end). `turn_admitted` and `turn_ended`

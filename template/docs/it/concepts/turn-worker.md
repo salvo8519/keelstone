@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: a641967decc1
+source_hash: 4b6b597601b8
 ---
 # Worker dei turni
 
@@ -252,7 +252,7 @@ variazione), non in una metrica: ogni processo dell'API ha il proprio limite
 `reason` di una sottoscrizione chiusa è `ended` (dopo un evento terminale o di attesa), `resync`
 (il client ha ricevuto `keelstone.resync`), `access_revoked` (la sessione, l'appartenenza o
 l'accesso alla conversazione sono terminati; controllati ogni 30 secondi, e la riga del turno tra
-due letture bloccanti), `check_unavailable` o `client_gone`.
+due letture bloccanti e ogni 50 eventi), `check_unavailable` o `client_gone`.
 
 Ogni transizione è una riga: `turn_admitted` (in coda), `turn_claimed` (in esecuzione) e
 `turn_ended` con `from`, `to` e `code` (un'attesa o una fine). `turn_admitted` e `turn_ended`
