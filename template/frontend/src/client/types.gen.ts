@@ -1842,6 +1842,10 @@ export type MessageRead = {
      */
     conversation_id: string;
     /**
+     * incomplete: the text of a turn that failed or was stopped. It is shown to the reader and is never sent to a model as history.
+     */
+    status?: MessageStatus;
+    /**
      * Model Name
      */
     model_name?: string | null;
@@ -1914,6 +1918,10 @@ export type MessageReadSimple = {
      */
     conversation_id: string;
     /**
+     * incomplete: the text of a turn that failed or was stopped. It is shown to the reader and is never sent to a model as history.
+     */
+    status?: MessageStatus;
+    /**
      * Model Name
      */
     model_name?: string | null;
@@ -1922,6 +1930,14 @@ export type MessageReadSimple = {
      */
     tokens_used?: number | null;
 };
+
+/**
+ * MessageStatus
+ *
+ * Whether a message is the whole answer. An incomplete message is the text of a turn that
+ * failed or was stopped: it is shown to the reader and is never sent to a model as history.
+ */
+export type MessageStatus = 'complete' | 'incomplete';
 
 /**
  * OAuthCodeExchange
@@ -2872,6 +2888,10 @@ export type SharedMessageRead = {
      * Content
      */
     content: string;
+    /**
+     * incomplete: the text of a turn that failed or was stopped. It is shown to the reader and is never sent to a model as history.
+     */
+    status?: MessageStatus;
     /**
      * Created At
      */

@@ -23,7 +23,12 @@ from app.core.turns import TERMINAL_STATUSES, TRANSITIONS, MessageStatus, TurnEr
 from app.db.tenancy import Principal
 from app.repositories import agent_turn_repo
 from app.repositories.agent_turn import InvalidTransition, Wait
+from app.repositories.conversation_share import token_hash
+from app.schemas.conversation import MessageList
+from app.schemas.conversation_share import SharedConversationRead
 from app.services import agent as agent_service
+from app.services.conversation import ConversationService
+from app.services.conversation_share import ConversationShareService
 from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
 
 pytestmark = pytest.mark.anyio
@@ -304,4 +309,44 @@ async def test_an_incomplete_message_is_stored_and_left_out_of_the_model_history
     ]
     with pytest.raises(IntegrityError, match="messages_status_check"):
         await turns.sql("UPDATE messages SET status = 'partial' WHERE content = :c", c=cut)
+
+
+async def test_every_read_of_a_message_says_whether_it_is_incomplete(turns: Turns) -> None:
+    """The list of messages, the export and the public link each mark the text of a failed or
+    stopped turn (security review of #126): a client that rebuilds a history from any of them
+    can leave it out, so no cut text is sent to a model."""
+    conversation = await turns.conversation()
+    turn = await turns.new(FAILED, conversation=conversation)
+    token = f"t{uuid.uuid4().hex}"
+    async with turns.db.system() as session:
+        for offset, (role, content, status) in enumerate(
+            (("user", "a question", None), ("assistant", "The answer was cut he", MessageStatus.INCOMPLETE))
+        ):
+            written = {"status": status.value, "turn_id": turn} if status else {}  # by default: complete
+            await insert_row(
+                session, "messages", conversation_id=conversation, role=role, content=content,
+                created_at=text(f"now() + interval '{offset} seconds'"), **written,
+            )
+        await insert_row(
+            session, "conversation_shares", conversation_id=conversation, shared_by=turns.user, shared_with=None,
+            share_token_hash=token_hash(token), permission="view",
+        )
+        await session.commit()
+    expected = [("a question", "complete"), ("The answer was cut he", "incomplete")]
+
+    def marked(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
+        return [(message["content"], message["status"]) for message in messages]
+
+    with acting_as(Principal(user_id=turns.user, organization_id=turns.organization)):
+        async with turns.db.app() as session:
+            service = ConversationService(session)
+            items, total = await service.list_messages(conversation, user_id=turns.user, include_tool_calls=True)
+            listed = MessageList(items=items, total=total).model_dump(mode="json")["items"]
+            exported = [chat for chat in await service.export_all() if chat["id"] == str(conversation)]
+    async with turns.db.system() as session:
+        shared = SharedConversationRead.model_validate(await ConversationShareService(session).get_by_token(token))
+
+    assert marked(listed) == expected
+    assert marked(exported[0]["messages"]) == expected
+    assert marked(shared.model_dump(mode="json")["conversation"]["messages"]) == expected
 {%- endif %}

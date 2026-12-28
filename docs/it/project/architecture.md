@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: 6284b83f57d9
+source_hash: e3b0f30f56e2
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -112,6 +112,15 @@ dalla #131 (`docs/it/concepts/turn-worker.md` di un progetto generato).
   dello stream; un'aggiunta annullata mentre è in corso (il budget di tempo, uno stop, un
   lease perso) conta come evento perso, l'evento terminale lascia un buco, e chi legge si
   risincronizza sulla risposta salvata.
+- **Messaggi incompleti nell'API.** Ogni risposta che restituisce un messaggio dice se è
+  incompleto: `MessageRead`, `MessageReadSimple` e i messaggi di un link pubblico hanno
+  `status` (`ReadMessageStatus` in `app/schemas/conversation.py`), e l'export delle
+  conversazioni marca ogni messaggio. Un client che ricostruisce una cronologia dall'API
+  lascia fuori quelli incompleti. Il campo è additivo nel contratto, facoltativo con il
+  default `complete`: un client generato prima legge le stesse risposte e lo ignora. A
+  Pydantic Deep viene dato un percorso per un archivio della cronologia (`messages.json`);
+  alla versione fissata niente scrive quel file, e un test fallisce se una release inizia a
+  farlo.
 - **Consumo.** Le chiamate al modello di un segmento sono misurate sotto l'id del turno e
   scritte prima della scrittura terminale, quelle ancora in corso stimate. La misurazione del
   turno poi si chiude: una chiamata riportata da un agente abbandonato non viene scritta una

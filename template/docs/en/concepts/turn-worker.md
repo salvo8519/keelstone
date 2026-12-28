@@ -89,6 +89,23 @@ or the OAuth and single sign-on client secrets (`OIDC_PROVIDERS`).
 `backend/tests/test_turn_worker_deployment.py` compares every manifest with the list, and the
 settings that the code of the worker reads with the list.
 
+## Incomplete messages
+
+A turn that fails or is stopped keeps the text it produced as an incomplete message. The reader
+sees it; it is never sent to a model as history.
+
+- **Where the API says so.** Every response that returns a message carries `status`, `complete`
+  or `incomplete`: the messages of `GET /api/v1/conversations/{id}` and
+  `GET /api/v1/conversations/{id}/messages`, the answer of
+  `POST /api/v1/conversations/{id}/messages`, the latest message in the administrator's list of
+  conversations, and the messages of a public link (`GET /api/v1/conversations/shared/{token}`).
+- **The export.** `GET /api/v1/conversations/export` carries `status` on each message too. The
+  API contract does not show it: the export is described there as a list of free-form objects.
+- **A client that rebuilds a history**, to send it to a model of its own or to another system,
+  leaves the messages whose `status` is `incomplete` out: their text was cut.
+- **Compatibility.** The field is optional in the contract and defaults to `complete`. A client
+  generated before it reads the same responses and ignores the field.
+
 ## Known limits
 
 - The limit of running turns per organization is read at the claim without a lock. Workers
