@@ -49,8 +49,8 @@ import json
 import logging
 import math
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from dataclasses import dataclass, field
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
+from dataclasses import astuple, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from typing import Any
@@ -72,15 +72,13 @@ from ag_ui.core import (
 from pydantic import TypeAdapter
 from redis import asyncio as aioredis
 
-from app.core.turns import turn_metadata
+from app.core.turns import EVENTS_RETENTION_SECONDS, keys_lifetime_seconds, turn_metadata
 
 logger = logging.getLogger(__name__)
 
 KEY_PREFIX = "agent:{{{organization}:turn:{turn}}}:"
-# The keys expire as a whole this long after a wait or a terminal state (0006, Retention).
-EVENTS_RETENTION_SECONDS = 15 * 60
-# Added to the time budget in the safety expiry of a running segment (lease and sweep delays).
-KEYS_EXPIRY_MARGIN_SECONDS = 120
+# How many keys one step of the scan of an organization's keys asks the server for.
+SCAN_COUNT = 500
 # At most this many delta flushes a second; the batching interval follows from it.
 DELTA_FLUSH_PER_SECOND = 20
 DELTA_FLUSH_SECONDS = 1 / DELTA_FLUSH_PER_SECOND
@@ -162,6 +160,23 @@ def turn_keys(organization_id: UUID, turn_id: UUID) -> TurnKeys:
     """The keys of a turn, namespaced by its organization, in one slot."""
     prefix = KEY_PREFIX.format(organization=organization_id, turn=turn_id)
     return TurnKeys(prefix + "events", prefix + "owner", prefix + "seq", prefix + "cancel")
+
+
+async def delete_turn_keys(client: aioredis.Redis, turns: Iterable[TurnKeys]) -> None:
+    """Delete the keys of ``turns``: one command per turn, whose keys share a slot. Keys that have
+    expired are not an error. A worker still writing to a turn is refused from then on, since
+    the append script finds no owner."""
+    for keys in turns:
+        await client.delete(*astuple(keys))
+
+
+async def delete_organization_keys(client: aioredis.Redis, organization_id: UUID) -> None:
+    """Delete every turn key of the organization, found by its namespace with ``SCAN``: the keys
+    of turns that ended a moment ago included, which no row names any more. On a Redis Cluster
+    ``SCAN`` reads one node: the client must be a cluster client, which scans every primary."""
+    pattern = KEY_PREFIX.format(organization=organization_id, turn="*") + "*"
+    async for key in client.scan_iter(match=pattern, count=SCAN_COUNT):
+        await client.delete(key)
 
 
 class WriteRefusal(StrEnum):
@@ -341,7 +356,7 @@ class TurnEventWriter:
         self._token = token
         self._metadata = metadata or {}
         self._clock = clock
-        self._expiry = KEYS_EXPIRY_MARGIN_SECONDS + EVENTS_RETENTION_SECONDS
+        self._expiry = keys_lifetime_seconds(0)
         self._batcher = DeltaBatcher()
         self._lock = asyncio.Lock()
         self._timer: asyncio.Task[None] | None = None
@@ -374,9 +389,7 @@ class TurnEventWriter:
     async def start(self, last_seq: int, budget_seconds: float) -> WriteRefusal | None:
         """Take the keys for a segment that may run ``budget_seconds``; after an expiry the
         numbers continue from ``last_seq``, the last number of the turn row."""
-        self._expiry = (
-            math.ceil(budget_seconds) + KEYS_EXPIRY_MARGIN_SECONDS + EVENTS_RETENTION_SECONDS
-        )
+        self._expiry = keys_lifetime_seconds(budget_seconds)
         async with self._lock:
             try:
                 self._record(await self._run("start", "", first=last_seq))

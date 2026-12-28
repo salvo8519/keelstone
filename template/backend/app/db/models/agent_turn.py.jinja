@@ -62,7 +62,8 @@ IDEMPOTENCY_INDEX = "agent_turns_idempotency_idx"
 # The check of messages.status, shared by the model and the migration.
 MESSAGE_STATUS_CONSTRAINT = "status"
 MESSAGE_STATUS_CHECK = f"status IN {sql_list(MessageStatus)}"
-# The turns that ended, by when: what the metrics of the recent ends read (k0054).
+# The turns that ended, by when: what the metrics of the recent ends and the batches of the
+# retention task read (k0054).
 FINISHED_TURN_INDEX = "agent_turns_finished_idx"
 # One turn per conversation that is not terminal: the index refuses a second one.
 OPEN_TURN_INDEX = "agent_turns_open_conversation_idx"

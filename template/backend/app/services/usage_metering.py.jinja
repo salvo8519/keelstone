@@ -43,6 +43,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from app.core.config import settings
+from app.core.turns import TURN_RETENTION_BATCH
 from app.db.models.usage_event import (
     MODEL_LENGTH,
     PARTITIONS_AHEAD,
@@ -54,7 +55,7 @@ from app.db.models.usage_event import (
 )
 from app.db.session import system_session
 from app.core.usage_limits import ORGANIZATION_CREATIONS_KEPT
-from app.repositories import api_key_repo, organization_repo, usage_event_repo
+from app.repositories import agent_turn_repo, api_key_repo, organization_repo, usage_event_repo
 from app.services import usage_limits
 {%- if enable_session_management and use_jwt %}
 from app.repositories import session_repo
@@ -468,7 +469,8 @@ async def maintain(engine: AsyncEngine, *, today: date | None = None) -> dict[st
     warnings past ``USAGE_RETENTION_MONTHS`` removed, the records of new organizations past
     ``ORGANIZATION_CREATIONS_KEPT`` deleted{% if enable_session_management and use_jwt %}, sessions ended longer ago than ``SESSION_RETENTION_DAYS``
     deleted{% endif %}, the conversations of API key lineages no key could use for
-    ``INTEGRATION_CONVERSATION_RETENTION_DAYS`` deleted{% if enable_email %}, the reminders of API keys about to expire
+    ``INTEGRATION_CONVERSATION_RETENTION_DAYS`` deleted, the terminal agent turns older than
+    ``AGENT_TURN_RETENTION_DAYS`` deleted{% if enable_email %}, the reminders of API keys about to expire
     queued (``api_key_repo.queue_expiry_reminders``){% endif %}. A run while another holds the lease does
     nothing.
 
@@ -489,7 +491,7 @@ async def maintain(engine: AsyncEngine, *, today: date | None = None) -> dict[st
 {%- if enable_session_management and use_jwt %}
         "sessions_deleted": 0,
 {%- endif %}
-        "key_conversations_deleted": 0,
+        "key_conversations_deleted": 0, "agent_turns_deleted": 0,
 {%- if enable_email %}
         "key_expiry_reminders": 0,
 {%- endif %}
@@ -588,6 +590,15 @@ async def _retain(engine: AsyncEngine, today: date, kept_from: date, result: dic
         failures,
         lambda c: api_key_repo.delete_conversations_unheld_since(c, before=unheld_before),
     ) or 0
+    # Keelstone (0006, #137): the terminal turns past their retention; their messages stay. In
+    # batches, each a step of its own, until one is not full; a batch that fails ends the step.
+    finished_before = datetime.now(UTC) - timedelta(days=settings.AGENT_TURN_RETENTION_DAYS)
+    deleted: int | None = TURN_RETENTION_BATCH
+    while deleted == TURN_RETENTION_BATCH:
+        deleted = await _step(
+            engine, "agent turns", failures, lambda c: agent_turn_repo.delete_finished(c, before=finished_before)
+        )
+        result["agent_turns_deleted"] += deleted or 0
 {%- if enable_email %}
     # Keelstone (block C, #70): the reminders of the API keys that expire soon, sent by the outbox.
     result["key_expiry_reminders"] = await _step(

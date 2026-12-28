@@ -28,12 +28,11 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from redis import asyncio as aioredis
 
+from app.core.turns import EVENTS_RETENTION_SECONDS, KEYS_EXPIRY_MARGIN_SECONDS
 from app.services import turn_events
 from app.services.turn_events import (
     DELTA_FLUSH_CHARACTERS,
     DELTA_FLUSH_SECONDS,
-    EVENTS_RETENTION_SECONDS,
-    KEYS_EXPIRY_MARGIN_SECONDS,
     RESYNC_EVENT_NAME,
     DeltaBatcher,
     Resync,

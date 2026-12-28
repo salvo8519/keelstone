@@ -1,0 +1,39 @@
+{%- if enable_teams and use_postgresql %}
+"""deleted turns lose their keys, and the deletion triggers always fire (Keelstone, block F, record 0006, #137)
+
+Revision ID: k0053_turn_keys_removal
+Revises: k0052_turn_lock_order
+Create Date: 2026-12-28T06:00:00+00:00
+
+Writes the rules of agent_turns and api_keys again (app/db/tenancy.py). New on agent_turns: a
+trigger that queues, when turns are deleted, the outbox event that removes their keys from
+Redis, for the turns whose keys may still exist. Changed on api_keys: the three triggers of the
+deletion of a key (the lock of its lineage, the lock of the turns of its conversations, the end
+of its lineage) are enabled always, so a session in replica mode does not skip them, as the
+triggers of agent_turns already are. No table and no row changes.
+
+The downgrade does nothing: every revision that applies the rules of the two tables writes
+these triggers, so a database upgraded to the revision before has them too. The code of that
+revision delivers no event of this kind: one queued meanwhile is retried until it is abandoned,
+and the keys it names expire by themselves.
+"""
+
+from alembic import op
+
+from app.db.tenancy import segregation_statements
+
+revision = "k0053_turn_keys_removal"
+down_revision = "k0052_turn_lock_order"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({"agent_turns", "api_keys"}):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    pass
+{%- endif %}

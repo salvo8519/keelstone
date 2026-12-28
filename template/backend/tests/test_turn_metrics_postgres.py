@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import text
 
-from app.core.turns import TURN_METRICS_WINDOW_SECONDS, TurnErrorCode, TurnStatus
+from app.core.turns import TERMINAL_STATUSES, TURN_METRICS_WINDOW_SECONDS, TurnErrorCode, TurnStatus, sql_list
 from app.services.turn_metrics import read_turn_measures
 from tests.postgres import insert_row, require_postgres, segregated_database
 
@@ -128,8 +128,8 @@ async def test_an_empty_window_gives_no_quantile() -> None:
 
 
 async def test_the_reads_use_the_indexes_on_many_ended_turns() -> None:
-    """With many ended turns, the window is read through the index of finished_at (k0054) and
-    the open turns through theirs: no plan scans the table."""
+    """With many ended turns, the window and the retention batches are read through the index of
+    finished_at (k0054) and the open turns through theirs: no plan scans the table."""
     await require_postgres("turn metrics")
     async with segregated_database() as db, db.system() as session:
         user = await insert_row(session, "users", email="plans@example.com", hashed_password="x")
@@ -157,12 +157,15 @@ async def test_the_reads_use_the_indexes_on_many_ended_turns() -> None:
         from app.services import turn_metrics
 
         window = {"window": TURN_METRICS_WINDOW_SECONDS, "quantiles": list(turn_metrics.QUANTILES)}
+        terminal = sql_list(TERMINAL_STATUSES)
         for statement, params in (
             (turn_metrics._OPEN, {}),
             (turn_metrics._ORGANIZATIONS, {"limit": 3}),
             (turn_metrics._CLAIM_DELAY, window),
             (turn_metrics._SEGMENTS, window),
             (turn_metrics._ENDS, window),
+            # A batch of the retention task (agent_turn_repo.delete_finished): none is due yet.
+            (text(f"SELECT id FROM agent_turns WHERE status IN {terminal} AND finished_at < now() - interval '30 days' LIMIT 1000"), {}),
         ):
             plan = "\n".join(
                 row[0] for row in await session.execute(text(f"EXPLAIN {statement.text}"), params)

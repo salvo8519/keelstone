@@ -2,12 +2,14 @@
 """an index of the turns that ended, for their metrics (Keelstone, block F, decision record 0006, #131)
 
 Revision ID: k0054_turn_metrics_index
-Revises: k0052_turn_lock_order
+Revises: k0053_turn_keys_removal
 Create Date: 2026-12-28T12:00:00+00:00
 
 The metrics endpoint reads the turns that ended in its window (app/services/turn_metrics.py) at
 every scrape: without an index on finished_at that read scans every terminal turn. A partial
-index of the ended turns. No row changes.
+index of the ended turns. The retention task, which deletes the turns that ended before its
+cutoff in batches (agent_turn_repo.delete_finished), reads its batches through it too. No row
+changes.
 """
 
 from alembic import op
@@ -15,7 +17,7 @@ from alembic import op
 from app.db.models.agent_turn import FINISHED_TURN_INDEX
 
 revision = "k0054_turn_metrics_index"
-down_revision = "k0052_turn_lock_order"
+down_revision = "k0053_turn_keys_removal"
 branch_labels = None
 depends_on = None
 
