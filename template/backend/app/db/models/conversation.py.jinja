@@ -211,10 +211,14 @@ class Message(Base, TimestampMixin):
         cascade="all, delete-orphan",
         order_by="ToolCall.started_at",
     )
+    # Keelstone (#156): the files of a message go with it through the foreign key (ON DELETE
+    # CASCADE), never through the session: their uploader may no longer delete or detach an
+    # attached file (``_LINKABLE_FILE`` in app/db/tenancy.py), so a DELETE or an UPDATE the ORM
+    # issued would match no row. ``passive_deletes="all"`` leaves them to the database.
     files: Mapped[list["ChatFile"]] = relationship(
         "ChatFile",
         foreign_keys="ChatFile.message_id",
-        cascade="all, delete-orphan",
+        passive_deletes="all",
     )
 
     if TYPE_CHECKING:

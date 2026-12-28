@@ -396,6 +396,24 @@ def _is_uuid(value: object) -> bool:
     return True
 
 
+def prompt_file_ids(file_ids: object) -> list[UUID]:
+    """Keelstone (#156): the files a prompt names, in the one shape both paths read: a list of
+    ids (UUID strings from a client, UUID values from the process), without repeats, in the
+    order sent; None is none. Any other shape (an object, a string, an item that is not an id)
+    refuses the turn with ``attachment_not_available`` before anything is read or written, so
+    the limits, the linking and the reading all see the same ids."""
+    if file_ids is None:
+        return []
+    if not isinstance(file_ids, list):
+        raise TurnRefused(AgentError.ATTACHMENT_NOT_AVAILABLE)
+    ids: dict[UUID, None] = {}
+    for file_id in file_ids:
+        if not isinstance(file_id, UUID | str) or not _is_uuid(file_id):
+            raise TurnRefused(AgentError.ATTACHMENT_NOT_AVAILABLE)
+        ids[UUID(str(file_id))] = None
+    return list(ids)
+
+
 def truncate_title(text: str, limit: int = 50) -> str:
     """Return text truncated to ``limit`` characters."""
     return text[:limit] if len(text) > limit else text
@@ -406,16 +424,16 @@ async def persist_user_turn(
     user: Any,
 {%- endif %}
     user_message: str,
-    file_ids: list[Any],
+    file_ids: Any,
     requested_conversation_id: str | None,
     current_conversation_id: str | None,
 {%- if use_pydantic_deep and use_jwt %}
     project_id: UUID | None = None,
 {%- endif %}
-) -> tuple[str | None, bool, str | None]:
+) -> tuple[str | None, bool, str | None, list[UUID]]:
     """Resolve the conversation, persist the user message, and link any uploaded files.
 
-    Returns ``(conversation_id, was_newly_created, organization_id)``. When
+    Returns ``(conversation_id, was_newly_created, organization_id, attached)``. When
     ``was_newly_created`` is True the caller should emit a ``conversation_created``
     WebSocket event. ``organization_id`` is the organization the turn acts in, also when it
     continues the connection's conversation without naming it: the turn's logs, spans and
@@ -426,7 +444,9 @@ async def persist_user_turn(
     k0023; those from before organizations were assigned to their author's personal one). Without
     an active organization, the
     conversation's own (the user's personal one for new conversations). None when teams are
-    disabled or no org context is available.
+    disabled or no org context is available. Keelstone (#156): ``attached`` are the files
+    linked to the prompt, the only ones the turn reads; a file named but not linked (another
+    person's, one already attached to a message, or none) is dropped.
 
     Other failures to persist are logged and the turn goes on; an access refusal
     is not one of them.
@@ -447,7 +467,7 @@ async def persist_user_turn(
 {%- if use_jwt %}
         # Keelstone (#156): the bytes of the files first, the rule of the durable path; a new
         # conversation goes with the refused turn.
-        too_large = await attachment_bytes_refusal(db, file_ids)
+        too_large = await attachment_bytes_refusal(db, files)
         if too_large is not None:
             await db.rollback()
             return too_large
@@ -463,13 +483,17 @@ async def persist_user_turn(
         if refused is not None:
             return refused
 {%- endif %}
-        await _persist_prompt(conv_service, conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
+        attached.extend(
+            await _persist_prompt(conv_service, conversation_id, user_message, files{% if websocket_auth_jwt %}, user{% endif %})
+        )
         return None
 
+    # Keelstone (#156): the files in one shape, then their number, the rules of the durable path,
+    # before anything is read or written.
+    files = prompt_file_ids(file_ids)
+    attached: list[UUID] = []
 {%- if use_jwt %}
-    # Keelstone (#156): the number of files, the rule of the durable path, before anything is read
-    # or written.
-    if isinstance(file_ids, list) and (too_many := attachment_count_refusal({str(f) for f in file_ids})) is not None:
+    if (too_many := attachment_count_refusal(files)) is not None:
         raise too_many
 {%- endif %}
     try:
@@ -495,7 +519,7 @@ async def persist_user_turn(
         raise TurnRefused(AgentError.TURN_NOT_RECORDED)
     _attribute_turn({% if websocket_auth_jwt %}user, {% endif %}organization_id, conversation_id)
 {%- endif %}
-    return conversation_id, newly_created, organization_id
+    return conversation_id, newly_created, organization_id, attached
 
 
 # Keelstone (#132): how a turn is admitted once its conversation is resolved, in the session of
@@ -804,17 +828,14 @@ async def admit_chat_turn(
         raise TurnRefused(problem)
     if knowledge_base_ids is not None and len(knowledge_base_ids) > TURN_KNOWLEDGE_BASES_MAX:
         raise TurnRefused(AgentError.TOO_MANY_KNOWLEDGE_BASES, values={"max_count": str(TURN_KNOWLEDGE_BASES_MAX)})
-    try:
-        attached = {UUID(str(file_id)) for file_id in file_ids or ()}
-    except ValueError:
-        raise TurnRefused(AgentError.ATTACHMENT_NOT_AVAILABLE) from None
+    attached = prompt_file_ids(file_ids)
     if (too_many := attachment_count_refusal(attached)) is not None:
         raise too_many
     options = TurnOptions(
         model=model,
         thinking_effort=thinking_effort,
         knowledge_base_ids=knowledge_base_ids,
-        file_ids=list(attached),
+        file_ids=attached,
         language=language or current_language(),
         trace_context=trace_context(),
     )
@@ -897,12 +918,13 @@ async def _persist_prompt(
     conv_service: Any,
     conversation_id: str | None,
     user_message: str,
-    file_ids: list[Any],
+    file_ids: list[UUID],
 {%- if websocket_auth_jwt %}
     user: Any,
 {%- endif %}
-) -> None:
-    """Store the user's message of a turn in its conversation, with the files it links."""
+) -> list[UUID]:
+    """Store the user's message of a turn in its conversation, with the files it links: their
+    ids (Keelstone, #156)."""
     user_msg = await conv_service.add_message(
         UUID(conversation_id),
         MessageCreate(role="user", content=user_message),
@@ -912,29 +934,29 @@ async def _persist_prompt(
     )
     if file_ids:
         try:
-            await conv_service.link_files_to_message(user_msg.id, file_ids)
+            return await conv_service.link_files_to_message(user_msg.id, file_ids)
         except Exception as e:
             logger.warning("Failed to link files: %s", e)
+    return []
 {%- if use_jwt %}
 
 
-def attachment_count_refusal(file_ids: set[Any]) -> "TurnRefused | None":
+def attachment_count_refusal(file_ids: list[UUID]) -> "TurnRefused | None":
     """Keelstone (#156): the refusal of a prompt that names more than TURN_ATTACHMENTS_MAX files
-    (``file_ids``, without repeats): the one rule of both paths, checked before anything is
+    (``file_ids``, from ``prompt_file_ids``): the one rule of both paths, checked before anything is
     read or written."""
     if len(file_ids) <= TURN_ATTACHMENTS_MAX:
         return None
     return TurnRefused(AgentError.TOO_MANY_ATTACHMENTS, values={"max_count": str(TURN_ATTACHMENTS_MAX)})
 
 
-async def attachment_bytes_refusal(db: Any, file_ids: list[Any]) -> "TurnRefused | None":
+async def attachment_bytes_refusal(db: Any, file_ids: list[UUID]) -> "TurnRefused | None":
     """Keelstone (#156): the refusal of a prompt whose files hold more than
     TURN_ATTACHMENTS_MAX_BYTES together, in the session of its admission and before anything is
     written: the one rule of both paths (``persist_user_turn``, ``admit_chat_turn``). It sums the
     files among ``file_ids`` that the principal of ``db`` reads (row level security), every one
-    the turn could read; an id that is not one names no file."""
-    ids = [UUID(str(file_id)) for file_id in file_ids if _is_uuid(file_id)] if isinstance(file_ids, list) else []
-    if await chat_file_repo.sum_size(db, ids) <= TURN_ATTACHMENTS_MAX_BYTES:
+    the turn could read (``file_ids``, from ``prompt_file_ids``)."""
+    if await chat_file_repo.sum_size(db, file_ids) <= TURN_ATTACHMENTS_MAX_BYTES:
         return None
     return TurnRefused(AgentError.TOO_MANY_ATTACHMENT_BYTES, values={"max_mb": str(TURN_ATTACHMENTS_MAX_MB)})
 {%- endif %}

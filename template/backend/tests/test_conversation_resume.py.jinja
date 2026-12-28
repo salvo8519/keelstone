@@ -90,7 +90,7 @@ async def _turn(
 {%- endif %}
         patch(
             "app.services.agent_session.persist_user_turn",
-            AsyncMock(return_value=(conversation_id, newly_created, None)),
+            AsyncMock(return_value=(conversation_id, newly_created, None, [])),
         ),
         patch(
             "app.services.agent_session.load_conversation_history",

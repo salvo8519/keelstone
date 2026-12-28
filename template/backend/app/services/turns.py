@@ -152,7 +152,7 @@ async def admit_prompt(
     if admitted.refusal is None and not admitted.replayed:
         prompt = await conversation_repo.create_message(db, conversation_id=conversation_id, role="user", content=content)
         attached = options.file_ids if options is not None else []
-        if attached and await chat_file_repo.link_to_message(db, message_id=prompt.id, file_ids=attached) != len(attached):
+        if attached and len(await chat_file_repo.link_to_message(db, message_id=prompt.id, file_ids=attached)) != len(attached):
             raise AttachmentRefused
     return admitted
 

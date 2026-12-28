@@ -8,7 +8,6 @@ from sqlalchemy import func, select, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.chat_file import ChatFile
-from app.db.results import affected_rows
 
 
 async def sum_size_for_user(db: AsyncSession, user_id: UUID) -> int:
@@ -43,24 +42,25 @@ async def sum_size(db: AsyncSession, file_ids: Iterable[UUID]) -> int:
     return int(result.scalar_one())
 
 
-async def link_to_message(db: AsyncSession, *, message_id: UUID, file_ids: Iterable[UUID]) -> int:
+async def link_to_message(db: AsyncSession, *, message_id: UUID, file_ids: Iterable[UUID]) -> list[UUID]:
     """Link multiple chat files to a message by setting message_id on each.
 
-    Keelstone (#156): the number of files linked. A file stays with its message: only one not
+    Keelstone (#156): the ids of the files linked. A file stays with its message: only one not
     attached yet is linked, here and by row level security (``_LINKABLE_FILE`` in
     app/db/tenancy.py), which also links only the principal's own files, uploaded where it acts,
     to a message it may write. Fewer than asked means another person's file, one of another
     organization, one already attached (to reuse it, the user uploads it again), or none."""
     ids = list(file_ids)
     if not ids:
-        return 0
+        return []
     result = await db.execute(
         sql_update(ChatFile)
         .where(ChatFile.id.in_(ids), ChatFile.message_id.is_(None))
         .values(message_id=message_id)
+        .returning(ChatFile.id)
     )
     await db.flush()
-    return affected_rows(result)
+    return list(result.scalars())
 
 
 async def create(

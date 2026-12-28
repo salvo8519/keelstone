@@ -223,7 +223,7 @@ class AgentSession:
 
 {%- if use_database %}
         try:
-            self.current_conversation_id, newly_created, organization_id = await persist_user_turn(
+            self.current_conversation_id, newly_created, organization_id, file_ids = await persist_user_turn(
     {%- if websocket_auth_jwt %}
                 self.user,
     {%- endif %}
@@ -971,7 +971,7 @@ class AgentSession:
 
 {%- if use_database %}
         try:
-            self.current_conversation_id, newly_created, organization_id = await persist_user_turn(
+            self.current_conversation_id, newly_created, organization_id, file_ids = await persist_user_turn(
     {%- if websocket_auth_jwt %}
                 self.user,
     {%- endif %}
@@ -1400,7 +1400,7 @@ class AgentSession:
 
 {%- if use_database %}
         try:
-            self.current_conversation_id, newly_created, organization_id = await persist_user_turn(
+            self.current_conversation_id, newly_created, organization_id, file_ids = await persist_user_turn(
     {%- if websocket_auth_jwt %}
                 self.user,
     {%- endif %}
@@ -1935,7 +1935,7 @@ class AgentSession:
 
 {%- if use_database %}
         try:
-            self.current_conversation_id, newly_created, organization_id = await persist_user_turn(
+            self.current_conversation_id, newly_created, organization_id, file_ids = await persist_user_turn(
     {%- if websocket_auth_jwt %}
                 self.user,
     {%- endif %}
@@ -2430,7 +2430,7 @@ class AgentSession:
 
 {%- if use_database %}
         try:
-            self.current_conversation_id, newly_created, organization_id = await persist_user_turn(
+            self.current_conversation_id, newly_created, organization_id, file_ids = await persist_user_turn(
     {%- if websocket_auth_jwt %}
                 self.user,
     {%- endif %}

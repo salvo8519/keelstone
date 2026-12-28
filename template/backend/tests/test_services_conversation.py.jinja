@@ -885,8 +885,10 @@ class TestConversationServiceLinkFiles:
              patch("sqlalchemy.update") as mock_sa_update:
             mock_chat_file.id.in_ = MagicMock()
             mock_sa_update.return_value.where.return_value.values.return_value = "stmt"
+            linked = [uuid4()]
+            service.db.execute.return_value = MagicMock(scalars=MagicMock(return_value=iter(linked)))
 
-            await service.link_files_to_message(msg_id, file_ids)
+            assert await service.link_files_to_message(msg_id, file_ids) == linked
 
             service.db.execute.assert_called_once()
             service.db.flush.assert_called_once()
