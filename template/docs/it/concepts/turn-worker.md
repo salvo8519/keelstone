@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: 95e68361f996
+source_hash: 57a485e2df84
 ---
 # Worker dei turni
 
@@ -160,7 +160,12 @@ Il worker esegue l'agente del progetto, `app/agents/turn_agent.py`.
 - **Strumenti e database.** Uno strumento dell'agente legge e scrive PostgreSQL solo attraverso
   `ctx.deps.sessions`, le sessioni del segmento. Il worker le chiude con il segmento, quindi
   uno strumento di un turno scaduto o fermato non scrive nulla. Uno strumento che apre una
-  connessione propria è fuori da questa garanzia: non scriverne.
+  connessione propria è fuori da questa garanzia: non scriverne. Un evento AG-UI che chiude o
+  fa fallire un run viene scartato dal risultato di uno strumento, quindi uno strumento non
+  può chiudere il turno.
+- **Modelli.** Un turno esegue solo un modello di `AI_AVAILABLE_MODELS`, o `AI_MODEL` quando
+  non ne nomina nessuno. Un turno salvato con un altro modello, per esempio uno ritirato nel
+  frattempo, fallisce con `turn_failed`.
 - **Non ancora.** Dal worker l'agente non può fare una domanda all'utente, e non legge gli
   allegati di un prompt. La route WebSocket esegue ancora i propri turni finché non ammette
   quelli durevoli.

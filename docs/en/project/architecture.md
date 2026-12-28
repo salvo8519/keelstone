@@ -123,8 +123,13 @@ AI since #130; for the other frameworks `no_agent`, which fails a claimed turn w
   `TurnOptions`, and the agent tells the worker the model that ran (`ran_model`), stored on
   the message. A tool reads and writes PostgreSQL only through `ctx.deps.sessions`, which end
   with the segment, so a tool of a turn that timed out writes nothing; a tool that opens a
-  connection of its own is outside that guarantee, which is why the memory capability, the
-  MCP toolsets and deep research (not rendered today) are not given to a turn. `ask_user`
+  connection of its own is outside that guarantee, and so are the memory capability, the MCP
+  toolsets and deep research: no answer renders them with the turn agent (a render test of
+  `tests/test_render.py` fails if one does), and none is given to a turn. A run event or a
+  provider signature (`REASONING_ENCRYPTED_VALUE`) that a tool result passes through is
+  dropped, so a tool cannot end or fail the run. The model of `TurnOptions` is one of
+  `AI_AVAILABLE_MODELS` (`model_offered` in `app/core/turns.py`, the rule of the WebSocket
+  route too): admission refuses another, and the worker fails a turn stored with one. `ask_user`
   answers that no one can be asked until durable waits. The stored expectation of the events
   is `tests/data/pydantic_ai_turn_events.json`. The WebSocket route still runs its own turns
   until it admits durable ones (#132).

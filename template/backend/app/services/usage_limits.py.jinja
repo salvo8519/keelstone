@@ -19,7 +19,6 @@ budget those calls use up, and a turn running when the budget is reached finishe
 decisions).
 """
 
-import json
 import logging
 import math
 from dataclasses import dataclass
@@ -142,7 +141,8 @@ async def admit_turn(
         conversation=conversation_id,
         idempotency=idempotency_key,
         body_hash=request_hash,
-        turn_options=json.dumps((options or TurnOptions()).model_dump(mode="json")),
+        # Validated again: options built without validation (``model_construct``) are refused too.
+        turn_options=TurnOptions.model_validate((options or TurnOptions()).model_dump()).model_dump_json(),
         **admission_limits(),
     )
     if row.refusal is None:

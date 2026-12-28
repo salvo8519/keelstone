@@ -15,6 +15,7 @@ from typing import Any
 
 import asyncpg
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
@@ -46,8 +47,10 @@ IN_FORCE = [(None, 2, 9), (3, 2, 9), (5, 2, 4)]
 WRITTEN = ("messages", "agent_turns", "agent_turn_data", "turn_starts")
 REQUEST = ("conversation", "idempotency", "body_hash", "turn_options")
 # The options of the turns admitted here, with every type a stored option has.
+OFFERED = (settings.AI_AVAILABLE_MODELS or [None])[0]  # none offered by an OpenAI-compatible endpoint
+NOT_OFFERED = "not-offered:any-model"
 OPTIONS = TurnOptions(
-    model="m", thinking_effort="high", knowledge_base_ids=[uuid.uuid4()], trace_context={"traceparent": "00-0-0-00"}
+    model=OFFERED, thinking_effort="high", knowledge_base_ids=[uuid.uuid4()], trace_context={"traceparent": "00-0-0-00"}
 )
 
 
@@ -157,6 +160,22 @@ async def world() -> AsyncIterator[World]:
             await session.commit()
         owner, member, outsider = (Principal(user_id=user, organization_id=orgs[0]) for user in users)
         yield World(db, orgs[0], owner, member, orgs[1], replace(outsider, organization_id=orgs[1]))
+
+
+async def test_a_model_the_deployment_does_not_offer_is_never_admitted(world: World) -> None:
+    """The rule of the WebSocket route (``turn_options_problem``) holds for a durable turn: a model
+    outside ``AI_AVAILABLE_MODELS`` is refused as an option, and admission writes nothing for one
+    that skipped the check."""
+    with pytest.raises(ValidationError):
+        TurnOptions(model=NOT_OFFERED)
+    chat = await world.conversation(world.owner)
+    with acting_as(world.owner):
+        async with world.db.app() as session:
+            with pytest.raises(ValidationError):
+                await usage_limits.admit_turn(
+                    session, conversation_id=chat, options=TurnOptions.model_construct(model=NOT_OFFERED)
+                )
+    assert [await world.count(table) for table in WRITTEN] == [0] * len(WRITTEN)
 
 
 async def test_the_prompt_the_turn_its_start_and_the_notification_commit_together_or_not_at_all(world: World) -> None:

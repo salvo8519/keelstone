@@ -38,7 +38,7 @@ from app.core.config import THINKING_EFFORTS, settings
 from app.db.results import refused_by_database
 from app.core.i18n import N_, gettext
 from app.core.telemetry_context import agent_turn, bind as bind_telemetry, current as telemetry
-from app.core.turns import AdmissionRefusal, TurnErrorCode
+from app.core.turns import AdmissionRefusal, TurnErrorCode, model_offered
 
 {%- if use_database %}
 from app.api.deps import get_conversation_service
@@ -195,7 +195,7 @@ def turn_options_problem(data: dict[str, Any]) -> AgentError | None:
     to the provider, so a user could run models the deployment does not offer (and pay for).
     """
     model = data.get("model")
-    if model is not None and model not in settings.AI_AVAILABLE_MODELS:
+    if not model_offered(model):
         return AgentError.MODEL_NOT_AVAILABLE
     effort = data.get("thinking_effort")
     if effort is not None and effort not in THINKING_EFFORTS:

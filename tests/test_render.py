@@ -235,10 +235,13 @@ def test_pydantic_deep_keeps_its_history_tests(render: Render) -> None:
     assert not (render(answers("defaults")) / test_file).exists()
 
 
+# What the assistant of a project renders with the memory, the MCP client or deep research.
+TURN_AGENT_ABSENT = ("memory_capability", "extra_toolsets", "deep_research")
 TURN_AGENT_TESTS = (
     "test_recorded_responses_become_the_expected_events_the_stored_answer_and_its_usage",
     "test_a_failed_segment_stores_an_incomplete_message_that_the_next_turn_does_not_send",
     "test_a_tool_of_a_turn_that_timed_out_writes_nothing",
+    "test_a_tool_cannot_end_the_run_or_publish_a_provider_signature",
     "test_a_whole_pydantic_ai_turn_leaves_no_content_in_its_logs_or_its_spans",
 )
 
@@ -258,6 +261,13 @@ def test_the_agent_of_the_turn_worker_follows_the_framework(render: Render, fram
     expectation = backend / "tests" / "data" / "pydantic_ai_turn_events.json"
     if framework == "pydantic_ai":
         assert "class TurnEventStream(AGUIEventStream" in source and "no_agent" not in source
+        # A capability that writes outside the sessions of a segment (the memory pool) or opens
+        # connections of its own (MCP, deep research) is not rendered with turns on the worker:
+        # enabling one needs a decision first (the docstring of turn_agent.py).
+        assistant = (backend / "app" / "agents" / "assistant.py").read_text(encoding="utf-8")
+        rendered = [name for name in TURN_AGENT_ABSENT if name in assistant]
+        assert rendered == [], f"rendered with Pydantic AI on the turn worker: {rendered}"
+        assert not (backend / "app" / "db" / "memory_pool.py").exists()
         written = tests.read_text(encoding="utf-8")
         assert [name for name in TURN_AGENT_TESTS if f"def {name}(" not in written] == []
         assert json.loads(expectation.read_text(encoding="utf-8"))[0]["type"] == "RUN_STARTED"

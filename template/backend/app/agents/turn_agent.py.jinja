@@ -15,22 +15,30 @@ assistant (app/agents/assistant.py) for one segment of a turn and yields its AG-
   the complete messages of the conversation, the last of which is the prompt of the turn. An
   incomplete message is never among them. Attachments of a prompt are not read yet (#132).
 - **Options.** The model, the thinking effort, the knowledge bases and the language are those
-  the turn was admitted with (``TurnOptions``); the worker is told the model that ran.
+  the turn was admitted with (``TurnOptions``, whose model is one of ``AI_AVAILABLE_MODELS``);
+  the worker is told the model that ran.
 - **Tools and PostgreSQL.** A tool reads and writes PostgreSQL only through
   ``ctx.deps.sessions``, the sessions of the segment: when the segment ends the worker
   invalidates their connections, so a tool of a turn that timed out or was stopped writes
-  nothing. A tool that opens a connection of its own is outside that guarantee. The memory
-  capability of the assistant writes through a pool of its own (app/db/memory_pool.py): it is
-  not rendered today, and it is not given to a turn here; it needs a decision of its own
-  before it runs on the worker. The same holds for the MCP toolsets and deep research.
+  nothing. A tool that opens a connection of its own is outside that guarantee. So are the
+  memory capability of the assistant, which writes through a pool of its own
+  (app/db/memory_pool.py), the MCP toolsets and deep research, which open connections of their
+  own: no answer of the template renders them with this module (a render test of the template
+  fails if one does), and none is given to a turn here. Each needs a decision before it runs on
+  the worker.
+- **Events a tool returns.** The library passes the AG-UI events of a tool result through
+  (``ToolReturn`` metadata, custom events); a run event among them is dropped, so a tool cannot
+  end or fail the run. The provider's signature of a thinking or a tool call
+  (``REASONING_ENCRYPTED_VALUE``) is dropped too: the server rebuilds the history.
 - **Questions.** ``ask_user`` answers that no one can be asked until durable waits (slice 9).
 - **Usage** is metered by the model (app/agents/usage.py) under the turn the worker meters.
 """
 
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass, field
+from typing import Any
 
-from ag_ui.core import BaseEvent
+from ag_ui.core import BaseEvent, EventType
 from pydantic_ai.exceptions import RunCancelled
 from pydantic_ai.ui.ag_ui import AGUIEventStream
 
@@ -45,6 +53,12 @@ from app.services.agent import resolve_kb_collections
 from app.worker.turn_worker import TurnContext
 
 
+# Never written by the stream of a turn, but for its own start (``TurnEventStream``).
+WITHHELD_EVENTS = frozenset(
+    {EventType.RUN_STARTED, EventType.RUN_FINISHED, EventType.RUN_ERROR, EventType.REASONING_ENCRYPTED_VALUE}
+)
+
+
 @dataclass
 class TurnEventStream(AGUIEventStream[Deps, str]):
     """The AG-UI events of one segment, without the end of its run."""
@@ -53,9 +67,23 @@ class TurnEventStream(AGUIEventStream[Deps, str]):
     # The error that ended the run, for the caller to raise once the stream has closed.
     error: Exception | None = field(default=None, init=False)
 
+    # The start of the run, the one run event of the stream (``transform_stream``).
+    _started: BaseEvent | None = field(default=None, init=False, repr=False)
+
+    async def transform_stream(self, *args: Any, **kwargs: Any) -> AsyncIterator[BaseEvent]:
+        """The library's events, less those this stream does not let through: a run event other
+        than its own start, which a tool can return as an AG-UI event (``ToolReturn`` metadata, a
+        custom event) to end or fail the run in the middle of it, and the provider's signature of
+        a thinking or a tool call, which no client needs: the server rebuilds the history."""
+        async for event in super().transform_stream(*args, **kwargs):
+            if event.type in WITHHELD_EVENTS and event is not self._started:
+                continue
+            yield event
+
     async def before_stream(self) -> AsyncIterator[BaseEvent]:
         started = self.turn.run_started()
         started.timestamp = self._get_timestamp()
+        self._started = started
         yield started
 
     async def on_error(self, error: Exception) -> AsyncIterator[BaseEvent]:

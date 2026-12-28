@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: 5b3d7edccc1c
+source_hash: b024297a2373
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -133,8 +133,14 @@ dalla #131 (`docs/it/concepts/turn-worker.md` di un progetto generato).
   l'agente dice al worker quale modello ha girato (`ran_model`), salvato sul messaggio. Uno
   strumento legge e scrive PostgreSQL solo attraverso `ctx.deps.sessions`, che finiscono con
   il segmento, quindi uno strumento di un turno scaduto non scrive nulla; uno strumento che
-  apre una connessione propria è fuori da questa garanzia, ed è per questo che la capacità di
-  memoria, i toolset MCP e la deep research (oggi non generati) non vengono dati a un turno.
+  apre una connessione propria è fuori da questa garanzia, e lo sono anche la capacità di
+  memoria, i toolset MCP e la deep research: nessuna risposta li genera insieme all'agente dei
+  turni (un test di render di `tests/test_render.py` fallisce se accade), e nessuno viene dato
+  a un turno. Un evento di run o una firma del provider (`REASONING_ENCRYPTED_VALUE`) che il
+  risultato di uno strumento fa passare viene scartato, quindi uno strumento non può chiudere
+  né far fallire il run. Il modello di `TurnOptions` è uno di `AI_AVAILABLE_MODELS`
+  (`model_offered` in `app/core/turns.py`, la stessa regola della route WebSocket):
+  l'ammissione rifiuta un altro modello, e il worker fa fallire un turno salvato con uno.
   `ask_user` risponde che non si può chiedere a nessuno fino alle attese durevoli.
   L'aspettativa salvata degli eventi è `tests/data/pydantic_ai_turn_events.json`. La route
   WebSocket esegue ancora i propri turni finché non ammette quelli durevoli (#132).

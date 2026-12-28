@@ -976,7 +976,8 @@ async def test_the_answer_is_stored_with_its_thinking_and_its_tool_calls(stage: 
     with its result. A failed segment stores the same as an incomplete message."""
     user, organization = await stage.member("a")
     completed, failed = [await stage.admit(organization, user) for _ in range(2)]
-    options = json.dumps({"model": "model-of-the-turn", "a key of a later version": 1})
+    model = (settings.AI_AVAILABLE_MODELS or [None])[0]  # the model chosen for the turn
+    options = json.dumps({"model": model, "a key of a later version": 1})
     await stage.sql("UPDATE agent_turn_data SET options = CAST(:o AS jsonb) WHERE turn_id = :t", o=options, t=completed)
 
     async def fail_the_second(turn: TurnContext) -> None:
@@ -1007,7 +1008,7 @@ async def test_the_answer_is_stored_with_its_thinking_and_its_tool_calls(stage: 
     thinking = "First, the sources.\n\nThen the answer."
     calls = [("search_documents", {"query": "returns"}, "returns-policy.md: 30 days", "completed"), ("never_returned", {}, "", "failed")]
     expected = {
-        completed: ("Hello, world", thinking, "ran-model-of-the-turn", "complete"),
+        completed: ("Hello, world", thinking, f"ran-{model}", "complete"),
         failed: ("Hello, ", thinking, None, "incomplete"),  # its agent named no model
     }
     for turn, stored in expected.items():
@@ -1036,10 +1037,15 @@ async def test_a_segment_that_only_called_tools_stores_them_and_one_that_said_no
     assert await stage.messages(tools_only) == [("assistant", "", "incomplete")]
 
 
-async def test_options_that_cannot_be_read_fail_the_turn_before_its_agent(stage: Stage) -> None:
+@pytest.mark.parametrize(
+    "options", ['{"model": ["not", "a", "name"]}', '{"model": "not-offered:any-model"}'], ids=["unreadable", "not offered"]
+)
+async def test_options_that_cannot_be_read_fail_the_turn_before_its_agent(stage: Stage, options: str) -> None:
+    """Options that are not a ``TurnOptions``, or name a model outside ``AI_AVAILABLE_MODELS``
+    (stored before the model was withdrawn, or by a writer that skipped admission)."""
     user, organization = await stage.member("a")
     turn = await stage.admit(organization, user)
-    await stage.sql("""UPDATE agent_turn_data SET options = '{"model": ["not", "a", "name"]}' WHERE turn_id = :t""", t=turn)
+    await stage.sql("UPDATE agent_turn_data SET options = CAST(:o AS jsonb) WHERE turn_id = :t", o=options, t=turn)
     agent = ScriptedAgent(said("never"))
     async with stage.running(stage.worker(agent)):
         assert outcome(await stage.ended(turn)) == ("failed", "turn_failed")
