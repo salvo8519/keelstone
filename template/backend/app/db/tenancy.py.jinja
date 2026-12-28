@@ -86,10 +86,10 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.api_keys import ISSUE_CLOCK_TOLERANCE, MAX_KEY_LIFETIME_DAYS
 from app.core.api_keys import Scope as KeyScope
+from app.core.config import settings
 from app.core.turns import (
     ADMISSION_LOCK,
     ADMISSION_LOCK_TIMEOUT,
-    EVENTS_RETENTION_SECONDS,
     IDEMPOTENCY_KEY_HOURS,
     TRANSITIONS,
     TURN_KEYS_REMOVAL,
@@ -98,6 +98,7 @@ from app.core.turns import (
     MessageStatus,
     TurnErrorCode,
     TurnStatus,
+    keys_lifetime_seconds,
 )
 from app.core.usage_limits import EXHAUSTED, window_start_sql
 from app.db.models.api_key import KEY_EXPIRY_CONSTRAINT, usable_key_sql
@@ -192,13 +193,17 @@ TURN_KEYS_FUNCTION = "queue_turn_keys_removal()"
 
 def turn_keys_alive_sql(alias: str = "") -> str:
     """Keelstone (0006, #137): the keys of a turn's event log may still exist. The turn is not
-    terminal, or it ended within the retention of the keys. ``alias`` is the table alias with its
-    dot, or "". The one rule of the trigger of deleted turns and of the turns a purge keeps
-    (``agent_turn_repo.with_keys``)."""
-    return (
-        f"({alias}finished_at IS NULL"
-        f" OR {alias}finished_at > now() - make_interval(secs => {EVENTS_RETENTION_SECONDS}))"
-    )
+    terminal, or it ended within the longest life of its keys: the expiry of a running segment
+    with the whole time budget (``keys_lifetime_seconds``), which the keys keep when the final
+    write to Redis failed (security review of #153), and which a write after the end of the turn
+    cannot reach. ``alias`` is the table alias with its dot, or "". The one rule of the trigger of
+    deleted turns and of the turns a purge keeps (``agent_turn_repo.with_keys``).
+
+    The trigger takes the window of the time budget in force when the migrations ran: a budget
+    raised later is covered once a migration writes the rules of agent_turns again; until then
+    the keys of a turn deleted beyond the old window expire by themselves."""
+    lifetime = keys_lifetime_seconds(settings.AGENT_TURN_TIME_BUDGET_SECONDS)
+    return f"({alias}finished_at IS NULL OR {alias}finished_at > now() - make_interval(secs => {lifetime}))"
 # Keelstone (block C, #70, k0025): the trigger that lets only an owner loosen the maximum age of
 # an organization's API keys (raise or remove it; app/core/api_keys.py, ``loosens``); an
 # administrator may tighten it. The system (no acting user) is not limited. Its function, dropped
@@ -1014,6 +1019,17 @@ def definer_clause(schema: str, volatility: str = "STABLE", language: str = "sql
     return f'LANGUAGE {language} {volatility} SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp'
 
 
+def plpgsql_definer_clause(schema: str) -> str:
+    """The clause of the definer functions written in PL/pgSQL, which change rows."""
+    return definer_clause(schema, "VOLATILE", "plpgsql")
+
+
+def _in_schema(schema: str, table: str) -> str:
+    """``table`` of the application's schema, never a temporary table of the caller (pg_temp is
+    on the search path of the definer functions; issue #88, third review)."""
+    return f'"{schema}".{table}'
+
+
 def _functions(schema: str) -> list[str]:
     """Functions the policies use. SECURITY DEFINER ones run as the owner, so they read the
     membership and share tables without recursing into those tables' own policies."""
@@ -1023,13 +1039,10 @@ def _functions(schema: str) -> list[str]:
         f" WHERE m.organization_id = org AND m.user_id = {S}.current_user_id())"
     )
     definer = definer_clause(schema)
-    # The clause of the definer functions written in PL/pgSQL, which change rows.
-    definer_plpgsql = definer_clause(schema, "VOLATILE", "plpgsql")
+    definer_plpgsql = plpgsql_definer_clause(schema)
 
     def _t(table: str) -> str:
-        """``table`` of the application's schema, never a temporary table of the caller
-        (pg_temp is on the search path of the definer functions; issue #88, third review)."""
-        return f'"{schema}".{table}'
+        return _in_schema(schema, table)
 
     # Keelstone (#88): the project tables are absent unless the pydantic_deep answer has them; the
     # name is qualified, or a temporary table of the caller named projects would be found.
@@ -1880,9 +1893,9 @@ def _turn_trigger_statements(schema: str) -> list[str]:
             # TURN_KEYS_TRIGGER: one event per statement, naming each turn with its organization
             # (the namespace of its keys); the worker removes the keys once the deletion is
             # committed, and a rollback queues nothing (app/services/turn_deletion.py).
-            f"""CREATE OR REPLACE FUNCTION {keys} RETURNS trigger {definer_clause(schema, "VOLATILE", "plpgsql")} AS
+            f"""CREATE OR REPLACE FUNCTION {keys} RETURNS trigger {plpgsql_definer_clause(schema)} AS
             $$ BEGIN
-                INSERT INTO "{schema}".outbox_events (id, kind, payload, idempotency_key)
+                INSERT INTO {_in_schema(schema, 'outbox_events')} (id, kind, payload, idempotency_key)
                 SELECT gen_random_uuid(), '{TURN_KEYS_REMOVAL}',
                        jsonb_build_object('turns', jsonb_agg(jsonb_build_array(g.organization_id, g.id) ORDER BY g.id)),
                        '{TURN_KEYS_REMOVAL}:' || gen_random_uuid()

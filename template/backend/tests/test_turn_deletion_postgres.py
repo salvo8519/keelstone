@@ -17,7 +17,7 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import astuple, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -26,7 +26,14 @@ from sqlalchemy.exc import DBAPIError
 
 from app.core.api_keys import Scope
 from app.core.config import settings
-from app.core.turns import TURN_KEYS_REMOVAL, TURN_RETENTION_BATCH, TurnErrorCode, TurnStatus
+from app.core.turns import (
+    EVENTS_RETENTION_SECONDS,
+    TURN_KEYS_REMOVAL,
+    TURN_RETENTION_BATCH,
+    TurnErrorCode,
+    TurnStatus,
+    keys_lifetime_seconds,
+)
 from app.db.base import Base
 from app.db.session import _managed_session
 from app.db.tenancy import (
@@ -39,7 +46,7 @@ from app.db.tenancy import (
 from app.repositories import agent_turn_repo, api_key_repo, conversation_repo
 from app.services import account_deletion, organization_deletion, outbox, turn_deletion, usage_metering
 from app.services.conversation import ConversationService
-from app.services.turn_events import turn_keys
+from app.services.turn_events import TurnEventWriter, WriteRefusal, turn_keys
 from tests import test_turn_worker_postgres as worker_tests
 from tests.fakes import ScriptedAgent
 from tests.postgres import acting_as
@@ -411,6 +418,47 @@ async def test_a_deleted_conversation_leaves_no_turn_and_no_key(stage: Stage) ->
     assert [event.payload for event in queued] == [{"turns": [[str(organization), str(turn)]]}]
     assert await delivered(stage) == (1, 0)
     assert await keys_of(stage, organization) == set()
+
+
+async def test_a_turn_whose_final_write_failed_is_named_while_its_keys_may_live(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The final write to Redis failed (security review of #153): the keys keep the expiry of the
+    running segment, longer than the retention of the event log. A conversation deleted in that
+    gap still names its turn; one deleted once the keys cannot live any more does not. The
+    retention step, at one day at least, stays well outside the window."""
+    user, organization = await stage.member("a")
+    write = TurnEventWriter._run
+
+    async def final_fails(writer: TurnEventWriter, mode: str, payload: str, **options: Any) -> Any:
+        return WriteRefusal.UNAVAILABLE if mode == "final" else await write(writer, mode, payload, **options)
+
+    monkeypatch.setattr(TurnEventWriter, "_run", final_fails)
+    worker = stage.worker(ScriptedAgent(said("an answer")))
+    async with stage.running(worker):
+        in_gap = await stage.prompt(organization, user)
+        await stage.ended(in_gap)
+        expired = await stage.prompt(organization, user)
+        await stage.ended(expired)
+    window = keys_lifetime_seconds(settings.AGENT_TURN_TIME_BUDGET_SECONDS)
+    for turn in (in_gap, expired):
+        assert (await stage.state(turn)).status == TurnStatus.COMPLETED.value
+        assert EVENTS_RETENTION_SECONDS < await stage.redis.ttl(turn_keys(organization, turn).events) <= window
+    for turn, age in ((in_gap, EVENTS_RETENTION_SECONDS + 60), (expired, window + 60)):
+        await stage.sql(
+            "UPDATE agent_turns SET finished_at = now() - make_interval(secs => :s) WHERE id = :t", s=age, t=turn
+        )
+        conversation = (await stage.state(turn)).conversation_id
+        with acting_as(Principal(user_id=user, organization_id=organization)):
+            async with _managed_session(stage.db.app) as session:
+                await ConversationService(session).delete_conversation(conversation, user_id=user)
+
+    queued = await stage.sql("SELECT payload FROM outbox_events WHERE kind = :k", k=TURN_KEYS_REMOVAL)
+    assert [event.payload for event in queued] == [{"turns": [[str(organization), str(in_gap)]]}]
+    assert await delivered(stage) == (1, 0)
+    assert await keys_of(stage, organization) == {f":turn:{expired}}}:{name}" for name in ("events", "owner", "seq")}
+    minimum = next(rule.ge for rule in type(settings).model_fields["AGENT_TURN_RETENTION_DAYS"].metadata if hasattr(rule, "ge"))
+    assert window * 10 < timedelta(days=minimum).total_seconds(), "the retention step never meets a turn with keys"
 
 
 async def test_the_retention_deletes_old_terminal_turns_and_keeps_their_messages(stage: Stage) -> None:

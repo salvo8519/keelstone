@@ -6,6 +6,7 @@ fenced writes (app/repositories/agent_turn.py), the turn worker (app/worker/turn
 the events of the agent read them here.
 """
 
+import math
 from enum import StrEnum
 
 
@@ -116,6 +117,17 @@ class MessageStatus(StrEnum):
 # The keys of a turn's event log (app/services/turn_events.py) expire as a whole this long after
 # a wait or a terminal state (0006, Retention).
 EVENTS_RETENTION_SECONDS = 15 * 60
+# Added to the time budget in the safety expiry of a running segment (lease and sweep delays).
+KEYS_EXPIRY_MARGIN_SECONDS = 120
+
+
+def keys_lifetime_seconds(budget_seconds: float) -> int:
+    """How long the keys of a running segment that may run ``budget_seconds`` live after a write:
+    the expiry every write of the segment sets, until its final write sets
+    ``EVENTS_RETENTION_SECONDS``. The one rule of the event log (``TurnEventWriter``) and of the
+    turns whose keys may still exist (``turn_keys_alive_sql`` in app/db/tenancy.py), which with
+    the whole time budget covers a turn whose final write failed."""
+    return math.ceil(budget_seconds) + KEYS_EXPIRY_MARGIN_SECONDS + EVENTS_RETENTION_SECONDS
 # The outbox event that removes the keys of turns from Redis once a deletion is committed
 # (app/services/turn_deletion.py): written by the deletion of an organization and the purge of an
 # account, and by the trigger of deleted turns (``TURN_KEYS_TRIGGER`` in app/db/tenancy.py).

@@ -52,15 +52,13 @@ import redis.exceptions
 from ag_ui.core import BaseEvent, CustomEvent, EventType
 from redis import asyncio as aioredis
 
-from app.core.turns import EVENTS_RETENTION_SECONDS
+from app.core.turns import EVENTS_RETENTION_SECONDS, keys_lifetime_seconds
 
 logger = logging.getLogger(__name__)
 
 KEY_PREFIX = "agent:{{{organization}:turn:{turn}}}:"
 # How many keys one step of the scan of an organization's keys asks the server for.
 SCAN_COUNT = 500
-# Added to the time budget in the safety expiry of a running segment (lease and sweep delays).
-KEYS_EXPIRY_MARGIN_SECONDS = 120
 # At most this many delta flushes a second; the batching interval follows from it.
 DELTA_FLUSH_PER_SECOND = 20
 DELTA_FLUSH_SECONDS = 1 / DELTA_FLUSH_PER_SECOND
@@ -267,7 +265,7 @@ class TurnEventWriter:
         self._keys = keys
         self._token = token
         self._clock = clock
-        self._expiry = KEYS_EXPIRY_MARGIN_SECONDS + EVENTS_RETENTION_SECONDS
+        self._expiry = keys_lifetime_seconds(0)
         self._batcher = DeltaBatcher()
         self._lock = asyncio.Lock()
         self._timer: asyncio.Task[None] | None = None
@@ -288,9 +286,7 @@ class TurnEventWriter:
     async def start(self, last_seq: int, budget_seconds: float) -> WriteRefusal | None:
         """Take the keys for a segment that may run ``budget_seconds``; after an expiry the
         numbers continue from ``last_seq``, the last number of the turn row."""
-        self._expiry = (
-            math.ceil(budget_seconds) + KEYS_EXPIRY_MARGIN_SECONDS + EVENTS_RETENTION_SECONDS
-        )
+        self._expiry = keys_lifetime_seconds(budget_seconds)
         async with self._lock:
             try:
                 self._record(await self._run("start", "", first=last_seq))
