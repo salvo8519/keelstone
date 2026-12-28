@@ -63,6 +63,10 @@ names this principle "organization segregation". It has these consequences:
   only, so a member suspended or removed from the organization, its uploader included, no longer
   reads it. The uploader of a personal file attached before this rule still reads its content
   with the message.
+- A file stays with the message it is attached to. Its uploader links it only while it is
+  attached to no message, and only to a message of a conversation they may write; an attached
+  file is neither moved, nor detached, nor deleted by them, and goes with its message. To reuse
+  it, the user uploads it again.
 - A project of the `pydantic_deep` answer belongs to the organization it is created in. Its
   owner and its project members reach it there only, as members in force of that organization,
   and only members of that organization become project members (`400` otherwise). A project role

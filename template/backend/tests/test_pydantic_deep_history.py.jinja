@@ -94,7 +94,7 @@ async def _turn(
 {%- if use_database %}
         patch(
             "app.services.agent_session.persist_user_turn",
-            AsyncMock(return_value=(conversation_id, False, None)),
+            AsyncMock(return_value=(conversation_id, False, None, [])),
         ),
         patch("app.services.agent_session.persist_assistant_turn", AsyncMock()),
         # A conversation with nothing stored yet: the session carries what follows.

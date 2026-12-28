@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: 728cea4a27d2
+source_hash: c002570a8e21
 ---
 # Worker dei turni
 
@@ -179,9 +179,28 @@ Il worker esegue l'agente del progetto, `app/agents/turn_agent.py`.
 - **Modelli.** Un turno esegue solo un modello di `AI_AVAILABLE_MODELS`, o `AI_MODEL` quando
   non ne nomina nessuno. Un turno salvato con un altro modello, per esempio uno ritirato nel
   frattempo, fallisce con `turn_failed`.
-- **Non ancora.** Dal worker l'agente non può fare una domanda all'utente, e non legge gli
-  allegati di un prompt. La route WebSocket esegue ancora i propri turni finché non ammette
-  quelli durevoli.
+- **Allegati.** I file della chat allegati a un prompt vengono collegati al prompt quando il
+  turno viene ammesso, nella stessa transazione. Un file di un'altra persona, uno caricato in
+  un'altra organizzazione, uno già allegato a un messaggio o uno che non esiste rifiuta il turno
+  con `attachment_not_available`, e non viene salvato nulla. Un prompt allega al massimo 100
+  file (`too_many_attachments`), di 50 MB in tutto al massimo (`too_many_attachment_bytes`). La
+  route WebSocket applica gli stessi limiti e non collega nessun file già allegato.
+  L'agente li legge come la route WebSocket: il testo estratto da un file viene aggiunto al
+  prompt, un'immagine viene inviata al modello così com'è. Sono input del modello, mai eventi
+  dello stream, e mantengono il proprio ciclo di vita: la conservazione di un turno li lascia
+  con il prompt.
+- **Un file resta con il suo messaggio.** Una volta allegato, chi lo ha caricato non lo sposta
+  su un altro messaggio, non lo stacca e non lo cancella; il file segue il suo messaggio. Per
+  usarlo di nuovo, l'utente lo carica di nuovo. Lo garantisce il database: chi ha caricato un
+  file modifica solo un file non allegato a nessun messaggio, e lo collega solo a un messaggio
+  di una conversazione in cui può scrivere.
+- **Il contenuto di un file è input dell'utente.** Il testo di un file allegato, e un'immagine,
+  arrivano al modello come il prompt, con la stessa fiducia: un file può contenere istruzioni
+  pensate per guidare l'agente (prompt injection). Trattalo come input dell'utente che lo ha
+  allegato: gli strumenti dell'agente agiscono solo con i diritti di quell'utente, e un file non
+  ne concede di più.
+- **Non ancora.** Dal worker l'agente non può fare una domanda all'utente. La route WebSocket
+  esegue ancora i propri turni finché non ammette quelli durevoli.
 
 ## Messaggi incompleti
 

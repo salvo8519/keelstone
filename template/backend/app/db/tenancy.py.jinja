@@ -451,7 +451,15 @@ _MEMBERSHIP_MANAGER = (
 _FILE_HERE = (
     f"CASE WHEN organization_id IS NULL THEN {ACTING_PERSONALLY} ELSE {_in_active('organization_id')} END"
 )
-_OWN_FILE = f"user_id = {ME} AND {_FILE_HERE} AND (message_id IS NULL OR {_MESSAGE_VISIBLE})"
+# Keelstone (#156, security review): a file stays with its message. Its uploader changes or
+# deletes it only while it is attached to none, where it was uploaded, and links it only to a
+# message of a conversation the uploader may write; to reuse an attached file, the user uploads
+# it again. An attached file goes with its message (ON DELETE CASCADE).
+_LINKABLE_FILE = f"user_id = {ME} AND {_FILE_HERE} AND message_id IS NULL"
+_FILE_LINKED = (
+    f"user_id = {ME} AND {_FILE_HERE} AND (message_id IS NULL OR EXISTS (SELECT 1 FROM messages m"
+    f" WHERE m.id = message_id AND {S}.conversation_access(m.conversation_id) IN ('owner', 'edit')))"
+)
 # Keelstone (#88): personal objects are their user's in the personal organization only;
 # an organization's, its members' while it is the active organization. Keelstone (block C): an
 # API key reaches only the documents of its organization (_KEY_OBJECT), never a chat file.
@@ -776,7 +784,7 @@ POLICIES: dict[str, list[Policy]] = {
     # Keelstone (block B): a file attached to a message belongs where the message is: it is read
     # through the message only (conversation_access), so a member suspended or removed from the
     # organization, its uploader included, no longer reads it. A file not yet attached is its
-    # uploader's. Changes need the uploader and, once attached, the message.
+    # uploader's. Changes need the uploader and a file attached to no message (_LINKABLE_FILE).
     # Keelstone (#88): a file not yet attached is read where it was uploaded only (_FILE_HERE).
     "chat_files": [
         Policy(
@@ -785,8 +793,8 @@ POLICIES: dict[str, list[Policy]] = {
             requires=("organization_id",),
         ),
         Policy("INSERT", check=f"user_id = {ME} AND {_FILE_CREATED_HERE}", requires=("organization_id",)),
-        Policy("UPDATE", using=_OWN_FILE, check=_OWN_FILE, requires=("organization_id",)),
-        Policy("DELETE", using=_OWN_FILE, requires=("organization_id",)),
+        Policy("UPDATE", using=_LINKABLE_FILE, check=_FILE_LINKED, requires=("organization_id",)),
+        Policy("DELETE", using=_LINKABLE_FILE, requires=("organization_id",)),
     ],
     "user_slash_commands": _all(f"user_id = {ME}"),
     # Contents of documents and chat files: personal objects to their user, organization

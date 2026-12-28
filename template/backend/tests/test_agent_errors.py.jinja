@@ -39,7 +39,9 @@ class _Agent:
         yield MagicMock()
 
 
-async def _turn(session: AgentSession, *, fails: bool) -> list[tuple[str, dict[str, Any]]]:
+async def _turn(
+    session: AgentSession, *, fails: bool, data: dict[str, Any] | None = None, attached: list[uuid.UUID] | None = None
+) -> list[tuple[str, dict[str, Any]]]:
     events: list[tuple[str, dict[str, Any]]] = []
 
     async def send(_websocket: Any, event_type: str, data: dict[str, Any]) -> bool:
@@ -48,7 +50,7 @@ async def _turn(session: AgentSession, *, fails: bool) -> list[tuple[str, dict[s
 
     assistant = MagicMock(agent=_Agent(session, fails=fails))
     with (
-        patch("app.services.agent_session.persist_user_turn", AsyncMock(return_value=("conversation-1", True, None))),
+        patch("app.services.agent_session.persist_user_turn", AsyncMock(return_value=("conversation-1", True, None, attached or []))),
         patch("app.services.agent.send_event", send),
         patch("app.services.agent_session.send_event", send),
         patch("app.services.agent_session.get_agent", return_value=assistant),
@@ -57,7 +59,7 @@ async def _turn(session: AgentSession, *, fails: bool) -> list[tuple[str, dict[s
         patch("app.services.agent_session.resolve_kb_collections", AsyncMock(return_value=[])),
 {%- endif %}
     ):
-        await session.process_message({"message": "hello"})
+        await session.process_message(data or {"message": "hello"})
     persisted.assert_not_called()
     return events
 
@@ -76,6 +78,19 @@ async def test_a_failed_turn_sends_a_code_and_logs_the_exception(caplog: pytest.
     record = next(record for record in caplog.records if record.exc_info)
     assert record.conversation_id == "conversation-1"  # type: ignore[attr-defined]
     assert SECRET_DETAIL in str(record.exc_info[1])  # type: ignore[index]
+
+
+async def test_the_session_reads_only_the_files_linked_to_the_prompt() -> None:
+    """Keelstone (#156, review of #163): a file the prompt names but admission did not link to it
+    (another person's, one attached to another message) never reaches the model."""
+    linked = uuid.uuid4()
+    read = AsyncMock(return_value="hello")
+    with patch("app.services.agent_session.multimodal_input", read):
+        await _turn(
+            _session(), fails=True, data={"message": "hello", "file_ids": [str(linked), str(uuid.uuid4())]},
+            attached=[linked],
+        )
+    read.assert_awaited_once_with("hello", [linked])
 
 
 async def test_error_messages_follow_the_language_of_the_connection() -> None:

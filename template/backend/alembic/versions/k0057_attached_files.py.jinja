@@ -1,0 +1,38 @@
+{%- if enable_teams and use_postgresql %}
+"""an attached chat file stays with its message (Keelstone, block F, decision record 0006, #156)
+
+Revision ID: k0057_attached_files
+Revises: k0056_turn_stop
+Create Date: 2026-12-28T21:00:00+00:00
+
+Writes the rules of chat_files again (app/db/tenancy.py). Its uploader changed a file, and moved
+it to another message, while the message it was attached to was visible to them: a new prompt
+took a file away from an older message, in a shared conversation too, and by a member who may
+only read it (security review of #156). Now the uploader changes or deletes a file only while it
+is attached to no message, and links it only to a message of a conversation they may write
+(_LINKABLE_FILE, _FILE_LINKED). No table and no row changes.
+
+The downgrade does nothing: the rules of chat_files are written by every revision that applies
+the segregation statements of that table (k0023 and later), so a database upgraded to the
+revision before has them too, and the code of that revision moves no attached file.
+"""
+
+from alembic import op
+
+from app.db.tenancy import segregation_statements
+
+revision = "k0057_attached_files"
+down_revision = "k0056_turn_stop"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({"chat_files"}):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    pass
+{%- endif %}

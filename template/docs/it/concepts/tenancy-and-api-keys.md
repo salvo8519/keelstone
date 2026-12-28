@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: c40d19675617 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: f0084a553132 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -67,6 +67,10 @@ Keelstone chiama questo principio "organization segregation". Ne discende che:
   messaggio, quindi un membro sospeso o rimosso dall'organizzazione, compreso chi lo ha
   caricato, non lo legge più. Chi ha caricato un file personale allegato prima di questa regola
   ne legge ancora il contenuto con il messaggio.
+- Un file resta con il messaggio a cui è allegato. Chi lo ha caricato lo collega solo finché
+  non è allegato a nessun messaggio, e solo a un messaggio di una conversazione in cui può
+  scrivere; un file allegato non viene spostato, staccato o cancellato da chi lo ha caricato, e
+  segue il suo messaggio. Per riusarlo, l'utente lo carica di nuovo.
 - Un progetto della risposta `pydantic_deep` appartiene all'organizzazione in cui è creato. Il
   proprietario e i membri del progetto lo raggiungono solo lì, come membri attivi di
   quell'organizzazione, e solo i membri di quell'organizzazione diventano membri del progetto

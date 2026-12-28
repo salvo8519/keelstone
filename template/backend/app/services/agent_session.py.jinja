@@ -19,7 +19,6 @@ from pydantic_ai import (
     ToolCallPartDelta,
 )
 from pydantic_ai.messages import (
-    BinaryContent,
     TextPart,
     ThinkingPart,
     ThinkingPartDelta,
@@ -50,14 +49,12 @@ from app.services.agent import (
     resolve_kb_collections,
 {%- endif %}
     in_turn,
+    multimodal_input,
     send_event,
 )
 {%- if websocket_auth_jwt %}
 from app.db.models.user import User
 {%- endif %}
-from app.api.deps import get_conversation_service
-from app.db.session import get_db_context
-from app.services.stored_object import StoredObjectService
 {%- if enable_mcp_client %}
 from app.services.mcp_connection import build_toolsets_for_user
 {%- endif %}
@@ -226,7 +223,7 @@ class AgentSession:
 
 {%- if use_database %}
         try:
-            self.current_conversation_id, newly_created, organization_id = await persist_user_turn(
+            self.current_conversation_id, newly_created, organization_id, file_ids = await persist_user_turn(
     {%- if websocket_auth_jwt %}
                 self.user,
     {%- endif %}
@@ -323,7 +320,7 @@ class AgentSession:
 {%- endif %}
             )
             model_history = build_message_history(self.conversation_history)
-            user_input = await self._build_multimodal_input(user_message, file_ids)
+            user_input = await multimodal_input(user_message, file_ids)
 {%- if enable_teams and enable_rag %}
             self.deps.kb_collection_names = await resolve_kb_collections(
 {%- if use_database %}
@@ -628,38 +625,6 @@ class AgentSession:
             pass
 {%- endif %}
 
-
-    async def _build_multimodal_input(
-        self, user_message: str, file_ids: list[Any]
-    ) -> str | list[Any]:
-        """Fold attached images and parsed file text into the user message."""
-        if not file_ids:
-            return user_message
-
-        image_parts: list[BinaryContent] = []
-        file_context_parts: list[str] = []
-        async with get_db_context() as file_db:
-            attached_files = await get_conversation_service(file_db).list_attached_files(file_ids)
-            for chat_file in attached_files:
-                try:
-                    if chat_file.file_type == "image":
-                        file_data = await StoredObjectService(file_db).read_bytes(
-                            chat_file.stored_object_id
-                        )
-                        image_parts.append(
-                            BinaryContent(data=file_data, media_type=chat_file.mime_type)
-                        )
-                    elif chat_file.parsed_content:
-                        file_context_parts.append(
-                            f"\n---\nAttached file: {chat_file.filename}\n```\n{chat_file.parsed_content}\n```"
-                        )
-                except Exception:
-                    logger.warning("Failed to load file %s", chat_file.id, exc_info=True)
-
-        full_text = user_message + "".join(file_context_parts)
-        if image_parts:
-            return [full_text, *image_parts]
-        return full_text
 
     async def _stream_agent_run(
         self,
@@ -1006,7 +971,7 @@ class AgentSession:
 
 {%- if use_database %}
         try:
-            self.current_conversation_id, newly_created, organization_id = await persist_user_turn(
+            self.current_conversation_id, newly_created, organization_id, file_ids = await persist_user_turn(
     {%- if websocket_auth_jwt %}
                 self.user,
     {%- endif %}
@@ -1435,7 +1400,7 @@ class AgentSession:
 
 {%- if use_database %}
         try:
-            self.current_conversation_id, newly_created, organization_id = await persist_user_turn(
+            self.current_conversation_id, newly_created, organization_id, file_ids = await persist_user_turn(
     {%- if websocket_auth_jwt %}
                 self.user,
     {%- endif %}
@@ -1970,7 +1935,7 @@ class AgentSession:
 
 {%- if use_database %}
         try:
-            self.current_conversation_id, newly_created, organization_id = await persist_user_turn(
+            self.current_conversation_id, newly_created, organization_id, file_ids = await persist_user_turn(
     {%- if websocket_auth_jwt %}
                 self.user,
     {%- endif %}
@@ -2465,7 +2430,7 @@ class AgentSession:
 
 {%- if use_database %}
         try:
-            self.current_conversation_id, newly_created, organization_id = await persist_user_turn(
+            self.current_conversation_id, newly_created, organization_id, file_ids = await persist_user_turn(
     {%- if websocket_auth_jwt %}
                 self.user,
     {%- endif %}
