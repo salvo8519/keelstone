@@ -43,7 +43,13 @@ from app.db.models.agent_turn import (
     TURN_CONVERSATION,
     TURN_CONVERSATION_INDEX,
 )
-from app.db.tenancy import TURN_KEYS_FUNCTION, TURN_TRANSITION_FUNCTION, security_schema, segregation_statements
+from app.db.tenancy import (
+    TURN_KEYS_FUNCTION,
+    TURN_STOP_FUNCTION,
+    TURN_TRANSITION_FUNCTION,
+    security_schema,
+    segregation_statements,
+)
 
 revision = "k0050_agent_turns"
 down_revision = "k0031_organization_creations"
@@ -143,6 +149,6 @@ def downgrade() -> None:
     op.drop_table(TURNS)
     op.drop_index(CONVERSATION_ORGANIZATION_INDEX, table_name="conversations")
     # The functions created with the table (app/db/tenancy.py).
-    for function in (TURN_TRANSITION_FUNCTION, TURN_KEYS_FUNCTION):
+    for function in (TURN_TRANSITION_FUNCTION, TURN_KEYS_FUNCTION, f"{TURN_STOP_FUNCTION}(uuid)"):
         op.execute(f'DROP FUNCTION IF EXISTS "{security_schema("public")}".{function}')
 {%- endif %}

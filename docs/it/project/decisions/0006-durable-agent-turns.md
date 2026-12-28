@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: ed6b81a7b970
+source_hash: faca2c97480f
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -110,9 +110,11 @@ unico:
    che quindi non possono essere falsificati dai dati di una richiesta. Precisazione (revisione
    di sicurezza di #127): un login applicativo compromesso è fuori dal modello di minaccia, come
    per tutta la row level security del template; in profondità, il mese e il giorno sono quelli
-   dell'orologio del database, e la discendenza di una chiave è contata solo finché una delle
-   sue chiavi è utilizzabile nell'organizzazione (non ancora revocata, compreso il periodo di
-   tolleranza di una rotazione, e non scaduta). I limiti della piattaforma sono argomenti
+   dell'orologio del database, e la discendenza di una chiave è contata solo finché la chiave
+   della transazione è utilizzabile in quella discendenza e organizzazione (non ancora
+   revocata, compreso il periodo di tolleranza di una rotazione, e non scaduta; revisione di
+   sicurezza di #162: un'altra chiave utilizzabile della discendenza non sostituisce una chiave
+   revocata). I limiti della piattaforma sono argomenti
    forniti dall'applicazione: un rischio accettato nello stesso modello di fiducia del
    principal, perché sono configurazione dell'applicazione e non hanno una fonte nel database.
    Sotto il lock dell'organizzazione applica le
@@ -373,6 +375,17 @@ l'evento terminale. Le chiamate al modello fatte prima dell'arresto sono addebit
 chiamata fermata durante lo streaming è stimata, come oggi. La quota giornaliera è restituita
 solo per il passaggio da `queued` a `cancelled`; un turno preso in carico conta come uno.
 
+Precisazione (decisione del maintainer, 2026-12-28, #132): solo il principal che ha avviato il
+turno può fermarlo, come per le risposte alle attese. Un altro editor della conversazione
+riceve il rifiuto di un turno che non esiste, lo stesso di chi non ha accesso. La richiesta
+imposta il flag attraverso la funzione definer `app_security.request_turn_stop`, che legge il
+principal dalla transazione; il login dell'applicazione continua a non poter scrivere il flag.
+Il flag viene confermato prima di ogni altra cosa, e un worker non prende mai in carico un turno
+che lo porta. Un turno `queued` o `waiting_for_user` viene poi chiuso come `cancelled` in una
+sessione di sistema, con il lock della sua riga; a quello in esecuzione l'arresto arriva
+attraverso la chiave `cancel`. Un turno che l'arresto non ha potuto chiudere viene chiuso come
+`cancelled` dallo sweep.
+
 ### Misura, budget e limiti di frequenza
 
 Invariati nel significato. I limiti di frequenza sono verificati dall'API prima
@@ -538,7 +551,10 @@ Le slice 1 e 3 procedono in parallelo. Dopo la 4: 5, 6 e 12. Dopo la 5: 7, 8 e 1
   e un turno perde solo la vista dal vivo.
 - Framework sperimentali: LangChain passa al worker dei turni con l'adattatore di LangGraph in
   una slice successiva, senza attese; la chat di progetto di Pydantic Deep resta legata alla
-  propria connessione nella 0.2.0, e la documentazione lo dice.
+  propria connessione nella 0.2.0, e la documentazione lo dice. Precisazione (#132):
+  `admit_turn` rifiuta una conversazione di un progetto, con il rifiuto di una conversazione
+  che il chiamante non può scrivere.
+- Il comando di arresto: solo il principal che ha avviato un turno lo ferma (Annullamento).
 
 Nessuna domanda di questa decisione è aperta.
 

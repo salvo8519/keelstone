@@ -1,0 +1,38 @@
+{%- if enable_teams and use_postgresql %}
+"""the stop control of a turn, and no durable turn on a project conversation (Keelstone, block F, decision record 0006, #132)
+
+Revision ID: k0056_turn_stop
+Revises: k0055_vector_row_security
+Create Date: 2026-12-28T20:00:00+00:00
+
+Writes the functions of agent_turns again (app/db/tenancy.py). One is new: request_turn_stop, the
+definer function through which a request sets the stop flag of a turn its principal started (the
+application login cannot write the flag). admit_turn refuses a conversation that belongs to a
+project, as one the caller may not write: the deletion of a project does not lock the turns of its
+conversations first (security review of #149). No table and no row changes.
+
+The downgrade does nothing: the functions of agent_turns are written by every revision that applies
+the segregation statements of that table, so a database upgraded to the revision before has them
+too, and the code of that revision does not call the new function. The downgrade of k0050 drops it
+with the table.
+"""
+
+from alembic import op
+
+from app.db.tenancy import segregation_statements
+
+revision = "k0056_turn_stop"
+down_revision = "k0055_vector_row_security"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.execute("SET LOCAL check_function_bodies = off")
+    for statement in segregation_statements({"agent_turns"}):
+        op.execute(statement)
+
+
+def downgrade() -> None:
+    pass
+{%- endif %}
