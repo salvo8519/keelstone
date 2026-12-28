@@ -4,13 +4,28 @@ This module contains Pydantic schemas for Conversation, Message, and ToolCall en
 """
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from uuid import UUID
 
 from pydantic import ConfigDict, Field
 
+from app.core.turns import MessageStatus
 from app.schemas.base import BaseSchema, StoredText, TimestampSchema
+
+# Keelstone (decision record 0006): whether a message is the whole answer, on every schema that
+# returns one. A client that rebuilds a history from the API leaves the incomplete ones out, so
+# no cut text reaches a model. Added with a default: a client that does not know the field
+# ignores it, and a message read before the field existed is complete.
+ReadMessageStatus = Annotated[
+    MessageStatus,
+    Field(
+        description=(
+            "incomplete: the text of a turn that failed or was stopped. It is shown to the reader"
+            " and is never sent to a model as history."
+        )
+    ),
+]
 
 
 
@@ -108,6 +123,7 @@ class MessageRead(MessageBase, TimestampSchema):
 
     id: UUID
     conversation_id: UUID
+    status: ReadMessageStatus = MessageStatus.COMPLETE
     model_name: str | None = None
     tokens_used: int | None = None
     tool_calls: list[ToolCallRead] = Field(default_factory=list)
@@ -129,6 +145,7 @@ class MessageReadSimple(MessageBase, TimestampSchema):
 
     id: UUID
     conversation_id: UUID
+    status: ReadMessageStatus = MessageStatus.COMPLETE
     model_name: str | None = None
     tokens_used: int | None = None
 

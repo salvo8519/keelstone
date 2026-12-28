@@ -8,7 +8,9 @@ from uuid import UUID
 
 from pydantic import Field
 
+from app.core.turns import MessageStatus
 from app.schemas.base import BaseSchema
+from app.schemas.conversation import ReadMessageStatus
 from app.schemas.user import AdminUserList, AdminUserRead  # re-exported for backward compatibility
 
 __all__ = [
@@ -95,6 +97,7 @@ class SharedMessageRead(BaseSchema):
     id: UUID
     role: str
     content: str
+    status: ReadMessageStatus = MessageStatus.COMPLETE
     created_at: datetime | None = None
 
 

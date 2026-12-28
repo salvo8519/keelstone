@@ -7,6 +7,7 @@ in-memory workspace, so files written in one turn are there in the next.
 """
 
 import json
+import os
 from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -208,4 +209,33 @@ def test_no_history_is_no_messages():
     assert to_model_messages(None) == empty
 {%- else %}
 """PydanticDeep history tests - not configured (another AI framework)."""
+
+
+async def test_a_failed_run_leaves_no_history_file(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keelstone (decision record 0006, #130): the text of a run that failed is never sent to a
+    model again. pydantic-deep is given a path for a history archive
+    (``.pydantic-deep/sessions/<conversation>/messages.json``) that its search tool reads; at the
+    pinned version nothing writes it, after a run that completes or one that fails. A release
+    that starts to write it fails here, before a cut answer can come back through that file."""
+    monkeypatch.chdir(tmp_path)
+
+    async def answers(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield "a whole answer"
+
+    async def fails(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield "The answer was cut he"
+        raise RuntimeError("the provider failed")
+
+    for stream, failed in ((answers, False), (fails, True)):
+        assistant = PydanticDeepAssistant(conversation_id=str(uuid4()), principal=PERSON)
+        assistant._build_model = lambda stream=stream: FunctionModel(stream_function=stream)  # type: ignore[method-assign]
+        try:
+            async with assistant.agent.run_stream("hello", deps=assistant.deps) as run:
+                assert await run.get_output() == "a whole answer"
+        except RuntimeError:
+            assert failed
+        else:
+            assert not failed
+    written = [os.path.join(folder, name) for folder, _, names in os.walk(tmp_path) for name in names]
+    assert written == [], "pydantic-deep wrote to disk: check that no incomplete answer is in it"
 {%- endif %}
