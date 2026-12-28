@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: c4d1ddeab1ef
+source_hash: e612c7c3229c
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -137,12 +137,17 @@ dalla #131 (`docs/it/concepts/turn-worker.md` di un progetto generato).
   memoria, i toolset MCP e la deep research: il template rifiuta di generarli con Pydantic AI
   (`_post_gen.py`, `tests/test_render.py`), e nessuno viene dato a un turno. Degli eventi del
   risultato di uno strumento passa solo il risultato di quella chiamata prodotto dalla
-  libreria (e la vista di un'app MCP), e un evento custom passa solo come evento custom: uno
+  libreria (non la vista di un'app MCP, perché il client MCP è rifiutato), e un evento custom
+  passa solo come evento custom: uno
   strumento non può chiudere né far fallire il run, mettere parole o ragionamento nella
   risposta, o sovrascrivere il risultato di un'altra chiamata. Nessuna firma del provider
   (`REASONING_ENCRYPTED_VALUE`) viene trasmessa. Qualunque framework abbia scritto lo stream,
-  `Transcript` tiene il testo e il ragionamento del messaggio che un inizio ha aperto e nessuna
-  fine ha chiuso, e il primo risultato di una chiamata. Il modello di `TurnOptions` è uno di `AI_AVAILABLE_MODELS`
+  `Transcript` tiene il testo e il ragionamento di ogni messaggio che un inizio ha aperto nel
+  run, anche dopo la sua fine, scarta un delta di un messaggio mai aperto, e tiene il primo
+  risultato di una chiamata. La libreria prosegue il testo dopo un ragionamento in un messaggio
+  che ha chiuso o mai aperto (FunctionModel, Mistral): `TurnEventStream` apre quel messaggio
+  prima del suo delta e lo chiude dopo, così un client mostra il testo e la risposta salvata è
+  quella trasmessa. Il modello di `TurnOptions` è uno di `AI_AVAILABLE_MODELS`
   (`model_offered` in `app/core/turns.py`, la stessa regola della route WebSocket):
   l'ammissione rifiuta un altro modello, e il worker fa fallire un turno salvato con uno.
   `ask_user` risponde che non si può chiedere a nessuno fino alle attese durevoli.

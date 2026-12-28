@@ -177,6 +177,31 @@ async def test_recorded_responses_become_the_expected_events_the_stored_answer_a
     assert await stage.sql("SELECT turn_id FROM turn_starts") == [(turn,)], "one turn start for both segments"
 
 
+async def test_text_interleaved_with_thinking_is_stored_as_the_stream_carried_it(stage: Stage, recorded: Recorded) -> None:
+    """A response whose text and thinking alternate: the library ends the text message at the
+    thinking and goes on with a message it does not start. The stream opens it, so a client shows
+    it, and the stored message is the text the stream carried, all of it."""
+    recorded.responses += [["A1 ", thought("T1"), "B1 ", thought("T2"), "C1"]]
+    user, organization = await stage.member("a")
+    turn = await stage.prompt(organization, user)
+    async with stage.running(stage.worker(project_agent())):
+        assert outcome(await stage.ended(turn)) == ("completed", None)
+
+    events = await stage.events(turn)
+    text = "".join(event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT")
+    assert text == "A1 B1 C1"
+    assert await stage.messages(turn) == [("assistant", text, "complete")]
+    started: set[str] = set()
+    for event in events:  # every delta in a message open at that point, as AG-UI requires
+        if event["type"] in ("TEXT_MESSAGE_START", "REASONING_MESSAGE_START"):
+            started.add(event["messageId"])
+        elif event["type"] in ("TEXT_MESSAGE_END", "REASONING_MESSAGE_END"):
+            started.discard(event["messageId"])
+        elif event["type"] in ("TEXT_MESSAGE_CONTENT", "REASONING_MESSAGE_CONTENT"):
+            assert event["messageId"] in started, event
+    assert started == set(), "every message is closed"
+
+
 @pytest.mark.parametrize("error", [RuntimeError, RunCancelled], ids=["error", "cancelled by the application"])
 async def test_a_failed_segment_stores_an_incomplete_message_that_the_next_turn_does_not_send(
     stage: Stage, recorded: Recorded, error: type[Exception]

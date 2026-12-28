@@ -126,12 +126,15 @@ AI since #130; for the other frameworks `no_agent`, which fails a claimed turn w
   connection of its own is outside that guarantee, and so are the memory capability, the MCP
   toolsets and deep research: the template refuses to render them with Pydantic AI
   (`_post_gen.py`, `tests/test_render.py`), and none is given to a turn. Of the events of a
-  tool result only the library's result of that call passes (and the view of an MCP app), and
-  a custom event passes only as a custom event: a tool cannot end or fail the run, put words
+  tool result only the library's result of that call passes (not the view of an MCP app, since
+  the MCP client is refused), and a custom event passes only as a custom event: a tool cannot end or fail the run, put words
   or thinking in the answer, or overwrite another call's result. No provider signature
   (`REASONING_ENCRYPTED_VALUE`) is streamed. Whatever framework wrote the stream, `Transcript`
-  keeps text and thinking of the message a start opened and no end closed, and the first result
-  of a call. The model of `TurnOptions` is one of
+  keeps text and thinking of every message a start opened in the run, after its end too, drops
+  a delta of a message never opened, and keeps the first result of a call. The library goes on
+  with text after a thinking in a message it ended or never started (FunctionModel, Mistral):
+  `TurnEventStream` opens such a message before its delta and closes it after, so a client
+  shows the text and the stored answer is the streamed one. The model of `TurnOptions` is one of
   `AI_AVAILABLE_MODELS` (`model_offered` in `app/core/turns.py`, the rule of the WebSocket
   route too): admission refuses another, and the worker fails a turn stored with one. `ask_user`
   answers that no one can be asked until durable waits. The stored expectation of the events

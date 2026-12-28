@@ -27,22 +27,30 @@ assistant (app/agents/assistant.py) for one segment of a turn and yields its AG-
   to a turn here. Each needs a decision before it runs on the worker.
 - **Events a tool returns.** The library passes the AG-UI events of a tool result through
   (``ToolReturn`` metadata, custom events of ``ctx.emit``). Here a tool result passes only the
-  result of its own call (and the view of an MCP app), and a custom event only as a custom
-  event: a tool cannot end or fail the run, put words or thinking in the answer, or overwrite
+  result of its own call, and a custom event only as a custom event, which is not the
+  assistant's words: a tool cannot end or fail the run, put words or thinking in the answer, or overwrite
   the result of another call. The provider's signature of a thinking or a tool call
   (``REASONING_ENCRYPTED_VALUE``) is dropped too: the server rebuilds the history.
 - **Questions.** ``ask_user`` answers that no one can be asked until durable waits (slice 9).
 - **Usage** is metered by the model (app/agents/usage.py) under the turn the worker meters.
 """
 
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
-from ag_ui.core import BaseEvent, EventType, ToolCallResultEvent
+from ag_ui.core import (
+    BaseEvent,
+    EventType,
+    ReasoningMessageEndEvent,
+    ReasoningMessageStartEvent,
+    TextMessageEndEvent,
+    TextMessageStartEvent,
+    ToolCallResultEvent,
+)
 from pydantic_ai.exceptions import RunCancelled
 from pydantic_ai.messages import CustomEvent, FunctionToolResultEvent, OutputToolResultEvent
-from pydantic_ai.ui._utils import MCP_APPS_UI_TYPE
 from pydantic_ai.ui.ag_ui import AGUIEventStream
 
 from app.agents.assistant import Deps, get_agent
@@ -62,6 +70,13 @@ WITHHELD_EVENTS = frozenset(
 )
 
 
+# The start and the end of a message of text or of thinking, by the type of its deltas.
+REOPENED: dict[EventType, tuple[Callable[..., BaseEvent], Callable[..., BaseEvent]]] = {
+    EventType.TEXT_MESSAGE_CONTENT: (partial(TextMessageStartEvent, role="assistant"), TextMessageEndEvent),
+    EventType.REASONING_MESSAGE_CONTENT: (partial(ReasoningMessageStartEvent, role="reasoning"), ReasoningMessageEndEvent),
+}
+
+
 @dataclass
 class TurnEventStream(AGUIEventStream[Deps, str]):
     """The AG-UI events of one segment, without the end of its run."""
@@ -77,11 +92,36 @@ class TurnEventStream(AGUIEventStream[Deps, str]):
         """The library's events, less those this stream does not let through: a run event other
         than its own start, which a tool can return as an AG-UI event (``ToolReturn`` metadata, a
         custom event) to end or fail the run in the middle of it, and the provider's signature of
-        a thinking or a tool call, which no client needs: the server rebuilds the history."""
+        a thinking or a tool call, which no client needs: the server rebuilds the history. A
+        delta of a message that is not open is preceded by its start and followed by its end."""
+        opened: set[str] = set()  # the messages open now
+        reopened: tuple[str, EventType] | None = None  # opened here, closed at the next other event
         async for event in super().transform_stream(*args, **kwargs):
             if event.type in WITHHELD_EVENTS and event is not self._started:
                 continue
+            message: str = getattr(event, "message_id", None) or ""
+            if reopened is not None and (event.type, message) != (reopened[1], reopened[0]):
+                yield self._stamped(REOPENED[reopened[1]][1](message_id=reopened[0]))
+                opened.discard(reopened[0])
+                reopened = None
+            if event.type in REOPENED and message not in opened:
+                # The library goes on with text or thinking in a message it ended, or never
+                # started, after a part of the other kind (FunctionModel, Mistral): a client would
+                # drop it, and so would the answer (``Transcript``). Opened here, closed after it.
+                yield self._stamped(REOPENED[event.type][0](message_id=message))
+                opened.add(message)
+                reopened = (message, event.type)
+            elif event.type in (EventType.TEXT_MESSAGE_START, EventType.REASONING_MESSAGE_START):
+                opened.add(message)
+            elif event.type in (EventType.TEXT_MESSAGE_END, EventType.REASONING_MESSAGE_END):
+                opened.discard(message)
             yield event
+        if reopened is not None:
+            yield self._stamped(REOPENED[reopened[1]][1](message_id=reopened[0]))
+
+    def _stamped(self, event: BaseEvent) -> BaseEvent:
+        event.timestamp = self._get_timestamp()
+        return event
 
     async def handle_function_tool_result(self, event: FunctionToolResultEvent) -> AsyncIterator[BaseEvent]:
         async for out in self._own_result(super().handle_function_tool_result(event), event.part.tool_call_id):
@@ -92,16 +132,17 @@ class TurnEventStream(AGUIEventStream[Deps, str]):
             yield out
 
     async def _own_result(self, events: AsyncIterator[BaseEvent], tool_call_id: str) -> AsyncIterator[BaseEvent]:
-        """Of the events of a tool result, the library's result of that call (the first) and the
-        view of an MCP app, nothing else: the library passes on the AG-UI events a tool returns
-        (``ToolReturn`` metadata), which would put text, thinking or another call's result in the
-        answer, and a tool's words are not the assistant's."""
-        result = app = False
-        async for out in events:
-            own = isinstance(out, ToolCallResultEvent) and out.tool_call_id == tool_call_id
-            view = out.type == EventType.ACTIVITY_SNAPSHOT and getattr(out, "activity_type", None) == MCP_APPS_UI_TYPE
-            if (own and not result) or (view and not app):
-                result, app = result or own, app or view
+        """Of the events of a tool result, the library's result of that call (the first), nothing
+        else: the library passes on the AG-UI events a tool returns (``ToolReturn`` metadata),
+        which would put text, thinking or another call's result in the answer, and a tool's words
+        are not the assistant's. The view of an MCP app (an ``ACTIVITY_SNAPSHOT`` of the type
+        ``pydantic_ai.ui._utils.MCP_APPS_UI_TYPE``, written after the result) is dropped too: the
+        template refuses the MCP client with Pydantic AI on the worker, so only a forged one could
+        come here. Let it through here, once, if that decision changes."""
+        passed = False
+        async for out in events:  # read to the end, so the library's generator closes
+            if not passed and isinstance(out, ToolCallResultEvent) and out.tool_call_id == tool_call_id:
+                passed = True
                 yield out
 
     async def handle_custom_event(self, event: CustomEvent) -> AsyncIterator[BaseEvent]:

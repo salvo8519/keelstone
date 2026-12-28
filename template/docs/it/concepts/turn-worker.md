@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: 326e0a654606
+source_hash: bed832146c3b
 ---
 # Worker dei turni
 
@@ -164,6 +164,10 @@ Il worker esegue l'agente del progetto, `app/agents/turn_agent.py`.
   porta solo il proprio risultato: gli eventi AG-UI che uno strumento restituisce o emette
   vengono scartati, quindi uno strumento non può chiudere il turno né mettere parole nella
   risposta.
+- **Eventi custom.** Un evento custom che uno strumento emette (`ctx.emit`) arriva nello stream
+  così com'è, come evento `CUSTOM`. Il suo valore è dello strumento, non parole
+  dell'assistente, e non viene salvato con la risposta: un client non deve mai mostrare il
+  valore di un `CUSTOM` come testo dell'assistente.
 - **Modelli.** Un turno esegue solo un modello di `AI_AVAILABLE_MODELS`, o `AI_MODEL` quando
   non ne nomina nessuno. Un turno salvato con un altro modello, per esempio uno ritirato nel
   frattempo, fallisce con `turn_failed`.

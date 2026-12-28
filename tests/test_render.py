@@ -243,6 +243,7 @@ TURN_AGENT_TESTS = (
     "test_a_tool_of_a_turn_that_timed_out_writes_nothing",
     "test_a_tool_cannot_end_the_run_or_publish_a_provider_signature",
     "test_a_tool_cannot_put_words_in_the_answer_or_overwrite_a_result",
+    "test_text_interleaved_with_thinking_is_stored_as_the_stream_carried_it",
     "test_a_whole_pydantic_ai_turn_leaves_no_content_in_its_logs_or_its_spans",
 )
 

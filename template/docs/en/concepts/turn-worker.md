@@ -152,6 +152,9 @@ The worker runs the agent of the project, `app/agents/turn_agent.py`.
   of its own is outside that guarantee: do not write one. A tool result passes only its own
   result: AG-UI events a tool returns or emits are dropped, so a tool cannot end the turn or
   put words in the answer.
+- **Custom events.** A custom event a tool emits (`ctx.emit`) reaches the stream as it is, as
+  a `CUSTOM` event. Its value is the tool's, not the assistant's words, and it is not stored
+  with the answer: a client must never render a `CUSTOM` value as assistant text.
 - **Models.** A turn runs only a model of `AI_AVAILABLE_MODELS`, or `AI_MODEL` when it names
   none. A turn stored with another model, one withdrawn since, fails with `turn_failed`.
 - **Not yet.** The agent cannot ask the user a question from the worker, and it does not read

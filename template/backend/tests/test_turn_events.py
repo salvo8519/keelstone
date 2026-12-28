@@ -107,30 +107,31 @@ def shape(events: Sequence[BaseEvent]) -> list[dict[str, str] | BaseEvent]:
     return out
 
 
-def test_the_transcript_keeps_the_words_of_the_open_message_and_the_first_result_of_a_call() -> None:
-    """Defence in depth, whatever framework wrote the stream: text and thinking count only for the
-    message of their kind that a start opened and no end closed yet, and a call keeps its first
-    result. A stray event (a tool's, a forged one) is not the assistant's answer."""
+def test_the_transcript_keeps_the_words_of_the_messages_a_start_opened_and_the_first_result_of_a_call() -> None:
+    """Defence in depth, whatever framework wrote the stream: text and thinking count for every
+    message of their kind that a start opened in the run, after its end too (a text that goes on
+    after a thinking keeps its message id) and side by side, and a call keeps its first result.
+    A delta of a message never opened (a stray or forged event) is not the assistant's answer."""
     answer = Transcript()
     for event in [
         TextMessageContentEvent(message_id="stray", delta="never opened "),
         TextMessageStartEvent(message_id="a", role="assistant"),
-        TextMessageContentEvent(message_id="a", delta="Hello"),
-        TextMessageContentEvent(message_id="b", delta=" from another message"),
+        TextMessageContentEvent(message_id="a", delta="A1 "),
         TextMessageEndEvent(message_id="a"),
-        TextMessageContentEvent(message_id="a", delta=" after its end"),
         ReasoningMessageStartEvent(message_id="r", role="reasoning"),
         ReasoningMessageContentEvent(message_id="r", delta="A thought"),
-        ReasoningMessageContentEvent(message_id="q", delta=" from another message"),
+        ReasoningMessageContentEvent(message_id="q", delta=" never opened"),
         ReasoningMessageEndEvent(message_id="r"),
+        TextMessageContentEvent(message_id="a", delta="B1 "),  # the same message after its end
+        TextMessageStartEvent(message_id="b", role="assistant"),  # a second message, both open
+        TextMessageContentEvent(message_id="a", delta="C1"),
+        TextMessageContentEvent(message_id="b", delta=" D1"),
         ToolCallStartEvent(tool_call_id="c", tool_call_name="search"),
         ToolCallResultEvent(message_id="m1", tool_call_id="c", content="the result", role="tool"),
         ToolCallResultEvent(message_id="m2", tool_call_id="c", content="a second result", role="tool"),
-        TextMessageStartEvent(message_id="d", role="assistant"),
-        TextMessageContentEvent(message_id="d", delta=", world"),
     ]:
         answer.add(event)
-    assert (answer.content, answer.thinking) == ("Hello, world", "A thought")
+    assert (answer.content, answer.thinking) == ("A1 B1 C1 D1", "A thought")
     assert answer.tool_calls["c"].result == "the result"
 
 
