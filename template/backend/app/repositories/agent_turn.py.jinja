@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Row, and_, delete, func, or_, select, text, update
+from sqlalchemy import ColumnElement, Delete, Row, and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.core.turns import (
@@ -280,10 +280,15 @@ async def delete_finished(
     goes on while a batch is full. Their messages stay, without the turn (``ON DELETE SET
     NULL``): the turn first, then its messages, the order a deleted conversation waits for
     (app/core/turns.py). A turn another transaction holds (a deletion in progress) is left to it."""
+    return affected_rows(await db.execute(finished_batch(before=before, limit=limit)))
+
+
+def finished_batch(*, before: datetime, limit: int = TURN_RETENTION_BATCH) -> Delete:
+    """The statement of one batch of ``delete_finished`` (its plan is tested)."""
     finished = AgentTurn.status.in_([status.value for status in TERMINAL_STATUSES])
     batch = select(AgentTurn.id).where(finished, AgentTurn.finished_at < before).limit(limit)
     batch = batch.with_for_update(skip_locked=True)
-    return affected_rows(await db.execute(delete(AgentTurn).where(AgentTurn.id.in_(batch))))
+    return delete(AgentTurn).where(AgentTurn.id.in_(batch))
 
 
 async def expired(

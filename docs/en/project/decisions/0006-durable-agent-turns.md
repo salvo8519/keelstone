@@ -382,7 +382,15 @@ the append script, which finds no owner.
 - **Metrics**: queued turns and the age of the oldest, running turns per organization, time
   from admission to claim and to the first event, segment duration, terminal states by error
   code, expired leases, refused writes (fencing), failed stream writes, subscribers, resyncs,
-  admissions refused for queue pressure.
+  admissions refused for queue pressure. Precision (#131): the API computes the metrics from
+  PostgreSQL when the metrics endpoint is read, after its token check; organizations appear as
+  the most turns one runs and the count at the limit, never as a label; the duration is the
+  running time of the ended turns (`running_seconds`, without queue and waits). The time to the
+  first event (from admission and from claim), the resyncs, the refused and failed stream
+  writes and the admissions refused for queue pressure are structured log lines, not metrics:
+  PostgreSQL does not hold them, and a counter would live in one of the several processes of
+  the API, of which a scrape reads one. Subscribers are measured with the WebSocket and SSE
+  slices (#132, #133).
 - **Logs**: one line per transition with turn, attempt, segment and code.
 - **Secrets.** The turn worker receives the database logins, Redis, the model providers, the
   vector store and object storage. It does not receive the token signing keys, the e-mail

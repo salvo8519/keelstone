@@ -16,7 +16,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import astuple, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -399,7 +399,7 @@ async def test_a_purged_account_leaves_its_turns_cancelled_and_no_key_of_theirs(
     assert await count(stage, "turn_starts", "turn_id", never_ran) == 0, "a turn that never ran gives its start back"
     assert (await stage.state(theirs)).status == TurnStatus.RUNNING.value
     assert (await stage.state(ended)).user_id is None, "kept, without the person; its keys go too"
-    await stage.redis.delete(*astuple(turn_keys(organization, shared)))  # expired before the worker came
+    await stage.redis.delete(*turn_keys(organization, shared).redis_keys())  # expired before the worker came
     assert (await delivered(stage))[1] == 0
     assert await keys_of(stage, organization) == {f":turn:{theirs}}}:{name}" for name in ("events", "owner", "seq")}
     assert await delivered(stage) == (0, 0)

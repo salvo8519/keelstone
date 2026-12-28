@@ -20,6 +20,9 @@ def affected_rows(result: Result[*tuple[Any, ...]]) -> int:
 # character PostgreSQL text cannot hold (NUL).
 INSUFFICIENT_PRIVILEGE = "42501"
 CHARACTER_NOT_IN_REPERTOIRE = "22021"
+# A statement stopped by lock_timeout (lock_not_available) or by statement_timeout (query_canceled).
+LOCK_NOT_AVAILABLE = "55P03"
+QUERY_CANCELED = "57014"
 
 
 def sqlstate(error: BaseException) -> str | None:

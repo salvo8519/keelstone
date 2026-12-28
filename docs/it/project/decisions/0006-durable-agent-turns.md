@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: 5e7bcd0a9f8f
+source_hash: c4554ff015fd
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -423,7 +423,15 @@ append, che non trova un proprietario.
   tempo dall'ammissione alla presa in carico e al primo evento, durata dei segmenti, stati
   terminali per codice d'errore, lease scaduti, scritture rifiutate (recinzione), scritture sul
   flusso fallite, sottoscrittori, risincronizzazioni, ammissioni rifiutate per pressione sulla
-  coda.
+  coda. Precisazione (#131): l'API calcola le metriche da PostgreSQL quando l'endpoint delle
+  metriche viene letto, dopo il controllo del suo token; le organizzazioni compaiono come il
+  massimo di turni che una esegue e il numero di quelle al limite, mai come etichetta; la durata
+  è il tempo di esecuzione dei turni terminati (`running_seconds`, senza coda e attese). Il tempo
+  al primo evento (dall'ammissione e dalla presa in carico), le risincronizzazioni, le scritture
+  sul flusso rifiutate e fallite e le ammissioni rifiutate per pressione sulla coda sono righe di
+  log strutturate, non metriche: PostgreSQL non le contiene, e un contatore vivrebbe in uno dei
+  vari processi dell'API, di cui una raccolta ne legge uno. I sottoscrittori vengono misurati con
+  le fette di WebSocket e SSE (#132, #133).
 - **Log**: una riga per transizione con turno, tentativo, segmento e codice.
 - **Segreti.** Il worker dei turni riceve i login del database, Redis, i fornitori dei modelli,
   il database vettoriale e lo storage a oggetti. Non riceve le chiavi di firma dei token, il
