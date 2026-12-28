@@ -92,6 +92,8 @@ def test_a_change_to_the_rules_runs_the_schema_equivalence_on_both_projects(path
         if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "PYDANTIC_DEEP_TESTS"
     )
     assert "tests/test_schema_equivalence_postgres.py" in deep_tests
+    # The refusal of a project conversation (#132).
+    assert "tests/test_turn_admission_postgres.py" in deep_tests
 
 
 def test_a_backend_test_runs_itself() -> None:

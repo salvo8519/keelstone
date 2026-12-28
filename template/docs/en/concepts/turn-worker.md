@@ -202,6 +202,27 @@ sees it; it is never sent to a model as history.
 - **Compatibility.** The field is optional in the contract and defaults to `complete`. A client
   generated before it reads the same responses and ignores the field.
 
+## Stopping a turn
+
+Only the person or the API key that started a turn may stop it (`stop_turn` in
+`app/services/turns.py`). Anyone else, another editor of the conversation included, is told
+that the turn does not exist. A stop of a turn that has ended changes nothing.
+
+- **The flag first.** The stop sets `cancel_requested_at` through the database function
+  `app_security.request_turn_stop` and commits it; from then on no worker claims the turn.
+- **A queued turn** ends at once as `cancelled`, and its turn start is given back: it does not
+  count toward the daily quota. **A waiting turn** ends at once as `cancelled` too.
+- **A running turn** is told through Redis and stops at its next event. With Redis down, the
+  worker reads the flag at its next lease renewal, 10 seconds at most. Its partial text is
+  stored as an incomplete message, the model calls it made are billed, and it counts as one
+  turn of the quota. A stop that arrives after the last event of the answer lets the turn
+  complete.
+- **A turn the stop could not end** (the database failed meanwhile) keeps its flag, and the
+  sweep ends it as `cancelled`. The stop says so (`StopOutcome.DEFERRED`): until then the
+  conversation still has a turn in progress.
+- **A running turn whose worker died** ends as `turn_interrupted` when its lease expires, its
+  stop requested or not: the interruption is counted and logged.
+
 ## Metrics and logs
 
 The API computes the metrics of the turns from PostgreSQL when Prometheus reads the metrics
@@ -248,6 +269,8 @@ reads one of them). The lines name the turn, never its organization.
 | `turn_subscription_closed` | the API, when a subscription ends | `turn_id`, `transport`, `reason`, `duration_seconds`, `subscribers` |
 | `turn_subscription_refused` | the API, for a subscription refused at its open | `transport`, `reason`: `process_capacity` or `principal_capacity` (the cap reached), or `not_found` with `turn_id` |
 | `turn_subscription_check_unavailable` | the API, for a check that failed during a subscription | `turn_id`, `error_type` |
+| `turn_stop_requested` | the API, for every stop it records | `turn_id`, `state`, `principal` (`person` or `key`), `impersonated` |
+| `turn_stop_deferred` | the API, for a stop it left to the sweep | `turn_id`, `error_type` |
 
 `seconds_since_admission` compares the clock of the worker with the clock of the database, and
 it includes any earlier attempt of the segment that failed before its first event.
@@ -270,6 +293,8 @@ number; and a waiting turn that a new prompt of the same person supersedes ends 
 
 ## Known limits
 
+- The project chat of Pydantic Deep stays bound to its connection: admission refuses a
+  conversation of a project as one the caller may not write, without telling that it exists.
 - The limit of running turns per organization is read at the claim without a lock. Workers
   that claim at the same instant can exceed it by the number of workers minus one, for a
   moment.

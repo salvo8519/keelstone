@@ -22,6 +22,9 @@ Bun caches are restored between runs.
 
 The jobs run in parallel: a pull request is green in about 5 minutes when it touches
 documentation or the frontend, and in about 15 minutes when it touches shared infrastructure.
+A test of the generated project that runs longer than 5 minutes is taken for a hang: pytest
+dumps the stack of every thread and ends the run (`HANG_SECONDS` in `tests/test_generated.py`),
+so the job fails and names where it hung instead of reaching its timeout without a log.
 
 ### Which checks of the generated project run
 

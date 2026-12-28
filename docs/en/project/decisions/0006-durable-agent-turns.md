@@ -94,9 +94,10 @@ Admission is one transaction on the request's session, and it is a one-way door:
    transaction (`current_user_id()`, `current_organization_id()`, the key lineage), so request
    input cannot forge them. Precision (security review of #127): a compromised application
    login is outside the threat model, as for all row level security of the template; in depth,
-   the month and the day are the database clock's, and a key lineage is counted only while one
-   of its keys is usable in the organization (not yet revoked, the grace period of a rotation
-   included, and not expired). The platform limits are arguments supplied by the application:
+   the month and the day are the database clock's, and a key lineage is counted only while the
+   key of the transaction is usable in that lineage and organization (not yet revoked, the
+   grace period of a rotation included, and not expired; security review of #162: another
+   usable key of the lineage does not stand in for a revoked one). The platform limits are arguments supplied by the application:
    an accepted risk under the same trust model as the principal, since they are configuration
    of the application and have no source in the database. Under the organization's lock it
    applies the rules below, records the turn
@@ -334,6 +335,16 @@ answer as an incomplete message and writes the terminal event. Model calls made 
 stop are billed; a call stopped while streaming is estimated, as today. The daily quota is
 given back only for `queued` to `cancelled`; a turn that was claimed counts as one.
 
+Precision (maintainer decision, 2026-12-28, #132): only the principal that started the turn may
+stop it, as for answers to waits. Another editor of the conversation gets the refusal of a turn
+that does not exist, the one a caller without access gets. The request sets the flag through
+the definer function `app_security.request_turn_stop`, which reads the principal from the
+transaction; the application login still cannot write the flag. The flag is committed before
+anything else, and a worker never claims a turn that carries it. A `queued` or
+`waiting_for_user` turn is then ended as `cancelled` in a system session, under the lock of its
+row; a running one is told through the `cancel` key. A turn the stop could not end is ended as
+`cancelled` by the sweep.
+
 ### Metering, budgets and rate limits
 
 Unchanged in meaning. Rate limits are checked by the API before admission. Budget and quota
@@ -490,7 +501,9 @@ Slices 1 and 3 run in parallel. After 4: 5, 6 and 12. After 5: 7, 8 and 10.
   loses only its live view.
 - Experimental frameworks: LangChain moves to the turn worker with the LangGraph adapter in a
   later slice, without waits; the Pydantic Deep project chat stays bound to its connection in
-  0.2.0, and the documentation says so.
+  0.2.0, and the documentation says so. Precision (#132): `admit_turn` refuses a conversation
+  of a project, with the refusal of a conversation the caller may not write.
+- The stop control: only the principal that started a turn stops it (Cancellation).
 
 No question of this record is open.
 

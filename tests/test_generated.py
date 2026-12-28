@@ -23,11 +23,29 @@ SYNC = ["uv", "sync", "--locked", "--quiet"]
 # test_lint_covers_the_whole_project in tests/test_render.py).
 RUFF_CHECK = [*RUFF_COMMAND.split(), "check"]
 RUFF_FORMAT_CHECK = [*RUFF_COMMAND.split(), "format", "--check"]
+# A test of a generated project that runs longer than this is taken for a hang: pytest dumps the
+# stack of every thread and ends the run, so the check fails and names where it hung, before the
+# job reaches its timeout and loses its log (#162). The slowest test takes about 25 seconds.
+HANG_SECONDS = 300
+# Every pytest run of a generated project (tests/test_generated_hang.py).
+PYTEST = [
+    "uv",
+    "run",
+    "pytest",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "-o",
+    f"faulthandler_timeout={HANG_SECONDS}",
+    "-o",
+    "faulthandler_exit_on_timeout=true",
+]
 
 
 def _run(command: list[str], cwd: Path) -> str:
     result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, check=False)
-    output = result.stdout[-4000:] + result.stderr[-2000:]
+    # The stderr of a hang holds the stack of every thread (HANG_SECONDS).
+    output = result.stdout[-4000:] + result.stderr[-8000:]
     assert result.returncode == 0, f"{' '.join(command)} failed in {cwd}:\n{output}"
     return result.stdout
 
@@ -43,7 +61,7 @@ def test_default_project_backend_passes_its_checks(render: Render) -> None:
     _run(["uv", "run", "python", "-m", "app.core.i18n_catalog", "check"], backend)
     # -rfEs: the short summary names every failure, error and skip, so a failing test is named
     # even when the output is cut to its end.
-    pytest = ["uv", "run", "pytest", "-q", "-rfEs", "-p", "no:cacheprovider"]
+    pytest = [*PYTEST, "-rfEs"]
     selected = backend_tests_from_env()  # the pull request gate (scripts/affected.py)
     if selected is None:
         # With coverage, as the generated CI runs it: its threshold (fail_under) is a gate too.
@@ -85,7 +103,7 @@ def test_other_answers_pass_lint_and_type_checks(
     if answers.get("vector_database") == "pgvector":
         # A document ingested and found with the answer's embedding provider (#121).
         quick.append("tests/test_pgvector_ingestion_postgres.py")
-    _run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *quick], backend)
+    _run([*PYTEST, *quick], backend)
 
 
 # The agent tests of Pydantic Deep: history across turns and resumed conversations (#92); and
@@ -94,18 +112,19 @@ PYDANTIC_DEEP_TESTS = [
     "tests/test_pydantic_deep_history.py",
     "tests/test_conversation_resume.py",
     "tests/test_schema_equivalence_postgres.py",
+    # The admission of a durable turn refuses a conversation of a project (#132): only these
+    # answers have projects.
+    "tests/test_turn_admission_postgres.py",
 ]
 
 
 def test_pydantic_deep_agent_keeps_its_history(render: Render) -> None:
-    """The tests of Pydantic Deep that only a run of its answers reaches: the agent, and the
-    schema equivalence with the rules of projects."""
+    """The tests of Pydantic Deep that only a run of its answers reaches: the agent, the schema
+    equivalence with the rules of projects, and the admission of a turn with projects."""
     answers = next(a for a in TYPE_CHECKED_ANSWERS if a.get("ai_framework") == "pydantic_deep")
     backend = render({"project_name": "acme_service", **answers}) / "backend"
     _run(SYNC, backend)
-    summary = _run(
-        ["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *PYDANTIC_DEEP_TESTS], backend
-    )
+    summary = _run([*PYTEST, *PYDANTIC_DEEP_TESTS], backend)
     # None of these may skip: the agent tests always run, and the schema equivalence needs
     # PostgreSQL, so a skip would mean it did not run.
     assert "skipped" not in summary.splitlines()[-1], summary[-3000:]
@@ -123,7 +142,7 @@ def test_pydantic_deep_agent_survives_a_lock_upgrade(render: Render, tmp_path: P
     shutil.copytree(backend, upgraded, ignore=shutil.ignore_patterns(".venv", "__pycache__"))
     _run(["uv", "lock", "--quiet", "--upgrade"], upgraded)
     _run(SYNC, upgraded)
-    _run(["uv", "run", "pytest", "-q", "-p", "no:cacheprovider", *PYDANTIC_DEEP_TESTS], upgraded)
+    _run([*PYTEST, *PYDANTIC_DEEP_TESTS], upgraded)
 
 
 # Run in the generated backend: each secret of the Kubernetes manifest, alone on top of real
