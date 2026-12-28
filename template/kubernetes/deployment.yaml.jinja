@@ -1,9 +1,10 @@
 {%- if enable_kubernetes %}
-{#- Keelstone: the broker URLs carry the Redis password, read from the Secret into the pod's
-    environment with the host and port of the config map, and expanded by Kubernetes in the
-    entries that follow them ($(REDIS_PASSWORD), $(REDIS_HOST), $(REDIS_PORT)). #}
+{#- Keelstone: the broker and result URLs of the task queue are built by the settings from
+    REDIS_HOST, REDIS_PORT (the config map) and REDIS_PASSWORD (the Secret), with the password
+    percent-encoded (redis_url in app/core/config.py): built here, a password of a managed
+    service with "@", ":" or "/" would change the URL. #}
 {%- macro container_env(web_concurrency=none) %}
-{%- if web_concurrency or use_celery or use_taskiq or use_arq %}
+{%- if web_concurrency or use_arq %}
           env:
 {%- endif %}
 {%- if web_concurrency %}
@@ -13,35 +14,7 @@
             - name: WEB_CONCURRENCY
               value: "{{ web_concurrency }}"
 {%- endif %}
-{%- if use_celery or use_taskiq %}
-            - name: REDIS_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ dns_name }}-secrets
-                  key: REDIS_PASSWORD
-            - name: REDIS_HOST
-              valueFrom:
-                configMapKeyRef:
-                  name: {{ dns_name }}-config
-                  key: REDIS_HOST
-            - name: REDIS_PORT
-              valueFrom:
-                configMapKeyRef:
-                  name: {{ dns_name }}-config
-                  key: REDIS_PORT
-{%- if use_celery %}
-            - name: CELERY_BROKER_URL
-              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
-            - name: CELERY_RESULT_BACKEND
-              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/0"
-{%- endif %}
-{%- if use_taskiq %}
-            - name: TASKIQ_BROKER_URL
-              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/1"
-            - name: TASKIQ_RESULT_BACKEND
-              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/1"
-{%- endif %}
-{%- elif use_arq %}
+{%- if use_arq %}
             # ARQ reads its password apart: the same key of the Secret, one value to rotate.
             - name: ARQ_REDIS_PASSWORD
               valueFrom:

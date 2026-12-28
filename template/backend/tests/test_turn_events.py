@@ -28,12 +28,11 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from redis import asyncio as aioredis
 
+from app.core.turns import EVENTS_RETENTION_SECONDS, KEYS_EXPIRY_MARGIN_SECONDS
 from app.services import turn_events
 from app.services.turn_events import (
     DELTA_FLUSH_CHARACTERS,
     DELTA_FLUSH_SECONDS,
-    EVENTS_RETENTION_SECONDS,
-    KEYS_EXPIRY_MARGIN_SECONDS,
     RESYNC_EVENT_NAME,
     DeltaBatcher,
     Resync,
@@ -764,6 +763,6 @@ def test_a_transcript_keeps_the_text_of_a_tool_result_in_parts_and_ignores_unkno
 )
 def test_the_configuration_reply_is_read_in_either_shape(reply: object) -> None:
     """redis-py 5.3.1 (the ARQ answer) returns CONFIG GET as a flat list."""
-    from tests.redis_server import _config_value
+    from tests.redis_server import config_value
 
-    assert _config_value(reply, "maxmemory-policy") == "noeviction"
+    assert config_value(reply, "maxmemory-policy") == "noeviction"

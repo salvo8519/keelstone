@@ -1,6 +1,6 @@
 ---
 source: concepts/data-lifecycle.md
-source_hash: c7932b1b007b
+source_hash: 8c6bb67b3886
 ---
 # Ciclo di vita dei dati: eliminare un account o un'organizzazione
 
@@ -327,11 +327,26 @@ oltre la sua durata) per `SESSION_RETENTION_DAYS` dalla fine, poi il task la eli
 task elimina le conversazioni di una discendenza di chiavi API nessuna delle cui chiavi è stata
 utilizzabile per `INTEGRATION_CONVERSATION_RETENTION_DAYS`.
 
+Un turno dell'agente non tiene contenuto una volta terminato: le sue opzioni, le domande e lo
+stato salvato sono eliminati quando si completa, fallisce o viene annullato, e la sua risposta è
+un messaggio della conversazione. La riga che resta (stato, codice di errore, orari) è conservata
+per `AGENT_TURN_RETENTION_DAYS` dalla fine del turno, poi il task la elimina; i messaggi restano.
+Un turno è eliminato prima insieme alla sua conversazione. L'eliminazione di un'organizzazione o
+la purga di un account annulla i suoi turni non terminati, nella stessa transazione: i turni di
+un account purgato su una conversazione che resta restano senza la persona, come i suoi
+messaggi. Gli eventi di un turno che i client leggono dal vivo sono in Redis e scadono 15 minuti
+dopo che il turno termina o attende l'utente; dopo un'eliminazione il worker li rimuove subito,
+tramite l'outbox (`turns.remove_keys`). Le chiavi di un'organizzazione sono trovate con `SCAN`
+dal suo prefisso: su un Redis Cluster una scansione legge un solo nodo, quindi il client del
+worker deve essere un client cluster; fino ad allora le chiavi di un'organizzazione eliminata
+sugli altri nodi spariscono alla scadenza.
+
 | Impostazione | Predefinito | Significato |
 | --- | --- | --- |
 | `USAGE_RETENTION_MONTHS` | `13` | Mesi di conservazione dell'uso dei token (da 1 a 120) |
 | `SESSION_RETENTION_DAYS` | `30` | Giorni di conservazione di una sessione terminata (da 1 a 3650) |
 | `INTEGRATION_CONVERSATION_RETENTION_DAYS` | `30` | Giorni di conservazione delle conversazioni di una discendenza di chiavi API quando nessuna sua chiave è più utilizzabile (da 1 a 3650) |
+| `AGENT_TURN_RETENTION_DAYS` | `30` | Giorni di conservazione di un turno dell'agente terminato; i suoi messaggi restano (da 1 a 3650) |
 
 ## Budget e quote {#budgets}
 

@@ -47,21 +47,29 @@ async def live_redis(what: str) -> AsyncGenerator[aioredis.Redis]:
 
 
 @asynccontextmanager
-async def full_instance(connection: aioredis.Redis) -> AsyncGenerator[None]:
-    """The server at its memory limit, as a full instance with ``noeviction`` behaves: every
-    command that needs memory is refused. The limit is restored afterwards."""
-    names = ("maxmemory", "maxmemory-policy")
-    previous = [_config_value(await connection.execute_command("CONFIG", "GET", name), name) for name in names]
-    await connection.execute_command("CONFIG", "SET", "maxmemory-policy", "noeviction")
-    await connection.execute_command("CONFIG", "SET", "maxmemory", "1")
+async def server_settings(connection: aioredis.Redis, **values: str) -> AsyncGenerator[None]:
+    """The server with these settings (``maxmemory_policy`` for ``maxmemory-policy``), set in
+    the given order and restored afterwards."""
+    names = [name.replace("_", "-") for name in values]
+    previous = [config_value(await connection.execute_command("CONFIG", "GET", name), name) for name in names]
     try:
+        for name, value in zip(names, values.values(), strict=True):
+            await connection.execute_command("CONFIG", "SET", name, value)
         yield
     finally:
         for name, value in zip(names, previous, strict=True):
             await connection.execute_command("CONFIG", "SET", name, value)
 
 
-def _config_value(reply: object, name: str) -> object:
+@asynccontextmanager
+async def full_instance(connection: aioredis.Redis) -> AsyncGenerator[None]:
+    """The server at its memory limit, as a full instance with ``noeviction`` behaves: every
+    command that needs memory is refused. The limit is restored afterwards."""
+    async with server_settings(connection, maxmemory_policy="noeviction", maxmemory="1"):
+        yield
+
+
+def config_value(reply: object, name: str) -> object:
     """The value of a ``CONFIG GET`` reply: a mapping, or the flat list of names and values that
     some releases of redis-py return (5.3.1 does, for the ARQ answer)."""
     if isinstance(reply, dict):

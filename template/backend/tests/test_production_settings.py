@@ -813,3 +813,10 @@ def test_log_references_do_not_survive_a_copied_signing_key() -> None:
     old_key = hmac.new(b"x" * 32, b"keelstone:log-reference:v1", hashlib.sha256).digest()
     assert log_privacy.KEYED_REF_LABEL != b"keelstone:log-reference:v1"
     assert log_privacy._key("x" * 32) != old_key
+
+
+def test_a_deployed_redis_password_may_hold_any_character() -> None:
+    """The token of a managed service may hold symbols: the settings encode it in their URLs
+    (redis_url) instead of refusing it; only the production Compose Valkey restricts it."""
+    password = secrets.token_hex(16) + "@:/%# " + secrets.token_hex(16)
+    assert _production(REDIS_PASSWORD=password).REDIS_PASSWORD == password

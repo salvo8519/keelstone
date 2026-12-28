@@ -232,10 +232,19 @@ security, which today refuses a turn the database refuses).
   terminal event was never written still expire. The worker takes the keys right after its
   claim.
 - **Memory.** Valkey runs with a memory limit and the `noeviction` policy. A full instance
-  refuses new writes and evicts nothing, so sessions and rate limit counters are kept and a
-  turn completes without a live view; its answer is in PostgreSQL. A stream that is missing
-  for any other reason (an expiry, a restart without persistence) gives subscribers
-  `keelstone.resync`. The operations page states the sizing.
+  evicts nothing and refuses every command that needs memory (`ZADD`, `SET NX EX`, `LPUSH`,
+  the stream writes) with `OOM`: sign-in and re-authentication answer `503` (their rate limit
+  fails closed) while other routes pass uncounted; refresh-token rotation and sign-out answer
+  `503` `SESSION_STORE_UNAVAILABLE`; tasks cannot be queued (the broker, the result backend and
+  ARQ share the instance); the cache writes nothing; a running turn completes without a live
+  view, its answer in PostgreSQL, and its subscribers resync. A stream that is missing for any
+  other reason (an expiry, a restart without persistence) gives subscribers
+  `keelstone.resync`. A deployed turn worker refuses to start on a policy other than
+  `noeviction` and on `maxmemory 0` (no limit, Valkey's default: the instance would grow until
+  the out-of-memory killer ends it); managed services that default to `volatile-lru`
+  (ElastiCache, Azure, Memorystore) need their parameter group changed. The operations page
+  states the sizing: streams, sessions and counters, task queues and results, the cache, and
+  the fork of the RDB snapshots within the container's memory.
 - **Persisted or streamed.** PostgreSQL holds the prompt, the turn, the final or incomplete
   answer with its tool calls, thinking and citations, the wait data and the usage events.
   Deltas and lifecycle events are only streamed.
@@ -356,6 +365,17 @@ a trigger on `api_keys` locks the turns of those conversations before the key is
 whatever deletes it (security review of #149). The
 conversations deleted with their project are not covered: the project chat has no durable turn
 in 0.2.0.
+
+Precision (#137): one kind of outbox event removes keys (`turns.remove_keys`). The deletion of
+an organization names the organization, and the worker finds its keys by their namespace with
+`SCAN`; on a Redis Cluster a scan reads one node, so the worker needs a cluster client there.
+The purge of an account names the turns it cancelled. A trigger on `agent_turns` names every
+turn deleted with its conversation whose keys may still exist (not terminal, or ended within
+the time budget, the expiry margin and the retention of the stream: the expiry the keys keep
+when the final write fails), so a conversation deleted by a request leaves nothing in Redis
+either. A turn cancelled by a deletion ends as `principal_revoked`; one that never ran gives
+its turn start back. Once its keys are gone, a worker still writing to the turn is refused by
+the append script, which finds no owner.
 
 ### Operations
 

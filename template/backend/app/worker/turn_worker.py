@@ -60,7 +60,7 @@ from sqlalchemy.event import listen
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import telemetry_context
-from app.core.config import require_process, settings
+from app.core.config import DEPLOYED_ENVIRONMENTS, require_process, settings
 from app.core.turns import (
     TURN_CANCEL_GRACE_SECONDS,
     TURN_LEASE_RENEW_SECONDS,
@@ -88,6 +88,7 @@ from app.db.session import (
 from app.db.tenancy import forget_principal
 from app.repositories import agent_turn_repo
 from app.services import usage_metering
+from app.services.stream_memory import check_stream_memory
 from app.services.turn_events import Transcript, TurnEventWriter, WriteRefusal
 from app.services.turns import bind_turn_principal, end_expired, end_turn
 from app.worker.telemetry import setup_worker, shutdown_worker
@@ -470,6 +471,8 @@ async def serve(
         socket_connect_timeout=TURN_REDIS_TIMEOUT_SECONDS,
     )
     try:
+        # A deployed worker does not start on a Redis that evicts the keys of running turns.
+        await check_stream_memory(redis, deployed=settings.ENVIRONMENT in DEPLOYED_ENVIRONMENTS)
         # One reused owner connection for the short statements of the loop; the terminal writes
         # use the pool of the process, and each is logged with its reason.
         async with worker_sessions() as housekeeping:

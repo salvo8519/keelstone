@@ -147,6 +147,10 @@ def event_kinds() -> Mapping[str, EventKind]:
     from app.services.organization_deletion import EVENT_KINDS as ORGANIZATION_DELETION
 
     kinds |= ORGANIZATION_DELETION
+    # Keelstone (0006, #137): the keys of the turns of a deleted organization, account or conversation.
+    from app.services.turn_deletion import EVENT_KINDS as TURN_DELETION
+
+    kinds |= TURN_DELETION
 {%- if use_pydantic_deep and use_jwt %}
     # Keelstone (#88): the workspace of a project deleted when its owner left the organization.
     from app.services.project import EVENT_KINDS as PROJECTS

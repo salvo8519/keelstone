@@ -159,6 +159,7 @@ must also satisfy the rule of [Secrets in staging and production](#secrets-in-st
 | `API_KEY_HEADER` | `X-API-Key` | Header of the organization API keys (`/api/v1/api-keys`) |
 {%- if enable_teams and use_postgresql %}
 | `INTEGRATION_CONVERSATION_RETENTION_DAYS` | `30` | Days the conversations of an API key's lineage are kept once none of its keys can be used (all revoked or expired); the daily retention task then deletes them (1 to 3650) |
+| `AGENT_TURN_RETENTION_DAYS` | `30` | Days an ended agent turn (completed, failed or cancelled) is kept, from its end; the daily retention task then deletes it, and its messages stay (1 to 3650) |
 {%- endif %}
 {%- endif %}
 
@@ -626,8 +627,8 @@ A task whose worker process died (out of memory) is retried with its retries
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `CELERY_BROKER_URL` | `redis://localhost:6379/0` | Celery broker URL |
-| `CELERY_RESULT_BACKEND` | `redis://localhost:6379/0` | Celery result backend URL |
+| `CELERY_BROKER_URL` | built from `REDIS_*`, database 0 | Celery broker URL; left unset, built from `REDIS_HOST`, `REDIS_PORT` and `REDIS_PASSWORD` with the password encoded |
+| `CELERY_RESULT_BACKEND` | built from `REDIS_*`, database 0 | Celery result backend URL, built as the broker URL when unset |
 {%- endif %}
 
 {%- if use_taskiq %}
@@ -636,8 +637,8 @@ A task whose worker process died (out of memory) is retried with its retries
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `TASKIQ_BROKER_URL` | `redis://localhost:6379/1` | Taskiq broker URL |
-| `TASKIQ_RESULT_BACKEND` | `redis://localhost:6379/1` | Taskiq result backend URL |
+| `TASKIQ_BROKER_URL` | built from `REDIS_*`, database 1 | Taskiq broker URL; left unset, built from `REDIS_HOST`, `REDIS_PORT` and `REDIS_PASSWORD` with the password encoded |
+| `TASKIQ_RESULT_BACKEND` | built from `REDIS_*`, database 1 | Taskiq result backend URL, built as the broker URL when unset |
 {%- endif %}
 
 {%- if use_arq %}

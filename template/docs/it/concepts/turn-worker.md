@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: d4961225e98b
+source_hash: 95e68361f996
 ---
 # Worker dei turni
 
@@ -66,6 +66,54 @@ grazia. Per cambiare il budget, cambiate i due valori insieme in `docker-compose
   dell'API e più worker dei turni sono previsti dal progetto, non dai manifest predefiniti.
 - **PgBouncer.** `LISTEN` non funziona dietro PgBouncer in modalità transaction.
   L'interrogazione sì: un nuovo turno viene preso in carico entro un secondo.
+
+## Valkey
+
+Una sola istanza Valkey contiene gli stream degli eventi dei turni, le sessioni e i contatori
+dei limiti di frequenza dell'API, la coda del backend dei task e i suoi risultati, e la cache.
+
+- **Limite e politica.** Gli stack Compose eseguono Valkey con un limite di memoria
+  (`VALKEY_MAXMEMORY`, valore predefinito e file da cui Compose lo legge in `ENV_VARS.md`) e
+  `maxmemory-policy noeviction`.
+- **Un'istanza piena** non rimuove nulla e rifiuta ogni comando che richiede memoria (`ZADD`,
+  `SET NX EX`, `LPUSH` e le scritture degli stream) con un errore `OOM`. Allora:
+  - accesso e nuova autenticazione rispondono `503`: il loro limite di frequenza fallisce in
+    modo chiuso; le altre route passano senza essere contate;
+  - la rotazione dei refresh token e l'uscita rispondono `503` `SESSION_STORE_UNAVAILABLE`;
+  - i task non possono essere accodati: broker, backend dei risultati e ARQ condividono
+    l'istanza;
+  - la cache non scrive nulla;
+  - il registro degli eventi rifiuta le scritture dei turni in esecuzione, che terminano e
+    vengono salvati in PostgreSQL; chi li segue ricarica la conversazione (`keelstone.resync`).
+
+  Una politica che rimuove chiavi cancellerebbe invece chiavi a caso: quelle dei turni in
+  esecuzione, delle sessioni e dei contatori.
+- **Il controllo all'avvio.** Il worker legge `INFO memory`. Un worker in deploy rifiuta di
+  avviarsi con una politica diversa da `noeviction`, e con `maxmemory 0`: senza limite
+  `noeviction` non si applica mai, e l'istanza cresce finché l'out-of-memory killer la termina e
+  ogni chiave va persa. `maxmemory 0` è il valore predefinito di Valkey, quindi un Valkey
+  avviato senza configurazione viene rifiutato. Una password sbagliata o una connessione
+  rifiutata vengono rifiutate anch'esse: sono un errore di configurazione. Una risposta mancante
+  o illeggibile viene registrata come avviso (`stream_memory_unknown`), e un worker in sviluppo
+  dà solo un avviso (`stream_memory_evicts`, `stream_memory_unlimited`,
+  `stream_memory_unreachable`).
+- **Servizi gestiti.** ElastiCache, Azure Cache for Redis e Memorystore usano per impostazione
+  predefinita `volatile-lru`: un worker in deploy li rifiuta finché il parameter group (o
+  l'equivalente) non imposta `noeviction`.
+- **Kubernetes.** I manifest non eseguono Valkey: date all'istanza che gestite, o al servizio
+  gestito, un limite di memoria e `noeviction` (vedete il commento della ConfigMap).
+- **Dimensionamento.** Sommate:
+  - gli stream degli eventi: uno stream vive finché il suo turno è in esecuzione e per 15
+    minuti dopo che termina o resta in attesa; la sua dimensione è circa il testo della
+    risposta più qualche centinaio di byte per evento (i suoi metadati), e un turno scrive al
+    massimo 20 eventi di delta al secondo. Contate i turni di 15 minuti nel vostro picco;
+  - le sessioni e i contatori dei limiti di frequenza;
+  - i task in coda, i loro risultati finché scadono, e la cache.
+
+  Tenete il limite ben sotto la memoria del container: Valkey esegue un fork per gli snapshot
+  RDB, e le pagine copiate in scrittura del fork contano sullo stesso container (256M nello
+  stack di produzione). Misurate uno stream reale con
+  `MEMORY USAGE agent:{<organization>:turn:<turn>}:events` e l'istanza con `INFO memory`.
 
 ## Segreti
 

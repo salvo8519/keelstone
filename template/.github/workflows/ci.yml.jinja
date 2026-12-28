@@ -104,7 +104,7 @@ jobs:
         run: uv sync --locked --directory backend --dev
 
       - name: Run tests
-        run: uv run --directory backend pytest tests/ -v --cov=app --cov-report=xml
+        run: uv run --directory backend pytest tests/ -v -rfEs --cov=app --cov-report=xml
         env:
           POSTGRES_HOST: localhost
           POSTGRES_PORT: 5432

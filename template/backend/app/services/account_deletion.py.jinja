@@ -36,6 +36,9 @@ What the purge does:
   user), and never become conversations of the organization's API keys (``app/db/tenancy.py``);
   one whose last reader is gone (purged, left, removed, or the share revoked) is deleted then
   (``drop_unread_kept_conversations``);
+* the user's agent turns that are not terminal are cancelled (``principal_revoked``): those of a
+  conversation that is kept stay without the person, the others go with their conversation, and
+  the keys of their event log are removed from Redis by the worker (``app/services/turn_deletion.py``);
 * personal knowledge bases are deleted with their documents and vectors; the knowledge bases of
   organizations that stay are kept;
 * chat files and personal stored objects go with the user (messages stay without the
@@ -74,7 +77,7 @@ from app.core.exceptions import ConflictError, NotFoundError
 from app.db.models.user import User, UserRole
 from app.db.session import SessionFactory, system_session
 from app.repositories import account_deletion_repo
-from app.services import account_emails, organization_deletion, outbox
+from app.services import account_emails, organization_deletion, outbox, turn_deletion
 from app.repositories import conversation_repo
 from app.services.file_storage import avatar_folder, remove_avatar
 {%- if enable_memory %}
@@ -332,6 +335,9 @@ async def _purge(db: AsyncSession, user: User) -> None:
 {%- endif %}
     # Keelstone (0006, #137): the turns of the user's conversations, before the conversations.
     await account_deletion_repo.lock_turns_of_conversations_of(db, user_id)
+    # The user's turns that are not terminal are cancelled: those of a conversation that is kept
+    # stay without the person, as its messages do.
+    await turn_deletion.forget_account(db, user_id)
     await account_deletion_repo.delete_private_conversations(db, user_id)
     await account_deletion_repo.keep_shared_conversations(db, user_id)
     await account_deletion_repo.delete_api_keys_created_by(db, user_id)

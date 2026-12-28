@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: bb31a194862d
+source_hash: 5e7bcd0a9f8f
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -261,10 +261,21 @@ scritto sotto row level security, che oggi rifiuta un turno che il database rifi
   il cui evento terminale non è mai stato scritto scadono comunque. Il worker prende le chiavi
   subito dopo la presa in carico.
 - **Memoria.** Valkey gira con un limite di memoria e la policy `noeviction`. Un'istanza piena
-  rifiuta le nuove scritture e non elimina nulla: sessioni e contatori dei limiti di frequenza
-  restano, e un turno si completa senza vista dal vivo; la sua risposta è in PostgreSQL. Un
-  flusso che manca per un altro motivo (una scadenza, un riavvio senza persistenza) dà ai
-  sottoscrittori `keelstone.resync`. La pagina operativa indica il dimensionamento.
+  non elimina nulla e rifiuta ogni comando che richiede memoria (`ZADD`, `SET NX EX`, `LPUSH`,
+  le scritture dei flussi) con `OOM`: accesso e nuova autenticazione rispondono `503` (il loro
+  limite di frequenza fallisce in modo chiuso) mentre le altre route passano senza essere
+  contate; la rotazione dei refresh token e l'uscita rispondono `503`
+  `SESSION_STORE_UNAVAILABLE`; i task non possono essere accodati (broker, backend dei
+  risultati e ARQ condividono l'istanza); la cache non scrive nulla; un turno in esecuzione si
+  completa senza vista dal vivo, con la risposta in PostgreSQL, e i suoi sottoscrittori si
+  risincronizzano. Un flusso che manca per un altro motivo (una scadenza, un riavvio senza
+  persistenza) dà ai sottoscrittori `keelstone.resync`. Un worker dei turni in deploy rifiuta
+  di avviarsi con una policy diversa da `noeviction` e con `maxmemory 0` (nessun limite, il
+  valore predefinito di Valkey: l'istanza crescerebbe finché l'out-of-memory killer la
+  termina); i servizi gestiti con `volatile-lru` predefinito (ElastiCache, Azure, Memorystore)
+  richiedono una modifica del parameter group. La pagina operativa indica il dimensionamento:
+  flussi, sessioni e contatori, code e risultati dei task, la cache, e il fork degli snapshot
+  RDB entro la memoria del container.
 - **Salvato o solo trasmesso.** PostgreSQL tiene il prompt, il turno, la risposta finale o
   incompleta con le sue chiamate a strumenti, il ragionamento e le citazioni, i dati
   dell'attesa e gli eventi di utilizzo. I delta e gli eventi del ciclo di vita sono solo
@@ -392,6 +403,19 @@ con essa (`ON DELETE SET NULL`), il che blocca la conversazione: un trigger su `
 i turni di quelle conversazioni prima che la chiave sia eliminata, qualunque cosa la elimini
 (revisione di sicurezza di #149). Le conversazioni eliminate con il loro
 progetto non sono coperte: la chat di progetto non ha turni durevoli nella 0.2.0.
+
+Precisazione (#137): un solo tipo di evento di outbox rimuove le chiavi (`turns.remove_keys`).
+L'eliminazione di un'organizzazione nomina l'organizzazione, e il worker trova le sue chiavi dal
+loro prefisso con `SCAN`; su un Redis Cluster una scansione legge un solo nodo, quindi lì il
+worker ha bisogno di un client cluster. La purga di un account nomina i turni che ha annullato.
+Un trigger su `agent_turns` nomina ogni turno eliminato con la sua conversazione le cui chiavi
+possono esistere ancora (non terminale, o terminato entro il budget di tempo, il margine di
+scadenza e la conservazione dello stream: la scadenza che le chiavi mantengono quando la
+scrittura finale fallisce), così anche una conversazione eliminata da una richiesta non lascia
+nulla in Redis. Un turno annullato
+da un'eliminazione finisce come `principal_revoked`; uno mai eseguito restituisce il suo avvio.
+Una volta rimosse le chiavi, un worker che scrive ancora nel turno è rifiutato dallo script di
+append, che non trova un proprietario.
 
 ### Operatività
 
