@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: c002570a8e21
+source_hash: 5b2e71e2c3e2
 ---
 # Worker dei turni
 
@@ -199,8 +199,11 @@ Il worker esegue l'agente del progetto, `app/agents/turn_agent.py`.
   pensate per guidare l'agente (prompt injection). Trattalo come input dell'utente che lo ha
   allegato: gli strumenti dell'agente agiscono solo con i diritti di quell'utente, e un file non
   ne concede di più.
-- **Non ancora.** Dal worker l'agente non può fare una domanda all'utente. La route WebSocket
-  esegue ancora i propri turni finché non ammette quelli durevoli.
+- **Il WebSocket.** Con Pydantic AI, `/ws/agent` ammette ogni prompt come turno durevole e
+  consegna gli eventi AG-UI del turno; una disconnessione chiude la sottoscrizione e non ferma
+  mai il turno, e un client riprende dall'ultimo numero di sequenza ricevuto. Un prompt richiede
+  un testo: dei file senza testo sono rifiutati con `empty_message`.
+- **Non ancora.** Dal worker l'agente non può fare una domanda all'utente.
 
 ## Messaggi incompleti
 
@@ -294,12 +297,14 @@ e una raccolta ne legge uno). Le righe nominano il turno, mai la sua organizzazi
 | `turn_subscription_closed` | l'API, quando una sottoscrizione termina | `turn_id`, `transport`, `reason`, `duration_seconds`, `subscribers` |
 | `turn_subscription_refused` | l'API, per una sottoscrizione rifiutata all'apertura | `transport`, `reason`: `process_capacity` o `principal_capacity` (il limite raggiunto), oppure `not_found` con `turn_id` |
 | `turn_subscription_check_unavailable` | l'API, per un controllo fallito durante una sottoscrizione | `turn_id`, `error_type` |
+| `turn_channel_frame_refused` | l'API, per un frame WebSocket rifiutato prima di ogni lettura | `code`: `invalid_frame` o `frame_too_large` |
+| `turn_channel_unavailable` | l'API, per una sottoscrizione o un arresto via WebSocket che non è stato possibile controllare | `turn_id`, `error_type` |
 
 `seconds_since_admission` confronta l'orologio del worker con quello del database, e include
 ogni tentativo precedente del segmento fallito prima del suo primo evento.
 
 I sottoscrittori di un processo sono contati nelle sue righe di log (`subscribers`, dopo la
-variazione), non in una metrica: ogni processo dell'API ha il proprio limite
+variazione; `transport` è `websocket` per il WebSocket dell'agente), non in una metrica: ogni processo dell'API ha il proprio limite
 (`AGENT_TURN_SUBSCRIBERS_PER_PROCESS`) e il proprio pool di connessioni Redis per loro. Il
 `reason` di una sottoscrizione chiusa è `ended` (dopo un evento terminale o di attesa), `resync`
 (il client ha ricevuto `keelstone.resync`), `access_revoked` (la sessione, l'appartenenza o

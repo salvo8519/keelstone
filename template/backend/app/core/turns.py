@@ -85,6 +85,9 @@ TURN_ATTACHMENTS_MAX = 100
 # in app/services/file_storage.py, which it holds at least once).
 TURN_ATTACHMENTS_MAX_MB = 50
 TURN_ATTACHMENTS_MAX_BYTES = TURN_ATTACHMENTS_MAX_MB * 1024 * 1024
+# One client frame of the agent WebSocket (app/services/turn_channel.py), at most: a prompt of
+# about a million characters with its options. A larger frame is refused before it is parsed.
+TURN_FRAME_MAX_BYTES = 1024 * 1024
 # The channel of the notification of an admitted turn; its payload is the turn id and nothing else.
 TURN_NOTIFY_CHANNEL = "keelstone_turns"
 # The advisory lock that serialises the admissions of one organization (prefix, then its id), and

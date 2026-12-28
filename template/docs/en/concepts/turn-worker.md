@@ -182,8 +182,11 @@ The worker runs the agent of the project, `app/agents/turn_agent.py`.
   the model as the prompt does, with the same trust: a file can carry instructions meant to
   steer the agent (prompt injection). Treat it as input of the user who attached it: the tools
   of the agent act with that user's rights only, and a file grants no more.
-- **Not yet.** The agent cannot ask the user a question from the worker. The WebSocket route
-  still runs its own turns until it admits durable ones.
+- **The WebSocket.** With Pydantic AI, `/ws/agent` admits every prompt as a durable turn and
+  delivers the turn's AG-UI events; a disconnect closes the subscription and never stops the
+  turn, and a client resumes from its last sequence number. A prompt needs text: files without
+  text are refused with `empty_message`.
+- **Not yet.** The agent cannot ask the user a question from the worker.
 
 ## Incomplete messages
 
@@ -269,15 +272,17 @@ reads one of them). The lines name the turn, never its organization.
 | `turn_subscription_closed` | the API, when a subscription ends | `turn_id`, `transport`, `reason`, `duration_seconds`, `subscribers` |
 | `turn_subscription_refused` | the API, for a subscription refused at its open | `transport`, `reason`: `process_capacity` or `principal_capacity` (the cap reached), or `not_found` with `turn_id` |
 | `turn_subscription_check_unavailable` | the API, for a check that failed during a subscription | `turn_id`, `error_type` |
+| `turn_channel_frame_refused` | the API, for a WebSocket frame refused before any read | `code`: `invalid_frame` or `frame_too_large` |
+| `turn_channel_unavailable` | the API, for a WebSocket subscription or stop that could not be checked | `turn_id`, `error_type` |
 | `turn_stop_requested` | the API, for every stop it records | `turn_id`, `state`, `principal` (`person` or `key`), `impersonated` |
 | `turn_stop_deferred` | the API, for a stop it left to the sweep | `turn_id`, `error_type` |
 
 `seconds_since_admission` compares the clock of the worker with the clock of the database, and
 it includes any earlier attempt of the segment that failed before its first event.
 
-The subscribers of a process are counted in its log lines (`subscribers`, after the change), not
-in a metric: each API process has its own cap (`AGENT_TURN_SUBSCRIBERS_PER_PROCESS`) and its own
-pool of Redis connections for them. The `reason` of a closed subscription is `ended` (after a
+The subscribers of a process are counted in its log lines (`subscribers`, after the change;
+`transport` is `websocket` for the agent WebSocket), not in a metric: each API process has its
+own cap (`AGENT_TURN_SUBSCRIBERS_PER_PROCESS`) and its own pool of Redis connections for them. The `reason` of a closed subscription is `ended` (after a
 terminal or wait event), `resync` (the client was sent `keelstone.resync`), `access_revoked` (the
 session, the membership or the access to the conversation ended; checked every 30 seconds, and
 the turn row between two blocking reads and every 50 events), `check_unavailable` or `client_gone`.

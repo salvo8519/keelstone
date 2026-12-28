@@ -145,6 +145,8 @@ print("Cleaning up unused files...")
 
 if not use_pydantic_ai:
     remove_file(os.path.join(backend_app, "agents", "assistant.py"))
+    # Keelstone (#132): the WebSocket of durable turns, for the framework on the turn worker.
+    remove_file(os.path.join(backend_app, "services", "turn_channel.py"))
     remove_file(os.path.join(backend_app, "agents", "tools", "ask_user_tool.py"))
 if not use_langchain:
     remove_file(os.path.join(backend_app, "agents", "langchain_assistant.py"))
@@ -508,6 +510,7 @@ backend_tests = os.path.join(os.getcwd(), "backend", "tests")
 if not use_pydantic_ai:
     # Keelstone (0006, #130): the tests of the framework that runs on the turn worker.
     remove_file(os.path.join(backend_tests, "test_turn_agent_postgres.py"))
+    remove_file(os.path.join(backend_tests, "test_agent_websocket_postgres.py"))
     remove_file(os.path.join(backend_tests, "data", "pydantic_ai_turn_events.json"))
     test_data = os.path.join(backend_tests, "data")
     if os.path.isdir(test_data) and not os.listdir(test_data):

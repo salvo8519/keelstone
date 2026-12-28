@@ -9,14 +9,19 @@ import uuid
 from typing import Any
 
 import pytest
+{%- if not use_pydantic_ai %}
 from starlette.testclient import TestClient
 
 from app.api.deps import get_current_user_ws
+{%- endif %}
 from app.api.routes.v1 import agent as agent_route
 from app.core.config import settings
 from app.db.models.user import User
+{%- if not use_pydantic_ai %}
 from app.main import app
-from app.services.agent import AGENT_ERROR_MESSAGES, AgentError, turn_options_problem
+from app.services.agent import AGENT_ERROR_MESSAGES
+{%- endif %}
+from app.services.agent import AgentError, turn_options_problem
 
 MODEL = settings.AI_AVAILABLE_MODELS[0]
 
@@ -32,6 +37,11 @@ MODEL = settings.AI_AVAILABLE_MODELS[0]
 )
 def test_turn_options_are_those_the_deployment_offers(frame: dict[str, Any], problem: AgentError | None) -> None:
     assert turn_options_problem(frame) == problem
+
+
+{%- if not use_pydantic_ai %}
+# Keelstone (#132): the sessions of the frameworks bound to their connection; the WebSocket of
+# Pydantic AI, on durable turns, is tested in test_agent_websocket_postgres.py.
 
 
 def _session(*, current: bool):
@@ -131,6 +141,7 @@ def test_no_frame_carries_a_model_past_the_check(frames: list[dict[str, Any]], f
         websocket.send_json({"type": "stop"})
         assert websocket.receive_json()["type"] == "reached_agent"
     assert frames == [{"type": "stop"}]
+{%- endif %}
 
 
 @pytest.mark.parametrize(
@@ -163,7 +174,7 @@ def test_frames_that_let_a_paused_turn_go_on_are_recognised(frame: dict[str, Any
     from app.services.agent import continues_turn
 
     assert continues_turn(frame) is continues
-{%- if enable_rate_limiting %}
+{%- if enable_rate_limiting and not use_pydantic_ai %}
 
 
 def test_turns_over_the_quota_never_reach_the_agent(
@@ -184,7 +195,8 @@ def test_turns_over_the_quota_never_reach_the_agent(
         websocket.send_json({"type": "stop"})
         assert websocket.receive_json()["type"] == "reached_agent"
     assert frames == [{"type": "stop"}]
-{%- if enable_teams and use_postgresql %}
+{%- endif %}
+{%- if enable_rate_limiting and enable_teams and use_postgresql %}
 
 
 @pytest.mark.anyio
@@ -233,6 +245,5 @@ async def test_organizations_do_not_multiply_the_turns_of_a_person(monkeypatch: 
     ]
 
     assert results.count(None) == 3
-{%- endif %}
 {%- endif %}
 {%- endif %}

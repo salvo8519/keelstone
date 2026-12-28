@@ -1,6 +1,7 @@
 {%- if use_pydantic_ai or use_langchain or use_langgraph or use_deepagents or use_pydantic_deep %}
 # Route is lifecycle plumbing only — auth, accept, dispatch loop, disconnect.
-# Per-turn orchestration lives in app.services.agent_session.AgentSession.
+# Per-turn orchestration lives in app.services.agent_session.AgentSession; Keelstone (#132): for
+# Pydantic AI, in the durable turns of app.services.turn_channel.TurnChannel.
 import logging
 from typing import Any
 {%- if websocket_auth_api_key %}
@@ -21,11 +22,13 @@ from app.schemas.base import AgentModelsResponse
 from app.services.agent import (
     AgentConnectionManager,
     AgentError,
+{%- if not use_pydantic_ai %}
     continues_turn,
     send_error,
     send_event,
     starts_turn,
     turn_options_problem,
+{%- endif %}
 )
 {%- if enable_rate_limiting and websocket_auth_jwt %}
 from app.core.exceptions import RateLimitError
@@ -33,7 +36,12 @@ from app.db.models.user import User, UserRole
 from app.services.rate_limit.rules import RateLimitCategory
 from app.services.rate_limit.service import check_rate_limit, member_key
 {%- endif %}
+{%- if use_pydantic_ai %}
+from app.api.deps import STREAM_ACCESS_RECHECK_SECONDS, access_still_current
+from app.services.turn_channel import TurnChannel
+{%- else %}
 from app.services.agent_session import AgentSession
+{%- endif %}
 {%- if websocket_auth_jwt %}
 from app.api.deps import CurrentUserWS{% if not use_delegated_auth %}, turn_refusal{% endif %}
 {%- endif %}
@@ -147,18 +155,38 @@ async def agent_websocket(
 {%- endif %}
 
     await manager.connect(websocket)
-    session = AgentSession(
-        websocket,
-{%- if websocket_auth_jwt %}
-        user,
-{%- endif %}
-    )
 {%- if websocket_auth_jwt and not use_delegated_auth %}
     # The handshake checked the token against this session version, and its administrator when
     # the token is an impersonation (app/api/deps.py, get_current_user_ws).
     session_version = user.token_epoch
     session_claims = getattr(websocket.state, "session_claims", None)
 {%- endif %}
+{%- if use_pydantic_ai %}
+    # Keelstone (0006, #132): Pydantic AI runs its turns on the turn worker. The connection admits
+    # them and subscribes to their event log (app/services/turn_channel.py); its end closes the
+    # subscription, never the turn. Path, authentication and close codes are those above.
+    channel = TurnChannel(
+        websocket,
+        user,
+        subscribers=websocket.state.turn_subscribers,
+        redis=websocket.state.redis.raw,
+        session_refusal=lambda: turn_refusal(user, session_version, session_claims),
+        rate_problem=lambda: turn_rate_problem(websocket, user, organization_id),
+        still_allowed=lambda: access_still_current(user, session_version, session_claims, organization_id),
+        recheck_seconds=STREAM_ACCESS_RECHECK_SECONDS,
+        impersonated=bool(session_claims is not None and session_claims.actor_id),
+    )
+    try:
+        await channel.serve()
+    finally:
+        manager.disconnect(websocket)
+{%- else %}
+    session = AgentSession(
+        websocket,
+{%- if websocket_auth_jwt %}
+        user,
+{%- endif %}
+    )
 
     try:
         while True:
@@ -195,6 +223,7 @@ async def agent_websocket(
     finally:
         await session.shutdown()
         manager.disconnect(websocket)
+{%- endif %}
 
 {%- if use_pydantic_deep and use_jwt %}
 

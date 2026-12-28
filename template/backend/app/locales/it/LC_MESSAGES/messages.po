@@ -11,6 +11,9 @@ msgstr ""
 "Esiste già un comando personalizzato con questo nome: modificalo "
 "direttamente invece di sovrascrivere quello predefinito."
 
+msgid "A message may hold {max_kb} KB at most."
+msgstr "Un messaggio può contenere al massimo {max_kb} KB."
+
 msgid "A pending invitation already exists for this email"
 msgstr "Esiste già un invito in sospeso per questa email"
 
@@ -31,6 +34,9 @@ msgstr "La API key non ha gli scope richiesti"
 
 msgid "Send an API key or a session, not both"
 msgstr "Invia una API key o una sessione, non entrambe"
+
+msgid "The service could not be reached. Try again in a few seconds."
+msgstr "Il servizio non è raggiungibile. Riprova tra qualche secondo."
 
 msgid "This agent does not run turns of API keys"
 msgstr "Questo agente non esegue turni delle API key"
@@ -364,6 +370,12 @@ msgstr "L'organizzazione personale non può essere eliminata"
 
 msgid "Personal organization not found — please re-register"
 msgstr "Organizzazione personale non trovata: registrati di nuovo"
+
+msgid "This message is not one the chat accepts."
+msgstr "Questo messaggio non è tra quelli che la chat accetta."
+
+msgid "This turn is not available to you."
+msgstr "Questo turno non ti è disponibile."
 
 msgid "Viewers cannot create projects"
 msgstr "I viewer non possono creare progetti"
