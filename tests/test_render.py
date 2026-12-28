@@ -1103,50 +1103,38 @@ def test_kubernetes_volumes_exist_and_fit_their_access_mode(render: Render, case
     assert mounted, "the backend keeps its avatars on a volume"
 
 
-BROKER_URLS = {
-    "celery": ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND"),
-    "taskiq": ("TASKIQ_BROKER_URL", "TASKIQ_RESULT_BACKEND"),
-}
-
-
 @pytest.mark.parametrize("task_backend", ["taskiq", "celery", "arq"])
-def test_kubernetes_broker_urls_carry_the_redis_password(render: Render, task_backend: str) -> None:
-    """Broker URLs are built in each pod from the Secret's password, never kept without it.
-
-    ARQ reads host, port and password separately (ARQ_REDIS_PASSWORD in the Secret).
-    """
+def test_kubernetes_task_queues_reach_redis_through_the_settings(
+    render: Render, task_backend: str
+) -> None:
+    """No Redis URL is written in the manifests: the settings build the broker and result URLs
+    from REDIS_HOST and REDIS_PORT (config map) and REDIS_PASSWORD (Secret), with the password
+    percent-encoded (redis_url). A URL built here would carry a managed service's token as it is.
+    ARQ reads its password apart, from the same key of the Secret."""
     project = render({"project_name": "acme_service", "task_backend": task_backend})
     kubernetes = project / "kubernetes"
-    config = _documents(kubernetes / "configmap.yaml")[0]["data"]
-    assert not [key for key in config if key.endswith(("_BROKER_URL", "_RESULT_BACKEND"))]
-    assert not [value for value in config.values() if "redis://" in str(value)]
+    for name in ("configmap.yaml", "deployment.yaml"):
+        assert "redis://" not in (kubernetes / name).read_text(encoding="utf-8"), name
+    config = _documents(kubernetes / "configmap.yaml")[0]
     secret = _documents(kubernetes / "secret.yaml")[0]
-    names = BROKER_URLS.get(task_backend, ())
+    assert {"REDIS_HOST", "REDIS_PORT"} <= set(config["data"])
+    assert "REDIS_PASSWORD" in secret["stringData"]
+    secret_ref = {"name": secret["metadata"]["name"], "key": "REDIS_PASSWORD"}
     for deployment in _deployments(kubernetes):
-        env = deployment["spec"]["template"]["spec"]["containers"][0].get("env", [])
-        defined: dict[str, int] = {entry["name"]: n for n, entry in enumerate(env)}
-        for n, entry in enumerate(env):
-            for reference in re.findall(r"\$\((\w+)\)", entry.get("value", "")):
-                # Kubernetes expands only variables defined earlier in the same list.
-                assert defined.get(reference, n) < n, (deployment["metadata"]["name"], entry)
+        container = deployment["spec"]["template"]["spec"]["containers"][0]
+        env = {entry["name"]: entry for entry in container.get("env", [])}
+        assert not {name for name in env if name.endswith(("_BROKER_URL", "_RESULT_BACKEND"))}
         if deployment["metadata"]["name"].endswith("-turn-worker"):
-            continue  # not a client of the task queue (test_turn_worker_runs_in_every_stack)
-        assert set(names) <= set(defined), deployment["metadata"]["name"]
-        secret_ref = {"name": secret["metadata"]["name"], "key": "REDIS_PASSWORD"}
-        if names:
-            source = env[defined["REDIS_PASSWORD"]]["valueFrom"]["secretKeyRef"]
-            assert source == secret_ref
-            config_name = _documents(kubernetes / "configmap.yaml")[0]["metadata"]["name"]
-            for key in ("REDIS_HOST", "REDIS_PORT"):
-                source = env[defined[key]]["valueFrom"]["configMapKeyRef"]
-                assert source == {"name": config_name, "key": key}
-            for name in names:
-                url = env[defined[name]]["value"]
-                assert url.startswith("redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/")
+            continue  # its own list of keys (test_turn_worker_runs_in_every_stack)
+        assert {"configMapRef": {"name": config["metadata"]["name"]}} in container["envFrom"]
+        assert {"secretRef": {"name": secret["metadata"]["name"]}} in container["envFrom"]
         if task_backend == "arq":
-            # ARQ reads its password apart, from the same key of the Secret.
-            source = env[defined["ARQ_REDIS_PASSWORD"]]["valueFrom"]["secretKeyRef"]
+            source = env["ARQ_REDIS_PASSWORD"]["valueFrom"]["secretKeyRef"]
             assert source == secret_ref, deployment["metadata"]["name"]
+    settings = (project / "backend" / "app" / "core" / "config.py").read_text(encoding="utf-8")
+    assert "quote(password, safe='')" in settings
+    if task_backend != "arq":
+        assert "def derive_task_queue_urls" in settings
 
 
 def test_backend_image_user_is_the_kubernetes_user(render: Render) -> None:
@@ -1592,3 +1580,134 @@ def test_every_process_with_the_settings_reaches_the_database_service(
         assert "turn_worker" in with_settings and len(with_settings) > 2, stack
         for name in with_settings:
             assert _environment(services[name]).get("POSTGRES_HOST") == "db", (stack, name)
+
+
+def _valkey_defaults() -> tuple[str, str]:
+    """The limit as Compose reads it and the policy, from the computed variables of copier.yml."""
+    megabytes = _template_default("valkey_maxmemory_mb")
+    assert "valkey_maxmemory_mb" in _template_default("valkey_maxmemory")
+    return f"${{VALKEY_MAXMEMORY:-{megabytes}mb}}", _template_default("valkey_eviction_policy")
+
+
+@pytest.mark.parametrize("stack", COMPOSE_STACKS)
+def test_valkey_runs_with_a_memory_limit_and_no_eviction(render: Render, stack: str) -> None:
+    """Record 0006, Memory: a full instance refuses new writes and evicts nothing; the limit is
+    VALKEY_MAXMEMORY and the policy noeviction, from copier.yml."""
+    project = render(answers("defaults"))
+    redis = yaml.safe_load((project / stack).read_text(encoding="utf-8"))["services"]["redis"]
+    limit, policy = _valkey_defaults()
+    assert policy == "noeviction"
+    if stack == "docker-compose.prod.yml":
+        command = " ".join(redis["command"])
+        # Written to the configuration file with the password, not on the command line.
+        assert "maxmemory %s" in command and '"$$VALKEY_MAXMEMORY"' in command, command
+        assert _environment(redis)["VALKEY_MAXMEMORY"] == limit
+        assert f"maxmemory-policy {policy}" in command, command
+        # Below the memory of the container, which also holds the process, its buffers and the
+        # copy-on-write pages of the fork of an RDB snapshot.
+        container = redis["deploy"]["resources"]["limits"]["memory"]
+        assert int(_template_default("valkey_maxmemory_mb")) < int(container.removesuffix("M"))
+    else:
+        assert redis["command"] == [
+            "valkey-server",
+            "--maxmemory",
+            limit,
+            "--maxmemory-policy",
+            policy,
+        ]
+    worker_policy = (project / "backend" / "app" / "services" / "stream_memory.py").read_text(
+        encoding="utf-8"
+    )
+    assert f'REQUIRED_POLICY = "{policy}"' in worker_policy
+
+
+def _default_limit() -> str:
+    limit, _ = _valkey_defaults()
+    return limit.removeprefix("${VALKEY_MAXMEMORY:-").removesuffix("}")
+
+
+def _start_valkey(
+    project: Path, tmp_path: Path, password: str, limit: str
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """The start command of the production Valkey, run up to its configuration file, with the
+    password in place of the Compose secret and the limit in the environment of the service."""
+    redis = _production(project)["services"]["redis"]
+    assert _environment(redis)["VALKEY_MAXMEMORY"] == _valkey_defaults()[0]
+    script = redis["command"][2].replace("$$", "$").split(" && chown ")[0]
+    secret, conf = tmp_path / "redis_password", tmp_path / "valkey.conf"
+    secret.write_text(password, encoding="utf-8")
+    script = script.replace("/run/secrets/redis_password", str(secret))
+    script = script.replace("/tmp/valkey.conf", str(conf))
+    result = subprocess.run(
+        ["sh", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=tmp_path,
+        env={"PATH": "/usr/bin:/bin", "VALKEY_MAXMEMORY": limit},
+    )
+    return result, conf
+
+
+@pytest.mark.parametrize(
+    ("password", "starts"),
+    [
+        ("0123abcdef" * 4, True),
+        ("Aa0._~-" * 5, True),
+        ("pass word" * 4, False),
+        ("a@b:c/d" * 5, False),
+        ('ab"cd' * 8, False),
+        ("abcd\nefgh" * 4, False),
+        ("abcd\\nefgh" * 4, False),
+        ("", False),
+    ],
+    ids=["hex", "unreserved", "space", "url", "quote", "newline", "backslash-n", "empty"],
+)
+def test_production_valkey_refuses_a_password_outside_the_safe_characters(
+    render: Render, tmp_path: Path, password: str, starts: bool
+) -> None:
+    """A password outside redis_password_characters (copier.yml) stops the start before the
+    configuration file is written."""
+    result, conf = _start_valkey(render(answers("defaults")), tmp_path, password, _default_limit())
+    assert (result.returncode == 0) is starts, result.stderr
+    if starts:
+        lines = conf.read_text(encoding="utf-8").splitlines()
+        assert lines == [
+            f'requirepass "{password}"',
+            f"maxmemory {_default_limit()}",
+            f"maxmemory-policy {_valkey_defaults()[1]}",
+        ]
+    else:
+        assert not conf.exists()
+        characters = _template_default("redis_password_characters")
+        assert f"REDIS_PASSWORD may hold only the characters {characters}" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("limit", "starts"),
+    [
+        ("256mb", True),
+        ("1GB", True),
+        ("1073741824", True),
+        ("512k", True),
+        ("$(touch injected)", False),
+        ('256mb"', False),
+        ("256mb\nmaxmemory-policy allkeys-lru", False),
+        ("mb", False),
+        ("", False),
+    ],
+    ids=["mb", "GB", "bytes", "k", "command", "quote", "newline", "unit only", "empty"],
+)
+def test_production_valkey_refuses_a_limit_that_is_not_a_size(
+    render: Render, tmp_path: Path, limit: str, starts: bool
+) -> None:
+    """VALKEY_MAXMEMORY reaches the command as a variable of the service, never as text of the
+    script, and must be a size (digits with an optional k, kb, m, mb, g or gb unit)."""
+    result, conf = _start_valkey(render(answers("defaults")), tmp_path, "0123abcdef" * 4, limit)
+    assert (result.returncode == 0) is starts, result.stderr
+    assert not (tmp_path / "injected").exists(), "the value ran as a command"
+    if starts:
+        assert f"maxmemory {limit}" in conf.read_text(encoding="utf-8").splitlines()
+    else:
+        assert not conf.exists()
+        assert "VALKEY_MAXMEMORY must be a size" in result.stderr

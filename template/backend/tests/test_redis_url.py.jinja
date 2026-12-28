@@ -1,0 +1,84 @@
+"""Every Redis URL the settings build carries the password percent-encoded (Keelstone, redis_url
+in app/core/config.py): the token of a managed service may hold characters that would otherwise
+change the URL (@ : / % # and a space)."""
+
+import pytest
+from redis.connection import parse_url
+
+from app.core.config import Settings, redis_url
+from tests.redis_server import live_redis, server_settings
+
+PASSWORD = "a@b:c/d%e#f g"
+
+
+def _settings(**values: object) -> Settings:
+    return Settings(_env_file=None, REDIS_HOST="cache.internal", REDIS_PORT=6380, REDIS_PASSWORD=PASSWORD, **values)  # type: ignore[call-arg]
+
+
+def test_redis_py_reads_the_password_back() -> None:
+    parsed = parse_url(_settings().REDIS_URL)
+    assert (parsed["password"], parsed["host"], parsed["port"]) == (PASSWORD, "cache.internal", 6380)
+    assert redis_url("h", 1, 0, None) == "redis://h:1/0"
+{%- if use_celery %}
+
+
+def test_the_celery_urls_are_built_with_the_encoded_password() -> None:
+    from kombu.utils.url import url_to_parts
+
+    settings = _settings()
+    for url in (settings.CELERY_BROKER_URL, settings.CELERY_RESULT_BACKEND):
+        assert parse_url(url)["password"] == PASSWORD and parse_url(url)["db"] == 0
+        assert url_to_parts(url).password == PASSWORD
+{%- endif %}
+{%- if use_taskiq %}
+
+
+def test_the_taskiq_urls_are_built_with_the_encoded_password() -> None:
+    settings = _settings()
+    for url in (settings.TASKIQ_BROKER_URL, settings.TASKIQ_RESULT_BACKEND):
+        assert parse_url(url)["password"] == PASSWORD and parse_url(url)["db"] == 1
+{%- endif %}
+{%- if use_celery or use_taskiq %}
+
+
+def test_a_queue_url_that_is_set_is_kept() -> None:
+    url = "redis://broker.example:6379/5"
+    name = "{{ 'CELERY_BROKER_URL' if use_celery else 'TASKIQ_BROKER_URL' }}"
+    assert getattr(_settings(**{name: url}), name) == url
+{%- endif %}
+
+
+@pytest.mark.anyio
+async def test_a_live_server_accepts_the_encoded_password() -> None:
+    """The server set with that password: a client from REDIS_URL signs in. It changes the
+    password of the shared server for a moment, so it runs serially, never next to another test
+    of that server (pytest-xdist would need a group of its own)."""
+    from redis import asyncio as aioredis
+
+    async with live_redis("redis url") as connection, server_settings(connection, requirepass=PASSWORD):
+        host, port = connection.connection_pool.connection_kwargs["host"], connection.connection_pool.connection_kwargs["port"]
+        url = Settings(_env_file=None, REDIS_HOST=host, REDIS_PORT=port, REDIS_PASSWORD=PASSWORD).REDIS_URL  # type: ignore[call-arg]
+        client = aioredis.from_url(url)
+        try:
+            assert await client.ping()
+        finally:
+            await client.aclose()
+{%- if use_celery or use_taskiq %}
+
+
+QUEUE_URLS = ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND", "TASKIQ_BROKER_URL", "TASKIQ_RESULT_BACKEND")
+
+
+def test_env_example_leaves_the_queue_urls_to_the_derivation() -> None:
+    """A URL in backend/.env would bypass the password: .env.example leaves them unset (a
+    comment documents them), and the settings it gives build them with the password."""
+    from pathlib import Path
+
+    env_example = Path(__file__).resolve().parents[1] / ".env.example"
+    assigned = {line.split("=", 1)[0] for line in env_example.read_text(encoding="utf-8").splitlines() if "=" in line and not line.startswith("#")}
+    assert not assigned & set(QUEUE_URLS)
+    settings = Settings(_env_file=env_example, REDIS_PASSWORD=PASSWORD)  # type: ignore[call-arg]
+    for name in QUEUE_URLS:
+        if name in Settings.model_fields:
+            assert parse_url(getattr(settings, name))["password"] == PASSWORD, name
+{%- endif %}
