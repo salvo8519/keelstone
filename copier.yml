@@ -411,7 +411,8 @@ turn_worker_secrets:
   # Single source of the secrets the turn worker receives (record 0006, Operations): the
   # database logins, Redis, the model, embedding and tool providers, the vector store, object
   # storage, the keys of the data it decrypts and of its log references, and observability. Not
-  # the token signing key, the e-mail provider or the OAuth client secrets. A deployed worker
+  # the token signing key, the audit pseudonym key, the e-mail provider or the OAuth and single
+  # sign-on client secrets. A deployed worker
   # checks only these (TURN_WORKER_SECRETS of the settings) and the Kubernetes manifest passes
   # exactly these; a test of the generated project compares every manifest with the list.
   default:
@@ -440,7 +441,8 @@ turn_worker_secrets:
     - DATA_ENCRYPTION_KEYS
     # Decryption only: values encrypted before DATA_ENCRYPTION_KEYS (app/core/crypto.py).
     - CHANNEL_ENCRYPTION_KEY
-    - AUDIT_PSEUDONYM_KEY
+    # The references to values in its logs (app/core/log_privacy.py).
+    - LOG_REFERENCE_KEY
     - LOGFIRE_TOKEN
     - SENTRY_DSN
     - LANGCHAIN_API_KEY
@@ -455,6 +457,9 @@ turn_worker_withheld_secrets:
   default:
     - SECRET_KEY
     - API_KEY
+    - AUDIT_PSEUDONYM_KEY
+    # The providers of single sign-on, each with its client secret.
+    - OIDC_PROVIDERS
     - PROMETHEUS_AUTH_TOKEN
     - GOOGLE_CLIENT_SECRET
     - IDP_SHARED_SECRET

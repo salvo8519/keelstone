@@ -6,7 +6,7 @@ import ipaddress
 import re
 import socket
 from pathlib import Path
-from typing import Annotated, Literal, get_args
+from typing import Annotated, Any, Literal, get_args
 from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -112,6 +112,8 @@ SECRETS_WHEN_DEPLOYED = (
     "QDRANT_API_KEY",
     # Derives the pseudonyms of deleted accounts in the audit log (app/services/account_deletion.py).
     "AUDIT_PSEUDONYM_KEY",
+    # Keys the references to values in the logs (app/core/log_privacy.py).
+    "LOG_REFERENCE_KEY",
     "POSTGRES_PASSWORD",
     "POSTGRES_APP_PASSWORD",
     "CHANNEL_ENCRYPTION_KEY",
@@ -128,6 +130,8 @@ AppProcess = Literal["api", "turn_worker"]
 # deployed turn worker checks only these, and the defaults of the others stay unused there.
 # tests/test_turn_worker_deployment.py compares the list with every manifest and with the
 # settings that the code of the worker reads.
+# Keelstone: the settings a deployed turn worker does not hold at all: a read raises.
+WITHHELD_FROM_THE_TURN_WORKER = frozenset({"SECRET_KEY"})
 TURN_WORKER_SECRETS = (
 {%- for name in turn_worker_secrets %}
     "{{ name }}",
@@ -349,6 +353,19 @@ class Settings(BaseSettings):
     # (0: no limit). A request stuck on a lock fails instead of holding its connection forever.
     DB_LOCK_TIMEOUT_MS: int = Field(default=10_000, ge=0)
     DB_STATEMENT_TIMEOUT_MS: int = Field(default=60_000, ge=0)
+
+    # Keelstone: key of the references to values in the logs (app/core/log_privacy.py), so a
+    # reader of the logs cannot confirm a guessed value. Every process that logs receives it, the
+    # turn worker included. Never rotated: a new key breaks the correlation with older logs.
+    # Generate with: openssl rand -hex 32
+    LOG_REFERENCE_KEY: str = "change-me-in-production-use-openssl-rand-hex-32"
+
+    @field_validator("LOG_REFERENCE_KEY")
+    @classmethod
+    def validate_log_reference_key(cls, v: str) -> str:
+        if len(v) < MIN_SIGNING_KEY_LENGTH:
+            raise ValueError(f"LOG_REFERENCE_KEY must be at least {MIN_SIGNING_KEY_LENGTH} characters long")
+        return v
 
 
 
@@ -1039,9 +1056,8 @@ class Settings(BaseSettings):
     ACCOUNT_DELETION_GRACE_DAYS: int = Field(default=30, ge=0, le=365)
     # Keelstone: key of the pseudonyms that replace a deleted account in the audit log and in the
     # invitations it received: one pseudonym per account, derived with HMAC-SHA256, so the
-    # records stay linkable without naming the person. It also keys the references to values in
-    # the logs (app/core/log_privacy.py). Never rotated: a new key gives the same person a new
-    # pseudonym. Generate with: openssl rand -hex 32
+    # records stay linkable without naming the person. Never rotated: a new key gives the same
+    # person a new pseudonym. Generate with: openssl rand -hex 32
     AUDIT_PSEUDONYM_KEY: str = "change-me-in-production-use-openssl-rand-hex-32"
 
     @field_validator("AUDIT_PSEUDONYM_KEY")
@@ -1188,6 +1204,21 @@ class Settings(BaseSettings):
             )
         return self
 
+    @model_validator(mode="after")
+    def withhold_the_signing_key(self) -> "Settings":
+        """Keelstone (record 0006): a deployed turn worker does not receive SECRET_KEY, so its
+        value here would be the published default. It is removed, and a read raises
+        (``__getattr__``) instead of signing or hashing with a publicly known key."""
+        if self.APP_PROCESS == "turn_worker" and self.ENVIRONMENT in DEPLOYED_ENVIRONMENTS:
+            self.__dict__.pop("SECRET_KEY", None)
+        return self
+
+    def __getattr__(self, name: str) -> Any:
+        if name in WITHHELD_FROM_THE_TURN_WORKER:
+            raise RuntimeError(f"{name} is not given to the turn worker (APP_PROCESS=turn_worker)")
+        # Pydantic defines __getattr__ outside type checking (private attributes, extras).
+        return super().__getattr__(name)  # ty: ignore[missing-attribute]
+
 {%- if enable_rag %}
 # Rebuild Settings to resolve RAGSettings forward reference
 from app.services.rag.config import DocumentExtensions, EmbeddingsConfig, PdfParser, RAGSettings
@@ -1196,3 +1227,17 @@ Settings.model_rebuild()
 
 
 settings = Settings()
+
+
+class ProcessMismatch(SystemExit):
+    """A process started with the APP_PROCESS of another. An exit, so that the start-up hooks
+    that only log an error (Celery's signals, Taskiq's events) stop the process too."""
+
+
+def require_process(expected: AppProcess) -> None:
+    """Keelstone (record 0006): the first call of every entrypoint. APP_PROCESS=turn_worker
+    spares a deployed process the checks of the secrets the turn worker does not receive, so the
+    API, the task workers, the schedulers and the command line run with ``api`` only, and the
+    turn worker with ``turn_worker`` only."""
+    if settings.APP_PROCESS != expected:
+        raise ProcessMismatch(f"this process runs with APP_PROCESS={expected}, not {settings.APP_PROCESS}")

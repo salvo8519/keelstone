@@ -3,11 +3,11 @@
 Two rules shared by every writer of logs and spans:
 
 * ``keyed_ref`` names a value (a file's path, for instance) without revealing it: an HMAC-SHA256
-  with a key derived from ``AUDIT_PSEUDONYM_KEY`` under a label of its own, so a reader of the
-  logs cannot confirm a guessed value by hashing it. Every process that logs receives that key,
-  the turn worker included, which does not receive the signing key ``SECRET_KEY``; a deployed
+  with a key derived from ``LOG_REFERENCE_KEY`` under a label of its own, so a reader of the logs
+  cannot confirm a guessed value by hashing it. Every process that logs receives that key, the
+  turn worker included, which does not receive the signing key ``SECRET_KEY``; a deployed
   environment refuses a weak one. The same value gives the same reference while the key stays
-  the same, and that key is never rotated.
+  the same; a new key breaks the correlation with older logs.
 * ``error_trace`` is the traceback of an error without its message: the type and the frames.
   Parsers, clients and drivers put paths, names and content in their messages, in forms (encoded,
   shortened, recased) that no replacement can catch.
@@ -45,8 +45,7 @@ from sqlalchemy.exc import DBAPIError
 
 from app.db.results import sqlstate
 
-# The label of the key of the references: another use of AUDIT_PSEUDONYM_KEY (the pseudonyms of
-# deleted accounts) never yields the same key.
+# The label of the key of the references, kept from the key they had before (SECRET_KEY).
 KEYED_REF_LABEL = b"keelstone:log-reference:v1"
 # Hexadecimal digits kept: 64 bits, enough to tell apart the values of one deployment.
 KEYED_REF_DIGITS = 16
@@ -62,7 +61,7 @@ def keyed_ref(value: str) -> str:
     # Imported here: the settings load after the logging and telemetry modules that use this one.
     from app.core.config import settings
 
-    digest = hmac.new(_key(settings.AUDIT_PSEUDONYM_KEY), value.encode(), hashlib.sha256).hexdigest()
+    digest = hmac.new(_key(settings.LOG_REFERENCE_KEY), value.encode(), hashlib.sha256).hexdigest()
     return digest[:KEYED_REF_DIGITS]
 
 

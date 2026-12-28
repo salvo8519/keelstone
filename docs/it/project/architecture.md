@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: b6c1e490abc9
+source_hash: 6dea614d1c84
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -119,12 +119,16 @@ dalla #131 (`docs/it/concepts/turn-worker.md` di un progetto generato).
   fonte.
 - **Segreti** (#131). Il worker riceve `turn_worker_secrets` di `copier.yml`, e un worker in
   deploy verifica solo quelli (`APP_PROCESS=turn_worker`, `TURN_WORKER_SECRETS`); non riceve
-  `SECRET_KEY`, il provider e-mail né i segreti dei client OAuth. I riferimenti nei log sono
-  calcolati con `AUDIT_PSEUDONYM_KEY`, che riceve. Un worker in deploy decifra i segreti salvati
-  solo con `DATA_ENCRYPTION_KEYS` e `CHANNEL_ENCRYPTION_KEY` (`app/core/crypto.py`). Lo stack Compose di produzione trattiene gli
-  altri segreti di `backend/.env` con valori vuoti; Kubernetes passa solo le chiavi elencate del
-  Secret. `tests/test_turn_worker_deployment.py` confronta ogni manifest, e le impostazioni lette
-  dal codice del worker, con la lista.
+  `SECRET_KEY`, `AUDIT_PSEUDONYM_KEY`, il provider e-mail né i segreti dei client OAuth e del
+  single sign-on (`OIDC_PROVIDERS`), e su un worker in deploy una lettura di `SECRET_KEY`
+  solleva un errore. Ogni punto di ingresso verifica per primo il suo processo
+  (`require_process` in `app/core/config.py`). I riferimenti nei log sono calcolati con
+  `LOG_REFERENCE_KEY`, che riceve. Un worker in deploy decifra i segreti salvati solo con
+  `DATA_ENCRYPTION_KEYS` e `CHANNEL_ENCRYPTION_KEY` (`app/core/crypto.py`). Lo stack Compose di
+  produzione trattiene gli altri segreti di `backend/.env` con valori vuoti; Kubernetes passa
+  solo le chiavi elencate del Secret e il login proprietario. `tests/test_turn_worker_deployment.py`
+  confronta ogni manifest, e le impostazioni lette dal codice del worker, con la lista; un
+  setting che contiene un modello con un campo segreto conta come segreto.
 
 ### Violazioni dei livelli misurate
 

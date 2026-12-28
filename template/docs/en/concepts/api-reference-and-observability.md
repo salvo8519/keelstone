@@ -33,13 +33,13 @@ lines included, the token of a shared conversation and the `code` and `state` of
 callback are replaced with `[REDACTED]`.
 Ingestion and sync never log a file's name, which is often personal data (a CV, a contract):
 their lines name the document by its id, or a file without a document by a reference to its
-path (`file-` and 16 hexadecimal digits of an HMAC-SHA256 keyed from `AUDIT_PSEUDONYM_KEY`, so a
+path (`file-` and 16 hexadecimal digits of an HMAC-SHA256 keyed from `LOG_REFERENCE_KEY`, so a
 reader of the logs cannot confirm a guessed name). Their errors are logged as the type and the
 frames of the exception, without its message, and the tasks of the worker end with an error that
-names the document or the sync only. The same path keeps the same reference, since
-`AUDIT_PSEUDONYM_KEY` is never rotated; every process that logs receives it, the turn worker
-included, which does not receive `SECRET_KEY`. The command line still prints names to the
-terminal of its operator.
+names the document or the sync only. The same path keeps the same reference while
+`LOG_REFERENCE_KEY` stays the same: a new key breaks the correlation with older logs. Every
+process that logs receives it, the turn worker included, which does not receive `SECRET_KEY`.
+The command line still prints names to the terminal of its operator.
 
 Each record also names the work it belongs to, with the fields known at that point:
 `organization_id`, `user_id`, `principal_type` (`user`, `api_key` or `workload`),

@@ -108,12 +108,16 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
   manifests pin `AGENT_TURN_TIME_BUDGET_SECONDS` of the worker to the same source.
 - **Secrets** (#131). The worker receives `turn_worker_secrets` of `copier.yml`, and a deployed
   worker checks only those (`APP_PROCESS=turn_worker`, `TURN_WORKER_SECRETS`); it does not
-  receive `SECRET_KEY`, the e-mail provider or the OAuth client secrets. Log references are keyed
-  with `AUDIT_PSEUDONYM_KEY`, which it receives. A deployed worker decrypts stored secrets with
-  `DATA_ENCRYPTION_KEYS` and `CHANNEL_ENCRYPTION_KEY` only (`app/core/crypto.py`). The production Compose stack withholds the
-  other secrets of `backend/.env` with empty values; Kubernetes passes the listed keys of the
-  Secret only. `tests/test_turn_worker_deployment.py` compares every manifest, and the settings
-  that the worker's code reads, with the list.
+  receive `SECRET_KEY`, `AUDIT_PSEUDONYM_KEY`, the e-mail provider, or the OAuth and single
+  sign-on client secrets (`OIDC_PROVIDERS`), and on a deployed worker a read of `SECRET_KEY`
+  raises. Every entrypoint checks its process first (`require_process` in
+  `app/core/config.py`). Log references are keyed with `LOG_REFERENCE_KEY`, which it receives.
+  A deployed worker decrypts stored secrets with `DATA_ENCRYPTION_KEYS` and
+  `CHANNEL_ENCRYPTION_KEY` only (`app/core/crypto.py`). The production Compose stack withholds
+  the other secrets of `backend/.env` with empty values; Kubernetes passes the listed keys of the
+  Secret and the owner login only. `tests/test_turn_worker_deployment.py` compares every
+  manifest, and the settings that the worker's code reads, with the list; a setting holding a
+  model with a secret field counts as a secret.
 
 ### Layer violations measured
 

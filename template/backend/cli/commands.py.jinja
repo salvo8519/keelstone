@@ -11,6 +11,7 @@ from alembic.config import Config
 from tabulate import tabulate
 
 from app.commands import register_commands
+from app.core.config import require_process
 from app.main import app
 {%- if use_jwt %}
 from app.core.config import settings
@@ -27,7 +28,8 @@ from app.services.user import UserService
 @click.version_option(version="0.1.0", prog_name="{{ project_slug }}")
 def cli():
     """{{ project_name }} management CLI."""
-    pass
+    # Keelstone (record 0006): the process check of every entrypoint (app/core/config.py).
+    require_process("api")
 
 
 @cli.group("server")

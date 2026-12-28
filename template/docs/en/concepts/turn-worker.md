@@ -64,13 +64,16 @@ change the budget, change both together in `docker-compose.yml`, `docker-compose
 The worker receives the database logins, Redis, the model, embedding and tool providers, the
 vector store, object storage, `DATA_ENCRYPTION_KEYS` (the stored credentials of the MCP tools),
 `CHANNEL_ENCRYPTION_KEY` (to decrypt values written before the data keys),
-`AUDIT_PSEUDONYM_KEY` (the references to values in its logs) and the observability tokens. It
-does not receive the token signing key `SECRET_KEY`, the e-mail provider or the OAuth client
-secrets.
+`LOG_REFERENCE_KEY` (the references to values in its logs) and the observability tokens. It
+does not receive the token signing key `SECRET_KEY`, `AUDIT_PSEUDONYM_KEY`, the e-mail provider,
+or the OAuth and single sign-on client secrets (`OIDC_PROVIDERS`).
 
 - `APP_PROCESS=turn_worker`, set by its manifests, makes a deployed worker check only the
-  secrets it receives (`TURN_WORKER_SECRETS` in `app/core/config.py`). The API refuses to start
-  with any value other than `api`.
+  secrets it receives (`TURN_WORKER_SECRETS` in `app/core/config.py`). Every entrypoint checks
+  its process first (`require_process`): the API, the task workers, the schedulers and the
+  command line start with `api` only, the turn worker with `turn_worker` only.
+- On a deployed worker any read of `SECRET_KEY` raises: its value there would be the
+  published default.
 - A deployed worker decrypts stored secrets with `DATA_ENCRYPTION_KEYS` and
   `CHANNEL_ENCRYPTION_KEY` only, never with `SECRET_KEY` or a development default
   (`app/core/crypto.py`). A value no key of the worker opens raises `UndecryptableSecret`;
@@ -80,7 +83,8 @@ secrets.
   `backend/.env` whole, as they do to every process, so in development the worker checks and
   decrypts as the API does.
 - **Kubernetes.** The worker reads the ConfigMap and, from the Secret, only the keys of its
-  list.
+  list and the owner login `POSTGRES_USER`. The ConfigMap holds no secret: `OIDC_PROVIDERS`,
+  which carries the client secrets, belongs in the Secret.
 
 `backend/tests/test_turn_worker_deployment.py` compares every manifest with the list, and the
 settings that the code of the worker reads with the list.

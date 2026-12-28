@@ -1553,6 +1553,8 @@ def test_turn_worker_runs_in_every_stack(render: Render, task_backend: str) -> N
         if "secretKeyRef" in entry.get("valueFrom", {})
     }
     questions = next(yaml.safe_load_all((ROOT / "copier.yml").read_text(encoding="utf-8")))
+    # The owner login, which the Secret keeps with its password, is not optional.
+    assert secrets.pop("POSTGRES_USER") == {"name": "acme-service-secrets", "key": "POSTGRES_USER"}
     assert sorted(secrets) == sorted(questions["turn_worker_secrets"]["default"])
     for name, ref in secrets.items():
         # ARQ reads the Redis password apart, from the same key (one value to rotate).

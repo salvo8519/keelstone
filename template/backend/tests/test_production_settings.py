@@ -47,6 +47,7 @@ DEFAULTED_SECRETS = tuple(
         "POSTGRES_APP_PASSWORD",
         "DATA_ENCRYPTION_KEYS",
         "PROMETHEUS_AUTH_TOKEN",
+        "LOG_REFERENCE_KEY",
     )
     if name in Settings.model_fields
 )
@@ -71,7 +72,7 @@ def _example_secrets() -> dict[str, str]:
 
 
 # Secrets validated for their length in every environment, before the deployed-secret rule.
-KEYS_WITH_A_LENGTH_CHECK = ("SECRET_KEY", "AUDIT_PSEUDONYM_KEY")
+KEYS_WITH_A_LENGTH_CHECK = ("SECRET_KEY", "AUDIT_PSEUDONYM_KEY", "LOG_REFERENCE_KEY")
 
 
 def _refused_by_the_rule(name: str) -> str:
@@ -100,6 +101,7 @@ def _production(environment: str = "production", **overrides: object) -> Setting
         "ENVIRONMENT": environment,
         "SECRET_KEY": secrets.token_hex(32),
         "AUDIT_PSEUDONYM_KEY": secrets.token_hex(32),
+        "LOG_REFERENCE_KEY": secrets.token_hex(32),
         "POSTGRES_PASSWORD": secrets.token_hex(24),
         "POSTGRES_APP_PASSWORD": secrets.token_hex(24),
         "DATA_ENCRYPTION_KEYS": [secrets.token_hex(32)],
@@ -547,6 +549,7 @@ def test_the_deployed_secret_lists_are_the_expected_ones() -> None:
         "SECRET_KEY",
         "QDRANT_API_KEY",
         "AUDIT_PSEUDONYM_KEY",
+        "LOG_REFERENCE_KEY",
         "POSTGRES_PASSWORD",
         "POSTGRES_APP_PASSWORD",
         "CHANNEL_ENCRYPTION_KEY",
@@ -712,10 +715,11 @@ def test_the_deletion_grace_period_is_a_bounded_setting() -> None:
         _production(ACCOUNT_DELETION_GRACE_DAYS=-1)
 
 
-def test_the_pseudonym_key_needs_its_length_in_every_environment() -> None:
+@pytest.mark.parametrize("name", ["AUDIT_PSEUDONYM_KEY", "LOG_REFERENCE_KEY"])
+def test_the_pseudonym_and_log_reference_keys_need_their_length_in_every_environment(name: str) -> None:
     short = secrets.token_hex(MIN_SIGNING_KEY_LENGTH // 2 - 1)
-    with pytest.raises(ValidationError, match="AUDIT_PSEUDONYM_KEY must be at least"):
-        _production("local", AUDIT_PSEUDONYM_KEY=short)
+    with pytest.raises(ValidationError, match=f"{name} must be at least"):
+        _production("local", **{name: short})
 
 
 def _turn_worker(**overrides: object) -> Settings:
@@ -723,7 +727,7 @@ def _turn_worker(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "ENVIRONMENT": "production",
         "APP_PROCESS": "turn_worker",
-        "AUDIT_PSEUDONYM_KEY": secrets.token_hex(32),
+        "LOG_REFERENCE_KEY": secrets.token_hex(32),
         "POSTGRES_PASSWORD": secrets.token_hex(24),
         "POSTGRES_APP_PASSWORD": secrets.token_hex(24),
         "DATA_ENCRYPTION_KEYS": [secrets.token_hex(32)],
@@ -738,14 +742,26 @@ def _turn_worker(**overrides: object) -> Settings:
 def test_a_deployed_turn_worker_starts_without_the_secrets_it_does_not_receive() -> None:
     """Record 0006: the worker gets no signing key, e-mail provider or OAuth client secret, so
     their development defaults stay in its settings, unused, and do not stop its start."""
-    worker = _turn_worker()
-    assert worker.SECRET_KEY == Settings.model_fields["SECRET_KEY"].default
+    _turn_worker()
     # The same values stop the API.
     with pytest.raises(ValidationError, match="SECRET_KEY"):
         _turn_worker(APP_PROCESS="api")
 
 
-@pytest.mark.parametrize("name", ["POSTGRES_APP_PASSWORD", "AUDIT_PSEUDONYM_KEY"])
+@pytest.mark.parametrize("name", ["POSTGRES_APP_PASSWORD", "LOG_REFERENCE_KEY"])
 def test_a_deployed_turn_worker_refuses_a_weak_secret_it_receives(name: str) -> None:
     with pytest.raises(ValidationError, match=name):
         _turn_worker(**{name: "change-me-in-production-use-openssl-rand-hex-32"})
+
+
+def test_a_deployed_turn_worker_refuses_every_read_of_the_signing_key() -> None:
+    """Its value there would be the published default: a read raises instead of signing or
+    hashing with it, getattr with a default included."""
+    worker = _turn_worker()
+    with pytest.raises(RuntimeError, match="SECRET_KEY is not given to the turn worker"):
+        _ = worker.SECRET_KEY
+    with pytest.raises(RuntimeError, match="SECRET_KEY"):
+        getattr(worker, "SECRET_KEY", None)
+    # The API, and the worker in development, read it as before.
+    assert _production().SECRET_KEY
+    assert _turn_worker(ENVIRONMENT="local").SECRET_KEY

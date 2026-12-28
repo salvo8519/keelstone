@@ -463,6 +463,12 @@ spec:
               value: "turn_worker"
             - name: AGENT_TURN_TIME_BUDGET_SECONDS
               value: "{{ turn_time_budget_seconds }}"
+            # The owner login, which the Secret keeps with its password.
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ dns_name }}-secrets
+                  key: POSTGRES_USER
 {%- for name in turn_worker_secrets %}
             - name: {{ name }}
               valueFrom:
