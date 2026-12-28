@@ -11,7 +11,7 @@ Framework-specific concerns (multimodal input, streaming events) stay in the rou
 """
 
 import logging
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from string import Formatter
 from typing import Any, TypeVar
@@ -35,7 +35,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 {%- endif %}
 
 from app.core.config import THINKING_EFFORTS, settings
-from app.db.results import refused_by_database
+from app.db.results import references_deleted_row, refused_by_database
 from app.core.i18n import N_, gettext
 from app.core.telemetry_context import agent_turn, bind as bind_telemetry, current as telemetry
 from app.core.turns import AdmissionRefusal, TurnErrorCode, model_offered
@@ -68,6 +68,14 @@ from app.db.session import system_session
 from app.db.tenancy import bound_organization
 from app.repositories import conversation_repo
 from app.services import usage_limits, usage_metering
+{%- if websocket_auth_jwt %}
+from dataclasses import dataclass
+from app.core.config import ThinkingEffort
+from app.core.i18n import current_language
+from app.core.telemetry_context import trace_context
+from app.core.turns import IDEMPOTENCY_KEY_LENGTH, TURN_KNOWLEDGE_BASES_MAX, TurnOptions, request_hash
+from app.services.turns import admit_prompt
+{%- endif %}
 {%- if not (use_pydantic_ai or use_pydantic_deep) %}
 # Registers the callback that meters every LangChain model call (app/agents/usage.py).
 import app.agents.usage  # noqa: F401
@@ -132,6 +140,18 @@ class AgentError(StrEnum):
     # app/services/usage_limits.py.
     BUDGET_EXHAUSTED = AdmissionRefusal.BUDGET_EXHAUSTED.value
     TURN_QUOTA_EXHAUSTED = AdmissionRefusal.TURN_QUOTA_EXHAUSTED.value
+    # Keelstone (0006, #132): the other refusals of a durable turn (``admit_chat_turn``). A queue
+    # refusal says how many seconds the client waits before it tries again (``retry_after``).
+    IDEMPOTENCY_KEY_REUSED = AdmissionRefusal.IDEMPOTENCY_KEY_REUSED.value
+    TURN_IN_PROGRESS = AdmissionRefusal.TURN_IN_PROGRESS.value
+    ORGANIZATION_QUEUE_FULL = AdmissionRefusal.ORGANIZATION_QUEUE_FULL.value
+    PLATFORM_QUEUE_FULL = AdmissionRefusal.PLATFORM_QUEUE_FULL.value
+    # Keelstone (#132): a key names a resent prompt of an existing conversation; a resent prompt
+    # for a new one would create another conversation. A key has 1 to IDEMPOTENCY_KEY_LENGTH characters.
+    IDEMPOTENCY_KEY_WITHOUT_CONVERSATION = "idempotency_key_without_conversation"
+    IDEMPOTENCY_KEY_INVALID = "idempotency_key_invalid"
+    # Keelstone (#132): a turn names TURN_KNOWLEDGE_BASES_MAX knowledge bases at most.
+    TOO_MANY_KNOWLEDGE_BASES = "too_many_knowledge_bases"
 
 
 # The reason of a turn that ended without an answer, in its terminal ``complete`` event.
@@ -162,6 +182,17 @@ AGENT_ERROR_MESSAGES: dict[AgentError, str] = {
         "You have started the agent turns allowed per day in this organization. New turns start again on"
         " {resets_at}."
     ),
+    AgentError.IDEMPOTENCY_KEY_REUSED: N_("This idempotency key was used with another message. Send it with a new key."),
+    AgentError.TURN_IN_PROGRESS: N_("This conversation has a turn in progress. Send the message when it ends."),
+    AgentError.ORGANIZATION_QUEUE_FULL: N_("Too many turns of this organization are waiting to start. Try again shortly."),
+    AgentError.PLATFORM_QUEUE_FULL: N_("Too many turns are waiting to start. Try again shortly."),
+    AgentError.IDEMPOTENCY_KEY_WITHOUT_CONVERSATION: N_(
+        "An idempotency key is accepted only for a message to an existing conversation."
+    ),
+    # Keelstone (#132): ``{max_length}`` is IDEMPOTENCY_KEY_LENGTH.
+    AgentError.IDEMPOTENCY_KEY_INVALID: N_("An idempotency key has 1 to {max_length} characters."),
+    # Keelstone (#132): ``{max_count}`` is TURN_KNOWLEDGE_BASES_MAX.
+    AgentError.TOO_MANY_KNOWLEDGE_BASES: N_("A message may use {max_count} knowledge bases at most."),
 }
 
 
@@ -382,37 +413,73 @@ async def persist_user_turn(
             (Keelstone, #69) the organization's monthly token budget or the user's turns of the
             day are used up (``resets_at`` in ``details``).
     """
+
+    async def admit(db: Any, conv_service: Any, conversation_id: str) -> "TurnRefused | None":
+{%- if enable_teams and use_postgresql and websocket_auth_jwt %}
+        # Keelstone (block B, #69; one transaction since 0006, #127): the budget and the quota
+        # admit the turn and record its start in this session, so a commit that fails leaves
+        # no start, and a refused turn leaves nothing. Before the conversation is written: a
+        # turn is admitted first, then its conversation changes (the lock order of
+        # app/core/turns.py).
+        active_organization = bound_organization()
+        refused = await limit_refusal(db, active_organization) if active_organization is not None else None
+        if refused is not None:
+            return refused
+{%- endif %}
+        await _persist_prompt(conv_service, conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
+        return None
+
     try:
-        return await _persist_user_turn(
+        conversation_id, newly_created, organization_id = await resolve_turn_conversation(
 {%- if websocket_auth_jwt %}
             user,
 {%- endif %}
             user_message,
-            file_ids,
             requested_conversation_id,
             current_conversation_id,
 {%- if use_pydantic_deep and use_jwt %}
             project_id,
 {%- endif %}
+            admit=admit,
         )
     except (NotFoundError, AuthorizationError) as refusal:
         # Access decisions are not persistence hiccups: the caller refuses the turn.
         raise TurnRefused.of(refusal) from None
+{%- if enable_teams and use_postgresql %}
+    if organization_id is None:
+        # Keelstone: a turn whose usage cannot be attributed (the conversation was not saved, or
+        # has no organization) does not run the model: metering fails closed.
+        raise TurnRefused(AgentError.TURN_NOT_RECORDED)
+    _attribute_turn({% if websocket_auth_jwt %}user, {% endif %}organization_id, conversation_id)
+{%- endif %}
+    return conversation_id, newly_created, organization_id
 
 
-async def _persist_user_turn(
+# Keelstone (#132): how a turn is admitted once its conversation is resolved, in the session of
+# ``resolve_turn_conversation`` (the session, the conversation service, the conversation's id):
+# None, or the refusal, once the admitter has rolled back what it wrote.
+TurnAdmitter = Callable[[Any, Any, str], Awaitable["TurnRefused | None"]]
+
+
+async def resolve_turn_conversation(
 {%- if websocket_auth_jwt %}
     user: Any,
 {%- endif %}
     user_message: str,
-    file_ids: list[Any],
     requested_conversation_id: str | None,
     current_conversation_id: str | None,
 {%- if use_pydantic_deep and use_jwt %}
     project_id: UUID | None = None,
 {%- endif %}
+    *,
+    admit: TurnAdmitter,
 ) -> tuple[str | None, bool, str | None]:
-    """``persist_user_turn``, with the refusals of the conversation service as they are raised.
+    """Keelstone (#132): the conversation of a new turn, resolved, checked and created as
+    ``persist_user_turn`` describes, then ``admit`` in the same session and transaction, then the
+    title of an untitled conversation: the turn first, then the conversation (the lock order of
+    app/core/turns.py). One rule for the turn bound to its connection (``persist_user_turn``) and
+    the durable one (``admit_chat_turn``). Returns ``(conversation_id, was_newly_created,
+    organization_id)``; the refusals of the conversation service are raised as they are.
 
 {%- if use_pydantic_deep and use_jwt %}
 
@@ -506,16 +573,14 @@ async def _persist_user_turn(
                 current_conversation_id = str(conversation.id)
                 newly_created = True
 
-{%- if enable_teams and use_postgresql and websocket_auth_jwt %}
-            # Keelstone (block B, #69; one transaction since 0006, #127): the budget and the quota
-            # admit the turn and record its start in this session, so a commit that fails leaves
-            # no start, and a refused turn leaves nothing. Before the conversation is written: a
-            # turn is admitted first, then its conversation changes (the lock order of
-            # app/core/turns.py).
-            if refusal is None and active_organization is not None:
-                refusal = await limit_refusal(db, active_organization)
+{%- if enable_teams %}
+            if refusal is None:
+                refusal = await admit(db, conv_service, str(current_conversation_id))
+            if refusal is None and untitled:
+{%- else %}
+            await admit(db, conv_service, str(current_conversation_id))
+            if untitled:
 {%- endif %}
-            if {% if enable_teams %}refusal is None and {% endif %}untitled:
                 await conv_service.update_conversation(
                     UUID(current_conversation_id),
                     ConversationUpdate(title=truncate_title(user_message)),
@@ -523,12 +588,6 @@ async def _persist_user_turn(
                     user_id=user.id,
 {%- endif %}
                 )
-{%- if enable_teams %}
-            if refusal is None:
-                await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
-{%- else %}
-            await _persist_prompt(conv_service, current_conversation_id, user_message, file_ids{% if websocket_auth_jwt %}, user{% endif %})
-{%- endif %}
     except NotFoundError:
 {%- if enable_teams and use_postgresql and websocket_auth_jwt %}
         # Keelstone: a conversation of another organization the user may continue there is
@@ -558,13 +617,6 @@ async def _persist_user_turn(
 
     # Keelstone: the rest of the turn is logged and traced under its conversation and organization.
     bind_telemetry(conversation_id=current_conversation_id, organization_id=organization_id)
-{%- if enable_teams and use_postgresql %}
-    if organization_id is None:
-        # Keelstone: a turn whose usage cannot be attributed (the conversation was not saved, or
-        # has no organization) does not run the model: metering fails closed.
-        raise TurnRefused(AgentError.TURN_NOT_RECORDED)
-    _attribute_turn({% if websocket_auth_jwt %}user, {% endif %}organization_id, current_conversation_id)
-{%- endif %}
     return current_conversation_id, newly_created, organization_id
 {%- if enable_teams and use_postgresql %}
 
@@ -630,18 +682,128 @@ async def limit_refusal(db: Any, organization_id: UUID | str) -> TurnRefused | N
     await db.rollback()
     if admission.resets_at is None:  # no refusal of a turn bound to its connection: fail closed
         return TurnRefused(AgentError.TURN_FAILED)
-    if admission.refusal is AdmissionRefusal.BUDGET_EXHAUSTED:
+    return await admission_refused(admission, organization_id)
+
+
+async def admission_refused(admission: usage_limits.Admission, organization_id: UUID | str | None) -> TurnRefused:
+    """Keelstone (#69, #132): the refusal a client gets for a refused admission, with its code
+    (``AdmissionRefusal``), when its limit renews (``resets_at``) or the seconds to wait before
+    trying again (``retry_after``, a queue refusal)."""
+    code = AgentError(AdmissionRefusal(admission.refusal).value)
+    if code is AgentError.BUDGET_EXHAUSTED and organization_id is not None:
         # Keelstone (#69): a budget used up with no call left to tell it (a platform default or cap
         # lowered below the month's usage) is told here. Runs on every turn the budget refuses:
         # one statement when nothing changes, and a threshold already told is not told again.
         await usage_limits.recheck_budget(organization_id)
-    return _limit_refused(AgentError(admission.refusal.value), admission.resets_at)
+    if admission.resets_at is not None:
+        resets_at = admission.resets_at
+        return TurnRefused(code, values={"resets_at": utc_text(resets_at)}, resets_at=resets_at.isoformat())
+    if admission.retry_after is not None:
+        return TurnRefused(code, retry_after=str(admission.retry_after))
+    return TurnRefused(code)
 
 
-def _limit_refused(code: AgentError, resets_at: datetime) -> TurnRefused:
-    return TurnRefused(
-        code, values={"resets_at": utc_text(resets_at)}, resets_at=resets_at.isoformat()
+@dataclass(frozen=True)
+class AdmittedTurn:
+    """Keelstone (0006, #132): a durable turn admitted with its prompt (``admit_chat_turn``)."""
+
+    turn_id: UUID
+    conversation_id: str
+    organization_id: str
+    created: bool  # the conversation is new: the client gets ``conversation_created``
+    replayed: bool  # the turn its idempotency key admitted before: nothing was stored again
+
+
+async def admit_chat_turn(
+    user: Any,
+    user_message: str,
+    requested_conversation_id: str | None,
+    *,
+    model: str | None = None,
+    thinking_effort: ThinkingEffort | None = None,
+    knowledge_base_ids: list[UUID] | None = None,
+    language: str | None = None,
+    idempotency_key: str | None = None,
+) -> AdmittedTurn:
+    """Keelstone (0006, #132): admit a durable turn of ``user`` with its prompt, for the turn worker.
+
+    The conversation is resolved as for a turn bound to its connection
+    (``resolve_turn_conversation``: access, organization, a new conversation in the active one);
+    then, in the same transaction, ``admit_prompt`` (app/services/turns.py) admits the turn and
+    stores the prompt, and the title of an untitled conversation follows. The commit makes the
+    conversation, the prompt, the turn start and the turn visible together; a refusal leaves none.
+
+    ``idempotency_key`` names a resent prompt: with the same request (``request_hash``) it returns
+    the turn it admitted (``replayed``), with another one it is refused. It is accepted only with
+    an existing conversation, since a resent prompt for a new one would create another.
+
+    Attachments are not taken: how a durable turn links its files is an open decision (#156).
+
+    The caller applies first what this function does not check: the session in force
+    (``turn_refusal`` in app/api/deps.py) and the agent rate limit (``turn_rate_problem`` in
+    app/api/routes/v1/agent.py).
+
+    Raises:
+        TurnRefused: the refusals of ``persist_user_turn``, of the options, of the key and of the
+            admission (``AdmissionRefusal``).
+    """
+    if not user_message:
+        raise TurnRefused(AgentError.EMPTY_MESSAGE)
+    if idempotency_key is not None:
+        if requested_conversation_id is None:
+            raise TurnRefused(AgentError.IDEMPOTENCY_KEY_WITHOUT_CONVERSATION)
+        if not 0 < len(idempotency_key) <= IDEMPOTENCY_KEY_LENGTH:
+            raise TurnRefused(AgentError.IDEMPOTENCY_KEY_INVALID, values={"max_length": str(IDEMPOTENCY_KEY_LENGTH)})
+    if problem := turn_options_problem({"model": model, "thinking_effort": thinking_effort}):
+        raise TurnRefused(problem)
+    if knowledge_base_ids is not None and len(knowledge_base_ids) > TURN_KNOWLEDGE_BASES_MAX:
+        raise TurnRefused(AgentError.TOO_MANY_KNOWLEDGE_BASES, values={"max_count": str(TURN_KNOWLEDGE_BASES_MAX)})
+    options = TurnOptions(
+        model=model,
+        thinking_effort=thinking_effort,
+        knowledge_base_ids=knowledge_base_ids,
+        language=language or current_language(),
+        trace_context=trace_context(),
     )
+    admitted: list[usage_limits.Admission] = []
+
+    async def admit(db: Any, conv_service: Any, conversation_id: str) -> TurnRefused | None:
+        conversation = UUID(conversation_id)
+        key: dict[str, Any] = {}
+        if idempotency_key is not None:
+            key = {"idempotency_key": idempotency_key, "request_hash": request_hash(conversation, user_message, options)}
+        try:
+            admission = await admit_prompt(db, conversation, user_message, options=options, **key)
+        except Exception as error:
+            # A refusal of the database (the principal may not write the conversation) and a
+            # conversation deleted since it was resolved (a foreign key of the turn or the prompt)
+            # are its unavailability, which a resend does not change; anything else (the lock not
+            # obtained in time, the database down) fails the turn, which the client may send
+            # again. Logged without the error's text.
+            await db.rollback()
+            if refused_by_database(error) or references_deleted_row(error):
+                return TurnRefused(AgentError.CONVERSATION_NOT_AVAILABLE)
+            logger.warning("turn_admission_unavailable", extra={"error_type": type(error).__name__})
+            return TurnRefused(AgentError.TURN_FAILED)
+        if admission.refusal is not None:
+            # A new conversation goes with the refused turn; a rollback also releases the lock of
+            # the organization before the budget warning, another transaction.
+            await db.rollback()
+            return await admission_refused(admission, bound_organization())
+        admitted.append(admission)
+        return None
+
+    try:
+        conversation_id, created, organization_id = await resolve_turn_conversation(
+            user, user_message, requested_conversation_id, None, admit=admit
+        )
+    except (NotFoundError, AuthorizationError) as refusal:
+        raise TurnRefused.of(refusal) from None
+    admission = admitted[0]
+    if admission.turn_id is None or conversation_id is None or organization_id is None:
+        # Never: an admission that names a conversation, in an organization, has a turn.
+        raise TurnRefused(AgentError.TURN_NOT_RECORDED)
+    return AdmittedTurn(admission.turn_id, conversation_id, organization_id, created, admission.replayed)
 {%- endif %}
 
 

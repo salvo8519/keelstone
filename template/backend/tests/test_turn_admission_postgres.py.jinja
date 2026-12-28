@@ -15,6 +15,8 @@ from typing import Any
 
 import asyncpg
 import pytest
+from opentelemetry import trace
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 from pydantic import ValidationError
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
@@ -22,7 +24,16 @@ from sqlalchemy.exc import DBAPIError
 from app.core import usage_limits as limits
 from app.core.api_keys import Scope, effective_scopes
 from app.core.config import settings
-from app.core.turns import IDEMPOTENCY_KEY_HOURS, TURN_NOTIFY_CHANNEL, AdmissionRefusal, TurnOptions, TurnStatus, WaitKind
+from app.core.turns import (
+    IDEMPOTENCY_KEY_HOURS,
+    IDEMPOTENCY_KEY_LENGTH,
+    TURN_KNOWLEDGE_BASES_MAX,
+    TURN_NOTIFY_CHANNEL,
+    AdmissionRefusal,
+    TurnOptions,
+    TurnStatus,
+    WaitKind,
+)
 from app.db.models.api_key import ApiKey, usable_key_sql
 from app.db.tenancy import (
     ROTATED_LINEAGE_SETTING,
@@ -469,4 +480,192 @@ async def test_a_refused_turn_leaves_an_untitled_conversation_as_it_was_and_an_a
             await agent_service.persist_user_turn(user, "one too many", [], str(refused), None)
     assert refusal.value.code == QUOTA.value
     assert await stored(admitted) == ("the first prompt", 1) and await stored(refused) == (None, 0)
+
+
+# --- The durable admission of a chat prompt (#132) -------------------------------------------
+
+CHAT_WRITTEN = ("conversations", *WRITTEN)
+# How long a test waits for a statement to queue behind a lock it arranged.
+LOCK_WAIT_SECONDS = 10.0
+# A span of the request that admits a turn: its W3C context is what the turn continues.
+REQUEST_SPAN = SpanContext(trace_id=0x5CE0E9A56015FEC5AADFA328AE398115, span_id=0xD7AD6B7169203331, is_remote=False,
+                           trace_flags=TraceFlags(TraceFlags.SAMPLED))
+
+
+@dataclass
+class Chat:
+    world: World
+    service: Any  # app.services.agent
+    application: Any
+
+    async def admit(self, principal: Principal, prompt: str = "hello", conversation: uuid.UUID | None = None, **options: Any) -> Any:
+        """``admit_chat_turn`` as the WebSocket calls it, for the user of ``principal``."""
+        from app.repositories import user_repo
+        from tests.postgres import serving
+
+        async with self.world.db.system() as db:
+            user = await user_repo.get_by_id(db, principal.user_id)
+        with serving(self.application, self.world.db), acting_as(principal):
+            return await self.service.admit_chat_turn(user, prompt, str(conversation) if conversation else None, **options)
+
+    async def refused(self, principal: Principal, *args: Any, **options: Any) -> Any:
+        with pytest.raises(self.service.TurnRefused) as refusal:
+            await self.admit(principal, *args, **options)
+        return refusal.value
+
+    async def written(self) -> list[int]:
+        return [await self.world.count(table) for table in CHAT_WRITTEN]
+
+
+@pytest.fixture
+async def chat(world: World, monkeypatch: pytest.MonkeyPatch) -> Chat:
+    from app.db.session import _managed_session
+    from app.main import app
+    from app.services import agent as agent_service
+
+    monkeypatch.setattr(agent_service, "get_db_context", lambda: _managed_session(world.db.app))
+    return Chat(world, agent_service, app)
+
+
+def test_every_refusal_of_an_admission_is_a_code_of_the_agent() -> None:
+    from app.services.agent import AGENT_ERROR_MESSAGES, AgentError
+
+    assert {refusal.value for refusal in AdmissionRefusal} <= {code.value for code in AgentError}
+    assert set(AGENT_ERROR_MESSAGES) == set(AgentError)
+
+
+async def test_a_prompt_for_a_new_conversation_stores_the_conversation_the_prompt_and_the_turn_together(
+    world: World, chat: Chat
+) -> None:
+    with trace.use_span(NonRecordingSpan(REQUEST_SPAN)):
+        admitted = await chat.admit(world.owner, "the first prompt", model=OFFERED, thinking_effort="high", language="it")
+    assert (admitted.created, admitted.replayed, admitted.organization_id) == (True, False, str(world.org))
+    rows = await world.sql(
+        "SELECT c.id, c.title, c.organization_id, m.role, m.content, t.id, t.status, d.options FROM conversations c"
+        " JOIN messages m ON m.conversation_id = c.id JOIN agent_turns t ON t.conversation_id = c.id"
+        " JOIN agent_turn_data d ON d.turn_id = t.id JOIN turn_starts s ON s.turn_id = t.id"
+    )
+    assert [tuple(row)[:7] for row in rows] == [
+        (uuid.UUID(admitted.conversation_id), "the first prompt", world.org, "user", "the first prompt", admitted.turn_id, "queued")
+    ]
+    options = TurnOptions.model_validate(rows[0].options)
+    assert (options.model, options.thinking_effort, options.language) == (OFFERED, "high", "it")
+    assert options.trace_context["traceparent"].split("-")[1] == f"{REQUEST_SPAN.trace_id:032x}", "the turn continues the request"
+
+
+async def test_a_prompt_is_refused_in_another_organization_to_a_read_only_share_and_to_a_viewer(world: World, chat: Chat) -> None:
+    conversation = await world.conversation(world.owner)
+    await world.sql(
+        "INSERT INTO conversation_shares (id, conversation_id, shared_by, shared_with, permission)"
+        " VALUES (gen_random_uuid(), :c, :o, :m, 'view')",
+        c=conversation, o=world.owner.user_id, m=world.member.user_id,
+    )
+    not_available = chat.service.AgentError.CONVERSATION_NOT_AVAILABLE
+    assert (await chat.refused(world.outsider, "hello", conversation)).code == not_available
+    assert (await chat.refused(world.member, "hello", conversation)).code == not_available
+    await world.sql("UPDATE organization_members SET role = 'viewer' WHERE user_id = :u", u=world.member.user_id)
+    for target in (conversation, None):
+        assert (await chat.refused(world.member, "hello", target)).code == chat.service.AgentError.READ_ONLY
+    assert await chat.written() == [1, 0, 0, 0, 0]
+
+
+async def test_a_resent_prompt_returns_its_turn_and_another_prompt_waits_for_the_turn_in_progress(
+    world: World, chat: Chat
+) -> None:
+    conversation = await world.conversation(world.owner)
+    first = await chat.admit(world.owner, "hello", conversation, idempotency_key="k")
+    with trace.use_span(NonRecordingSpan(REQUEST_SPAN)):  # a resend is another request, with its own trace
+        again = await chat.admit(world.owner, "hello", conversation, idempotency_key="k")
+    assert (again.turn_id, again.replayed, again.created) == (first.turn_id, True, False)
+    codes = chat.service.AgentError
+    assert (await chat.refused(world.owner, "hello", conversation, idempotency_key="other")).code == codes.TURN_IN_PROGRESS
+    assert (await chat.refused(world.owner, "hello", conversation)).code == codes.TURN_IN_PROGRESS
+    assert (await chat.refused(world.owner, "another text", conversation, idempotency_key="k")).code == codes.IDEMPOTENCY_KEY_REUSED
+    assert await chat.written() == [1, 1, 1, 1, 1], "one prompt, one turn"
+
+
+async def test_an_exhausted_budget_or_a_full_queue_leaves_no_conversation_no_prompt_and_no_turn(
+    world: World, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "AGENT_TURN_QUEUE_PER_ORGANIZATION", 0)
+    full = await chat.refused(world.owner, "hello")
+    assert (full.code, full.details) == (chat.service.AgentError.ORGANIZATION_QUEUE_FULL, {"retry_after": str(QUEUE_RETRY_AFTER_SECONDS)})
+    monkeypatch.setattr(settings, "USAGE_MONTHLY_BUDGET", budget := 10)
+    await world.use(world.org, budget)
+    exhausted = await chat.refused(world.owner, "hello")
+    resets_at = limits.budget_resets_at(datetime.now(UTC))
+    assert (exhausted.code, exhausted.details) == (chat.service.AgentError.BUDGET_EXHAUSTED, {"resets_at": resets_at.isoformat()})
+    assert await chat.written() == [0, 0, 0, 0, 0]
+
+
+async def test_an_idempotency_key_is_accepted_only_for_an_existing_conversation(world: World, chat: Chat) -> None:
+    """A resent prompt for a new conversation would create another conversation: refused."""
+    codes = chat.service.AgentError
+    assert (await chat.refused(world.owner, "hello", idempotency_key="k")).code == codes.IDEMPOTENCY_KEY_WITHOUT_CONVERSATION
+    conversation = await world.conversation(world.owner)
+    for key in ("", "k" * (IDEMPOTENCY_KEY_LENGTH + 1)):
+        assert (await chat.refused(world.owner, "hello", conversation, idempotency_key=key)).code == codes.IDEMPOTENCY_KEY_INVALID
+    assert (await chat.refused(world.owner, "hello", conversation, model=NOT_OFFERED)).code == codes.MODEL_NOT_AVAILABLE
+    assert (await chat.refused(world.owner, "", conversation)).code == codes.EMPTY_MESSAGE
+    assert await chat.written() == [1, 0, 0, 0, 0]
+
+
+async def test_a_resend_in_another_language_or_with_the_bases_in_another_order_returns_its_turn(
+    world: World, chat: Chat
+) -> None:
+    """The hash covers what is asked: the set of knowledge bases, not their order, and not the
+    language of the interface that sends the prompt again."""
+    conversation = await world.conversation(world.owner)
+    first_base, second_base = uuid.uuid4(), uuid.uuid4()
+    first = await chat.admit(world.owner, "hello", conversation, idempotency_key="k",
+                             knowledge_base_ids=[first_base, second_base], language="en")
+    for bases, language in (([second_base, first_base], "en"), ([first_base, second_base, first_base], "it")):
+        again = await chat.admit(world.owner, "hello", conversation, idempotency_key="k",
+                                 knowledge_base_ids=bases, language=language)
+        assert (again.turn_id, again.replayed) == (first.turn_id, True), (bases, language)
+    other = await chat.refused(world.owner, "hello", conversation, idempotency_key="k", knowledge_base_ids=[first_base])
+    assert other.code == chat.service.AgentError.IDEMPOTENCY_KEY_REUSED, "another set of bases is another request"
+    assert await chat.written() == [1, 1, 1, 1, 1]
+
+
+async def test_a_conversation_deleted_during_the_admission_is_not_available(
+    world: World, chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleted after its resolution, the deletion committed while the admission writes the turn
+    (its foreign key waits for the deletion, then fails): a resend would be refused the same way,
+    so the client is not told to try again (``turn_failed``)."""
+    import time
+
+    conversation = await world.conversation(world.owner)
+    admit_prompt = chat.service.admit_prompt
+
+    async def deleted_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        async with world.db.system() as deletion:
+            await deletion.execute(text("DELETE FROM conversations WHERE id = :c"), {"c": conversation})
+            admission = asyncio.ensure_future(admit_prompt(*args, **kwargs))
+            deadline = time.monotonic() + LOCK_WAIT_SECONDS
+            while not admission.done() and not (await world.sql(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            ))[0][0]:
+                assert time.monotonic() < deadline, "the admission never waited for the deletion"
+                await asyncio.sleep(0.05)
+            await deletion.commit()
+        return await admission
+
+    monkeypatch.setattr(chat.service, "admit_prompt", deleted_meanwhile)
+    refusal = await chat.refused(world.owner, "hello", conversation)
+    assert refusal.code == chat.service.AgentError.CONVERSATION_NOT_AVAILABLE
+    assert await chat.written() == [0, 0, 0, 0, 0]
+
+
+async def test_a_turn_names_a_bounded_number_of_knowledge_bases(world: World, chat: Chat) -> None:
+    bases = [uuid.uuid4() for _ in range(TURN_KNOWLEDGE_BASES_MAX + 1)]
+    with pytest.raises(ValidationError):
+        TurnOptions(knowledge_base_ids=bases)
+    refusal = await chat.refused(world.owner, "hello", knowledge_base_ids=bases)
+    assert (refusal.code, refusal.values) == (
+        chat.service.AgentError.TOO_MANY_KNOWLEDGE_BASES, {"max_count": str(TURN_KNOWLEDGE_BASES_MAX)}
+    )
+    admitted = await chat.admit(world.owner, "hello", knowledge_base_ids=bases[:-1])
+    assert admitted.turn_id is not None, "the limit itself is accepted"
 {%- endif %}

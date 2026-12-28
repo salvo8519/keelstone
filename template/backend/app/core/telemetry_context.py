@@ -276,11 +276,17 @@ def agent_turn(turn_id: str | None = None, trace_context: Mapping[str, str] | No
         _context.reset(token)
 
 
-def carrier() -> dict[str, str]:
-    """What a job takes to the worker: the identifiers and the W3C trace context."""
-    values = dict(current().items())
+def trace_context() -> dict[str, str]:
+    """The W3C trace context of the current span, and nothing else: what a durable turn keeps
+    (``TurnOptions.trace_context``) so that its span continues the request that admitted it."""
+    values: dict[str, str] = {}
     _propagator.inject(values)
     return values
+
+
+def carrier() -> dict[str, str]:
+    """What a job takes to the worker: the identifiers and the W3C trace context."""
+    return dict(current().items()) | trace_context()
 
 
 def valid_identifier(name: str, value: object) -> str | None:
