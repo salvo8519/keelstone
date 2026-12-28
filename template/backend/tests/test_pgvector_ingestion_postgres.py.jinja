@@ -25,7 +25,7 @@ from app.services.rag.models import IngestionStatus
 from app.services.rag.tenancy import TenantFilter, organization_tenant
 from app.services.rag.vectorstore import PgVectorStore
 from tests.embedding_providers import Providers, metered, serve_providers
-from tests.postgres import require_postgres
+from tests.postgres import require_segregated_database
 
 
 @pytest.fixture
@@ -36,7 +36,7 @@ def providers(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[Providers]]:
 
 @pytest.fixture
 async def collection() -> Any:
-    await require_postgres("pgvector ingestion")
+    await require_segregated_database("pgvector ingestion")
     name = f"t{uuid.uuid4().hex[:12]}"
     yield name
     store = PgVectorStore(settings.rag, EmbeddingService(settings.rag, provider=_Unused()))

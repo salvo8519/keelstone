@@ -14,6 +14,12 @@ tenant of its knowledge base, and every search must state which tenants the read
 A search without a reader sees nothing: the agent's tools read the reader from a context
 variable that the agent session sets for each turn, and an unset variable means no tenant.
 Only administration code (the CLI) uses ``TenantFilter.everything()``.
+{%- if use_pgvector %}
+
+The database enforces the same rule on its own (Keelstone, #155): a search reads
+through the application login, whose policy on every vector table admits the tenants of the
+acting principal only (``vector_table_statements`` in app/db/tenancy.py).
+{%- endif %}
 """
 
 from __future__ import annotations
@@ -25,14 +31,18 @@ from uuid import UUID
 # Name of the field (Qdrant payload, pgvector column) holding a vector's tenant.
 TENANT_FIELD = "tenant"
 APP_TENANT = "app"
+# The prefixes of the tenants of a user and of an organization; the policy of the pgvector tables
+# (app/db/tenancy.py) builds the tenants of the acting principal from them.
+USER_TENANT_PREFIX = "user:"
+ORGANIZATION_TENANT_PREFIX = "org:"
 
 
 def user_tenant(user_id: UUID | str) -> str:
-    return f"user:{user_id}"
+    return f"{USER_TENANT_PREFIX}{user_id}"
 
 
 def organization_tenant(organization_id: UUID | str) -> str:
-    return f"org:{organization_id}"
+    return f"{ORGANIZATION_TENANT_PREFIX}{organization_id}"
 
 
 def knowledge_base_tenant(

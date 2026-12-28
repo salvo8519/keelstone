@@ -1,0 +1,68 @@
+{%- if enable_teams and use_postgresql %}
+"""the vector tables of pgvector under row level security (Keelstone, #155)
+
+Revision ID: k0055_vector_row_security
+Revises: k0054_turn_metrics_index
+Create Date: 2026-12-28T18:00:00+00:00
+
+A search read the vectors with the owner login, outside row level security: only the application
+filter on the tenant column kept another tenant's chunks out. The store now reads with the
+application login (app/services/rag/vectorstore.py) and creates each new collection with the
+policy of app/db/tenancy.py (``vector_table_statements``). The tables are created at run time, one
+per collection, so no model declares them: this revision applies the same statements to the vector
+tables that exist. No row changes.
+
+The downgrade closes them again, as the store created them before: no row level security and no
+privilege for the application login, whose code of the revision before does not read them.
+{%- if not use_pgvector %}
+
+This project has no pgvector store: the revision changes nothing, and keeps one chain of revisions
+for every project.
+{%- endif %}
+"""
+{%- if use_pgvector %}
+
+from alembic import op
+from sqlalchemy import text
+
+from app.db.tenancy import VECTOR_TABLES_SQL, vector_table_removal_statements, vector_table_statements
+from app.services.rag.config import PGVECTOR_TABLE_PREFIX
+{%- endif %}
+
+revision = "k0055_vector_row_security"
+down_revision = "k0054_turn_metrics_index"
+branch_labels = None
+depends_on = None
+{%- if use_pgvector %}
+
+
+def _vector_tables() -> tuple[str, list[str]]:
+    connection = op.get_bind()
+    schema = connection.execute(text("SELECT current_schema()")).scalar_one()
+    tables = connection.execute(text(VECTOR_TABLES_SQL), {"prefix": PGVECTOR_TABLE_PREFIX}).scalars().all()
+    return schema, sorted(tables)
+
+
+def upgrade() -> None:
+    schema, tables = _vector_tables()
+    for table in tables:
+        for statement in vector_table_statements(table, schema):
+            op.execute(statement)
+
+
+def downgrade() -> None:
+    schema, tables = _vector_tables()
+    for table in tables:
+        for statement in vector_table_removal_statements(table, schema):
+            op.execute(statement)
+{%- else %}
+
+
+def upgrade() -> None:
+    pass
+
+
+def downgrade() -> None:
+    pass
+{%- endif %}
+{%- endif %}

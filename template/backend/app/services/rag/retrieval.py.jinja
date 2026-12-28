@@ -111,10 +111,9 @@ class RetrievalService(BaseRetrievalService):
             logger.warning("rank-bm25 not installed, skipping BM25 search")
             return []
 
-        docs = await self.store.get_documents(collection_name)
-        if not docs:
-            return []
-
+        # Keelstone (#155): upstream listed every document of the collection, of every tenant and
+        # with the owner login, only to return early when it had none; the search below answers
+        # that within the reader's tenants.
         all_results = await self.store.search(
             collection_name=collection_name, query=query, tenants=tenants, limit=min(limit * 10, 100)
         )

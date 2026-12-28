@@ -231,7 +231,7 @@ async def search_documents(
 {%- if enable_teams and use_jwt %}
     # Keelstone: only the collections of knowledge bases the user can see in the active
     # organization. Upstream searched any collection by name, so a user of one organization
-    # could read the documents of another (the vector store has no row level security).
+    # could read the documents of another (Qdrant has no row level security; pgvector has, #155).
     requested = request.collection_names or [request.collection_name]
     accessible = set(await kb_svc.list_accessible_collection_names(caller.user_id, caller.organization_id))
     if not set(requested) <= accessible:

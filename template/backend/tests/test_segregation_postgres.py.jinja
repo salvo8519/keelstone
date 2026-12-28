@@ -1365,7 +1365,8 @@ async def test_read_only_and_closed_tables_grant_the_application_login_no_more(w
 
 
 async def test_tables_created_later_stay_closed_to_the_application(world: World) -> None:
-    """The pgvector store creates its tables at run time with the owner login."""
+    """A table created at run time with the owner login, without the statements that segregate it
+    (the pgvector store runs them for its own, #155), stays closed."""
     await _system(world, "CREATE TABLE vectors_late (id int, payload text)")
     await _system(world, "INSERT INTO vectors_late VALUES (1, 'secret')")
     with acting_as(_user(world, world.a1, world.org_a)):
@@ -1958,4 +1959,89 @@ async def test_temporary_tables_do_not_stand_in_for_the_projects(world: World) -
             await session.commit()
     assert await _system(world, "SELECT count(*) FROM outbox_events") == [(0,)]
     assert await _system(world, "SELECT count(*) FROM app_admin_audit_logs WHERE action = 'project.ownership_transferred'") == [(0,)]
+{%- if use_pgvector %}
+
+
+# --- Vectors (pgvector) ------------------------------------------------------------------
+
+
+@pytest.fixture
+async def vectors(world: World):
+    """Keelstone (#155): the pgvector store on the throwaway schema: the owner login creates and
+    writes a collection, the application login reads it."""
+    from app.services.rag.vectorstore import PgVectorStore
+    from tests.postgres import vector_sessions
+    from tests.test_rag_tenancy import _embedder, _settings
+
+    async with vector_sessions(world.db) as (owner, application):
+        store = PgVectorStore(_settings(), _embedder(), owner_sessions=owner, read_sessions=application)
+        try:
+            yield store
+        finally:
+            await store.aclose()
+
+
+async def test_vectors_are_read_by_the_application_login_within_its_tenants(world: World, vectors) -> None:
+    """Keelstone (#155): a search reads the vectors through the application login, so row level
+    security bounds it as it bounds every other read of tenant data. The application filter is
+    removed (``TenantFilter.everything()``, no tenant clause) or forged, and the database alone
+    keeps another organization's chunks, and another user's personal ones, out."""
+    from app.services.rag.tenancy import APP_TENANT, TenantFilter, organization_tenant, user_tenant
+    from tests.test_rag_tenancy import _document
+
+    collection = "kb_vectors"
+    for tenant, content in (
+        (organization_tenant(world.org_a), "org_a"),
+        (organization_tenant(world.org_b), "org_b"),
+        (user_tenant(world.a1), "personal_a1"),
+        (APP_TENANT, "app"),
+    ):
+        await vectors.insert_document(collection, _document(content), tenant=tenant)
+
+    async def seen(principal: Principal | None, tenants: TenantFilter = TenantFilter.everything()) -> set[str]:
+        with acting_as(principal):
+            return {hit.content for hit in await vectors.search(collection, "q", tenants=tenants, limit=10)}
+
+    member_a = _user(world, world.a2, world.org_a)
+    # No application filter: row level security alone.
+    assert await seen(member_a) == {"org_a", "app"}
+    assert await seen(_user(world, world.b1, world.org_b)) == {"org_b", "app"}
+    assert await seen(_user(world, world.a1, world.personal_a1)) == {"personal_a1", "app"}
+    assert await seen(_user(world, world.a1, world.org_a)) == {"org_a", "app"}, "personal chunks outside the personal organization"
+    assert await seen(_user(world, world.c, world.org_a)) == {"app"}, "an outsider naming an organization"
+    # A filter forged to name the tenants of others reaches none of their chunks.
+    forged = TenantFilter(frozenset({organization_tenant(world.org_b), user_tenant(world.a1), APP_TENANT}))
+    assert await seen(member_a, forged) <= {"org_a", "app"}
+    # The reader's own filter, as the application builds it.
+    assert await seen(member_a, TenantFilter.for_reader(world.a2, world.org_a, personal=False)) == {"org_a", "app"}
+    # An API key reads with knowledge:read only, and only its organization and the application's.
+    assert await seen(_key(world, Scope.KNOWLEDGE_READ)) == {"org_a", "app"}
+    assert await seen(_key(world, Scope.AGENT_RUN)) == set()
+    # No principal (an agent whose segment ended, a request before authentication): nothing, even
+    # with a reader's filter.
+    assert await seen(None, TenantFilter.for_reader(world.a2, world.org_a, personal=False)) == set()
+    # Administration without a principal (the command line) reads every tenant, on the owner login.
+    assert await seen(None) == {"org_a", "org_b", "personal_a1", "app"}
+
+
+async def test_the_application_login_writes_no_vector(world: World, vectors) -> None:
+    """Keelstone (#155): ingestion and deletion are the owner login's (workers, the outbox); the
+    application login reads a vector table and nothing else."""
+    collection = "kb_vectors"
+    await vectors._ensure_collection(collection)
+    table = vectors._table(collection)
+    privileges = await _system(
+        world,
+        "SELECT privilege_type FROM information_schema.role_table_grants WHERE grantee = :role AND table_name = :table",
+        role=TENANT_ROLE,
+        table=table,
+    )
+    assert [row[0] for row in privileges] == ["SELECT"]
+    commands = await _system(world, "SELECT cmd FROM pg_policies WHERE tablename = :table", table=table)
+    assert [row[0] for row in commands] == ["SELECT"]
+    with acting_as(_user(world, world.a1, world.org_a)):
+        async with world.db.app() as session:
+            with pytest.raises(DBAPIError, match="permission denied"):
+                await session.execute(text(f"DELETE FROM {table}"))
+{%- endif %}
 {%- endif %}

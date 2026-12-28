@@ -97,6 +97,9 @@ MAX_EMBEDDING_DIMENSIONS = {{ max_embedding_dimensions }}
 # Keelstone (#121): pgvector's hnsw index holds at most this many dimensions of ``vector``
 # (pgvector_index_max_dimensions in copier.yml).
 PGVECTOR_INDEX_MAX_DIMENSIONS = {{ pgvector_index_max_dimensions }}
+# Keelstone (#155): the prefix of the table of each collection (app/services/rag/vectorstore.py),
+# by which the migrations find the vector tables to put under row level security (app/db/tenancy.py).
+PGVECTOR_TABLE_PREFIX = "vectors_"
 {%- if embeddings_take_dimensions %}
 # A model of the project's provider that produces more is asked for fewer, since it can return
 # them (Matryoshka models: OpenAI ``dimensions``, Gemini ``output_dimensionality``); the store

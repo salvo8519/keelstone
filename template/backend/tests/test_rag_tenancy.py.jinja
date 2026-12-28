@@ -26,7 +26,7 @@ from app.services.rag.vectorstore import QdrantVectorStore
 {%- endif %}
 {%- if use_pgvector %}
 from app.services.rag.vectorstore import PgVectorStore
-from tests.postgres import require_postgres
+from tests.postgres import require_segregated_database
 {%- endif %}
 
 ORG_A, ORG_B, USER_A, USER_B = (uuid.uuid4() for _ in range(4))
@@ -135,18 +135,28 @@ async def test_qdrant_stores_the_tenant_and_filters_every_search() -> None:
 
 @pytest.fixture
 async def pg_store():
-    await require_postgres("vector segregation")
-    store = PgVectorStore(_settings(), _embedder())
+    """Keelstone (#155): the store reads with the owner login here, so the application filter is
+    tested alone; tests/test_segregation_postgres.py tests row level security alone."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.core.config import settings
+
+    await require_segregated_database("vector segregation")
+    engine = create_async_engine(settings.DATABASE_URL)
+    owner = async_sessionmaker(engine, expire_on_commit=False)
+    store = PgVectorStore(_settings(), _embedder(), owner_sessions=owner, read_sessions=owner)
     collection = f"t{uuid.uuid4().hex[:12]}"
     try:
         yield store, collection
     finally:
         await store.delete_collection(collection)
         await store.aclose()
+        await engine.dispose()
 
 
 @pytest.mark.anyio
 async def test_pgvector_returns_only_the_reader_vectors(pg_store) -> None:
+    """The application filter, without row level security."""
     store, collection = pg_store
     await store.insert_document(collection, _document("a_secret"), tenant=organization_tenant(ORG_A))
     await store.insert_document(collection, _document("b_secret"), tenant=organization_tenant(ORG_B))
