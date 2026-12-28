@@ -649,7 +649,11 @@ async def test_an_agent_that_ignores_its_cancellation_keeps_its_slot_and_writes_
                 except asyncio.CancelledError:
                     await releases[turn.id].wait()  # swallows the cancellation and goes on
                 await insert_row(db, "messages", conversation_id=turn.conversation_id, role="assistant", content="open")
-        except RuntimeError as error:
+                try:
+                    await db.commit()  # by hand, in the session it already held
+                except RuntimeError as error:
+                    refused.append(str(error))
+        except RuntimeError as error:  # the commit at the end of the block
             refused.append(str(error))
         try:
             await late(turn, "new")
@@ -672,7 +676,8 @@ async def test_an_agent_that_ignores_its_cancellation_keeps_its_slot_and_writes_
     assert outcome(done) == ("failed", "turn_timeout") and done.running_seconds < 2.0
     assert await stage.messages(first) == [("assistant", "in time", "incomplete")]
     assert await stage.events(first) == events and await stage.state(first) == done
-    assert refused == [SEGMENT_ENDED, SEGMENT_ENDED], "the open session is rolled back, a new one refused"
+    # The open session refuses its commit, by hand and at the end of its block; a new one is refused.
+    assert refused == [SEGMENT_ENDED] * 3
     assert await stage.sql("SELECT count(*) FROM messages WHERE content IN ('open', 'new')") == [(0,)]
 
 

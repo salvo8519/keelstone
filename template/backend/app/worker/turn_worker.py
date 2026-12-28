@@ -41,6 +41,7 @@ import asyncpg
 from ag_ui.core import BaseEvent, TextMessageContentEvent
 from redis import asyncio as aioredis
 from sqlalchemy import Row
+from sqlalchemy.event import listen
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -81,8 +82,12 @@ SEGMENT_ENDED = "the segment of this turn has ended"
 
 class SegmentSessions:
     """The sessions of the application login an agent works with during one segment. Once the
-    segment has ended (``close``) a new session is refused and one still open is rolled back
-    when its block ends, so an agent that outlives its segment writes nothing through them."""
+    segment has ended (``close``) a new session is refused, and one still open refuses to flush
+    or to commit, by hand or at the end of its block, which then rolls back: an agent that
+    outlives its segment writes nothing through them."""
+
+    # The session events that write, refused once the segment has ended.
+    WRITES = ("before_flush", "before_commit")
 
     def __init__(self, factory: SessionFactory) -> None:
         self._factory = factory
@@ -91,7 +96,7 @@ class SegmentSessions:
     def close(self) -> None:
         self._closed = True
 
-    def _refuse_once_closed(self) -> None:
+    def _refuse_once_closed(self, *_: Any) -> None:
         if self._closed:
             raise RuntimeError(SEGMENT_ENDED)
 
@@ -102,8 +107,9 @@ class SegmentSessions:
     async def _open(self) -> AsyncGenerator[AsyncSession]:
         self._refuse_once_closed()
         async with self._factory() as session:
+            for write in self.WRITES:
+                listen(session.sync_session, write, self._refuse_once_closed)
             yield session
-            self._refuse_once_closed()  # raised inside the factory's block: it rolls back
 
 
 @dataclass(frozen=True)
