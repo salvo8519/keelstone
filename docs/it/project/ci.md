@@ -1,6 +1,6 @@
 ---
 source: project/ci.md
-source_hash: c80fa108ea59
+source_hash: 39bbe937e925
 ---
 # Integrazione continua
 
@@ -26,6 +26,10 @@ cache di uv e Bun vengono ripristinate tra un'esecuzione e l'altra.
 
 I job girano in parallelo: una pull request è verde in circa 5 minuti quando tocca la
 documentazione o il frontend, in circa 15 minuti quando tocca l'infrastruttura condivisa.
+Un test del progetto generato che dura più di 5 minuti viene considerato bloccato: pytest
+scrive lo stack di ogni thread e chiude l'esecuzione (`HANG_SECONDS` in
+`tests/test_generated.py`), così il job fallisce e dice dove si è bloccato invece di arrivare al
+suo timeout senza log.
 
 ### Quali controlli del progetto generato girano
 
