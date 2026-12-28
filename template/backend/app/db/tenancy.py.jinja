@@ -176,6 +176,10 @@ DEMOTION_TRIGGER = f"{POLICY_PREFIX}demotion_notifies_owners"
 KEY_LINEAGE_TRIGGER = f"{POLICY_PREFIX}key_lineage_of_organization"
 KEY_LINEAGE_END_TRIGGER = f"{POLICY_PREFIX}lineage_end_drops_conversations"
 KEY_LINEAGE_LOCK_TRIGGER = f"{POLICY_PREFIX}key_deletion_locks_lineage"
+# Keelstone (0006, #137): the trigger on api_keys that locks, before a key is deleted, the turns of
+# the conversations that name it: they lose that name with the key (``ON DELETE SET NULL``), which
+# locks them, whatever deletes the key.
+KEY_TURN_LOCK_TRIGGER = f"{POLICY_PREFIX}key_deletion_locks_turns"
 # Keelstone (block C, #70, k0025): the trigger that lets only an owner loosen the maximum age of
 # an organization's API keys (raise or remove it; app/core/api_keys.py, ``loosens``); an
 # administrator may tighten it. The system (no acting user) is not limited. Its function, dropped
@@ -1077,6 +1081,14 @@ def _functions(schema: str) -> list[str]:
                 END IF;
                 RETURN locked;
             END $$""",
+        # Keelstone (0006, #137): trigger of KEY_TURN_LOCK_TRIGGER. It runs with the owner's rights:
+        # a request that deletes a key reads neither every conversation of the key nor a lock.
+        f"""CREATE OR REPLACE FUNCTION {S}.lock_turns_of_key() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ BEGIN
+                PERFORM {S}.{TURN_LOCK_FUNCTION}(ARRAY(SELECT c.id FROM {_t('conversations')} c WHERE c.api_key_id = OLD.id));
+                RETURN OLD;
+            END $$""",
         # Keelstone (block C): trigger of KEY_LINEAGE_END_TRIGGER. The conversations of a lineage
         # with no key left are reached by nobody: they are deleted with its last key, whatever
         # deletes it (the purge of its creator, the deletion of the organization). Their turns
@@ -1249,12 +1261,17 @@ def _functions(schema: str) -> list[str]:
         # purged, left, was removed or gave the share up (app/repositories/conversation.py,
         # drop_unread_kept_conversations). Callable by the application login so that the
         # change that removes the last reader does it in its own transaction; it deletes only
-        # rows nobody can read. Their turns are locked first (#137).
-        f"""CREATE OR REPLACE FUNCTION {S}.drop_unread_kept_conversations() RETURNS integer
-            {definer_clause(schema, "VOLATILE")} AS
-            $$ SELECT {S}.{TURN_LOCK_FUNCTION}(ARRAY(SELECT c.id FROM conversations c WHERE {unread}));
-               WITH gone AS (DELETE FROM conversations c WHERE {unread} RETURNING 1)
-               SELECT count(*)::integer FROM gone $$""",
+        # rows nobody can read. Their turns are locked first (#137): the conversations are read
+        # once, their turns locked, and those still unread deleted.
+        f"""CREATE OR REPLACE FUNCTION {S}.drop_unread_kept_conversations() RETURNS integer LANGUAGE plpgsql
+            VOLATILE SECURITY DEFINER SET search_path = pg_catalog, "{schema}", pg_temp AS
+            $$ DECLARE kept uuid[]; gone integer; BEGIN
+                SELECT array_agg(c.id) INTO kept FROM conversations c WHERE {unread};
+                PERFORM {S}.{TURN_LOCK_FUNCTION}(kept);
+                DELETE FROM conversations c WHERE c.id = ANY (kept) AND {unread};
+                GET DIAGNOSTICS gone = ROW_COUNT;
+                RETURN gone;
+            END $$""",
         # Keelstone (0006, #137): OWNER_TURN_LOCK_FUNCTION. The application login reads turns and
         # cannot lock one, so the request that deletes a conversation locks its turns here, with
         # the owner's rights and under the rule of the delete policy of conversations
@@ -1981,14 +1998,15 @@ def _membership_triggers_statement(schema: str) -> str:
 
 
 def _key_lineage_triggers_statement(schema: str) -> str:
-    """The triggers of ``KEY_LINEAGE_TRIGGER`` and ``KEY_LINEAGE_END_TRIGGER`` (Keelstone, block
-    C), once the lineage exists (k0024; earlier migrations apply the policies of api_keys too)."""
+    """The triggers of ``KEY_LINEAGE_TRIGGER``, ``KEY_LINEAGE_END_TRIGGER`` and ``KEY_TURN_LOCK_TRIGGER``
+    (Keelstone, block C and #137), once the lineage exists (k0024; earlier migrations apply the policies of api_keys too)."""
     return _resolve(
         f"""
         DO $$ BEGIN
             DROP TRIGGER IF EXISTS {KEY_LINEAGE_TRIGGER} ON "api_keys";
             DROP TRIGGER IF EXISTS {KEY_LINEAGE_END_TRIGGER} ON "api_keys";
             DROP TRIGGER IF EXISTS {KEY_LINEAGE_LOCK_TRIGGER} ON "api_keys";
+            DROP TRIGGER IF EXISTS {KEY_TURN_LOCK_TRIGGER} ON "api_keys";
             IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = '{schema}'
                        AND table_name = 'api_keys' AND column_name = 'lineage_id')
                AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = '{schema}'
@@ -1997,6 +2015,8 @@ def _key_lineage_triggers_statement(schema: str) -> str:
                     FOR EACH ROW EXECUTE FUNCTION {S}.key_lineage_of_organization();
                 CREATE TRIGGER {KEY_LINEAGE_LOCK_TRIGGER} BEFORE DELETE ON "api_keys"
                     FOR EACH ROW EXECUTE FUNCTION {S}.lock_key_lineage();
+                CREATE TRIGGER {KEY_TURN_LOCK_TRIGGER} BEFORE DELETE ON "api_keys"
+                    FOR EACH ROW EXECUTE FUNCTION {S}.lock_turns_of_key();
                 CREATE TRIGGER {KEY_LINEAGE_END_TRIGGER} AFTER DELETE ON "api_keys"
                     REFERENCING OLD TABLE AS gone
                     FOR EACH STATEMENT EXECUTE FUNCTION {S}.drop_conversations_of_ended_lineages();

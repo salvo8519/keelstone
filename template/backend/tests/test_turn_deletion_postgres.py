@@ -19,6 +19,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
+from app.core.api_keys import Scope
 from app.core.turns import TurnStatus
 from app.db.session import _managed_session
 from app.db.tenancy import Principal
@@ -47,7 +48,10 @@ class Held:
     worker: asyncio.Task[None]
 
 
-async def held_turn(stage: Stage, monkeypatch: pytest.MonkeyPatch, organization: uuid.UUID, user: uuid.UUID) -> Held:
+async def held_turn(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch, organization: uuid.UUID, user: uuid.UUID | None, key: uuid.UUID | None = None
+) -> Held:
+    """The turn of ``user``, or of the API key ``key`` in a conversation that key created."""
     reached, release = asyncio.Event(), asyncio.Event()
     create = conversation_repo.create_message
 
@@ -58,10 +62,33 @@ async def held_turn(stage: Stage, monkeypatch: pytest.MonkeyPatch, organization:
         return await create(db, **message)
 
     monkeypatch.setattr(conversation_repo, "create_message", paused)
-    turn = await stage.prompt(organization, user)
+    if user is not None:
+        turn = await stage.prompt(organization, user)
+    else:
+        turn = await stage.admit(organization, None, api_key_lineage_id=key)
+        await key_conversation(stage, turn, key)
     worker = asyncio.create_task(stage.worker(ScriptedAgent(said("the answer"))).run())
     await asyncio.wait_for(reached.wait(), WAIT)
     return Held(turn, (await stage.state(turn)).conversation_id, release, worker)
+
+
+async def a_key(stage: Stage, organization: uuid.UUID, creator: uuid.UUID) -> uuid.UUID:
+    """A first key, which is its own lineage, allowed to run the agent."""
+    key = uuid.uuid4()
+    await stage.row(
+        "api_keys", id=key, lineage_id=key, organization_id=organization, created_by_user_id=creator, name="k",
+        prefix=uuid.uuid4().hex[:8], secret_hash=uuid.uuid4().hex, scopes=[Scope.AGENT_RUN.value],
+    )
+    return key
+
+
+async def key_conversation(stage: Stage, turn: uuid.UUID, key: uuid.UUID | None) -> uuid.UUID:
+    """The conversation of ``turn`` as the key created it: it names the key and its lineage."""
+    conversation = (await stage.state(turn)).conversation_id
+    await stage.sql(
+        "UPDATE conversations SET api_key_id = :k, api_key_lineage_id = :k WHERE id = :c", k=key, c=conversation
+    )
+    return conversation
 
 
 async def passes(held: Held, deletion: Callable[[], Awaitable[Any]], caplog: pytest.LogCaptureFixture) -> Any:
@@ -173,6 +200,25 @@ async def test_the_purge_of_an_account_waits_for_the_turn_that_is_ending_in_a_co
     assert await stage.messages(held.turn) == [("assistant", "the answer", "complete")], "the answer is not lost"
 
 
+async def test_the_purge_of_an_account_waits_for_the_turn_that_is_ending_of_a_key_it_created(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The purge deletes the keys the account created. A conversation a key created names it, and
+    loses that name with the key (``ON DELETE SET NULL``) before its lineage ends: the turns of
+    the conversations that name a key are locked before the key goes (security review of #149)."""
+    user, organization = await stage.member("a")
+    await stage.member("b", organization)  # the organization stays
+    key = await a_key(stage, organization, user)
+    held = await held_turn(stage, monkeypatch, organization, None, key)
+    await stage.sql(
+        "UPDATE users SET is_active = false, deletion_requested_at = now() - interval '10 years' WHERE id = :u", u=user
+    )
+
+    report = await passes(held, lambda: account_deletion.purge_due(stage.db.system, ids=[user]), caplog)
+    assert (report.purged, report.failed) == (1, 0)
+    assert await count(stage, "conversations", "id", held.conversation) == 0, "deleted with its lineage's last key"
+
+
 async def test_a_deleted_conversation_and_the_retention_of_its_turns_lock_in_one_order(stage: Stage) -> None:
     """The retention of terminal turns deletes a turn, then takes it from its messages; a deleted
     conversation deletes its messages, then its turns. With the turns locked first the deletion
@@ -213,14 +259,11 @@ async def test_the_other_deletions_of_conversations_lock_the_turns_before_the_co
     while a turn is held, each waits for it and has not touched its conversation, which another
     transaction can still lock."""
     user, organization = await stage.member("a")
-    lineage = None if path == "unread" else uuid.uuid4()
-    if path == "lineage":  # a first key is its own lineage
-        await stage.row(
-            "api_keys", id=lineage, organization_id=organization, created_by_user_id=user, name="k",
-            lineage_id=lineage, prefix=uuid.uuid4().hex[:8], secret_hash=uuid.uuid4().hex,
-        )
+    lineage = {"unread": None, "lineage": await a_key(stage, organization, user), "key_retention": uuid.uuid4()}[path]
     turn = await stage.admit(organization, None, api_key_lineage_id=lineage)
     conversation = (await stage.state(turn)).conversation_id
+    if path == "lineage":
+        await key_conversation(stage, turn, lineage)  # it names its key, which the deletion takes from it
     await stage.sql(
         "UPDATE conversations SET api_key_lineage_id = :l, author_deleted = :d WHERE id = :c",
         l=lineage, d=lineage is None, c=conversation,

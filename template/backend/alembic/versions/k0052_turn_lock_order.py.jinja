@@ -10,12 +10,15 @@ locks the turns of conversations before they are deleted or changed (the system'
 lock_conversation_turns, which a request calls before it deletes a conversation (the application
 login cannot lock a turn) and which locks only the turns of a conversation its caller owns. Two
 lock the turns first from now on: drop_unread_kept_conversations and the trigger that deletes the
-conversations of a key lineage with its last key. The other order deadlocked a deletion with the
-end of a turn (security review of #145). No table and no row changes.
+conversations of a key lineage with its last key. One trigger is new, on api_keys: before a key
+is deleted it locks the turns of the conversations that name it, which lose that name with the
+key. The other order deadlocked a deletion with the end of a turn (security reviews of #145 and
+#149). No table and no row changes.
 
-The downgrade does nothing: the functions of the security schema are written by every revision
-that applies the segregation statements, so a database upgraded to the revision before has them
-too, and the code of that revision does not call the new ones.
+The downgrade does nothing: the functions of the security schema and the triggers of api_keys
+are written by every revision that applies the segregation statements of that table, so a
+database upgraded to the revision before has them too, and the code of that revision does not
+call the new functions.
 """
 
 from alembic import op
@@ -30,7 +33,7 @@ depends_on = None
 
 def upgrade() -> None:
     op.execute("SET LOCAL check_function_bodies = off")
-    for statement in segregation_statements(set()):
+    for statement in segregation_statements({"api_keys"}):
         op.execute(statement)
 
 

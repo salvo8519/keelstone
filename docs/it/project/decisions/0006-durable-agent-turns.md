@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: 3a2639edbf72
+source_hash: 1118872c362b
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -381,8 +381,12 @@ un turno e poi lo toglie dai suoi messaggi, mentre una conversazione eliminata e
 messaggi e poi i suoi turni. Rischio residuo: un turno ammesso e concluso mentre l'eliminazione
 di una singola conversazione è tra i due lock può ancora andare in deadlock con essa;
 l'eliminazione fallisce e può essere ripetuta, e nessuna risposta va persa. L'eliminazione di
-un'organizzazione e la purga di un account lo escludono, perché tengono la riga
-dell'organizzazione, a cui un nuovo turno fa riferimento. Le conversazioni eliminate con il loro
+un'organizzazione lo esclude, perché tiene la riga dell'organizzazione, a cui un nuovo turno fa
+riferimento; la purga di un account lo esclude solo nelle organizzazioni di cui l'account fa
+ancora parte. Una conversazione creata da una chiave API nomina quella chiave e perde il nome
+con essa (`ON DELETE SET NULL`), il che blocca la conversazione: un trigger su `api_keys` blocca
+i turni di quelle conversazioni prima che la chiave sia eliminata, qualunque cosa la elimini
+(revisione di sicurezza di #149). Le conversazioni eliminate con il loro
 progetto non sono coperte: la chat di progetto non ha turni durevoli nella 0.2.0.
 
 ### Operatività
