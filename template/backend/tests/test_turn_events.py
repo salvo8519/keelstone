@@ -8,7 +8,10 @@ import asyncio
 import itertools
 import json
 import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -238,6 +241,9 @@ def test_keys_are_namespaced_by_organization_in_one_slot() -> None:
     organization, turn = namespace(), namespace()
     made = turn_keys(organization, turn)
     prefix = f"agent:{{{organization}:turn:{turn}}}:"
+    # The turn of the keys is a field set with them, not read back from a key.
+    assert made.turn_id == turn and isinstance(made.turn_id, uuid.UUID)
+    assert made.redis_keys() == (made.events, made.owner, made.seq, made.cancel)
     assert (made.events, made.owner, made.seq, made.cancel) == (
         prefix + "events",
         prefix + "owner",
@@ -799,3 +805,55 @@ def test_the_configuration_reply_is_read_in_either_shape(reply: object) -> None:
     from tests.redis_server import config_value
 
     assert config_value(reply, "maxmemory-policy") == "noeviction"
+
+
+async def test_the_first_event_of_a_writer_is_one_log_line(
+    server: aioredis.Redis, keys: TurnKeys, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The time from the admission and from the claim (the writer is built right after it) to the
+    first event appended: a log line, once per writer, naming the turn and not its organization
+    (record 0006, Operations)."""
+    writer = TurnEventWriter(server, keys, 1, admitted_at=datetime.now(UTC) - timedelta(seconds=3))
+    assert await writer.start(last_seq=0, budget_seconds=BUDGET) is None
+    with caplog.at_level("INFO", logger="app.services.turn_events"):
+        for delta in ("a", "b"):
+            assert await writer.emit(RunStartedEvent(thread_id="t", run_id=delta)) is None
+    await writer.aclose()
+    lines = [record for record in caplog.records if record.getMessage() == "turn_first_event"]
+    assert len(lines) == 1
+    assert lines[0].turn_id == str(keys.turn_id)
+    assert 0 <= lines[0].seconds_since_claim < lines[0].seconds_since_admission
+    assert lines[0].seconds_since_admission >= 3
+    assert "key" not in lines[0].__dict__
+
+
+async def test_the_writer_of_a_continuation_has_no_admission_time(server: aioredis.Redis) -> None:
+    """The admission starts the first segment only: a continuation was answered later."""
+    turn = SimpleNamespace(organization_id=namespace(), id=namespace(), created_at=datetime.now(UTC))
+    first = TurnEventWriter.for_turn(server, SimpleNamespace(**vars(turn), segment=0), 1)
+    later = TurnEventWriter.for_turn(server, SimpleNamespace(**vars(turn), segment=1), 1)
+    assert first._admitted_at == turn.created_at and later._admitted_at is None
+
+
+async def test_every_resync_is_one_log_line(
+    server: aioredis.Redis, keys: TurnKeys, caplog: pytest.LogCaptureFixture
+) -> None:
+    writer = await started(server, keys)
+    await writer.finish(RunFinishedEvent(thread_id="t", run_id="r"))
+    with caplog.at_level("INFO", logger="app.services.turn_events"):
+        items = await collect(server, keys, after=99, last_seq=1)
+    assert [item.reason for item in items if isinstance(item, Resync)] == [ResyncReason.AHEAD]
+    lines = [record for record in caplog.records if record.getMessage() == "turn_resync"]
+    assert [(line.turn_id, line.reason) for line in lines] == [(str(keys.turn_id), "ahead")]
+
+
+async def test_the_write_lines_name_the_turn_and_not_its_organization(
+    server: aioredis.Redis, keys: TurnKeys, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A writer without the owner token is refused: its line names the turn only."""
+    await started(server, keys, token=2)
+    stale = TurnEventWriter(server, keys, 1)
+    with caplog.at_level("INFO", logger="app.services.turn_events"):
+        await stale.emit(RunStartedEvent(thread_id="t", run_id="r"))
+    (line,) = [record for record in caplog.records if record.getMessage() == "turn_event_write_refused"]
+    assert line.turn_id == str(keys.turn_id) and "key" not in line.__dict__

@@ -175,6 +175,61 @@ sees it; it is never sent to a model as history.
 - **Compatibility.** The field is optional in the contract and defaults to `complete`. A client
   generated before it reads the same responses and ignores the field.
 
+## Metrics and logs
+
+The API computes the metrics of the turns from PostgreSQL when Prometheus reads the metrics
+endpoint, after its token check (`PROMETHEUS_AUTH_TOKEN`): no port and no secret of their own,
+and no counter kept by a worker. One read serves the scrapes of the next five seconds
+(`TURN_METRICS_CACHE_SECONDS`), and one read runs at a time. The recent measures cover the last
+five minutes (`TURN_METRICS_WINDOW_SECONDS`, in `app/core/turns.py`); the turns that ended are
+read through an index of `finished_at` (migration `k0054`). A read that waits longer than
+`TURN_METRICS_STATEMENT_TIMEOUT_MS` (a lock, a slow database) ends, and the scrape answers with
+`agent_turn_metrics_up 0` before a usual scrape timeout.
+
+| Metric | Meaning |
+| --- | --- |
+| `agent_turns_queued` | Turns waiting for a turn worker |
+| `agent_turns_queued_oldest_age_seconds` | Age of the oldest queued turn |
+| `agent_turns_running`, `agent_turns_waiting` | Turns a worker runs; turns waiting for the user |
+| `agent_turns_lease_expired` | Running turns whose lease expired and that the sweep has not ended yet |
+| `agent_turns_running_per_organization_max` | Most turns one organization runs |
+| `agent_turns_organizations_at_running_limit` | Organizations that run `AGENT_TURN_ORGANIZATION_CONCURRENCY` turns |
+| `agent_turn_claim_delay_seconds{quantile}` | Time from admission to claim of first segments, 0.5 and 0.95, recent |
+| `agent_turn_running_seconds{quantile}` | Running time of the turns that ended (`running_seconds`, summed over their segments, without the time queued or waiting), 0.5 and 0.95, recent |
+| `agent_turns_ended{status,error_code}` | Turns that ended recently; expired leases end as `turn_interrupted` |
+| `agent_turn_metrics_up` | 0 when the last read of PostgreSQL failed; the endpoint still answers |
+
+No label names an organization: one series per organization would grow with the tenants and
+copy their ids to the monitoring system. The busiest organization and the count of those at
+their limit answer the question of fairness. The labels of `agent_turns_ended` come from the
+closed lists of statuses and error codes.
+
+The time to the first event, the refused admissions, the resyncs and the stream writes refused
+or failed are log lines, one structured line each, not metrics: PostgreSQL does not hold them,
+and a counter would live in one process (the API runs several Uvicorn processes, and a scrape
+reads one of them). The lines name the turn, never its organization.
+
+| Log line | Written by | Fields |
+| --- | --- | --- |
+| `turn_first_event` | the worker, at the first event of a segment | `turn_id`, `seconds_since_claim`, and `seconds_since_admission` for a first segment |
+| `turn_admission_refused` | the API, for every refused admission | `reason`: `organization_queue_full` and `platform_queue_full` are the queue pressure |
+| `turn_resync` | the API, for every subscriber sent `keelstone.resync` | `turn_id`, `reason` |
+| `turn_event_write_refused`, `turn_event_write_failed` | the writer of a segment | `turn_id`, `mode`, `reason` or `error` |
+| `turn_event_write_error` | the writer of a segment, for an error it did not expect | `turn_id` and the traceback |
+| `turn_sweep_transcript_dropped` | the sweep, for a transcript it could not keep | `turn_id`, `reason` |
+
+`seconds_since_admission` compares the clock of the worker with the clock of the database, and
+it includes any earlier attempt of the segment that failed before its first event.
+
+Every transition is one line: `turn_admitted` (queued), `turn_claimed` (running) and
+`turn_ended` with `from`, `to` and `code` (a wait or an end). `turn_admitted` and `turn_ended`
+are written before the commit of their transaction, so a rollback after them leaves a line for
+a change that was not stored. Two exceptions: the deletion of a conversation, an organization
+or an account cancels its open turns with one line, `turns_cancelled_by_deletion` with their
+number; and a waiting turn that a new prompt of the same person supersedes ends inside
+`admit_turn`, in PostgreSQL, with no line of its own (it is counted in
+`agent_turns_ended{error_code="superseded"}`).
+
 ## Known limits
 
 - The limit of running turns per organization is read at the claim without a lock. Workers

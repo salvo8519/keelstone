@@ -19,7 +19,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import astuple, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -277,7 +277,7 @@ async def stage() -> AsyncIterator[Stage]:
             yield created
         finally:
             for turn, organization in created.organizations.items():
-                await redis.delete(*astuple(turn_keys(organization, turn)))
+                await redis.delete(*turn_keys(organization, turn).redis_keys())
 
 
 def outcome(state: Any) -> tuple[str, str | None]:
@@ -690,9 +690,9 @@ async def test_the_sweep_ends_every_expired_turn_whatever_one_of_them_holds(
     assert await stage.messages(unreadable) == [] and await stage.messages(long) == []
     # The row is ahead of the stream: the turn ends and its last number does not decrease.
     assert (await stage.state(behind)).last_seq == 99
-    logged = {(record.message, getattr(record, "turn_id", getattr(record, "key", None))) for record in caplog.records}
+    logged = {(record.message, getattr(record, "turn_id", None)) for record in caplog.records}
     assert ("turn_sweep_failed", str(broken)) in logged
-    assert ("turn_sweep_transcript_dropped", turn_keys(first, long).events) in logged
+    assert ("turn_sweep_transcript_dropped", str(long)) in logged
     # The sweep's own line names the error type only (the session's rollback log is not its own).
     own = [record for record in caplog.records if record.message == "turn_sweep_failed"]
     assert [record.error_type for record in own] == ["RuntimeError"] and not own[0].exc_info
@@ -946,7 +946,7 @@ async def test_the_worker_process_stops_claiming_on_sigterm_and_exits_once_its_t
                 process.kill()
                 await process.wait()
             for turn, owner in stage.organizations.items():
-                await redis.delete(*astuple(turn_keys(owner, turn)))
+                await redis.delete(*turn_keys(owner, turn).redis_keys())
 
 
 # --- The run of a segment, the stored answer and the usage of a turn (#130) ---------------------

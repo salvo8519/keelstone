@@ -183,7 +183,15 @@ async def end_turn(
     ended = await agent_turn_repo.transition(
         db, turn.id, attempt=turn.attempt, source=source, target=target, error_code=code, last_seq=last_seq
     )
-    details = {"turn_id": str(turn.id), "attempt": turn.attempt, "segment": turn.segment, "code": reason}
+    # Before the commit of the caller, as the admission's line (app/services/usage_limits.py).
+    details = {
+        "turn_id": str(turn.id),
+        "attempt": turn.attempt,
+        "segment": turn.segment,
+        "code": reason,
+        "from": source.value,
+        "to": target.value,
+    }
     logger.info("turn_ended" if ended else "turn_end_refused", extra=details)
     return ended
 

@@ -654,6 +654,15 @@ which does not change with the language.
         excluded_handlers=["/health", "/health/ready", "/health/live", settings.PROMETHEUS_METRICS_PATH],
     )
     instrumentator.instrument(app)
+{%- if enable_teams and use_postgresql %}
+    # Keelstone (record 0006, Operations): the gauges of the durable turns, read from PostgreSQL
+    # at scrape time; a dependency of the endpoint after its token check (app/services/turn_metrics.py).
+    from app.services.turn_metrics import TurnMetrics
+
+    metrics_dependencies = [Depends(TurnMetrics(registry).refresh)]
+{%- else %}
+    metrics_dependencies = []
+{%- endif %}
     # Optional Bearer-token guard so the metrics endpoint can be exposed on a
     # public ingress without leaking internals. When PROMETHEUS_AUTH_TOKEN is
     # empty the endpoint is unauthenticated (typical for private networks).
@@ -667,13 +676,14 @@ which does not change with the language.
             app,
             endpoint=settings.PROMETHEUS_METRICS_PATH,
             include_in_schema=settings.PROMETHEUS_INCLUDE_IN_SCHEMA,
-            dependencies=[Depends(_verify_metrics_token)],
+            dependencies=[Depends(_verify_metrics_token), *metrics_dependencies],
         )
     else:
         instrumentator.expose(
             app,
             endpoint=settings.PROMETHEUS_METRICS_PATH,
             include_in_schema=settings.PROMETHEUS_INCLUDE_IN_SCHEMA,
+            dependencies=metrics_dependencies,
         )
 {%- endif %}
 

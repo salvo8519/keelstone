@@ -146,8 +146,17 @@ async def admit_turn(
         **admission_limits(),
     )
     if row.refusal is None:
+        if row.turn is not None and not row.replayed:
+            # Keelstone (record 0006): one line per transition, here into queued. It precedes the
+            # commit of the caller (the turn with its prompt): a rollback after it leaves a line
+            # for a turn that was never stored. A waiting turn of the same principal that this
+            # admission supersedes ends inside admit_turn, in PostgreSQL, without a line of its own.
+            logger.info("turn_admitted", extra={"turn_id": str(row.turn)})
         return Admission(turn_id=row.turn, replayed=row.replayed)
     refusal = AdmissionRefusal(row.refusal)
+    # A refusal leaves no row: this line is how the queue pressure (organization_queue_full,
+    # platform_queue_full) and the other refusals are counted, not a per-process counter.
+    logger.info("turn_admission_refused", extra={"reason": refusal.value})
     now = row.decided_at
     resets_at = _RENEWS[refusal](now) if refusal in _RENEWS else None
     retry_after = QUEUE_RETRY_AFTER_SECONDS if _ERRORS[refusal][0] is not ConflictError else None
