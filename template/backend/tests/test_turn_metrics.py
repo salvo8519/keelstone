@@ -3,6 +3,8 @@ not hold (Keelstone, record 0006, Operations)."""
 
 import asyncio
 import logging
+import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -11,7 +13,9 @@ from httpx import ASGITransport, AsyncClient
 from prometheus_client import CollectorRegistry, generate_latest
 
 from app.core.config import settings
-from app.core.turns import AdmissionRefusal
+from app.core.turns import AdmissionRefusal, TurnErrorCode, TurnStatus
+from app.main import create_app
+from app.services import turns, usage_limits
 from app.services.turn_metrics import TurnMeasures, TurnMetrics
 
 pytestmark = pytest.mark.anyio
@@ -89,8 +93,6 @@ async def test_the_endpoint_reads_the_turns_after_its_token_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The token check stays as it was, and comes first: a scrape without it reads nothing."""
-    from app.main import create_app
-
     calls: list[int] = []
 
     async def refresh(self: TurnMetrics) -> None:
@@ -118,10 +120,6 @@ async def test_a_refused_admission_is_one_log_line(
     refusal: AdmissionRefusal, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A refusal leaves no row, so the queue pressure is counted from these lines."""
-    from datetime import UTC, datetime
-
-    from app.services import usage_limits
-
     async def refused(*_: Any, **__: Any) -> Any:
         return SimpleNamespace(
             refusal=refusal.value, turn=None, replayed=False, decided_at=datetime.now(UTC)
@@ -139,11 +137,6 @@ async def test_an_admitted_turn_is_one_log_line(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Into queued; a replayed admission and a turn bound to its connection write none."""
-    import uuid
-    from datetime import UTC, datetime
-
-    from app.services import usage_limits
-
     turn = uuid.uuid4()
     rows = iter(
         [
@@ -171,11 +164,6 @@ async def test_an_admitted_turn_is_one_log_line(
 async def test_an_ended_turn_names_its_transition(
     source: str, target: str, code: str | None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    import uuid
-
-    from app.core.turns import TurnErrorCode, TurnStatus
-    from app.services import turns
-
     class Writer:
         async def finish(self, _event: Any) -> int:
             return 7

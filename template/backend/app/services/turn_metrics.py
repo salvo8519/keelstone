@@ -28,6 +28,7 @@ from typing import Any
 
 from prometheus_client import CollectorRegistry, Gauge
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -38,6 +39,7 @@ from app.core.turns import (
     TurnStatus,
 )
 from app.db.models.agent_turn import OPEN_TURNS
+from app.db.results import QUERY_CANCELED, sqlstate
 from app.db.session import system_session
 
 logger = logging.getLogger(__name__)
@@ -74,7 +76,7 @@ SELECT percentile_cont(CAST(:quantiles AS float8[])) WITHIN GROUP (ORDER BY dela
 """)  # noqa: S608 - constant names and enum values
 _RUNNING_TIME = text("""
 SELECT percentile_cont(CAST(:quantiles AS float8[])) WITHIN GROUP (ORDER BY running_seconds)
-  FROM agent_turns WHERE finished_at >= now() - make_interval(secs => :window)
+  FROM agent_turns WHERE finished_at >= now() - make_interval(secs => :window) AND claimed_at IS NOT NULL
 """)
 _ENDS = text("""
 SELECT status, coalesce(error_code, '') AS error_code, count(*) AS turns FROM agent_turns
@@ -105,10 +107,21 @@ def _quantiles(values: list[Any] | None) -> dict[float, float]:
     return dict(zip(QUANTILES, (float(value) for value in values), strict=True))
 
 
-async def read_turn_measures(db: AsyncSession, *, organization_limit: int) -> TurnMeasures:
+async def read_turn_measures(db: AsyncSession, *, organization_limit: int) -> TurnMeasures | None:
     """Every measure, read with the owner login (``db``): the turns of all organizations. A
     statement that waits for a lock or runs slow ends at ``TURN_METRICS_STATEMENT_TIMEOUT_MS``,
-    below the usual scrape timeout, so the scrape gets ``agent_turn_metrics_up 0`` in time."""
+    below the usual scrape timeout: an expected outcome, so it is rolled back here and None is
+    returned, and the session wrapper logs no error; the scrape gets ``agent_turn_metrics_up 0``."""
+    try:
+        return await _read(db, organization_limit)
+    except DBAPIError as error:
+        if sqlstate(error) != QUERY_CANCELED:
+            raise
+        await db.rollback()
+        return None
+
+
+async def _read(db: AsyncSession, organization_limit: int) -> TurnMeasures:
     await db.execute(text(f"SET LOCAL statement_timeout = {TURN_METRICS_STATEMENT_TIMEOUT_MS}"))
     window = {"window": TURN_METRICS_WINDOW_SECONDS, "quantiles": list(QUANTILES)}
     now = (await db.execute(_OPEN)).one()
@@ -130,7 +143,7 @@ async def read_turn_measures(db: AsyncSession, *, organization_limit: int) -> Tu
     )
 
 
-async def _read_with_the_owner_login() -> TurnMeasures:
+async def _read_with_the_owner_login() -> TurnMeasures | None:
     async with system_session("metrics: the turns of every organization") as db:
         return await read_turn_measures(
             db, organization_limit=settings.AGENT_TURN_ORGANIZATION_CONCURRENCY
@@ -144,7 +157,7 @@ class TurnMetrics:
     def __init__(
         self,
         registry: CollectorRegistry,
-        read: Callable[[], Awaitable[TurnMeasures]] = _read_with_the_owner_login,
+        read: Callable[[], Awaitable[TurnMeasures | None]] = _read_with_the_owner_login,
         cache_seconds: float = TURN_METRICS_CACHE_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -200,9 +213,11 @@ class TurnMetrics:
             try:
                 measures = await self._read()
             except Exception as error:
-                logger.warning(
-                    "turn_metrics_unavailable", extra={"error_type": type(error).__name__}
-                )
+                measures, reason = None, type(error).__name__
+            else:
+                reason = "statement_timeout"
+            if measures is None:
+                logger.warning("turn_metrics_unavailable", extra={"error_type": reason})
                 self.up.set(0)
             else:
                 self._set(measures)

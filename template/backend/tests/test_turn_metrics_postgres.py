@@ -19,7 +19,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.turns import TURN_METRICS_WINDOW_SECONDS, TurnErrorCode, TurnStatus
 from app.repositories.agent_turn import finished_batch
 from app.services import turn_metrics
-from app.services.turn_metrics import TurnMetrics, read_turn_measures
+from app.db.session import _managed_session
+from app.services.turn_metrics import TurnMeasures, TurnMetrics, read_turn_measures
 from tests.postgres import insert_row, require_postgres, segregated_database
 
 pytestmark = pytest.mark.anyio
@@ -90,6 +91,13 @@ async def test_the_measures_of_open_and_recent_turns() -> None:
             running_seconds=2,
             attempt=1,
         )
+        # Ended from the queue, never claimed: it never ran, so it is not a running time of 0 s.
+        await turn(
+            quiet,
+            TurnStatus.CANCELLED,
+            created_at=ago(30),
+            finished_at=ago(2),
+        )
         old = {"created_at": ago(7300), "claimed_at": ago(7250), "attempt": 1, "running_seconds": 50}
         await turn(quiet, TurnStatus.FAILED, finished_at=ago(7200), error_code=TurnErrorCode.TURN_TIMEOUT.value, **old)
         await session.commit()
@@ -102,6 +110,7 @@ async def test_the_measures_of_open_and_recent_turns() -> None:
             ("completed", ""): 1,
             ("failed", TurnErrorCode.TURN_INTERRUPTED.value): 1,
             ("cancelled", TurnErrorCode.SUPERSEDED.value): 1,
+            ("cancelled", ""): 1,
         }
         # Claims in the window, first segments: 1, 3, 10 and 1 (running), 10 (waiting), 10 x2
         # (ended); the superseded turn was claimed before the window.
@@ -122,20 +131,27 @@ async def test_an_empty_window_gives_no_quantile() -> None:
 
 
 async def test_a_held_lock_ends_the_read_and_the_scrape_says_so(caplog: pytest.LogCaptureFixture) -> None:
-    """A read that waits for a lock stops at the statement timeout: the scrape answers in time
-    with agent_turn_metrics_up 0."""
+    """A read that waits for a lock stops at the statement timeout, an expected outcome: through
+    the session wrapper of the application (``_managed_session``, as ``system_session`` uses it),
+    the scrape answers in time with agent_turn_metrics_up 0 and one warning, no error line."""
     await require_postgres("turn metrics")
-    async with segregated_database() as db, db.system() as holder, db.system() as reader:
+    async with segregated_database() as db, db.system() as holder:
         await holder.execute(text("LOCK TABLE agent_turns IN ACCESS EXCLUSIVE MODE"))
+
+        async def read() -> TurnMeasures | None:
+            async with _managed_session(db.system) as reader:
+                return await read_turn_measures(reader, organization_limit=3)
+
         registry = CollectorRegistry()
-        metrics = TurnMetrics(registry, read=lambda: read_turn_measures(reader, organization_limit=3))
+        metrics = TurnMetrics(registry, read=read)
         limit = turn_metrics.TURN_METRICS_STATEMENT_TIMEOUT_MS / 1000 + 5
         with caplog.at_level(logging.WARNING):
             await asyncio.wait_for(metrics.refresh(), timeout=limit)
         await holder.rollback()
-        await reader.rollback()
     assert "agent_turn_metrics_up 0.0" in generate_latest(registry).decode()
-    assert [record.getMessage() for record in caplog.records] == ["turn_metrics_unavailable"]
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("WARNING", "turn_metrics_unavailable")
+    ]
 
 
 def _compiled(statement: Any) -> str:

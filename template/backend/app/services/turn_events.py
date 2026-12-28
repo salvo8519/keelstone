@@ -50,7 +50,7 @@ import logging
 import math
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
-from dataclasses import astuple, dataclass, field
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from typing import Any
@@ -154,17 +154,18 @@ class TurnKeys:
     owner: str
     seq: str
     cancel: str
+    # The turn of these keys: what a log line names, never the organization of the keys.
+    turn_id: UUID
 
-    @property
-    def turn_id(self) -> str:
-        """The turn of these keys: what a log line names, without the organization."""
-        return self.events.split(":turn:", 1)[1].split("}", 1)[0]
+    def redis_keys(self) -> tuple[str, str, str, str]:
+        """The keys themselves, without the turn."""
+        return self.events, self.owner, self.seq, self.cancel
 
 
 def turn_keys(organization_id: UUID, turn_id: UUID) -> TurnKeys:
     """The keys of a turn, namespaced by its organization, in one slot."""
     prefix = KEY_PREFIX.format(organization=organization_id, turn=turn_id)
-    return TurnKeys(prefix + "events", prefix + "owner", prefix + "seq", prefix + "cancel")
+    return TurnKeys(prefix + "events", prefix + "owner", prefix + "seq", prefix + "cancel", turn_id)
 
 
 async def delete_turn_keys(client: aioredis.Redis, turns: Iterable[TurnKeys]) -> None:
@@ -172,7 +173,7 @@ async def delete_turn_keys(client: aioredis.Redis, turns: Iterable[TurnKeys]) ->
     expired are not an error. A worker still writing to a turn is refused from then on, since
     the append script finds no owner."""
     for keys in turns:
-        await client.delete(*astuple(keys))
+        await client.delete(*keys.redis_keys())
 
 
 async def delete_organization_keys(client: aioredis.Redis, organization_id: UUID) -> None:
@@ -384,7 +385,7 @@ class TurnEventWriter:
         whoever ends a turn, so no event of a turn is written without them."""
         keys = turn_keys(turn.organization_id, turn.id)
         # The admission is the start of the first segment only: a continuation was answered later.
-        admitted_at = getattr(turn, "created_at", None) if turn.segment == 0 else None
+        admitted_at = turn.created_at if turn.segment == 0 else None
         return cls(client, keys, token, metadata=turn_metadata(turn.id, turn.segment), admitted_at=admitted_at)
 
     @property
@@ -481,7 +482,7 @@ class TurnEventWriter:
 
     def _log_first_event(self) -> None:
         details: dict[str, Any] = {
-            "turn_id": self._keys.turn_id,
+            "turn_id": str(self._keys.turn_id),
             "seconds_since_claim": round(self._clock() - self._created, 3),
         }
         if self._admitted_at is not None:
@@ -489,7 +490,7 @@ class TurnEventWriter:
         logger.info("turn_first_event", extra=details)
 
     def _fail(self) -> None:
-        logger.exception("turn_event_write_error", extra={"key": self._keys.events})
+        logger.exception("turn_event_write_error", extra={"turn_id": str(self._keys.turn_id)})
         if self._refusal is not WriteRefusal.NOT_OWNER:
             self._refusal = WriteRefusal.UNAVAILABLE
         self._lost = True
@@ -545,14 +546,14 @@ class TurnEventWriter:
         except (redis.exceptions.RedisError, OSError) as error:
             logger.warning(
                 "turn_event_write_failed",
-                extra={"key": keys.events, "mode": mode, "error": type(error).__name__},
+                extra={"turn_id": str(keys.turn_id), "mode": mode, "error": type(error).__name__},
             )
             return WriteRefusal.UNAVAILABLE
         refusal = _REFUSALS.get(int(result))
         if refusal is not None:
             logger.info(
                 "turn_event_write_refused",
-                extra={"key": keys.events, "mode": mode, "reason": refusal},
+                extra={"turn_id": str(keys.turn_id), "mode": mode, "reason": refusal},
             )
             return refusal
         return int(result)
@@ -597,10 +598,14 @@ async def streamed_transcript(client: aioredis.Redis, keys: TurnKeys) -> Transcr
             milliseconds, _, sequence = _text(entries[-1][0]).partition("-")
             first = f"{milliseconds}-{int(sequence) + 1}"
     except (redis.exceptions.RedisError, OSError, ValueError, TypeError, AttributeError, LookupError) as error:
-        logger.warning("turn_sweep_transcript_dropped", extra={"key": keys.events, "reason": type(error).__name__})
+        logger.warning(
+            "turn_sweep_transcript_dropped", extra={"turn_id": str(keys.turn_id), "reason": type(error).__name__}
+        )
         return Transcript()
     if too_long:
-        logger.warning("turn_sweep_transcript_dropped", extra={"key": keys.events, "reason": "too_long"})
+        logger.warning(
+            "turn_sweep_transcript_dropped", extra={"turn_id": str(keys.turn_id), "reason": "too_long"}
+        )
         return Transcript()
     return transcript
 
@@ -671,7 +676,7 @@ def _closing(view: TurnView, last: int) -> Resync | bool:
 
 def _resync(reason: ResyncReason, keys: TurnKeys) -> Resync:
     """A resync for the reader, with its one log line (the stream key and the reason)."""
-    logger.info("turn_resync", extra={"turn_id": keys.turn_id, "reason": reason.value})
+    logger.info("turn_resync", extra={"turn_id": str(keys.turn_id), "reason": reason.value})
     return Resync(reason)
 
 

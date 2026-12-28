@@ -191,7 +191,12 @@ reads one of them). The lines name the turn, never its organization.
 | `turn_first_event` | the worker, at the first event of a segment | `turn_id`, `seconds_since_claim`, and `seconds_since_admission` for a first segment |
 | `turn_admission_refused` | the API, for every refused admission | `reason`: `organization_queue_full` and `platform_queue_full` are the queue pressure |
 | `turn_resync` | the API, for every subscriber sent `keelstone.resync` | `turn_id`, `reason` |
-| `turn_event_write_refused`, `turn_event_write_failed` | the writer of a segment | `key`, `mode`, `reason` or `error` |
+| `turn_event_write_refused`, `turn_event_write_failed` | the writer of a segment | `turn_id`, `mode`, `reason` or `error` |
+| `turn_event_write_error` | the writer of a segment, for an error it did not expect | `turn_id` and the traceback |
+| `turn_sweep_transcript_dropped` | the sweep, for a transcript it could not keep | `turn_id`, `reason` |
+
+`seconds_since_admission` compares the clock of the worker with the clock of the database, and
+it includes any earlier attempt of the segment that failed before its first event.
 
 Every transition is one line: `turn_admitted` (queued), `turn_claimed` (running) and
 `turn_ended` with `from`, `to` and `code` (a wait or an end). `turn_admitted` and `turn_ended`

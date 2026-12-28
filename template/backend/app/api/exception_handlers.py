@@ -33,7 +33,13 @@ from app.core.exceptions import (
 from app.core.i18n import N_
 from app.core.log_privacy import CLIENT_ERROR_FIELDS, LOGGED_ERROR_FIELDS, error_fields, private_url
 from app.core.problems import problem_response
-from app.db.results import refused_by_database, sqlstate, unstorable_text
+from app.db.results import (
+    LOCK_NOT_AVAILABLE,
+    QUERY_CANCELED,
+    refused_by_database,
+    sqlstate,
+    unstorable_text,
+)
 
 # Keelstone: messages of the framework's own errors, so that they are translated too.
 FRAMEWORK_MESSAGES = (
@@ -189,7 +195,7 @@ async def http_exception_handler(
 
 # Keelstone: SQLSTATE of a statement stopped by lock_timeout (lock_not_available) or by
 # statement_timeout (query_canceled), the limits of the application login (app/db/session.py).
-DATABASE_BUSY_STATES = frozenset({"55P03", "57014"})
+DATABASE_BUSY_STATES = frozenset({LOCK_NOT_AVAILABLE, QUERY_CANCELED})
 
 
 # Keelstone (block B): SQLSTATE of a transaction the database ended to break a deadlock.

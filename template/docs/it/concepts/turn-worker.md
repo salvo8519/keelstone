@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: 081fe956dfe7
+source_hash: b96b35880291
 ---
 # Worker dei turni
 
@@ -205,7 +205,12 @@ e una raccolta ne legge uno). Le righe nominano il turno, mai la sua organizzazi
 | `turn_first_event` | il worker, al primo evento di un segmento | `turn_id`, `seconds_since_claim`, e `seconds_since_admission` per un primo segmento |
 | `turn_admission_refused` | l'API, per ogni ammissione rifiutata | `reason`: `organization_queue_full` e `platform_queue_full` sono la pressione della coda |
 | `turn_resync` | l'API, per ogni sottoscrittore a cui invia `keelstone.resync` | `turn_id`, `reason` |
-| `turn_event_write_refused`, `turn_event_write_failed` | lo scrittore di un segmento | `key`, `mode`, `reason` o `error` |
+| `turn_event_write_refused`, `turn_event_write_failed` | lo scrittore di un segmento | `turn_id`, `mode`, `reason` o `error` |
+| `turn_event_write_error` | lo scrittore di un segmento, per un errore che non prevedeva | `turn_id` e lo stack trace |
+| `turn_sweep_transcript_dropped` | la pulizia, per una trascrizione che non ha potuto conservare | `turn_id`, `reason` |
+
+`seconds_since_admission` confronta l'orologio del worker con quello del database, e include
+ogni tentativo precedente del segmento fallito prima del suo primo evento.
 
 Ogni transizione è una riga: `turn_admitted` (in coda), `turn_claimed` (in esecuzione) e
 `turn_ended` con `from`, `to` e `code` (un'attesa o una fine). `turn_admitted` e `turn_ended`
