@@ -35,6 +35,12 @@ The defaults are in the [settings reference](../reference/settings.md).
 | `AGENT_TURN_WORKER_CONCURRENCY` | Turns one worker process runs at once |
 | `AGENT_TURN_ORGANIZATION_CONCURRENCY` | Running turns of one organization, over all workers |
 | `AGENT_TURN_SUBSCRIBERS_PER_PROCESS` | Subscriptions to turns one API process serves at once; above it a subscription is refused with `503` and `Retry-After` |
+| `AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL` | Of them, the subscriptions of one user or one API key lineage in one process; above it the same refusal, so one client cannot take the capacity of the others. It must be lower than `AGENT_TURN_SUBSCRIBERS_PER_PROCESS`, or the API does not start |
+
+The cap per principal leaves two limits. All workload credentials of an organization without an
+API key share one count. The cap is per principal, not per organization, so many members or
+many keys of one organization can still fill the cap of a process together. A cap per
+organization was considered and not chosen for the beta (2026-12-28).
 
 ## Grace period
 
@@ -223,7 +229,7 @@ reads one of them). The lines name the turn, never its organization.
 | `turn_sweep_transcript_dropped` | the sweep, for a transcript it could not keep | `turn_id`, `reason` |
 | `turn_subscription_opened` | the API, when a subscriber passes its checks | `turn_id`, `transport`, `subscribers` |
 | `turn_subscription_closed` | the API, when a subscription ends | `turn_id`, `transport`, `reason`, `duration_seconds`, `subscribers` |
-| `turn_subscription_refused` | the API, for a subscription refused at its open | `transport`, `reason`: `capacity` (the cap of the process), or `not_found` with `turn_id` |
+| `turn_subscription_refused` | the API, for a subscription refused at its open | `transport`, `reason`: `process_capacity` or `principal_capacity` (the cap reached), or `not_found` with `turn_id` |
 | `turn_subscription_check_unavailable` | the API, for a check that failed during a subscription | `turn_id`, `error_type` |
 
 `seconds_since_admission` compares the clock of the worker with the clock of the database, and

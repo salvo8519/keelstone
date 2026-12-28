@@ -268,6 +268,19 @@ def test_an_unknown_thinking_effort_stops_the_start() -> None:
         Settings(_env_file=None, AI_THINKING_EFFORT="maximum")
 
 
+@pytest.mark.parametrize("per_principal", [100, 101])
+def test_a_principal_cap_not_below_the_process_cap_stops_the_start(per_principal: int) -> None:
+    """One principal could otherwise hold every subscriber of a process (record 0006, Capacity)."""
+    with pytest.raises(ValidationError, match="AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL must be lower than"):
+        Settings(
+            _env_file=None,
+            AGENT_TURN_SUBSCRIBERS_PER_PROCESS=100,
+            AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL=per_principal,
+        )
+    allowed = Settings(_env_file=None, AGENT_TURN_SUBSCRIBERS_PER_PROCESS=100, AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL=99)
+    assert allowed.AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL == 99
+
+
 def test_the_default_thinking_rule_is_read_only_through_the_settings() -> None:
     """Agents take ``settings.default_thinking_effort``: no copy of the rule outside the settings."""
     readers = sorted(

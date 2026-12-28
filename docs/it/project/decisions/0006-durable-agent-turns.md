@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: c4554ff015fd
+source_hash: ed6b81a7b970
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -318,6 +318,17 @@ scritto sotto row level security, che oggi rifiuta un turno che il database rifi
   finisce il suo segmento, come stabilisce la 0003.
 - **Capacità.** Un sottoscrittore tiene una connessione bloccante da un pool proprio, con un
   tetto per processo; oltre il tetto una sottoscrizione è rifiutata con `503` e `Retry-After`.
+  Entro il tetto del processo, un tetto per principal, contato nel processo: l'utente per una
+  persona (tutte le sue sessioni insieme), la linea della chiave per una chiave API e
+  l'organizzazione per una credenziale di servizio senza chiave. Un solo client non può tenere tutte le
+  sottoscrizioni di un processo; oltre il tetto lo stesso rifiuto, e la riga di log dice quale
+  tetto è stato raggiunto (decisione del 2026-12-28). Le impostazioni rifiutano un tetto per
+  principal non minore del tetto del processo, e una sottoscrizione senza principal associato è
+  rifiutata come non trovata prima di essere contata. Restano due residui. Tutte le credenziali
+  di workload di un'organizzazione senza chiave condividono un solo conteggio. Il tetto è per
+  principal, quindi molti membri o chiavi di una stessa organizzazione possono ancora riempire il
+  tetto di un processo; un tetto per organizzazione è stato valutato e non scelto per la beta
+  (2026-12-28).
 
 ### Attese
 

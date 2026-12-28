@@ -695,12 +695,13 @@ class Settings(BaseSettings):
     # before it fails with turn_not_started; the turns one worker process runs at once; the
     # turns of one organization that run at once, over all the workers; the subscriptions to
     # turns one API process serves at once (app/services/turn_subscription.py), each holding one
-    # blocking Redis connection.
+    # blocking Redis connection, and those of one principal (a user, a key lineage) among them.
     AGENT_TURN_TIME_BUDGET_SECONDS: PositiveFloat = {{ turn_time_budget_seconds }}.0
     AGENT_TURN_QUEUE_TIMEOUT_SECONDS: PositiveInt = 60
     AGENT_TURN_WORKER_CONCURRENCY: PositiveInt = 20
     AGENT_TURN_ORGANIZATION_CONCURRENCY: PositiveInt = 5
     AGENT_TURN_SUBSCRIBERS_PER_PROCESS: PositiveInt = 100
+    AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL: PositiveInt = 10
 {%- if use_all_providers %}
     AI_AVAILABLE_MODELS: list[str] = [
         "openai/gpt-5.5",
@@ -1173,6 +1174,18 @@ class Settings(BaseSettings):
         )
 
 {%- endif %}
+
+    @model_validator(mode="after")
+    def keep_the_principal_cap_below_the_process_cap(self) -> "Settings":
+        """Keelstone (record 0006, Capacity): at the cap of the process one principal would hold
+        every subscription of it, and the cap per principal would protect no one."""
+        if self.AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL >= self.AGENT_TURN_SUBSCRIBERS_PER_PROCESS:
+            raise ValueError(
+                "AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL must be lower than "
+                "AGENT_TURN_SUBSCRIBERS_PER_PROCESS: one user or API key would otherwise hold "
+                "every subscription of a process"
+            )
+        return self
 
     @model_validator(mode="after")
     def check_database_logins(self) -> "Settings":
