@@ -39,7 +39,7 @@ from app.services import turn_events
 from app.services import turns as turns_service
 from app.services.turn_events import TurnEventWriter, turn_keys
 from app.services.turns import admit_prompt, end_expired, end_turn
-from app.worker.turn_worker import SEGMENT_ENDED, TurnContext, TurnWorker, serve
+from app.worker.turn_worker import TurnContext, TurnWorker, serve
 from tests.fakes import ScriptedAgent
 from tests.postgres import (
     SegregatedDatabase,
@@ -560,6 +560,11 @@ async def test_the_lease_is_renewed_and_a_stop_or_a_lost_turn_ends_the_run(stage
     assert await stage.state(lost) == ended and await stage.messages(lost) == []
 
 
+async def _terminal(stage: Stage, turn: uuid.UUID) -> Any:
+    state = await stage.state(turn)
+    return state if state.status in TERMINAL_STATUSES else None
+
+
 async def _running(stage: Stage, turn: uuid.UUID) -> Any:
     state = await stage.state(turn)
     return state if state.status == RUNNING else None
@@ -634,31 +639,47 @@ async def test_an_agent_that_ignores_its_cancellation_keeps_its_slot_and_writes_
     first, second, third = [await stage.admit(organization, user) for _ in range(3)]
     releases = {first: asyncio.Event(), third: asyncio.Event()}
     refused: list[str] = []
+    acting: list[Principal | None] = []
 
-    async def late(turn: TurnContext, content: str) -> None:
-        async with turn.sessions() as db:
-            await insert_row(db, "messages", conversation_id=turn.conversation_id, role="assistant", content=content)
+    async def write(db: AsyncSession, turn: TurnContext, content: str) -> None:
+        await insert_row(db, "messages", conversation_id=turn.conversation_id, role="assistant", content=content)
+
+    async def attempt(name: str, way: Callable[[], Any]) -> None:
+        try:
+            await way()
+        except Exception:
+            refused.append(name)
 
     async def stubborn(turn: TurnContext) -> None:
         if turn.id not in releases:
             return
-        try:
+
+        async def by_its_connection(db: AsyncSession) -> None:
+            await (await db.connection()).commit()
+
+        async def in_a_new_session(open_session: Callable[[], Any], content: str) -> None:
+            async with open_session() as db:
+                await write(db, turn, content)
+
+        async def in_the_open_session() -> None:
             async with turn.sessions() as db:  # a session open across the end of the segment
+                await write(db, turn, "open")  # in a transaction the end of the segment finds open
                 try:
                     await releases[turn.id].wait()
                 except asyncio.CancelledError:
                     await releases[turn.id].wait()  # swallows the cancellation and goes on
-                await insert_row(db, "messages", conversation_id=turn.conversation_id, role="assistant", content="open")
-                try:
-                    await db.commit()  # by hand, in the session it already held
-                except RuntimeError as error:
-                    refused.append(str(error))
-        except RuntimeError as error:  # the commit at the end of the block
-            refused.append(str(error))
-        try:
-            await late(turn, "new")
-        except RuntimeError as error:
-            refused.append(str(error))
+                # Every way to commit it: the session, a statement, then a new write and the
+                # commit of its connection, which may pass only because it has nothing to commit.
+                await attempt("commit", db.commit)
+                await attempt("statement", lambda: db.execute(text("COMMIT")))
+                await attempt("write", lambda: write(db, turn, "again"))
+                await attempt("connection", lambda: by_its_connection(db))
+
+        await attempt("block", in_the_open_session)  # the commit at the end of the block
+        await attempt("new", lambda: in_a_new_session(turn.sessions, "new"))
+        # A session of the application login opened by another way: the agent acts as no one.
+        await attempt("outside", lambda: in_a_new_session(lambda: _managed_session(stage.db.app), "outside"))
+        acting.append(current_principal())
 
     agent = ScriptedAgent(said("in time"), stubborn, said(", too late"))
     worker = stage.worker(agent, concurrency=1, time_budget=0.5, cancel_grace=0.1)
@@ -676,9 +697,11 @@ async def test_an_agent_that_ignores_its_cancellation_keeps_its_slot_and_writes_
     assert outcome(done) == ("failed", "turn_timeout") and done.running_seconds < 2.0
     assert await stage.messages(first) == [("assistant", "in time", "incomplete")]
     assert await stage.events(first) == events and await stage.state(first) == done
-    # The open session refuses its commit, by hand and at the end of its block; a new one is refused.
-    assert refused == [SEGMENT_ENDED] * 3
-    assert await stage.sql("SELECT count(*) FROM messages WHERE content IN ('open', 'new')") == [(0,)]
+    # Every way to write after the end of the segment is refused, and nothing is stored.
+    assert [way for way in refused if way != "connection"] == ["commit", "statement", "write", "block", "new", "outside"]
+    assert acting == [None]
+    late = "SELECT count(*) FROM messages WHERE content IN ('open', 'again', 'new', 'outside')"
+    assert await stage.sql(late) == [(0,)]
 
 
 async def test_a_turn_stopped_or_taken_before_its_agent_starts_never_calls_the_agent(
@@ -784,9 +807,14 @@ from tests.fakes import ScriptedAgent
 
 async def gate(turn):
     while not pathlib.Path(sys.argv[1]).exists():
-        await asyncio.sleep(0.01)
+        try:
+            await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            if sys.argv[2] != "shielding":
+                raise
 
-asyncio.run(serve(ScriptedAgent(TextMessageContentEvent(message_id="m", delta="started"), gate)))
+limits = {"time_budget": 1.0, "cancel_grace": 0.5} if sys.argv[2] == "shielding" else {}
+asyncio.run(serve(ScriptedAgent(TextMessageContentEvent(message_id="m", delta="started"), gate), **limits))
 """
 PROCESS_START = 60.0  # seconds a new interpreter may take to import the application
 
@@ -812,7 +840,10 @@ async def process_database() -> AsyncIterator[tuple[str, SegregatedDatabase]]:
         await admin.dispose()
 
 
-async def test_the_worker_process_stops_claiming_on_sigterm_and_exits_once_its_turn_ended(tmp_path: Path) -> None:
+@pytest.mark.parametrize("agent", ["cooperative", "shielding"])
+async def test_the_worker_process_stops_claiming_on_sigterm_and_exits_once_its_turn_ended(
+    tmp_path: Path, agent: str
+) -> None:
     await require_postgres("turn worker")
     gate, log = tmp_path / "gate", tmp_path / "worker.log"
     async with live_redis("turn worker") as redis, process_database() as (name, db):
@@ -820,11 +851,19 @@ async def test_the_worker_process_stops_claiming_on_sigterm_and_exits_once_its_t
         user, organization = await stage.member("a")
         with log.open("wb") as output:
             process = await asyncio.create_subprocess_exec(
-                sys.executable, "-c", PROCESS, str(gate), cwd=Path(__file__).resolve().parents[1],
+                sys.executable, "-c", PROCESS, str(gate), agent, cwd=Path(__file__).resolve().parents[1],
                 env={**os.environ, "POSTGRES_DB": name}, stdout=output, stderr=output,
             )
         try:
             first = await stage.admit(organization, user)
+            if agent == "shielding":
+                # An agent that ignores every cancellation: its turn ends at the budget, and the
+                # process still exits, within its grace and a margin, without waiting for it.
+                assert outcome(await until(lambda: _terminal(stage, first), PROCESS_START)) == ("failed", "turn_timeout")
+                process.send_signal(signal.SIGTERM)
+                assert await asyncio.wait_for(process.wait(), 0.5 + 5.0) == 0, log.read_text()
+                assert "turn_worker_abandoned_agents" in log.read_text()
+                return
             await until(lambda: _has_text(stage, first), PROCESS_START)  # the turn runs, at its gate
             process.send_signal(signal.SIGTERM)
             second = await stage.admit(organization, user)

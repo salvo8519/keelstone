@@ -416,4 +416,33 @@ async def test_an_admission_without_every_limit_is_refused(world: World) -> None
         with acting_as(world.owner), pytest.raises(DBAPIError, match="every limit"):
             async with world.db.app() as session:
                 await agent_turn_repo.admit(session, **arguments | {limit: None})
+
+
+async def test_a_refused_turn_leaves_an_untitled_conversation_as_it_was_and_an_admitted_one_titles_it(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The turn is admitted before its conversation is written (the lock order of
+    app/core/turns.py): a refusal leaves no title and no prompt behind."""
+    from app.db.session import _managed_session
+    from app.main import app
+    from app.repositories import user_repo
+    from app.services import agent as agent_service
+    from tests.postgres import serving
+
+    monkeypatch.setattr(settings, "USAGE_DAILY_TURNS_PER_USER", 1)
+    monkeypatch.setattr(agent_service, "get_db_context", lambda: _managed_session(world.db.app))
+    async with world.db.system() as db:
+        user = await user_repo.get_by_id(db, world.owner.user_id)
+    admitted, refused = await world.conversation(world.owner), await world.conversation(world.owner)
+
+    async def stored(chat: uuid.UUID) -> tuple[Any, ...]:
+        query = "SELECT title, (SELECT count(*) FROM messages m WHERE m.conversation_id = c.id) FROM conversations c WHERE id = :c"
+        return tuple((await world.sql(query, c=chat))[0])
+
+    with serving(app, world.db), acting_as(world.owner):
+        await agent_service.persist_user_turn(user, "the first prompt", [], str(admitted), None)
+        with pytest.raises(agent_service.TurnRefused) as refusal:
+            await agent_service.persist_user_turn(user, "one too many", [], str(refused), None)
+    assert refusal.value.code == QUOTA.value
+    assert await stored(admitted) == ("the first prompt", 1) and await stored(refused) == (None, 0)
 {%- endif %}

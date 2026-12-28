@@ -16,8 +16,9 @@ It is independent of the task backend (Taskiq, Celery, ARQ) and started as its o
 - **The end** is the terminal write of app/services/turns.py. The running time of a turn is
   bounded by ``AGENT_TURN_TIME_BUDGET_SECONDS``, summed over its segments: at the budget the run
   is cancelled and the turn ends, also when the agent ignores its cancellation. Such an agent
-  keeps its slot of the process until it ends; its sessions are closed and the stream refuses
-  it, so it writes nothing more.
+  keeps its slot of the process until it ends, and loses its principal and the connections of
+  its segment: the stream and the application login take nothing more from it. Code that opens
+  a database connection of its own, with credentials of its own, is outside this guarantee.
 - **The sweep** (``end_expired``) runs every ``TURN_SWEEP_SECONDS``. A claimed turn is never run
   again: a worker that dies leaves a lease that expires, and the sweep ends the turn.
 - **Shutdown.** A termination signal stops the claims; the turns that run finish.
@@ -27,7 +28,9 @@ No framework runs on the worker yet: each moves to it in a slice of its own, and
 """
 
 import asyncio
+import contextvars
 import logging
+import os
 import signal
 import time
 import uuid
@@ -67,6 +70,7 @@ from app.db.session import (
     system_session,
     worker_sessions,
 )
+from app.db.tenancy import forget_principal
 from app.repositories import agent_turn_repo
 from app.services.turn_events import TurnEventWriter, WriteRefusal, turn_keys
 from app.services.turns import bind_turn_principal, end_expired, end_turn
@@ -81,20 +85,25 @@ SEGMENT_ENDED = "the segment of this turn has ended"
 
 
 class SegmentSessions:
-    """The sessions of the application login an agent works with during one segment. Once the
-    segment has ended (``close``) a new session is refused, and one still open refuses to flush
-    or to commit, by hand or at the end of its block, which then rolls back: an agent that
-    outlives its segment writes nothing through them."""
+    """The sessions of the application login an agent works with during one segment. When the
+    segment ends (``close``) the connections of those still open are invalidated, which rolls
+    their transactions back whatever way a commit would take; from then on a new session is
+    refused, and one still open refuses to begin a transaction, to flush and to commit. An agent
+    that outlives its segment writes nothing through them."""
 
-    # The session events that write, refused once the segment has ended.
-    WRITES = ("before_flush", "before_commit")
+    # The session events refused once the segment has ended.
+    REFUSED = ("after_begin", "before_flush", "before_commit")
 
     def __init__(self, factory: SessionFactory) -> None:
         self._factory = factory
         self._closed = False
+        self._open_sessions: set[AsyncSession] = set()
 
-    def close(self) -> None:
+    async def close(self) -> None:
         self._closed = True
+        for session in list(self._open_sessions):
+            with suppress(Exception):  # a connection already gone is what is wanted
+                await session.invalidate()
 
     def _refuse_once_closed(self, *_: Any) -> None:
         if self._closed:
@@ -107,9 +116,13 @@ class SegmentSessions:
     async def _open(self) -> AsyncGenerator[AsyncSession]:
         self._refuse_once_closed()
         async with self._factory() as session:
-            for write in self.WRITES:
-                listen(session.sync_session, write, self._refuse_once_closed)
-            yield session
+            for name in self.REFUSED:
+                listen(session.sync_session, name, self._refuse_once_closed)
+            self._open_sessions.add(session)
+            try:
+                yield session
+            finally:
+                self._open_sessions.discard(session)
 
 
 @dataclass(frozen=True)
@@ -185,6 +198,11 @@ class TurnWorker:
     def idle(self) -> bool:
         return not self._tasks and not self._abandoned
 
+    @property
+    def abandoned(self) -> int:
+        """The agents that ignored their cancellation and are still alive."""
+        return len(self._abandoned)
+
     def stop(self) -> None:
         """Stop claiming; ``run`` returns once the running turns have finished."""
         self._stopping = True
@@ -208,8 +226,8 @@ class TurnWorker:
             while self._tasks:
                 await asyncio.wait(self._tasks)
             if self._abandoned:
-                # Cancelled again and awaited for a moment; one that still ignores it is left to
-                # the end of the process.
+                # Cancelled again and awaited for a moment; the process ends without one that
+                # still ignores it (``serve``).
                 for run in self._abandoned:
                     run.cancel()
                 await asyncio.wait(self._abandoned, timeout=self.cancel_grace)
@@ -289,7 +307,9 @@ class TurnWorker:
             turn.id, turn.organization_id, turn.conversation_id, turn.segment, run_id, left, sessions
         )
         stopped: list[Ending | None] = []  # set by the renewal when it stops the run
-        run = asyncio.create_task(self._events(context, writer, text))
+        # The context of the run is kept, to take its principal away if it is left behind.
+        own = contextvars.copy_context()
+        run = asyncio.create_task(self._events(context, writer, text), context=own)
         run.add_done_callback(lambda task: task.cancelled() or task.exception())  # never unread
         renewal = asyncio.create_task(self._renew(turn, stopped))
         try:
@@ -297,11 +317,14 @@ class TurnWorker:
             await asyncio.wait({run, renewal}, timeout=left, return_when=asyncio.FIRST_COMPLETED)
             if not run.done():
                 # The agent gets a moment to end. One that ignores its cancellation is left
-                # behind: it keeps its slot of the process until it ends, and neither its
-                # sessions (closed below) nor the stream (the segment ended) take what it writes.
+                # behind: it keeps its slot of the process until it ends, it loses its principal
+                # and the connections of its segment (closed below), and the stream refuses it.
                 run.cancel()
                 await asyncio.wait({run}, timeout=self.cancel_grace)
                 if not run.done():
+                    # It acts as no one from now on: a session it opens by any other way of
+                    # the application login sees nothing (row level security, fail closed).
+                    forget_principal(own)
                     self._abandoned.add(run)
                     run.add_done_callback(self._release)
                     logger.warning("turn_agent_abandoned", extra={"turn_id": str(turn.id), "attempt": turn.attempt})
@@ -314,7 +337,7 @@ class TurnWorker:
                 return TurnStatus.FAILED, TurnErrorCode.TURN_FAILED
             return run.result()
         finally:
-            sessions.close()
+            await sessions.close()
             renewal.cancel()
             if run not in self._abandoned:
                 run.cancel()
@@ -356,9 +379,18 @@ class TurnWorker:
                 return
 
 
-async def serve(agent: TurnAgent = no_agent, listen_dsn: Callable[[], str] = application_dsn) -> None:
+async def serve(
+    agent: TurnAgent = no_agent, listen_dsn: Callable[[], str] = application_dsn, **limits: Any
+) -> None:
     """The process: its event loop keeps the database pools, and a termination signal stops it.
-    It listens with the application login: ``LISTEN`` needs no right of the owner."""
+    It listens with the application login: ``LISTEN`` needs no right of the owner. ``limits``
+    are options of ``TurnWorker`` other than the settings' (the tests of the process).
+
+    An agent that ignores every cancellation would keep the process alive for ever: when the
+    event loop closes, asyncio cancels the tasks left and waits for them without a limit. With
+    such agents left after the cleanup, the process therefore logs their number and exits at
+    once (``os._exit``): its turns have ended and nothing of its own is left to flush."""
+    left_behind = 0
     declare_home_loop()
     await ensure_migrated()
     setup_worker()
@@ -379,16 +411,22 @@ async def serve(agent: TurnAgent = no_agent, listen_dsn: Callable[[], str] = app
                 system=lambda: system_session("turn worker: principal and end of a turn"),
                 requests=get_db_context,
                 listen_dsn=listen_dsn(),
+                **limits,
             )
             for name in (signal.SIGTERM, signal.SIGINT):
                 asyncio.get_running_loop().add_signal_handler(name, worker.stop)
             logger.info("turn_worker_started", extra={"concurrency": worker.concurrency})
             await worker.run()
+            left_behind = worker.abandoned
             logger.info("turn_worker_stopped")
     finally:
         await redis.aclose()
         shutdown_worker()
         await close_db()
+    if left_behind:
+        logger.error("turn_worker_abandoned_agents", extra={"count": left_behind})
+        logging.shutdown()
+        os._exit(0)
 
 
 if __name__ == "__main__":

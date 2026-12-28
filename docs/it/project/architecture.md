@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: a37b4a344799
+source_hash: b0ff6caaa6bc
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -85,9 +85,13 @@ con la #131.
 - **Budget di tempo.** A `AGENT_TURN_TIME_BUDGET_SECONDS`, sommato sui segmenti, l'esecuzione
   viene annullata e il turno finisce con `turn_timeout`. Un agente che ignora l'annullamento
   viene abbandonato dopo cinque secondi (`turn_agent_abandoned`): tiene il suo posto nel
-  processo finché non finisce, perché il limite conta gli agenti vivi; le sue sessioni sono
-  chiuse e lo stream lo rifiuta, quindi non scrive più nulla né su PostgreSQL né su Redis; un
-  arresto lo annulla di nuovo e lo aspetta per un momento.
+  processo finché non finisce, perché il limite conta gli agenti vivi. Perde il suo principal,
+  quindi una sessione del login applicativo che apre non vede nulla, e le connessioni del suo
+  segmento, le cui transazioni aperte vengono annullate; lo stream lo rifiuta. Il codice che
+  apre una propria connessione al database, con credenziali proprie, è fuori da questa
+  garanzia. Un arresto lo annulla di nuovo, aspetta un momento, poi registra
+  `turn_worker_abandoned_agents` ed esce senza di lui: un agente che ignora ogni annullamento
+  non tiene in vita il processo.
 - **Ordine dei lock.** Ogni scrittore di un turno e della sua conversazione blocca prima il
   turno, poi la conversazione (`app/core/turns.py`): il worker e lo sweep bloccano la riga, poi
   salvano la risposta; una richiesta chiama `admit_turn` prima di salvare il prompt

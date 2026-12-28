@@ -77,9 +77,12 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
 - **Time budget.** At `AGENT_TURN_TIME_BUDGET_SECONDS`, summed over the segments, the run is
   cancelled and the turn ends with `turn_timeout`. An agent that ignores its cancellation is
   left behind after five seconds (`turn_agent_abandoned`): it keeps its slot of the process
-  until it ends, since the limit counts the agents alive; its sessions are closed and the
-  stream refuses it, so it writes nothing more to PostgreSQL or to Redis; a shutdown cancels it
-  again and waits for it for a moment.
+  until it ends, since the limit counts the agents alive. It loses its principal, so a session
+  of the application login it opens sees nothing, and the connections of its segment, whose
+  open transactions are rolled back; the stream refuses it. Code that opens a database
+  connection of its own, with credentials of its own, is outside this guarantee. A shutdown
+  cancels it again, waits a moment, then logs `turn_worker_abandoned_agents` and exits without
+  it: an agent that ignores every cancellation does not keep the process alive.
 - **Lock order.** Every writer of a turn and its conversation locks the turn first, then the
   conversation (`app/core/turns.py`): the worker and the sweep lock the row, then store the
   answer; a request calls `admit_turn` before it stores the prompt (`admit_prompt`). An

@@ -74,7 +74,7 @@ import os
 import re
 import stringprep
 import unicodedata
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, replace
 from uuid import UUID
 
@@ -2177,6 +2177,13 @@ _principal: ContextVar[Principal | None] = ContextVar("keelstone_principal", def
 
 def current_principal() -> Principal | None:
     return _principal.get()
+
+
+def forget_principal(context: Context) -> None:
+    """Keelstone (0006): ``context``, the context of a task, acts as no one from now on: every
+    transaction of the application login it begins sees nothing (fail closed). The turn worker
+    does it to an agent that outlives its segment."""
+    context.run(_principal.set, None)
 
 
 def acting_as_service() -> bool:
