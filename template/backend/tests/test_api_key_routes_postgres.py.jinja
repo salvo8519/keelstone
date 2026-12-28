@@ -135,6 +135,17 @@ async def test_a_key_creates_a_conversation_and_writes_and_reads_it_within_its_s
     assert [item["id"] for item in listed.json()["items"]] == [conversation]
     read = await client.get(f"{API}/conversations/{conversation}/messages", headers=key)
     assert [item["content"] for item in read.json()["items"]] == ["status?"]
+    # Keelstone (0006, #130): the text of a turn that failed is marked wherever a message is read.
+    async with database.system() as db:
+        await insert_row(
+            db, "messages", conversation_id=conversation, role="assistant", content="The answer was cut he",
+            status="incomplete", created_at=text("now() + interval '1 second'"),
+        )
+        await db.commit()
+    whole = await client.get(f"{API}/conversations/{conversation}", headers=key)
+    listed_again = await client.get(f"{API}/conversations/{conversation}/messages", headers=key)
+    for messages in (whole.json()["messages"], listed_again.json()["items"]):
+        assert [(item["role"], item["status"]) for item in messages] == [("user", "complete"), ("assistant", "incomplete")]
 
 
 async def test_a_key_is_refused_outside_its_scopes_and_the_refusal_is_audited(

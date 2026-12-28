@@ -207,8 +207,6 @@ def test_persisted_messages_become_model_messages():
 def test_no_history_is_no_messages():
     empty: list[Any] = []
     assert to_model_messages(None) == empty
-{%- else %}
-"""PydanticDeep history tests - not configured (another AI framework)."""
 
 
 async def test_a_failed_run_leaves_no_history_file(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -238,4 +236,6 @@ async def test_a_failed_run_leaves_no_history_file(tmp_path: Any, monkeypatch: p
             assert not failed
     written = [os.path.join(folder, name) for folder, _, names in os.walk(tmp_path) for name in names]
     assert written == [], "pydantic-deep wrote to disk: check that no incomplete answer is in it"
+{%- else %}
+"""PydanticDeep history tests - not configured (another AI framework)."""
 {%- endif %}

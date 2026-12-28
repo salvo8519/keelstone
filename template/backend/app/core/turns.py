@@ -85,8 +85,8 @@ class WaitKind(StrEnum):
 
 
 class MessageStatus(StrEnum):
-    """``incomplete`` is the text of a failed or stopped turn: shown to the user, never sent to
-    the model as history, so no cut text reaches a prompt."""
+    """Whether a message is the whole answer. An incomplete message is the text of a turn that
+    failed or was stopped: it is shown to the reader and is never sent to a model as history."""
 
     COMPLETE = "complete"
     INCOMPLETE = "incomplete"

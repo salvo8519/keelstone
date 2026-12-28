@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: e55e7d6e11fb
+source_hash: 52ec5c02fd81
 ---
 # Worker dei turni
 
@@ -97,6 +97,25 @@ segreti dei client OAuth e del single sign-on (`OIDC_PROVIDERS`).
 
 `backend/tests/test_turn_worker_deployment.py` confronta ogni manifest con la lista, e le
 impostazioni lette dal codice del worker con la lista.
+
+## Messaggi incompleti
+
+Un turno che fallisce o viene fermato conserva il testo che ha prodotto come messaggio
+incompleto. Chi legge lo vede; non viene mai inviato a un modello come cronologia.
+
+- **Dove lo dice l'API.** Ogni risposta che restituisce un messaggio porta `status`, `complete`
+  o `incomplete`: i messaggi di `GET /api/v1/conversations/{id}` e
+  `GET /api/v1/conversations/{id}/messages`, la risposta di
+  `POST /api/v1/conversations/{id}/messages`, l'ultimo messaggio nell'elenco delle
+  conversazioni dell'amministratore, e i messaggi di un link pubblico
+  (`GET /api/v1/conversations/shared/{token}`).
+- **L'export.** Anche `GET /api/v1/conversations/export` porta `status` su ogni messaggio. Il
+  contratto dell'API non lo mostra: lì l'export è descritto come un elenco di oggetti liberi.
+- **Un client che ricostruisce una cronologia**, per inviarla a un proprio modello o a un altro
+  sistema, lascia fuori i messaggi il cui `status` è `incomplete`: il loro testo è stato
+  tagliato.
+- **Compatibilità.** Il campo è facoltativo nel contratto e ha come default `complete`. Un
+  client generato prima legge le stesse risposte e ignora il campo.
 
 ## Limiti noti
 
