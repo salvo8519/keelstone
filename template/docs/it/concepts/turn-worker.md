@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: 4b6b597601b8
+source_hash: ab1d3394e0ce
 ---
 # Worker dei turni
 
@@ -42,6 +42,7 @@ I valori predefiniti sono nel [riferimento delle impostazioni](../reference/sett
 | `AGENT_TURN_WORKER_CONCURRENCY` | Turni che un processo worker esegue alla volta |
 | `AGENT_TURN_ORGANIZATION_CONCURRENCY` | Turni in esecuzione di un'organizzazione, su tutti i worker |
 | `AGENT_TURN_SUBSCRIBERS_PER_PROCESS` | Sottoscrizioni ai turni che un processo dell'API serve alla volta; oltre questo numero una sottoscrizione è rifiutata con `503` e `Retry-After` |
+| `AGENT_TURN_SUBSCRIBERS_PER_PRINCIPAL` | Tra queste, le sottoscrizioni di un utente o di una linea di chiavi API in un processo; oltre questo numero lo stesso rifiuto, così un client non può prendere la capacità degli altri |
 
 ## Periodo di grazia
 
@@ -240,7 +241,7 @@ e una raccolta ne legge uno). Le righe nominano il turno, mai la sua organizzazi
 | `turn_sweep_transcript_dropped` | la pulizia, per una trascrizione che non ha potuto conservare | `turn_id`, `reason` |
 | `turn_subscription_opened` | l'API, quando un sottoscrittore supera i suoi controlli | `turn_id`, `transport`, `subscribers` |
 | `turn_subscription_closed` | l'API, quando una sottoscrizione termina | `turn_id`, `transport`, `reason`, `duration_seconds`, `subscribers` |
-| `turn_subscription_refused` | l'API, per una sottoscrizione rifiutata all'apertura | `transport`, `reason`: `capacity` (il limite del processo), oppure `not_found` con `turn_id` |
+| `turn_subscription_refused` | l'API, per una sottoscrizione rifiutata all'apertura | `transport`, `reason`: `process_capacity` o `principal_capacity` (il limite raggiunto), oppure `not_found` con `turn_id` |
 | `turn_subscription_check_unavailable` | l'API, per un controllo fallito durante una sottoscrizione | `turn_id`, `error_type` |
 
 `seconds_since_admission` confronta l'orologio del worker con quello del database, e include

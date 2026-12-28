@@ -284,7 +284,11 @@ security, which today refuses a turn the database refuses).
   ends as `principal_revoked` and no model call is made. A turn already running finishes its
   segment, as 0003 states.
 - **Capacity.** A subscriber holds one blocking connection from a pool of its own, with a cap
-  per process; above it a subscription is refused with `503` and `Retry-After`.
+  per process; above it a subscription is refused with `503` and `Retry-After`. Within the cap
+  of the process, a cap per principal, counted in the process: the user for a person (every
+  session of that user together), the key lineage for an API key, and the organization for a
+  service credential without a key. One client cannot hold every subscription of a process; above it the
+  same refusal, and the log line names which cap was reached (decision of 2026-12-28).
 
 ### Waits
 

@@ -194,7 +194,42 @@ async def test_a_subscription_above_the_cap_is_refused_with_retry_after(
     assert (error.status_code, error.retry_after) == (503, SubscriptionRefused.RETRY_AFTER_SECONDS)
     assert error.headers == {"Retry-After": str(SubscriptionRefused.RETRY_AFTER_SECONDS)}
     lines = [record for record in caplog.records if record.message == "turn_subscription_refused"]
-    assert [(line.reason, line.transport) for line in lines] == [("capacity", "test")]  # type: ignore[attr-defined]
+    assert [(line.reason, line.transport) for line in lines] == [("process_capacity", "test")]  # type: ignore[attr-defined]
+
+
+async def test_a_principal_at_its_cap_is_refused_while_another_of_its_organization_subscribes(
+    stage: Stage, caplog: pytest.LogCaptureFixture
+) -> None:
+    user, organization = await stage.member("a")
+    colleague, _ = await stage.member("c", organization)
+    turn = await stage.admit(organization, user)
+    share = {"conversation_id": (await stage.state(turn)).conversation_id, "shared_by": user, "permission": "view"}
+    await stage.row("conversation_shares", shared_with=colleague, **share)
+    me = Principal(user_id=user, organization_id=organization)
+    other = Principal(user_id=colleague, organization_id=organization)
+    async with pool(stage, 10, per_principal=2) as subscribers:
+        async with subscription(subscribers, turn, me), subscription(subscribers, turn, me):
+            with caplog.at_level(logging.INFO, logger=LOGGER), pytest.raises(SubscriptionRefused) as refused:
+                async with subscription(subscribers, turn, me):
+                    pytest.fail("a subscription above the cap of its principal was opened")
+            async with subscription(subscribers, turn, other) as colleagues:
+                assert colleagues.reason is None
+        async with subscription(subscribers, turn, me) as again:
+            assert again.reason is None, "the slots of the principal were given back"
+        assert subscribers._held == {}
+    assert refused.value.headers == {"Retry-After": str(SubscriptionRefused.RETRY_AFTER_SECONDS)}
+    lines = [record for record in caplog.records if record.message == "turn_subscription_refused"]
+    assert [line.reason for line in lines] == ["principal_capacity"]  # type: ignore[attr-defined]
+
+
+async def test_a_subscription_counts_against_its_user_or_its_key_lineage() -> None:
+    organization, lineage = uuid.uuid4(), uuid.uuid4()
+    key = Principal(organization_id=organization, service=True, api_key=uuid.uuid4(), api_key_lineage=lineage)
+    rotated = Principal(organization_id=organization, service=True, api_key=uuid.uuid4(), api_key_lineage=lineage)
+    person = Principal(user_id=uuid.uuid4(), organization_id=organization)
+    assert turn_subscription._holder(key) == turn_subscription._holder(rotated) == ("key", lineage)
+    assert turn_subscription._holder(person) == ("user", person.user_id)
+    assert turn_subscription._holder(Principal(organization_id=organization, service=True)) == ("workload", organization)
 
 
 @pytest.mark.parametrize("lost", ["membership", "session"])
