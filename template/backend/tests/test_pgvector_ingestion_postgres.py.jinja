@@ -7,6 +7,7 @@ have the dimension a real provider returns for the request (its own, or the one 
 database is real.
 """
 
+import asyncio
 import logging
 import uuid
 from collections.abc import Iterator
@@ -15,8 +16,11 @@ from typing import Any
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import settings
+from app.db.tenancy import segregation_statements
 from app.services.rag.config import PGVECTOR_INDEX_MAX_DIMENSIONS, EmbeddingsConfig
 from app.services.rag.embeddings import EmbeddingService
 from app.services.rag.errors import KnowledgeBaseMisconfiguredError
@@ -25,7 +29,10 @@ from app.services.rag.models import IngestionStatus
 from app.services.rag.tenancy import TenantFilter, organization_tenant
 from app.services.rag.vectorstore import PgVectorStore
 from tests.embedding_providers import Providers, metered, serve_providers
-from tests.postgres import require_postgres
+from tests.postgres import require_postgres, require_segregated_database
+
+# The creations of the first collections that run at once (the reviewer saw 7 of 8 fail).
+CONCURRENT_CREATIONS = 8
 
 
 @pytest.fixture
@@ -36,7 +43,7 @@ def providers(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[Providers]]:
 
 @pytest.fixture
 async def collection() -> Any:
-    await require_postgres("pgvector ingestion")
+    await require_segregated_database("pgvector ingestion")
     name = f"t{uuid.uuid4().hex[:12]}"
     yield name
     store = PgVectorStore(settings.rag, EmbeddingService(settings.rag, provider=_Unused()))
@@ -165,6 +172,41 @@ async def test_a_known_model_over_the_limit_is_refused_not_reduced(
     finally:
         await store.aclose()
 {%- endif %}
+
+
+@pytest.mark.anyio
+async def test_concurrent_first_collections_of_a_database_without_the_extension_are_all_created() -> None:
+    """Keelstone (#155, review of #158): the first collections of a database are created at once
+    (several workers, an empty database). Each creation installs the extension if it is missing;
+    without one lock around it the others failed on pg_extension_name_index and their collections
+    were never created."""
+    await require_postgres("pgvector concurrency")
+    database = f"vx_{uuid.uuid4().hex[:12]}"
+    admin = create_async_engine(settings.DATABASE_URL, isolation_level="AUTOCOMMIT")
+    async with admin.connect() as connection:
+        await connection.execute(text(f'CREATE DATABASE "{database}"'))
+    engine = create_async_engine(make_url(settings.DATABASE_URL).set(database=database), pool_size=CONCURRENT_CREATIONS)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text("SET LOCAL check_function_bodies = off"))
+            for statement in segregation_statements(set()):
+                await connection.execute(text(statement))
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        stores = [
+            PgVectorStore(settings.rag, EmbeddingService(settings.rag, provider=_Unused()), owner_sessions=sessions)
+            for _ in range(CONCURRENT_CREATIONS)
+        ]
+        names = [f"c{index}" for index in range(CONCURRENT_CREATIONS)]
+        outcomes = await asyncio.gather(
+            *(store._ensure_collection(name) for store, name in zip(stores, names, strict=True)), return_exceptions=True
+        )
+        assert [outcome for outcome in outcomes if outcome is not None] == []
+        assert sorted(await stores[0].list_collections()) == names
+    finally:
+        await engine.dispose()
+        async with admin.connect() as connection:
+            await connection.execute(text(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)'))
+        await admin.dispose()
 
 
 @pytest.mark.anyio

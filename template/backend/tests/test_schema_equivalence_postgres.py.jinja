@@ -495,5 +495,85 @@ def test_the_latest_migration_downgrades_to_a_fresh_upgrade_of_the_revision_befo
         "The downgrade of the latest migration does not give the catalogue of a fresh upgrade to the"
         " revision before it: it leaves, misses or changes rules.\n\n" + diff
     )
+{%- if use_pgvector %}
+
+
+# Keelstone (#155): the migration that puts the vector tables created before it under row level
+# security, and a collection of a test dimension (any dimension: both ways use the same).
+VECTOR_MIGRATION = "k0055_vector_row_security"
+VECTOR_COLLECTION = "equivalence"
+VECTOR_DIMENSIONS = 3
+
+
+def _collection_before_the_migration(connection: Connection) -> None:
+    """A collection as the store created it before VECTOR_MIGRATION: closed, without row level
+    security (the DDL of PgVectorStore._ensure_collection up to then)."""
+    from app.services.rag.config import PGVECTOR_TABLE_PREFIX
+    from app.services.rag.tenancy import TENANT_FIELD
+
+    table = f"{PGVECTOR_TABLE_PREFIX}{VECTOR_COLLECTION}"
+    connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+    connection.execute(
+        text(
+            f"CREATE TABLE {table} (id VARCHAR(100) PRIMARY KEY, parent_doc_id VARCHAR(100), content TEXT,"
+            f" embedding vector({VECTOR_DIMENSIONS}), metadata JSONB DEFAULT '{% raw %}{{}}{% endraw %}'::jsonb, {TENANT_FIELD} VARCHAR(80))"
+        )
+    )
+    connection.execute(text(f"CREATE INDEX {table}_{TENANT_FIELD}_idx ON {table} ({TENANT_FIELD})"))
+    connection.execute(text(f"CREATE INDEX {table}_embedding_idx ON {table} USING hnsw (embedding vector_cosine_ops)"))
+
+
+def _collection_of_the_store(database: str) -> None:
+    """A collection created by the store of this revision, with the owner login."""
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.services.rag.vectorstore import PgVectorStore
+    from tests.test_rag_tenancy import _embedder, _settings
+
+    async def create() -> None:
+        engine = create_async_engine(make_url(settings.DATABASE_URL).set(database=database))
+        rag = _settings()
+        rag.embeddings_config.dim = VECTOR_DIMENSIONS
+        store = PgVectorStore(rag, _embedder(), owner_sessions=async_sessionmaker(engine, expire_on_commit=False))
+        try:
+            await store._ensure_collection(VECTOR_COLLECTION)
+        finally:
+            await store.aclose()
+            await engine.dispose()
+
+    asyncio.run(create())
+
+
+def test_a_vector_table_gets_the_same_rules_from_the_store_and_from_the_migration(
+    database: Callable[[], str],
+) -> None:
+    """Keelstone (#155): the vector tables are created at run time, outside the models, so the
+    comparison above has none. A collection created by the store, and one created before
+    VECTOR_MIGRATION and migrated, have one catalogue; the downgrade gives back the earlier one."""
+    config = Config(str(BACKEND / "alembic.ini"))
+    config.set_main_option("script_location", str(BACKEND / "alembic"))
+    before = ScriptDirectory.from_config(config).get_revision(VECTOR_MIGRATION).down_revision
+    assert isinstance(before, str)
+    migrated_collection = database()
+    alembic(migrated_collection, "upgrade", before)
+    earlier = build(migrated_collection, _collection_before_the_migration)
+    alembic(migrated_collection, "upgrade", "head")
+    created = database()
+    alembic(created, "upgrade", "head")
+    _collection_of_the_store(created)
+    by_store = build(created)
+    from app.services.rag.config import PGVECTOR_TABLE_PREFIX
+
+    table = f"{PGVECTOR_TABLE_PREFIX}{VECTOR_COLLECTION}"
+    policies = [line for line in by_store.catalogue[POLICIES] if line.startswith(f"{table} ")]
+    assert policies, "the store created a vector table without a policy"
+    diff = difference(by_store.catalogue, build(migrated_collection).catalogue, "created by the store", VECTOR_MIGRATION)
+    assert not diff, "A vector table migrated by the migration differs from one the store creates.\n\n" + diff
+    alembic(migrated_collection, "downgrade", before)
+    diff = difference(earlier.catalogue, build(migrated_collection).catalogue, f"upgrade {before}", "downgraded")
+    assert not diff, "The downgrade does not give the vector table back as it was.\n\n" + diff
+{%- endif %}
 
 {%- endif %}

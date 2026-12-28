@@ -1,0 +1,57 @@
+{%- if enable_teams and use_postgresql %}
+"""the vector tables of pgvector under row level security, no table created by others (Keelstone, #155)
+
+Revision ID: k0055_vector_row_security
+Revises: k0054_turn_metrics_index
+Create Date: 2026-12-28T18:00:00+00:00
+
+Nobody but the owner creates objects in the schema: CREATE on it is revoked from PUBLIC and from the
+tenant role (``schema_creation_statements`` in app/db/tenancy.py), which PostgreSQL before 15
+granted to PUBLIC on public. The downgrade keeps the revocation: granting it again would reopen the
+schema, and the code of the revision before creates nothing with the application login.
+{%- if use_pgvector %}
+
+A search read the vectors with the owner login, outside row level security: only the application
+filter on the tenant column kept another tenant's chunks out. The store now reads with the
+application login (app/services/rag/vectorstore.py) and creates each new collection with the policy
+of app/db/tenancy.py. The tables are created at run time, one per collection, so no model declares
+them: this revision puts the vector tables that exist under the same policy
+(``segregate_vector_tables``). A vector table that the owner login does not own is refused: the
+upgrade stops and names it. No row changes.
+
+The downgrade closes them again, as the store created them before: no row level security and no
+privilege for the application login, whose code of the revision before does not read them.
+{%- endif %}
+"""
+
+from alembic import op
+from sqlalchemy import text
+
+from app.db.tenancy import schema_creation_statements
+{%- if use_pgvector %}
+from app.db.tenancy import desegregate_vector_tables, segregate_vector_tables
+{%- endif %}
+
+revision = "k0055_vector_row_security"
+down_revision = "k0054_turn_metrics_index"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    connection = op.get_bind()
+    schema = connection.execute(text("SELECT current_schema()")).scalar_one()
+    for statement in schema_creation_statements(schema):
+        op.execute(statement)
+{%- if use_pgvector %}
+    segregate_vector_tables(connection)
+{%- endif %}
+
+
+def downgrade() -> None:
+{%- if use_pgvector %}
+    desegregate_vector_tables(op.get_bind())
+{%- else %}
+    pass
+{%- endif %}
+{%- endif %}

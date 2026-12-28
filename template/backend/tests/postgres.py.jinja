@@ -51,7 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 import app.db.models  # noqa: E402, F401  (registers every table on the metadata)
 from app.db.base import Base  # noqa: E402
 from app.db.models.usage_event import default_partition_statement  # noqa: E402
-from app.db.session import ENGINE_SETTINGS, REQUEST_SESSION  # noqa: E402
+from app.db.session import ENGINE_SETTINGS, REQUEST_SESSION, SessionFactory  # noqa: E402
 from app.db.tenancy import TENANT_ROLE, Principal, _principal, segregation_statements  # noqa: E402
 
 
@@ -114,6 +114,50 @@ async def segregated_database() -> AsyncIterator[SegregatedDatabase]:
         await admin.dispose()
 
 
+{%- if use_pgvector %}
+
+
+async def require_segregated_database(what: str) -> None:
+    """Skip the calling test when no database is reachable; otherwise give the test database the
+    tenant role and the functions of the security schema, as the migrations do (idempotent). For
+    the tests that create collections in the test database without migrating it: the pgvector
+    store puts each new collection under row level security (Keelstone, #155)."""
+    await require_postgres(what)
+    engine = create_async_engine(settings.DATABASE_URL)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text("SET LOCAL check_function_bodies = off"))
+            for statement in segregation_statements(set()):
+                await connection.execute(text(statement))
+    finally:
+        await engine.dispose()
+
+
+@asynccontextmanager
+async def vector_sessions(database: SegregatedDatabase) -> AsyncIterator[tuple[SessionFactory, SessionFactory]]:
+    """Keelstone (#155): the sessions of the pgvector store on ``database``, owner and application
+    login, as the application uses them. The extension lives in public, so they search it after
+    the throwaway schema."""
+    async with database.system() as session:
+        await session.execute(text("CREATE EXTENSION IF NOT EXISTS vector SCHEMA public"))
+        await session.commit()
+    path = f"{database.schema}, public"
+    owner = create_async_engine(
+        settings.DATABASE_URL, connect_args={"server_settings": {"search_path": path, **ENGINE_SETTINGS["system"]}}
+    )
+    application = create_async_engine(
+        settings.DATABASE_URL,
+        connect_args={"server_settings": {"search_path": path, "role": TENANT_ROLE, **ENGINE_SETTINGS["application"]}},
+    )
+    try:
+        yield (
+            async_sessionmaker(owner, class_=AsyncSession, expire_on_commit=False),
+            async_sessionmaker(application, class_=AsyncSession, expire_on_commit=False, info={REQUEST_SESSION: True}),
+        )
+    finally:
+        await application.dispose()
+        await owner.dispose()
+{%- endif %}
 {%- if use_pydantic_deep and use_jwt %}
 
 

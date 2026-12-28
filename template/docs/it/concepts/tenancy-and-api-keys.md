@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 73bd0417744f -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: c40d19675617 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -210,8 +210,10 @@ e ogni transazione del login applicativo lo scrive in impostazioni locali alla t
   conversazione non nasce come demo pubblica, una knowledge base come predefinita, un oggetto
   archiviato come migrazione di storage in corso;
 - le tabelle sono aperte al login applicativo una alla volta, con le loro policy: una tabella
-  creata in seguito, da una migrazione o dallo store pgvector a run time, resta chiusa finché
-  una migrazione non la segrega;
+  creata in seguito da una migrazione resta chiusa finché una migrazione non la segrega. Lo
+  store pgvector crea la tabella di ogni collezione con la sua policy (vedi Knowledge base e
+  vettori). Solo il login proprietario crea oggetti nello schema: il privilegio CREATE è revocato
+  a ogni altro ruolo, senza contare sul default di PostgreSQL 15;
 - l'audit log è in sola aggiunta per l'applicazione: una voce indica il proprio autore e
   l'applicazione non può leggerla, modificarla o cancellarla.
 
@@ -245,7 +247,7 @@ sistema, perché ogni tenant le legge. Una collezione appartiene a una sola know
 indice univoco), e le colonne che ne decidono il tenant (scope, organizzazione, proprietario,
 collezione) non possono essere modificate dal login applicativo.
 
-La vector store non ha una propria row level security, quindi ha due barriere:
+Una ricerca supera due barriere:
 
 1. **Quali collezioni.** Una ricerca raggiunge solo le collezioni delle knowledge base che
    l'utente vede nell'organizzazione attiva; a qualsiasi altro nome risponde che non esiste.
@@ -257,6 +259,30 @@ La vector store non ha una propria row level security, quindi ha due barriere:
    (un indice di tenant, il pattern di multitenancy di Qdrant), una clausola `WHERE` in
    pgvector. Una ricerca senza lettore non restituisce nulla. Solo la riga di comando, per
    l'amministrazione, può cercare in tutti i tenant.
+
+Qdrant non ha row level security, quindi queste due barriere sono tutto ciò che ha. Con
+pgvector il confine è il database, come per ogni altra lettura di dati di un tenant:
+
+- ogni collezione è una tabella (`vectors_<collezione>`) che il login proprietario crea con la
+  row level security e una policy: il login applicativo legge un vettore solo se il suo tenant è
+  uno che il principal che agisce può leggere, con la regola delle knowledge base (una personale
+  nell'organizzazione personale del proprietario, una di un'organizzazione ai suoi membri in
+  vigore e alle sue chiavi con `knowledge:read`, quelle dell'applicazione a ogni principal
+  autenticato). Non scrive alcun vettore. Lo store verifica la policy della tabella a ogni
+  creazione, quindi una collezione eliminata e ricreata da un altro processo la riceve di nuovo;
+  una tabella con il nome di una collezione che il login proprietario non possiede è rifiutata,
+  mai aperta;
+- una ricerca di una richiesta o di un turno dell'agente legge attraverso il login applicativo,
+  con il principal della richiesta o del segmento del turno. Un filtro falsificato o dimenticato
+  dall'applicazione non la allarga, e un agente il cui segmento è finito non legge nulla;
+- ingestione ed eliminazione girano nei worker e nel lavoro di sistema con il login
+  proprietario, dopo che l'applicazione ha verificato il diritto di modificare la knowledge base;
+- tre letture restano sul login proprietario per scelta, e non sono ricerche di un tenant: la
+  riga di comando (tutti i tenant, nessuno che agisce), le route dell'amministrazione della
+  piattaforma sotto `/rag` (statistiche delle collezioni ed elenchi dei documenti, dopo il
+  controllo di amministratore) e l'elenco delle collezioni (solo i nomi delle tabelle, nessun
+  vettore), che l'agente legge in ogni turno che cerca in tutte le sue collezioni;
+- una migrazione mette sotto la stessa policy le collezioni create prima di questa regola.
 
 Eliminare un documento ne elimina i vettori, ed eliminare una knowledge base ne elimina i
 documenti e la collezione: il contenuto eliminato non è più recuperabile. Un documento

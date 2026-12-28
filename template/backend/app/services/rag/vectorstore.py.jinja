@@ -5,7 +5,7 @@ from types import TracebackType
 from typing import Any, Self
 
 from app.core.exceptions import BadRequestError
-from app.services.rag.config import EmbeddingsConfig, dimensions_refusal
+from app.services.rag.config import {% if use_pgvector %}PGVECTOR_TABLE_PREFIX, {% endif %}EmbeddingsConfig, dimensions_refusal
 from app.services.rag.errors import misconfigured
 from app.services.rag.models import CollectionInfo, Document, DocumentPageChunk, SearchResult, DocumentInfo
 from app.schemas.rag import RAGDocumentItem, RAGDocumentList
@@ -21,11 +21,10 @@ _RESERVED_COLLECTION_NAMES = frozenset({"all"})
 # PostgreSQL truncates identifiers to 63 bytes, so a longer name would make two collections
 # share a table, or an index take another's name; the longest identifier is the HNSW index of a
 # collection's table, vectors_<name>_embedding_idx.
-_PGVECTOR_TABLE_PREFIX = "vectors_"
-COLLECTION_NAME_MAX_LENGTH = 63 - len(_PGVECTOR_TABLE_PREFIX) - len("_embedding_idx")
+COLLECTION_NAME_MAX_LENGTH = 63 - len(PGVECTOR_TABLE_PREFIX) - len("_embedding_idx")
 # A collection named before this rule is addressable while its table name fits (its indexes may
 # carry truncated names, as they did).
-_ADDRESSABLE_NAME_MAX_LENGTH = 63 - len(_PGVECTOR_TABLE_PREFIX)
+_ADDRESSABLE_NAME_MAX_LENGTH = 63 - len(PGVECTOR_TABLE_PREFIX)
 # PostgreSQL folds unquoted identifiers to lower case: Reports and reports would share a table,
 # so a new collection is named in lower case.
 _NEW_COLLECTION_NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
@@ -380,11 +379,20 @@ class QdrantVectorStore(BaseVectorStore):
 
 {%- if use_pgvector %}
 import json
+from contextlib import AbstractAsyncContextManager
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import settings as app_settings
+from app.db.session import SessionFactory, get_db_context
+from app.db.tenancy import (
+    VECTOR_EXTENSION_LOCK,
+    VECTOR_TABLE_LOCK,
+    ForeignVectorTableError,
+    current_principal,
+    segregate_vector_tables,
+)
 from app.services.rag.config import (
 {%- if not embeddings_take_dimensions %}
     DEFAULT_EMBEDDING_MODEL,
@@ -412,31 +420,48 @@ class PgVectorStore(BaseVectorStore):
     Uses the existing PostgreSQL database with pgvector extension.
     No additional Docker services needed.
 
-    NOTE: This class creates its own SQLAlchemy engine per instance. In
-    production, prefer injecting a shared engine from app.db.session to
-    avoid multiple connection pools. Call `await self.aclose()` on shutdown
-    to release pool connections.
+    Keelstone (#155): two logins, as for every other table of tenant data (app/db/tenancy.py).
+    The owner login (``owner_sessions``; by default an engine of the instance, released by
+    ``aclose``) creates, writes and deletes the tables of the collections: ingestion and deletion
+    run in workers and system work. A search reads through the application login
+    (``read_sessions``; by default ``get_db_context``, the principal of the request or of the
+    turn's segment), so row level security keeps the vectors of other tenants out whatever filter
+    the caller passes; only administration with no principal (the command line, with
+    ``TenantFilter.everything()``) reads with the owner login.
     """
 
-    def __init__(self, settings: RAGSettings, embedding_service: EmbeddingService):
+    def __init__(
+        self,
+        settings: RAGSettings,
+        embedding_service: EmbeddingService,
+        *,
+        owner_sessions: SessionFactory | None = None,
+        read_sessions: SessionFactory | None = None,
+    ):
         self.settings = settings
         self.embedder = embedding_service
         self.dim = settings.embeddings_config.dim
         # Keelstone (#121): the tables whose vectors were found of this dimension.
         self._checked_tables: set[str] = set()
-        self.engine = create_async_engine(
-            app_settings.DATABASE_URL, echo=False, hide_parameters=not app_settings.DEBUG
-        )
-        self.async_session = async_sessionmaker(self.engine, expire_on_commit=False)
+        self.engine: AsyncEngine | None = None
+        if owner_sessions is None:
+            self.engine = create_async_engine(
+                app_settings.DATABASE_URL, echo=False, hide_parameters=not app_settings.DEBUG
+            )
+            owner_sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+        self.async_session = owner_sessions
+        self.read_session = read_sessions or get_db_context
 
     async def aclose(self) -> None:
-        """Dispose the connection pool. Call during application shutdown."""
-        await self.engine.dispose()
+        """Dispose the connection pool of the owner login, if the instance created it. Call during
+        application shutdown."""
+        if self.engine is not None:
+            await self.engine.dispose()
 
     # Keelstone: upstream named the tables rag_<collection>, so the default collection
     # "documents" became the application's own rag_documents table, and list_collections
     # reported application tables as collections.
-    TABLE_PREFIX = _PGVECTOR_TABLE_PREFIX
+    TABLE_PREFIX = PGVECTOR_TABLE_PREFIX
 
     def _table(self, name: str) -> str:
         """Get validated table name for a collection."""
@@ -449,7 +474,14 @@ class PgVectorStore(BaseVectorStore):
         if self.dim > PGVECTOR_INDEX_MAX_DIMENSIONS:
             raise misconfigured(self._over_the_limit())
         async with self.async_session() as session:
-            await session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            # Keelstone (#155): the extension is installed by one creation at a time, while it is
+            # missing; then one creation of a collection at a time, with its policy (same order in
+            # every transaction, so no deadlock).
+            installed = await session.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"))
+            if installed.scalar() is None:
+                await self._lock(session, VECTOR_EXTENSION_LOCK)
+                await session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            await self._lock(session, VECTOR_TABLE_LOCK + table)
             await session.execute(text(f"""
                 CREATE TABLE IF NOT EXISTS {table} (
                     id VARCHAR(100) PRIMARY KEY,
@@ -460,6 +492,7 @@ class PgVectorStore(BaseVectorStore):
                     {TENANT_FIELD} VARCHAR(80)
                 )
             """))
+            await self._segregate(session, table)
             await self._require_dimensions(session, table)
             await session.execute(text(f"""
                 CREATE INDEX IF NOT EXISTS {table}_{TENANT_FIELD}_idx ON {table} ({TENANT_FIELD})
@@ -469,6 +502,29 @@ class PgVectorStore(BaseVectorStore):
                 ON {table} USING hnsw (embedding vector_cosine_ops)
             """))
             await session.commit()
+
+    @staticmethod
+    async def _lock(session: AsyncSession, key: str) -> None:
+        await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key})
+
+    async def _segregate(self, session: AsyncSession, table: str) -> None:
+        """Keelstone (#155): put ``table`` under row level security unless it already is, checked
+        in this transaction every time (``segregate_vector_tables``): a new collection, one created
+        again after another process dropped it, or one an earlier version created. A table of
+        another owner is refused, never opened to the application login."""
+        try:
+            await session.run_sync(lambda sync_session: segregate_vector_tables(sync_session.connection(), table))
+        except ForeignVectorTableError as refused:
+            raise misconfigured(str(refused)) from refused
+
+    def _reading_session(self, tenants: TenantFilter) -> AbstractAsyncContextManager[AsyncSession]:
+        """Keelstone (#155): the session of a search. The application login, under row level
+        security, for every caller that acts as someone (a request, a turn) and for every filter
+        of a reader; with no principal it sees nothing. The owner login only for administration:
+        every tenant and nobody acting (the command line)."""
+        if tenants.unrestricted and current_principal() is None:
+            return self.async_session()
+        return self.read_session()
 
     def _over_the_limit(self) -> str:
         """Keelstone (#121): why a model over the limit of the hnsw index, which the provider is
@@ -522,7 +578,7 @@ class PgVectorStore(BaseVectorStore):
             result = await session.execute(
                 text(
                     "SELECT 1 FROM information_schema.tables "
-                    "WHERE table_name = :table AND table_schema = 'public'"
+                    "WHERE table_name = :table AND table_schema = current_schema()"
                 ),
                 {"table": table},
             )
@@ -591,7 +647,7 @@ class PgVectorStore(BaseVectorStore):
             params["doc_id"] = doc_id_filter
         where_clause = ("WHERE " + " AND ".join(conditions)) if conditions else ""
 
-        async with self.async_session() as session:
+        async with self._reading_session(tenants) as session:
             result = await session.execute(
                 text(f"""
                     SELECT content, parent_doc_id, metadata,
@@ -666,7 +722,7 @@ class PgVectorStore(BaseVectorStore):
             result = await session.execute(
                 text(
                     "SELECT table_name FROM information_schema.tables "
-                    "WHERE starts_with(table_name, :prefix) AND table_schema = 'public'"
+                    "WHERE starts_with(table_name, :prefix) AND table_schema = current_schema()"
                 ),
                 {"prefix": self.TABLE_PREFIX},
             )
