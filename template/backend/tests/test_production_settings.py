@@ -813,3 +813,13 @@ def test_log_references_do_not_survive_a_copied_signing_key() -> None:
     old_key = hmac.new(b"x" * 32, b"keelstone:log-reference:v1", hashlib.sha256).digest()
     assert log_privacy.KEYED_REF_LABEL != b"keelstone:log-reference:v1"
     assert log_privacy._key("x" * 32) != old_key
+
+
+@pytest.mark.parametrize("character", ["@", "/", ":", " ", "%", "#"])
+def test_a_deployed_redis_password_holds_url_safe_characters_only(character: str) -> None:
+    """REDIS_URL carries the password unquoted: a character outside the set would change it."""
+    password = secrets.token_hex(16) + character + secrets.token_hex(16)
+    with pytest.raises(ValidationError, match="REDIS_PASSWORD may hold only the characters"):
+        _production(REDIS_PASSWORD=password)
+    assert _production(REDIS_PASSWORD=secrets.token_hex(32)).REDIS_PASSWORD
+    assert _production("local", REDIS_PASSWORD=password).REDIS_PASSWORD == password

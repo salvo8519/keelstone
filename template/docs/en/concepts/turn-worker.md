@@ -39,7 +39,8 @@ The defaults are in the [settings reference](../reference/settings.md).
 
 A deploy or a stop waits for the running turns. The grace period of the worker,
 `stop_grace_period` in Compose and `terminationGracePeriodSeconds` in Kubernetes, is the time
-budget plus the cancel grace plus a margin for the second wait and the last writes. A turn still running when it ends is stopped with the process, and the sweep
+budget plus the cancel grace plus a margin for the second wait and the last writes. A turn
+still running when it ends is stopped with the process, and the sweep
 ends it as `turn_interrupted`.
 
 The manifests set `AGENT_TURN_TIME_BUDGET_SECONDS` on the worker next to its grace period. To
@@ -61,27 +62,46 @@ change the budget, change both together in `docker-compose.yml`, `docker-compose
 
 ## Valkey
 
-The events of a turn are a Redis Stream; Valkey also holds the sessions and the rate limit
-counters of the API.
+One Valkey instance holds the event streams of the turns, the sessions and the rate limit
+counters of the API, the queue of the task backend and its results, and the cache.
 
 - **Limit and policy.** The Compose stacks run Valkey with a memory limit (`VALKEY_MAXMEMORY`,
-  default in `ENV_VARS.md`) and `maxmemory-policy noeviction`.
-- **A full instance** refuses new writes and evicts nothing. Sessions and counters are kept; a
-  running turn completes, and its answer is stored in PostgreSQL, but its subscribers lose the
-  live view and reload the conversation (`keelstone.resync`). A policy that evicts would drop
-  the keys of running turns, sessions and counters at random instead.
+  default and where Compose reads it in `ENV_VARS.md`) and `maxmemory-policy noeviction`.
+- **A full instance** evicts nothing and refuses every command that needs memory (`ZADD`,
+  `SET NX EX`, `LPUSH` and the stream writes) with an `OOM` error. Then:
+  - sign-in and re-authentication answer `503`: their rate limit fails closed; other routes pass
+    without being counted;
+  - refresh-token rotation and sign-out answer `503` `SESSION_STORE_UNAVAILABLE`;
+  - tasks cannot be queued: the broker, the result backend and ARQ share the instance;
+  - the cache writes nothing;
+  - the event log refuses the writes of running turns, which complete and are stored in
+    PostgreSQL; their subscribers reload the conversation (`keelstone.resync`).
+
+  A policy that evicts would instead drop keys at random: those of running turns, sessions and
+  counters.
 - **The start check.** The worker reads `INFO memory`. A deployed worker refuses to start with a
-  policy other than `noeviction`; a missing or unreadable answer and a server without a limit
-  are logged as warnings (`stream_memory_unknown`, `stream_memory_unlimited`), and a
-  development worker only warns (`stream_memory_evicts`).
+  policy other than `noeviction`, and with `maxmemory 0`: without a limit `noeviction` never
+  applies, and the instance grows until the out-of-memory killer ends it and every key is lost.
+  `maxmemory 0` is Valkey's default, so a Valkey started without a configuration is refused. A
+  missing or unreadable answer is logged as a warning (`stream_memory_unknown`), and a
+  development worker only warns (`stream_memory_evicts`, `stream_memory_unlimited`).
+- **Managed services.** ElastiCache, Azure Cache for Redis and Memorystore default to
+  `volatile-lru`: a deployed worker refuses them until the parameter group (or its equivalent)
+  sets `noeviction`.
 - **Kubernetes.** The manifests do not run Valkey: give the instance you run, or the managed
   service, a memory limit and `noeviction` (see the comment of the ConfigMap).
-- **Sizing.** A stream lives while its turn runs and for 15 minutes after it ends or waits. Its
-  size is about the text of the answer plus a few hundred bytes per event (its metadata), and a turn writes at most 20
-  delta events a second. Size the limit for the turns of 15 minutes at your peak, times the
-  size of a typical stream, plus the sessions and counters, and keep it below the memory of the
-  container. Measure a real stream with `MEMORY USAGE agent:{<organization>:turn:<turn>}:events`
-  and the instance with `INFO memory`.
+- **Sizing.** Add up:
+  - the event streams: a stream lives while its turn runs and for 15 minutes after it ends or
+    waits; its size is about the text of the answer plus a few hundred bytes per event (its
+    metadata), and a turn writes at most 20 delta events a second. Count the turns of 15
+    minutes at your peak;
+  - the sessions and the rate limit counters;
+  - the queued tasks, their results until they expire, and the cache.
+
+  Keep the limit well below the memory of the container: Valkey forks for its RDB snapshots,
+  and the copy-on-write pages of the fork count against the same container (256M in the
+  production stack). Measure a real stream with
+  `MEMORY USAGE agent:{<organization>:turn:<turn>}:events` and the instance with `INFO memory`.
 
 ## Secrets
 

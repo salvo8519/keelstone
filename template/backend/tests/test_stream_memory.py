@@ -1,6 +1,6 @@
 """The turn worker reads the memory policy of the Redis of the event log at start (Keelstone,
-record 0006, Memory): a deployed worker refuses a policy that evicts keys; a missing or
-unreadable answer, a server without a limit and a development start only warn."""
+record 0006, Memory): a deployed worker refuses a policy that evicts keys and a server without a
+limit; a missing or unreadable answer and a development start only warn."""
 
 import logging
 from typing import Any
@@ -8,13 +8,16 @@ from typing import Any
 import pytest
 import redis.exceptions
 
+from app.core.config import settings
 from app.services.stream_memory import REQUIRED_POLICY, StreamMemoryRefused, check_stream_memory
-from tests.redis_server import _config_value, live_redis
+from app.worker import turn_worker
+from tests.redis_server import live_redis, server_settings
 
 
 class FakeRedis:
     def __init__(self, memory: dict[str, Any] | None = None, error: Exception | None = None) -> None:
         self.memory, self.error = memory, error
+        self.closed = False
 
     async def info(self, section: str) -> dict[str, Any]:
         assert section == "memory"
@@ -22,8 +25,13 @@ class FakeRedis:
             raise self.error
         return self.memory or {}
 
+    async def aclose(self) -> None:
+        self.closed = True
+
 
 LIMITED = {"maxmemory": 201326592, "maxmemory_policy": REQUIRED_POLICY}
+EVICTING = {**LIMITED, "maxmemory_policy": "allkeys-lru"}
+UNLIMITED = {**LIMITED, "maxmemory": 0}
 
 
 @pytest.mark.anyio
@@ -37,25 +45,28 @@ async def test_a_limited_instance_without_eviction_starts_quietly(
 
 
 @pytest.mark.anyio
-async def test_a_deployed_worker_refuses_a_policy_that_evicts() -> None:
-    evicting = {**LIMITED, "maxmemory_policy": "allkeys-lru"}
-    with pytest.raises(StreamMemoryRefused, match="allkeys-lru") as refused:
-        await check_stream_memory(FakeRedis(evicting), deployed=True)
-    assert "noeviction" in str(refused.value)
+@pytest.mark.parametrize(("memory", "reason"), [(EVICTING, "allkeys-lru"), (UNLIMITED, "maxmemory 0")])
+async def test_a_deployed_worker_refuses_eviction_and_no_limit(
+    memory: dict[str, Any], reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.ERROR), pytest.raises(StreamMemoryRefused, match=reason) as refused:
+        await check_stream_memory(FakeRedis(memory), deployed=True)
     assert isinstance(refused.value, SystemExit)
+    assert [record.getMessage() for record in caplog.records] == ["stream_memory_refused"]
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("fake", "deployed", "event"),
     [
-        (FakeRedis({**LIMITED, "maxmemory_policy": "allkeys-lru"}), False, "stream_memory_evicts"),
+        (FakeRedis(EVICTING), False, "stream_memory_evicts"),
+        (FakeRedis(UNLIMITED), False, "stream_memory_unlimited"),
         (FakeRedis({"maxmemory": 201326592}), True, "stream_memory_unknown"),
+        (FakeRedis({"maxmemory_policy": REQUIRED_POLICY}), True, "stream_memory_unknown"),
         (FakeRedis(error=redis.exceptions.ResponseError("unknown command")), True, "stream_memory_unknown"),
         (FakeRedis(error=redis.exceptions.ConnectionError("refused")), True, "stream_memory_unknown"),
-        (FakeRedis({"maxmemory": 0, "maxmemory_policy": REQUIRED_POLICY}), True, "stream_memory_unlimited"),
     ],
-    ids=["development evicts", "no policy field", "INFO refused", "unreachable", "no limit"],
+    ids=["development evicts", "development no limit", "no policy", "no limit field", "INFO refused", "unreachable"],
 )
 async def test_other_answers_only_warn(
     fake: FakeRedis, deployed: bool, event: str, caplog: pytest.LogCaptureFixture
@@ -65,20 +76,62 @@ async def test_other_answers_only_warn(
     assert [record.getMessage() for record in caplog.records] == [event]
 
 
+class Reached(Exception):
+    """The worker went past the check and opened its sessions."""
+
+
+@pytest.fixture
+def worker_process(monkeypatch: pytest.MonkeyPatch) -> FakeRedis:
+    """``serve`` as the process runs it, with a Redis that evicts, no database and no telemetry:
+    reaching the worker's sessions raises ``Reached``."""
+    fake = FakeRedis(EVICTING)
+    monkeypatch.setattr(settings, "APP_PROCESS", "turn_worker")
+    monkeypatch.setattr(turn_worker.aioredis, "from_url", lambda *_, **__: fake)
+
+    async def nothing() -> None:
+        return None
+
+    def opened() -> None:
+        raise Reached
+
+    monkeypatch.setattr(turn_worker, "ensure_migrated", nothing)
+    monkeypatch.setattr(turn_worker, "close_db", nothing)
+    monkeypatch.setattr(turn_worker, "setup_worker", lambda: None)
+    monkeypatch.setattr(turn_worker, "shutdown_worker", lambda: None)
+    monkeypatch.setattr(turn_worker, "worker_sessions", opened)
+    return fake
+
+
+@pytest.mark.anyio
+async def test_a_deployed_worker_process_stops_before_its_sessions(
+    worker_process: FakeRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    with pytest.raises(StreamMemoryRefused, match="allkeys-lru"):
+        await turn_worker.serve()
+    assert worker_process.closed
+
+
+@pytest.mark.anyio
+async def test_a_development_worker_process_warns_and_goes_on(
+    worker_process: FakeRedis, caplog: pytest.LogCaptureFixture
+) -> None:
+    assert settings.ENVIRONMENT not in ("staging", "production")
+    with caplog.at_level(logging.WARNING), pytest.raises(Reached):
+        await turn_worker.serve()
+    assert "stream_memory_evicts" in [record.getMessage() for record in caplog.records]
+
+
 @pytest.mark.anyio
 async def test_the_answer_of_a_live_server_is_read() -> None:
-    """The fields that a real server returns: the check passes with the policy of the stacks and
-    refuses another one."""
+    """The fields that a real server returns: the check passes with the settings of the stacks
+    and refuses another policy and no limit."""
     async with live_redis("stream memory") as connection:
-        names = ("maxmemory", "maxmemory-policy")
-        previous = [_config_value(await connection.execute_command("CONFIG", "GET", name), name) for name in names]
-        try:
-            await connection.execute_command("CONFIG", "SET", "maxmemory", "64mb")
-            await connection.execute_command("CONFIG", "SET", "maxmemory-policy", REQUIRED_POLICY)
+        async with server_settings(connection, maxmemory="64mb", maxmemory_policy=REQUIRED_POLICY):
             await check_stream_memory(connection, deployed=True)
-            await connection.execute_command("CONFIG", "SET", "maxmemory-policy", "volatile-lru")
+        async with server_settings(connection, maxmemory="64mb", maxmemory_policy="volatile-lru"):
             with pytest.raises(StreamMemoryRefused, match="volatile-lru"):
                 await check_stream_memory(connection, deployed=True)
-        finally:
-            for name, value in zip(names, previous, strict=True):
-                await connection.execute_command("CONFIG", "SET", name, value)
+        async with server_settings(connection, maxmemory="0", maxmemory_policy=REQUIRED_POLICY):
+            with pytest.raises(StreamMemoryRefused, match="maxmemory 0"):
+                await check_stream_memory(connection, deployed=True)

@@ -123,6 +123,9 @@ SECRETS_WHEN_DEPLOYED = (
     # reads it, so a deployed environment needs one (Prometheus sends it as a bearer token).
     "PROMETHEUS_AUTH_TOKEN",
 )
+# Keelstone: the characters a REDIS_PASSWORD may hold where deployed (redis_password_characters of
+# copier.yml): REDIS_URL carries it unquoted, and the production Valkey refuses any other.
+REDIS_PASSWORD_CHARACTERS = "{{ redis_password_characters }}"
 # Keelstone: the processes of the application, named by the manifests in APP_PROCESS.
 AppProcess = Literal["api", "turn_worker"]
 # Keelstone: the secrets the turn worker receives (turn_worker_secrets of copier.yml; record 0006,
@@ -1183,6 +1186,12 @@ class Settings(BaseSettings):
             weak.append("DATA_ENCRYPTION_KEYS")
         if weak:
             raise ValueError(f"{', '.join(weak)} {WEAK_SECRET_RULE} in {self.ENVIRONMENT} (openssl rand -hex 32)")
+        redis_password = getattr(self, "REDIS_PASSWORD", None)
+        if redis_password and not re.fullmatch(f"[{REDIS_PASSWORD_CHARACTERS}]+", redis_password):
+            raise ValueError(
+                f"REDIS_PASSWORD may hold only the characters {REDIS_PASSWORD_CHARACTERS} in {self.ENVIRONMENT}: "
+                "REDIS_URL carries it unquoted (openssl rand -hex 32)"
+            )
         if self.DEBUG:
             raise ValueError(f"DEBUG must be false in {self.ENVIRONMENT}")
         if getattr(self, "RATE_LIMITS_DISABLED", False):

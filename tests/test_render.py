@@ -1584,19 +1584,28 @@ def test_every_process_with_the_settings_reaches_the_database_service(
             assert _environment(services[name]).get("POSTGRES_HOST") == "db", (stack, name)
 
 
+def _valkey_defaults() -> tuple[str, str]:
+    """The limit as Compose reads it and the policy, from the computed variables of copier.yml."""
+    megabytes = _template_default("valkey_maxmemory_mb")
+    assert "valkey_maxmemory_mb" in _template_default("valkey_maxmemory")
+    return f"${{VALKEY_MAXMEMORY:-{megabytes}mb}}", _template_default("valkey_eviction_policy")
+
+
 @pytest.mark.parametrize("stack", COMPOSE_STACKS)
 def test_valkey_runs_with_a_memory_limit_and_no_eviction(render: Render, stack: str) -> None:
-    """Record 0006, Memory: a full instance refuses new writes and evicts nothing, so sessions
-    and rate limit counters are kept; the limit is VALKEY_MAXMEMORY, default from copier.yml."""
+    """Record 0006, Memory: a full instance refuses new writes and evicts nothing; the limit is
+    VALKEY_MAXMEMORY and the policy noeviction, from copier.yml."""
     project = render(answers("defaults"))
     redis = yaml.safe_load((project / stack).read_text(encoding="utf-8"))["services"]["redis"]
-    command = " ".join(redis["command"])
-    limit = f"${{VALKEY_MAXMEMORY:-{_template_default('valkey_maxmemory_mb')}mb}}"
+    limit, policy = _valkey_defaults()
+    assert policy == "noeviction"
     if stack == "docker-compose.prod.yml":
+        command = " ".join(redis["command"])
         # Written to the configuration file with the password, not on the command line.
         assert "maxmemory %s" in command and f'"{limit}"' in command, command
-        assert "maxmemory-policy noeviction" in command, command
-        # Below the memory of the container, which also holds the process and its buffers.
+        assert f"maxmemory-policy {policy}" in command, command
+        # Below the memory of the container, which also holds the process, its buffers and the
+        # copy-on-write pages of the fork of an RDB snapshot.
         container = redis["deploy"]["resources"]["limits"]["memory"]
         assert int(_template_default("valkey_maxmemory_mb")) < int(container.removesuffix("M"))
     else:
@@ -1605,5 +1614,61 @@ def test_valkey_runs_with_a_memory_limit_and_no_eviction(render: Render, stack: 
             "--maxmemory",
             limit,
             "--maxmemory-policy",
-            "noeviction",
+            policy,
         ]
+    worker_policy = (project / "backend" / "app" / "services" / "stream_memory.py").read_text(
+        encoding="utf-8"
+    )
+    assert f'REQUIRED_POLICY = "{policy}"' in worker_policy
+
+
+@pytest.mark.parametrize(
+    ("password", "starts"),
+    [
+        ("0123abcdef" * 4, True),
+        ("Aa0._~-" * 5, True),
+        ("pass word" * 4, False),
+        ("a@b:c/d" * 5, False),
+        ("", False),
+    ],
+)
+def test_production_valkey_refuses_a_password_outside_the_safe_characters(
+    render: Render, tmp_path: Path, password: str, starts: bool
+) -> None:
+    """The start command of the production Valkey, run up to its configuration file: a password
+    outside redis_password_characters (copier.yml) stops it before the file is written."""
+    project = render(answers("defaults"))
+    redis = _production(project)["services"]["redis"]
+    script = redis["command"][2].replace("$$", "$")
+    script = script.split(" && chown ")[0]
+    secret, conf = tmp_path / "redis_password", tmp_path / "valkey.conf"
+    secret.write_text(password, encoding="utf-8")
+    script = script.replace("/run/secrets/redis_password", str(secret)).replace(
+        "/tmp/valkey.conf", str(conf)
+    )
+    result = subprocess.run(
+        ["sh", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    assert (result.returncode == 0) is starts, result.stderr
+    if starts:
+        limit, policy = _valkey_defaults()
+        default = limit.removeprefix("${VALKEY_MAXMEMORY:-").removesuffix("}")
+        lines = conf.read_text(encoding="utf-8").splitlines()
+        assert lines == [
+            f'requirepass "{password}"',
+            f"maxmemory {default}",
+            f"maxmemory-policy {policy}",
+        ]
+    else:
+        assert not conf.exists()
+        characters = _template_default("redis_password_characters")
+        assert f"REDIS_PASSWORD may hold only the characters {characters}" in result.stderr
+    # The settings refuse the same characters (REDIS_URL carries the password unquoted).
+    config = (project / "backend" / "app" / "core" / "config.py").read_text(encoding="utf-8")
+    assert (
+        f'REDIS_PASSWORD_CHARACTERS = "{_template_default("redis_password_characters")}"' in config
+    )

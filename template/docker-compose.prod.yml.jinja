@@ -304,13 +304,19 @@ services:
     # drops root. On the command line (`--requirepass`) it was visible in the process list and
     # in `docker inspect`. The health check reads it into REDISCLI_AUTH for the same reason.
     # The same file sets the memory limit (VALKEY_MAXMEMORY) and no eviction (record 0006,
-    # Memory): a full instance refuses new writes and keeps every key.
+    # Memory): a full instance refuses new writes and keeps every key. A password outside the
+    # characters of redis_password_characters (copier.yml) stops the start: the application puts
+    # it unquoted in its Redis URL.
     command:
       - sh
       - -c
       - >-
         umask 077 &&
-        printf 'requirepass "%s"\nmaxmemory %s\nmaxmemory-policy noeviction\n' "$$(cat /run/secrets/redis_password)" "${VALKEY_MAXMEMORY:-{{ valkey_maxmemory_mb }}mb}" > /tmp/valkey.conf &&
+        password="$$(cat /run/secrets/redis_password)" &&
+        case "$$password" in
+        ''|*[!{{ redis_password_characters }}]*) echo "REDIS_PASSWORD may hold only the characters {{ redis_password_characters }} (openssl rand -hex 32)" >&2; exit 1;;
+        esac &&
+        printf 'requirepass "%s"\nmaxmemory %s\nmaxmemory-policy {{ valkey_eviction_policy }}\n' "$$password" "{{ valkey_maxmemory }}" > /tmp/valkey.conf &&
         chown valkey:valkey /tmp/valkey.conf &&
         exec docker-entrypoint.sh valkey-server /tmp/valkey.conf
     secrets:

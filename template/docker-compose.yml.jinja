@@ -122,7 +122,7 @@ services:
     container_name: {{ project_slug }}_redis
     # Keelstone (record 0006, Memory): a memory limit and no eviction; a full instance refuses
     # new writes and keeps every key (docs/en/concepts/turn-worker.md, Valkey).
-    command: ["valkey-server", "--maxmemory", "${VALKEY_MAXMEMORY:-{{ valkey_maxmemory_mb }}mb}", "--maxmemory-policy", "noeviction"]
+    command: ["valkey-server", "--maxmemory", "{{ valkey_maxmemory }}", "--maxmemory-policy", "{{ valkey_eviction_policy }}"]
     # Port published on this machine only, for a backend run on the host
     ports:
       - "{{ local_bind_address }}:6379:6379"

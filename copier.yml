@@ -549,6 +549,28 @@ valkey_maxmemory_mb:
   # production container, which also holds the process and its client buffers.
   default: 192
 
+valkey_maxmemory:
+  type: str
+  when: false
+  # Single source of the memory limit of Valkey as the Compose stacks read it (interpolation).
+  default: "${VALKEY_MAXMEMORY:-{{ valkey_maxmemory_mb }}mb}"
+
+valkey_eviction_policy:
+  type: str
+  when: false
+  # Single source of the policy of the Compose stacks and of the one a deployed turn worker
+  # requires (app/services/stream_memory.py): a full instance refuses writes and evicts nothing.
+  default: noeviction
+
+redis_password_characters:
+  type: str
+  when: false
+  # Single source of the characters a REDIS_PASSWORD may hold: the settings put it unquoted in
+  # REDIS_URL and the production Valkey writes it in its configuration file, so only URL-safe
+  # characters (RFC 3986, unreserved), as `openssl rand -hex 32` gives. A regular expression
+  # class, read by the settings and the production Valkey command.
+  default: "A-Za-z0-9._~-"
+
 qdrant_health_check:
   type: str
   when: false

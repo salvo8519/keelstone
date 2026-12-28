@@ -6,8 +6,8 @@ its answer is in PostgreSQL. A policy that evicts would drop the keys of running
 subscribers would then resync, and the sessions and counters of the API with them.
 
 The turn worker reads the effective policy at start (``INFO memory``, which managed services
-answer where ``CONFIG GET`` is often disabled). A deployed worker refuses a policy that evicts;
-a missing or unreadable answer, a server without a limit and a development start only warn.
+answer where ``CONFIG GET`` is often disabled). A deployed worker refuses a policy that evicts
+and a server without a limit; a missing or unreadable answer and a development start only warn.
 """
 
 import logging
@@ -16,8 +16,8 @@ from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
 
-# The policy of the Compose stacks, and the one a deployed worker requires.
-REQUIRED_POLICY = "noeviction"
+# The policy of the Compose stacks, and the one a deployed worker requires (copier.yml).
+REQUIRED_POLICY = "{{ valkey_eviction_policy }}"
 
 
 class _Info(Protocol):
@@ -42,17 +42,32 @@ async def check_stream_memory(redis: _Info, *, deployed: bool) -> None:
         logger.warning("stream_memory_unknown", extra={"field": "maxmemory_policy"})
         return
     if policy != REQUIRED_POLICY:
-        if deployed:
-            raise StreamMemoryRefused(
-                f"the Redis of the turn events runs with maxmemory-policy {policy}: set "
-                f"{REQUIRED_POLICY} (docs/en/concepts/turn-worker.md, Valkey), or a full instance "
-                "evicts the keys of running turns, sessions and rate limit counters"
-            )
-        logger.warning("stream_memory_evicts", extra={"policy": policy})
+        _refuse_or_warn(
+            deployed,
+            "stream_memory_evicts",
+            policy,
+            f"the Redis of the turn events runs with maxmemory-policy {policy}: set {REQUIRED_POLICY}, "
+            "or a full instance evicts the keys of running turns, sessions and rate limit counters",
+        )
         return
     limit = memory.get("maxmemory")
     if limit is None:
         logger.warning("stream_memory_unknown", extra={"field": "maxmemory"})
     elif str(limit) == "0":
-        # No limit: the instance grows until the host or the container kills it.
-        logger.warning("stream_memory_unlimited", extra={"policy": policy})
+        # No limit: noeviction never applies, and the instance grows until the out-of-memory
+        # killer of the host or the container ends it, losing every key. Valkey's default.
+        _refuse_or_warn(
+            deployed,
+            "stream_memory_unlimited",
+            policy,
+            "the Redis of the turn events runs with maxmemory 0: set a memory limit, or it grows "
+            "until the out-of-memory killer ends it and every key is lost",
+        )
+
+
+def _refuse_or_warn(deployed: bool, event: str, policy: str, reason: str) -> None:
+    """A deployed worker logs the refusal and exits; a development worker warns."""
+    if deployed:
+        logger.error("stream_memory_refused", extra={"policy": policy, "event": event})
+        raise StreamMemoryRefused(f"{reason} (docs/en/concepts/turn-worker.md, Valkey)")
+    logger.warning(event, extra={"policy": policy})

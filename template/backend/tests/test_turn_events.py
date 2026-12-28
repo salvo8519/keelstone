@@ -743,6 +743,6 @@ async def test_an_end_whose_commit_failed_is_followed_by_the_sweep(
 )
 def test_the_configuration_reply_is_read_in_either_shape(reply: object) -> None:
     """redis-py 5.3.1 (the ARQ answer) returns CONFIG GET as a flat list."""
-    from tests.redis_server import _config_value
+    from tests.redis_server import config_value
 
-    assert _config_value(reply, "maxmemory-policy") == "noeviction"
+    assert config_value(reply, "maxmemory-policy") == "noeviction"
