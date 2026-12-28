@@ -1582,3 +1582,28 @@ def test_every_process_with_the_settings_reaches_the_database_service(
         assert "turn_worker" in with_settings and len(with_settings) > 2, stack
         for name in with_settings:
             assert _environment(services[name]).get("POSTGRES_HOST") == "db", (stack, name)
+
+
+@pytest.mark.parametrize("stack", COMPOSE_STACKS)
+def test_valkey_runs_with_a_memory_limit_and_no_eviction(render: Render, stack: str) -> None:
+    """Record 0006, Memory: a full instance refuses new writes and evicts nothing, so sessions
+    and rate limit counters are kept; the limit is VALKEY_MAXMEMORY, default from copier.yml."""
+    project = render(answers("defaults"))
+    redis = yaml.safe_load((project / stack).read_text(encoding="utf-8"))["services"]["redis"]
+    command = " ".join(redis["command"])
+    limit = f"${{VALKEY_MAXMEMORY:-{_template_default('valkey_maxmemory_mb')}mb}}"
+    if stack == "docker-compose.prod.yml":
+        # Written to the configuration file with the password, not on the command line.
+        assert "maxmemory %s" in command and f'"{limit}"' in command, command
+        assert "maxmemory-policy noeviction" in command, command
+        # Below the memory of the container, which also holds the process and its buffers.
+        container = redis["deploy"]["resources"]["limits"]["memory"]
+        assert int(_template_default("valkey_maxmemory_mb")) < int(container.removesuffix("M"))
+    else:
+        assert redis["command"] == [
+            "valkey-server",
+            "--maxmemory",
+            limit,
+            "--maxmemory-policy",
+            "noeviction",
+        ]

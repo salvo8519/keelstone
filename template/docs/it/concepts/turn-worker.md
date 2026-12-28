@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: e55e7d6e11fb
+source_hash: c0804cebc5f4
 ---
 # Worker dei turni
 
@@ -66,6 +66,31 @@ grazia. Per cambiare il budget, cambiate i due valori insieme in `docker-compose
   dell'API e più worker dei turni sono previsti dal progetto, non dai manifest predefiniti.
 - **PgBouncer.** `LISTEN` non funziona dietro PgBouncer in modalità transaction.
   L'interrogazione sì: un nuovo turno viene preso in carico entro un secondo.
+
+## Valkey
+
+Gli eventi di un turno sono uno Stream di Redis; Valkey contiene anche le sessioni e i contatori
+dei limiti di frequenza dell'API.
+
+- **Limite e politica.** Gli stack Compose eseguono Valkey con un limite di memoria
+  (`VALKEY_MAXMEMORY`, valore predefinito in `ENV_VARS.md`) e `maxmemory-policy noeviction`.
+- **Un'istanza piena** rifiuta le nuove scritture e non rimuove nulla. Sessioni e contatori
+  restano; un turno in esecuzione termina, e la sua risposta viene salvata in PostgreSQL, ma chi
+  lo segue perde la vista in diretta e ricarica la conversazione (`keelstone.resync`). Una
+  politica che rimuove chiavi cancellerebbe invece a caso le chiavi dei turni in esecuzione, le
+  sessioni e i contatori.
+- **Il controllo all'avvio.** Il worker legge `INFO memory`. Un worker in deploy rifiuta di
+  avviarsi con una politica diversa da `noeviction`; una risposta mancante o illeggibile e un
+  server senza limite vengono registrati come avvisi (`stream_memory_unknown`,
+  `stream_memory_unlimited`), e un worker in sviluppo dà solo un avviso (`stream_memory_evicts`).
+- **Kubernetes.** I manifest non eseguono Valkey: date all'istanza che gestite, o al servizio
+  gestito, un limite di memoria e `noeviction` (vedete il commento della ConfigMap).
+- **Dimensionamento.** Uno stream vive finché il suo turno è in esecuzione e per 15 minuti dopo
+  che termina o resta in attesa. La sua dimensione è circa il testo della risposta più qualche
+  centinaio di byte per evento (i suoi metadati), e un turno scrive al massimo 20 eventi di delta al secondo. Dimensionate il limite
+  per i turni di 15 minuti nel vostro picco, per la dimensione di uno stream tipico, più sessioni
+  e contatori, e tenetelo sotto la memoria del container. Misurate uno stream reale con
+  `MEMORY USAGE agent:{<organization>:turn:<turn>}:events` e l'istanza con `INFO memory`.
 
 ## Segreti
 

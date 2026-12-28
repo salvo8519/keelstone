@@ -541,6 +541,14 @@ qdrant_uid:
   # stack hands the storage volume to it before Qdrant starts.
   default: 1000
 
+valkey_maxmemory_mb:
+  type: int
+  when: false
+  # Single source of the default memory limit of Valkey in the Compose stacks (VALKEY_MAXMEMORY
+  # overrides it), with the noeviction policy (record 0006, Memory). Below the 256M of the
+  # production container, which also holds the process and its client buffers.
+  default: 192
+
 qdrant_health_check:
   type: str
   when: false

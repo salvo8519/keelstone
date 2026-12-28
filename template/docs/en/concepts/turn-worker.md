@@ -59,6 +59,30 @@ change the budget, change both together in `docker-compose.yml`, `docker-compose
 - **PgBouncer.** `LISTEN` does not work behind PgBouncer in transaction mode. The poll does: a
   new turn is claimed within one second.
 
+## Valkey
+
+The events of a turn are a Redis Stream; Valkey also holds the sessions and the rate limit
+counters of the API.
+
+- **Limit and policy.** The Compose stacks run Valkey with a memory limit (`VALKEY_MAXMEMORY`,
+  default in `ENV_VARS.md`) and `maxmemory-policy noeviction`.
+- **A full instance** refuses new writes and evicts nothing. Sessions and counters are kept; a
+  running turn completes, and its answer is stored in PostgreSQL, but its subscribers lose the
+  live view and reload the conversation (`keelstone.resync`). A policy that evicts would drop
+  the keys of running turns, sessions and counters at random instead.
+- **The start check.** The worker reads `INFO memory`. A deployed worker refuses to start with a
+  policy other than `noeviction`; a missing or unreadable answer and a server without a limit
+  are logged as warnings (`stream_memory_unknown`, `stream_memory_unlimited`), and a
+  development worker only warns (`stream_memory_evicts`).
+- **Kubernetes.** The manifests do not run Valkey: give the instance you run, or the managed
+  service, a memory limit and `noeviction` (see the comment of the ConfigMap).
+- **Sizing.** A stream lives while its turn runs and for 15 minutes after it ends or waits. Its
+  size is about the text of the answer plus a few hundred bytes per event (its metadata), and a turn writes at most 20
+  delta events a second. Size the limit for the turns of 15 minutes at your peak, times the
+  size of a typical stream, plus the sessions and counters, and keep it below the memory of the
+  container. Measure a real stream with `MEMORY USAGE agent:{<organization>:turn:<turn>}:events`
+  and the instance with `INFO memory`.
+
 ## Secrets
 
 The worker receives the database logins, Redis, the model, embedding and tool providers, the
