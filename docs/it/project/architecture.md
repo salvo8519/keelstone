@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: e3b0f30f56e2
+source_hash: 5b3d7edccc1c
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -67,8 +67,9 @@ turni, nel segmento che delega, e non attraversa alcuna coda.
 #### Il worker dei turni
 
 Nel template dalla #129: `app/worker/turn_worker.py` (`python -m app.worker.turn_worker`) e
-`app/services/turns.py`. Nessun framework gira ancora sul worker (`no_agent` fa fallire un
-turno preso in carico con `turn_failed`). Gira in ogni stack Compose e nei manifest Kubernetes
+`app/services/turns.py`. Il suo agente è quello del progetto (`app/agents/turn_agent.py`):
+Pydantic AI dalla #130; per gli altri framework `no_agent`, che fa fallire un turno preso in
+carico con `turn_failed`, fino alle loro slice. Gira in ogni stack Compose e nei manifest Kubernetes
 dalla #131 (`docs/it/concepts/turn-worker.md` di un progetto generato).
 
 - **Presa in carico.** `LISTEN` sul canale `keelstone_turns`, su una connessione del login
@@ -121,6 +122,22 @@ dalla #131 (`docs/it/concepts/turn-worker.md` di un progetto generato).
   Pydantic Deep viene dato un percorso per un archivio della cronologia (`messages.json`);
   alla versione fissata niente scrive quel file, e un test fallisce se una release inizia a
   farlo.
+- **Pydantic AI sul worker.** `app/agents/turn_agent.py` esegue l'assistente per un segmento.
+  Gli eventi sono quelli di `pydantic_ai.ui.ag_ui.AGUIEventStream`; `TurnEventStream` ne
+  cambia solo i bordi: il run inizia con l'evento del segmento, e non scrive né `RUN_FINISHED`
+  né `RUN_ERROR`, che sono la scrittura terminale del worker. Il `RUN_ERROR` della libreria
+  porta il testo dell'eccezione; qui l'errore viene sollevato al worker una volta chiusi i
+  messaggi aperti, e il turno finisce con un codice. Il prompt e la cronologia sono i messaggi
+  completi della conversazione, letti attraverso le sessioni del segmento; il modello, il
+  livello di ragionamento, le knowledge base e la lingua sono quelli di `TurnOptions`, e
+  l'agente dice al worker quale modello ha girato (`ran_model`), salvato sul messaggio. Uno
+  strumento legge e scrive PostgreSQL solo attraverso `ctx.deps.sessions`, che finiscono con
+  il segmento, quindi uno strumento di un turno scaduto non scrive nulla; uno strumento che
+  apre una connessione propria è fuori da questa garanzia, ed è per questo che la capacità di
+  memoria, i toolset MCP e la deep research (oggi non generati) non vengono dati a un turno.
+  `ask_user` risponde che non si può chiedere a nessuno fino alle attese durevoli.
+  L'aspettativa salvata degli eventi è `tests/data/pydantic_ai_turn_events.json`. La route
+  WebSocket esegue ancora i propri turni finché non ammette quelli durevoli (#132).
 - **Consumo.** Le chiamate al modello di un segmento sono misurate sotto l'id del turno e
   scritte prima della scrittura terminale, quelle ancora in corso stimate. La misurazione del
   turno poi si chiude: una chiamata riportata da un agente abbandonato non viene scritta una
@@ -206,7 +223,7 @@ tabella. Diventano errori quando esiste il test del contratto dei livelli della 
 | Passi di conservazione | `app/services/usage_metering.py` (`maintain` `:372`, `_retain` `:437`: partizioni dei consumi, totali giornalieri, sessioni concluse, conversazioni di lineage di chiavi concluse), `app/services/outbox.py` (potatura), `app/services/account_deletion.py` (purge), `app/worker/tasks/storage_tasks.py` (pulizia dello storage), `app/services/rag/stale_jobs.py` (job rimasti a metà) | Tabella di lease `retention_runs`, chiusa | `tests/test_usage_postgres.py`, `test_pruning_counts_the_retention_from_when_an_event_finished`, `tests/test_rag_stale_jobs_postgres.py`, `tests/test_account_deletion_postgres.py` |
 | Registrazione dei task e limiti | Un modulo per famiglia di task sotto `app/worker/tasks/`, ciascuno scritto tre volte (Taskiq, Celery, ARQ); pianificazioni in `app/worker/tasks/schedules.py` (Taskiq), `app/worker/celery_app.py:53` (`beat_schedule`), `app/worker/arq_app.py` (`functions`, `cron_jobs`); limiti in `app/worker/limits.py` | Nessuno | `tests/test_worker_taskiq.py`, `tests/test_task_dispatch.py`, `tests/test_rag_time_limits.py`, `tests/test_schedule_timezone.py` |
 | Misura dei consumi | `app/services/usage_metering.py` (conteggio per turno e per chiamata, scritture in sessioni di sistema), `app/agents/usage.py`, `app/repositories/usage_events.py`, `app/services/usage_report.py`, `app/services/usage_limits.py` (budget e quota dei nuovi turni, avvii dei turni, avvisi sul budget) | `usage_events`, `usage_daily`, `turn_starts`, `budget_warnings` in sola lettura per il login applicativo | `tests/test_usage_postgres.py`, `tests/test_usage_reads_postgres.py`, `tests/test_budget_warnings_postgres.py` |
-| Turni dell'agente e loro eventi (pianificato: blocco F, decision record 0006) | Oggi `app/services/agent_session.py` e `app/api/routes/v1/agent.py` eseguono un turno dentro l'handler del WebSocket. Nel template: il registro degli eventi (`app/services/turn_events.py`, #128) e il worker dei turni (`app/worker/turn_worker.py`, `app/services/turns.py`, #129: presa in carico, lease, scansione, budget di tempo, il principal di ogni turno; #130: un run per segmento, la risposta salvata con ragionamento e chiamate agli strumenti, consumo misurato sotto l'id del turno), ancora senza alcun framework. Pianificato: un servizio dei turni che ammette, annulla e risponde; i framework sul worker; WebSocket e SSE come sottoscrittori | Nel template da `k0050` (#126): `agent_turns` in sola lettura per il login applicativo, `agent_turn_data` chiusa, `messages.turn_id` e `messages.status` (i messaggi incompleti restano fuori dalla cronologia inviata al modello), stati, transizioni e codici di errore in `app/core/turns.py`, le scritture con fencing in `app/repositories/agent_turn.py`. Da `k0051` (#127): la funzione definer `app_security.admit_turn` (`app/db/tenancy.py`) contiene la regola di budget e quota e ammette un turno nella transazione del suo prompt; `app/services/usage_limits.py` legge i limiti e la chiama | `tests/test_agent_turns_postgres.py`, `tests/test_turn_admission_postgres.py`, `tests/test_turn_events.py`, `tests/test_turn_worker_postgres.py` e i test dei turni di `tests/test_segregation_postgres.py`; poi i test indicati dalle slice del decision record 0006 |
+| Turni dell'agente e loro eventi (pianificato: blocco F, decision record 0006) | Oggi `app/services/agent_session.py` e `app/api/routes/v1/agent.py` eseguono un turno dentro l'handler del WebSocket. Nel template: il registro degli eventi (`app/services/turn_events.py`, #128) e il worker dei turni (`app/worker/turn_worker.py`, `app/services/turns.py`, #129: presa in carico, lease, scansione, budget di tempo, il principal di ogni turno; #130: un run per segmento, la risposta salvata con ragionamento e chiamate agli strumenti, consumo misurato sotto l'id del turno, Pydantic AI come primo framework), gli altri framework non ancora sul worker. Pianificato: un servizio dei turni che ammette, annulla e risponde; i framework sul worker; WebSocket e SSE come sottoscrittori | Nel template da `k0050` (#126): `agent_turns` in sola lettura per il login applicativo, `agent_turn_data` chiusa, `messages.turn_id` e `messages.status` (i messaggi incompleti restano fuori dalla cronologia inviata al modello), stati, transizioni e codici di errore in `app/core/turns.py`, le scritture con fencing in `app/repositories/agent_turn.py`. Da `k0051` (#127): la funzione definer `app_security.admit_turn` (`app/db/tenancy.py`) contiene la regola di budget e quota e ammette un turno nella transazione del suo prompt; `app/services/usage_limits.py` legge i limiti e la chiama | `tests/test_agent_turns_postgres.py`, `tests/test_turn_admission_postgres.py`, `tests/test_turn_events.py`, `tests/test_turn_worker_postgres.py` e i test dei turni di `tests/test_segregation_postgres.py`; poi i test indicati dalle slice del decision record 0006 |
 | Riservatezza dei log | `app/core/log_privacy.py`, `app/core/logging.py` (oscuramento, record JSON), `app/core/telemetry_context.py`, `app/core/audit.py`, `app/worker/telemetry.py` | Tabella di audit in sola aggiunta | `tests/test_log_trap.py`, `tests/test_file_names_out_of_logs.py`, `tests/test_audit_secrets.py`, `tests/test_model_repr.py` |
 | Impostazioni | `app/core/config.py` (96 impostazioni nel render predefinito), `app/core/secret_rules.py`, `.env.example`, decision record 0005 | Nessuno | `tests/test_settings.py`, `tests/test_production_settings.py` |
 

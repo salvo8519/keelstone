@@ -235,6 +235,37 @@ def test_pydantic_deep_keeps_its_history_tests(render: Render) -> None:
     assert not (render(answers("defaults")) / test_file).exists()
 
 
+TURN_AGENT_TESTS = (
+    "test_recorded_responses_become_the_expected_events_the_stored_answer_and_its_usage",
+    "test_a_failed_segment_stores_an_incomplete_message_that_the_next_turn_does_not_send",
+    "test_a_tool_of_a_turn_that_timed_out_writes_nothing",
+    "test_a_whole_pydantic_ai_turn_leaves_no_content_in_its_logs_or_its_spans",
+)
+
+
+@pytest.mark.parametrize(
+    "framework", ["pydantic_ai", "langgraph", "langchain", "deepagents", "pydantic_deep"]
+)
+def test_the_agent_of_the_turn_worker_follows_the_framework(render: Render, framework: str) -> None:
+    """Every answer renders the module the turn worker takes its agent from, and it compiles:
+    the Pydantic AI adapter with its tests and their stored expectation (#130), the agent that
+    fails a turn for the frameworks that have not moved to the worker, without those tests."""
+    backend = render({**answers("defaults"), "ai_framework": framework}) / "backend"
+    module = backend / "app" / "agents" / "turn_agent.py"
+    py_compile.compile(str(module), doraise=True)
+    source = module.read_text(encoding="utf-8")
+    tests = backend / "tests" / "test_turn_agent_postgres.py"
+    expectation = backend / "tests" / "data" / "pydantic_ai_turn_events.json"
+    if framework == "pydantic_ai":
+        assert "class TurnEventStream(AGUIEventStream" in source and "no_agent" not in source
+        written = tests.read_text(encoding="utf-8")
+        assert [name for name in TURN_AGENT_TESTS if f"def {name}(" not in written] == []
+        assert json.loads(expectation.read_text(encoding="utf-8"))[0]["type"] == "RUN_STARTED"
+    else:
+        assert "import no_agent as turn_agent" in source and "AGUIEventStream" not in source
+        assert not tests.exists() and not expectation.parent.exists()
+
+
 @pytest.mark.parametrize(
     ("case", "present", "absent"),
     [

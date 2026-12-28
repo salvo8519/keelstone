@@ -487,6 +487,13 @@ if not use_pydantic_deep:
     remove_file(os.path.join(backend_app, "repositories", "project.py"))
 
 backend_tests = os.path.join(os.getcwd(), "backend", "tests")
+if not use_pydantic_ai:
+    # Keelstone (0006, #130): the tests of the framework that runs on the turn worker.
+    remove_file(os.path.join(backend_tests, "test_turn_agent_postgres.py"))
+    remove_file(os.path.join(backend_tests, "data", "pydantic_ai_turn_events.json"))
+    test_data = os.path.join(backend_tests, "data")
+    if os.path.isdir(test_data) and not os.listdir(test_data):
+        remove_dir(test_data)
 if not enable_redis:
     remove_file(os.path.join(backend_tests, "test_clients.py"))
 if not use_postgresql:

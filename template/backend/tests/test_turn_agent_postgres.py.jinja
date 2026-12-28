@@ -1,0 +1,289 @@
+{%- if use_pydantic_ai %}
+"""Pydantic AI on the turn worker, against a real PostgreSQL and a live Redis (Keelstone, #130).
+
+The worker runs the agent of the project (``app/agents/turn_agent.py``) on recorded model
+responses: no network. The acceptance criteria of slice 5 of decision record 0006: the AG-UI
+events of a segment against a stored expectation, the stored answer, the usage, a failed
+segment, a tool of a turn that timed out, and the log trap over whole turns.
+"""
+
+import asyncio
+import io
+import json
+import logging
+import uuid
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from opentelemetry import trace
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.exceptions import RunCancelled
+from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models.function import AgentInfo, DeltaThinkingPart, DeltaToolCall, FunctionModel
+
+from app.agents import assistant as assistant_module
+from app.agents.assistant import AssistantAgent, Deps
+from app.agents.telemetry import instrument_agents
+from app.agents.turn_agent import turn_agent
+from app.agents.usage import metered
+from app.core import telemetry_context
+from app.core.config import settings
+from app.core.logging import _AppHandler, setup_logging
+from app.core.turns import segment_run_id, turn_metadata
+from app.services import usage_metering
+from app.worker.turn_worker import project_agent
+from tests import test_turn_worker_postgres as worker_tests
+from tests.postgres import insert_row
+from tests.test_turn_worker_postgres import Stage, outcome, until
+from tests.tracing import global_spans
+
+pytestmark = pytest.mark.anyio
+# The fixture of the worker tests (its schema, its Redis, its worker), found here by its name.
+stage = worker_tests.stage
+
+EXPECTED_EVENTS = Path(__file__).parent / "data" / "pydantic_ai_turn_events.json"
+SOURCES = "returns-policy.md: returns are accepted within 30 days"
+CUT = "The answer was cut he"
+
+
+def thought(content: str) -> dict[int, DeltaThinkingPart]:
+    return {0: DeltaThinkingPart(content=content)}
+
+
+def search(query: str) -> dict[int, DeltaToolCall]:
+    arguments = json.dumps({"query": query})
+    return {1: DeltaToolCall(name="search_documents", json_args=arguments, tool_call_id="call_1")}
+
+
+class Recorded:
+    """A model that answers each of its calls with the next recorded response: text deltas,
+    thinking, tool calls, or an error raised where it is. ``requests`` is what it was sent."""
+
+    def __init__(self, *responses: list[Any]) -> None:
+        self.responses = list(responses)
+        self.requests: list[list[ModelMessage]] = []
+
+    async def stream(self, messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[Any]:
+        self.requests.append(messages)
+        for item in self.responses.pop(0):
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    def sent(self, call: int) -> list[str]:
+        """The prompts and answers the model was sent with its ``call``-th request, in order."""
+        parts = [part for message in self.requests[call] for part in message.parts]
+        return [part.content for part in parts if part.part_kind in ("user-prompt", "text")]
+
+
+@pytest.fixture
+def recorded(stage: Stage, monkeypatch: pytest.MonkeyPatch) -> Iterator[Recorded]:
+    """The assistant on a recorded model, metered as the project's models are (its usage written
+    to the schema of the test), and on a knowledge base that answers ``SOURCES``."""
+    model = Recorded()
+
+    async def sources(**search_arguments: Any) -> str:
+        return SOURCES
+
+    monkeypatch.setattr(assistant_module, "_build_model", lambda name: metered(FunctionModel(stream_function=model.stream)))
+    monkeypatch.setattr(assistant_module, "search_knowledge_base", sources)
+    with stage.metering():
+        yield model
+
+
+def canonical(events: list[dict[str, Any]], turn: uuid.UUID, segment: int, conversation: uuid.UUID) -> list[dict[str, Any]]:
+    """The events of a segment without what changes from one run to the next: the ids are named
+    (the turn's are checked first), the timestamps dropped, and the deltas of one part joined,
+    since batching splits them by the clock."""
+    named = {
+        str(conversation): "the conversation",
+        str(turn): "the turn",
+        segment_run_id(turn, segment): "the run of the segment",
+        segment_run_id(turn, segment - 1): "the run of the segment before",
+    }
+    result: list[dict[str, Any]] = []
+    for event in events:
+        event = {key: value for key, value in event.items() if key != "timestamp"}
+        assert event.pop("metadata") == turn_metadata(turn, segment), event
+        for key in ("messageId", "parentMessageId", "threadId", "runId", "parentRunId"):
+            if key in event:
+                event[key] = named.setdefault(event[key], f"message {len(named) - 3}")
+        last = result[-1] if result else {}
+        if "delta" in event and {**last, "delta": event["delta"]} == event:
+            last["delta"] += event["delta"]
+        else:
+            result.append(event)
+    return result
+
+
+async def test_recorded_responses_become_the_expected_events_the_stored_answer_and_its_usage(
+    stage: Stage, recorded: Recorded
+) -> None:
+    """A continuation (segment 1), so the run names the run before it. The stored message is the
+    text of the stream, with the model that ran, its thinking and its tool call, whose result is
+    the sources; each model call is metered under the turn, once."""
+    user, organization = await stage.member("a")
+    turn = await stage.prompt(organization, user, content="How long do I have to return an order?")
+    await stage.waited(turn, ran=1)
+    recorded.responses += [
+        [thought("The policy is in the knowledge base."), "Let me check. ", search("returns")],
+        ["You have ", "30 days."],
+    ]
+    async with stage.running(stage.worker(project_agent())):
+        done = await stage.ended(turn)
+    await usage_metering.finish_writes()
+
+    assert outcome(done) == ("completed", None) and done.segment == 1
+    events = await stage.events(turn)
+    actual = canonical(events, turn, 1, done.conversation_id)
+    expected = json.loads(EXPECTED_EVENTS.read_text(encoding="utf-8"))
+    assert actual == expected, f"the events of the segment changed:\n{json.dumps(actual, indent=2)}"
+    assert events[0]["parentRunId"] == segment_run_id(turn, 0) and events[-1]["type"] == "RUN_FINISHED"
+
+    text = "".join(event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT")
+    rows = await stage.sql("SELECT id, content, thinking, model_name, status FROM messages WHERE turn_id = :t", t=turn)
+    assert [tuple(row)[1:] for row in rows] == [
+        (text, "The policy is in the knowledge base.", settings.AI_MODEL, "complete")
+    ]
+    assert text == "Let me check. You have 30 days."
+    tools = await stage.sql("SELECT tool_name, args, result, status FROM tool_calls WHERE message_id = :m", m=rows[0].id)
+    assert [tuple(row) for row in tools] == [("search_documents", {"query": "returns"}, SOURCES, "completed")]
+    assert recorded.sent(0) == ["How long do I have to return an order?"]
+    assert len(await stage.usage(turn)) == 2, "one row for each model call"
+    assert await stage.sql("SELECT turn_id FROM turn_starts") == [(turn,)], "one turn start for both segments"
+
+
+@pytest.mark.parametrize("error", [RuntimeError, RunCancelled], ids=["error", "cancelled by the application"])
+async def test_a_failed_segment_stores_an_incomplete_message_that_the_next_turn_does_not_send(
+    stage: Stage, recorded: Recorded, error: type[Exception]
+) -> None:
+    """A run the application cancels (``ctx.cancel()``) fails too: the library would end it as a
+    success, and its cut text would be stored as a complete answer."""
+    user, organization = await stage.member("a")
+    secret = f"provider-detail-{uuid.uuid4().hex}"
+    recorded.responses += [[CUT, error(secret)], ["The whole answer."]]
+    failed = await stage.prompt(organization, user, content="first question")
+    conversation = (await stage.state(failed)).conversation_id
+    async with stage.running(stage.worker(project_agent())):
+        assert outcome(await stage.ended(failed)) == ("failed", "turn_failed")
+        events = await stage.events(failed)
+        second = await stage.prompt(organization, user, conversation, content="second question")
+        assert outcome(await stage.ended(second)) == ("completed", None)
+
+    assert await stage.messages(failed) == [("assistant", CUT, "incomplete")]
+    # The end is the worker's, with the code of the turn: the text of the error is in no event.
+    assert events[-1] == {**events[-1], "type": "RUN_ERROR", "message": "turn_failed", "code": "turn_failed"}
+    assert [event["type"] for event in events].count("RUN_ERROR") == 1 and secret not in json.dumps(events)
+    assert "TEXT_MESSAGE_END" in [event["type"] for event in events], "what was open is closed"
+    # The next turn of the conversation: both prompts, and nothing of the cut answer.
+    assert recorded.sent(1) == ["first question", "second question"]
+    assert await stage.messages(second) == [("assistant", "The whole answer.", "complete")]
+
+
+async def test_a_tool_of_a_turn_that_timed_out_writes_nothing(
+    stage: Stage, recorded: Recorded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The constraint of the adapter (security reviews of #145): a tool writes to PostgreSQL only
+    through ``ctx.deps.sessions``, which end with the segment. A tool still running at the time
+    budget, which ignores its cancellation, commits nothing then or later."""
+    user, organization = await stage.member("a")
+    turn = await stage.prompt(organization, user)
+    conversation = (await stage.state(turn)).conversation_id
+    writing, release = asyncio.Event(), asyncio.Event()
+    refused: list[str] = []
+    register = AssistantAgent._register_tools
+
+    def with_a_writing_tool(self: AssistantAgent, agent: Agent[Deps, str]) -> None:
+        register(self, agent)
+
+        @agent.tool
+        async def write_note(ctx: RunContext[Deps]) -> str:
+            """Write a note in the conversation."""
+            assert ctx.deps.sessions is not None
+            try:
+                async with ctx.deps.sessions() as db:
+                    await insert_row(db, "messages", conversation_id=conversation, role="assistant", content="a note")
+                    writing.set()
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        await release.wait()  # swallows the cancellation and goes on
+                    await db.commit()
+            except Exception:
+                refused.append("commit")
+            try:
+                async with ctx.deps.sessions() as db:
+                    await insert_row(db, "messages", conversation_id=conversation, role="assistant", content="a note")
+            except Exception:
+                refused.append("new session")
+            return "noted"
+
+    monkeypatch.setattr(AssistantAgent, "_register_tools", with_a_writing_tool)
+    recorded.responses += [[{0: DeltaToolCall(name="write_note", json_args="{}", tool_call_id="call_1")}]]
+    worker = stage.worker(project_agent(), time_budget=1.0, cancel_grace=0.1)
+    async with stage.running(worker):
+        await until(writing.is_set)
+        assert outcome(await stage.ended(turn)) == ("failed", "turn_timeout")
+        release.set()
+        await until(lambda: worker.idle)
+
+    assert refused == ["commit", "new session"]
+    assert await stage.sql("SELECT count(*) FROM messages WHERE content = 'a note'") == [(0,)]
+
+
+async def test_a_whole_pydantic_ai_turn_leaves_no_content_in_its_logs_or_its_spans(
+    stage: Stage, recorded: Recorded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The log trap over whole turns of the framework (threat model of 0006): the prompt, the
+    thinking, the answer, the arguments and the result of a tool, and the text of an error are
+    in no log line, at any level, and in no span, the model's and the tools' included."""
+    canary = {name: f"canary-{name}-{uuid.uuid4().hex}" for name in ("prompt", "thinking", "text", "query", "error")}
+    result = f"canary-result-{uuid.uuid4().hex}"
+
+    async def sources(**search_arguments: Any) -> str:
+        return result
+
+    monkeypatch.setattr(assistant_module, "search_knowledge_base", sources)
+    recorded.responses += [
+        [thought(canary["thinking"]), canary["text"], search(canary["query"])],
+        ["done"],
+        [canary["text"], RuntimeError(canary["error"])],
+    ]
+    user, organization = await stage.member("a")
+    spans = global_spans()
+    monkeypatch.setattr(Agent, "_instrument_default", Agent._instrument_default)  # restored after the test
+    instrument_agents(trace.get_tracer_provider())  # type: ignore[arg-type]
+    setup_logging(level="DEBUG", fmt="json")
+    written = io.StringIO()
+    next(h for h in logging.getLogger().handlers if isinstance(h, _AppHandler)).setStream(written)
+    try:
+        async with stage.running(stage.worker(project_agent())):
+            completed = await stage.prompt(organization, user, content=canary["prompt"])
+            assert outcome(await stage.ended(completed)) == ("completed", None)
+            failed = await stage.prompt(organization, user, content=canary["prompt"])
+            assert outcome(await stage.ended(failed)) == ("failed", "turn_failed")
+        await usage_metering.finish_writes()
+    finally:
+        setup_logging()
+
+    stored = await stage.sql("SELECT content, thinking FROM messages WHERE turn_id = :t", t=completed)
+    assert [tuple(row) for row in stored] == [(canary["text"] + "done", canary["thinking"])], "the content was there"
+    logs = written.getvalue()
+    for line in ("turn_claimed", "turn_ended", "turn_agent_failed"):
+        assert line in logs, f"{line} was not logged: the trap would pass vacuously"
+    finished = spans.get_finished_spans()
+    names = {span.name for span in finished}
+    assert telemetry_context.TURN_SPAN in names and any(name.startswith("chat ") for name in names), names
+    assert any(name.startswith("execute_tool") or "tool" in name for name in names), names
+    traces = "".join(span.to_json() for span in finished)
+    leaked = [name for name, value in {**canary, "result": result}.items() if value in logs or value in traces]
+    assert leaked == [], f"content of a turn in its logs or spans: {leaked}"
+
+
+async def test_the_agent_of_the_project_is_the_pydantic_ai_agent() -> None:
+    assert project_agent() is turn_agent
+{%- else %}
+"""Pydantic AI on the turn worker - not configured (another AI framework)."""
+{%- endif %}

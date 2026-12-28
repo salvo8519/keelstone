@@ -33,8 +33,9 @@ It is independent of the task backend (Taskiq, Celery, ARQ) and started as its o
   again: a worker that dies leaves a lease that expires, and the sweep ends the turn.
 - **Shutdown.** A termination signal stops the claims; the turns that run finish.
 
-No framework runs on the worker yet: each moves to it in a slice of its own, and replaces
-``no_agent``. Logs and spans carry the turn, the attempt, the segment and codes, never content.
+The agent of the process is the project's (``app/agents/turn_agent.py``): its framework once
+that framework's slice of block F is merged, ``no_agent`` until then. Logs and spans carry the
+turn, the attempt, the segment and codes, never content.
 """
 
 import asyncio
@@ -46,6 +47,7 @@ import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -150,6 +152,8 @@ class TurnContext:
     budget_seconds: float  # what is left of the turn's time budget
     sessions: SessionFactory  # of the application login, as the principal of the turn, for this segment
     options: TurnOptions = field(default_factory=TurnOptions)  # what the turn was admitted with
+    # The agent tells the worker the model it ran, stored on the message of the turn.
+    ran_model: Callable[[str], None] = field(default=lambda name: None, repr=False, compare=False)
 
     @property
     def run_id(self) -> str:
@@ -172,9 +176,18 @@ TurnAgent = Callable[[TurnContext], AsyncGenerator[BaseEvent]]
 
 
 async def no_agent(turn: TurnContext) -> AsyncGenerator[BaseEvent]:
-    """Until a framework runs on the worker, a turn claimed by it fails with ``turn_failed``."""
-    raise RuntimeError("no agent framework runs on the turn worker yet")
+    """Until the framework of the project runs on the worker, a turn claimed by it fails with
+    ``turn_failed``."""
+    raise RuntimeError("the agent framework of this project does not run on the turn worker yet")
     yield  # an async generator, as every agent is
+
+
+def project_agent() -> TurnAgent:
+    """The agent of the project. Imported when the process starts, not with this module, which
+    that module imports."""
+    from app.agents.turn_agent import turn_agent
+
+    return turn_agent
 
 
 class TurnWorker:
@@ -337,9 +350,11 @@ class TurnWorker:
             # Never run with other options than those admitted (another model, another effort).
             logger.error("turn_options_invalid", extra={"turn_id": str(turn.id), "attempt": turn.attempt})
             return TurnStatus.FAILED, TurnErrorCode.TURN_FAILED
-        answer.model_name = options.model or settings.AI_MODEL
         sessions = SegmentSessions(self.requests)
-        context = TurnContext(turn.id, turn.organization_id, turn.conversation_id, turn.segment, left, sessions, options)
+        context = TurnContext(
+            turn.id, turn.organization_id, turn.conversation_id, turn.segment, left, sessions, options,
+            ran_model=partial(setattr, answer, "model_name"),
+        )
         with telemetry_context.agent_turn(str(turn.id), options.trace_context):
             telemetry_context.bind(
                 organization_id=turn.organization_id, conversation_id=turn.conversation_id, user_id=turn.user_id
@@ -433,7 +448,7 @@ class TurnWorker:
 
 
 async def serve(
-    agent: TurnAgent = no_agent, listen_dsn: Callable[[], str] = application_dsn, **limits: Any
+    agent: TurnAgent | None = None, listen_dsn: Callable[[], str] = application_dsn, **limits: Any
 ) -> None:
     """The process: its event loop keeps the database pools, and a termination signal stops it.
     It listens with the application login: ``LISTEN`` needs no right of the owner. ``limits``
@@ -459,7 +474,7 @@ async def serve(
         # use the pool of the process, and each is logged with its reason.
         async with worker_sessions() as housekeeping:
             worker = TurnWorker(
-                agent=agent,
+                agent=agent or project_agent(),
                 redis=redis,
                 housekeeping=housekeeping,
                 system=lambda: system_session("turn worker: principal and end of a turn"),

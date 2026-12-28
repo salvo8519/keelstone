@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: 52ec5c02fd81
+source_hash: d4961225e98b
 ---
 # Worker dei turni
 
@@ -97,6 +97,25 @@ segreti dei client OAuth e del single sign-on (`OIDC_PROVIDERS`).
 
 `backend/tests/test_turn_worker_deployment.py` confronta ogni manifest con la lista, e le
 impostazioni lette dal codice del worker con la lista.
+
+## L'agente
+
+Il worker esegue l'agente del progetto, `app/agents/turn_agent.py`.
+
+- **Pydantic AI** gira sul worker. I suoi eventi sono eventi AG-UI, un run per ogni segmento di
+  un turno; il prompt e la cronologia sono i messaggi completi della conversazione. Un turno
+  che fallisce finisce con un codice (`turn_failed`, `turn_timeout`): il testo di un errore non
+  viene mai scritto nello stream.
+- **Gli altri framework** non girano ancora sul worker: un progetto generato con uno di essi
+  tiene i suoi turni nell'handler del WebSocket, e un turno preso in carico dal worker
+  fallisce con `turn_failed`.
+- **Strumenti e database.** Uno strumento dell'agente legge e scrive PostgreSQL solo attraverso
+  `ctx.deps.sessions`, le sessioni del segmento. Il worker le chiude con il segmento, quindi
+  uno strumento di un turno scaduto o fermato non scrive nulla. Uno strumento che apre una
+  connessione propria è fuori da questa garanzia: non scriverne.
+- **Non ancora.** Dal worker l'agente non può fare una domanda all'utente, e non legge gli
+  allegati di un prompt. La route WebSocket esegue ancora i propri turni finché non ammette
+  quelli durevoli.
 
 ## Messaggi incompleti
 

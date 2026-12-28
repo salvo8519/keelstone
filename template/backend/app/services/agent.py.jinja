@@ -50,7 +50,7 @@ from app.schemas.conversation import (
     ToolCallComplete,
     ToolCallCreate,
 )
-from app.db.session import get_db_context
+from app.db.session import SessionFactory, get_db_context
 {%- endif %}
 {%- if enable_teams and enable_rag %}
 from app.services.knowledge_base import KnowledgeBaseService, stored_knowledge_base_ids
@@ -724,7 +724,7 @@ HISTORY_REPLAY_LIMIT = 100
 
 
 async def load_conversation_history(
-    conversation_id: str, *, current_prompt: str
+    conversation_id: str, *, current_prompt: str | None = None, sessions: SessionFactory | None = None
 ) -> list[dict[str, str]]:
     """A stored conversation's user and assistant messages, oldest first, to resume it.
 
@@ -734,11 +734,13 @@ async def load_conversation_history(
     ``persist_user_turn`` has already stored ``current_prompt`` as the last
     message - it is this turn's prompt, so it is left out rather than sent twice.
     Keelstone (decision record 0006): an incomplete message, the text of a failed or stopped
-    turn, is left out (``complete_only``), so no cut text reaches a prompt.
+    turn, is left out (``complete_only``), so no cut text reaches a prompt. A durable turn reads
+    through the sessions of its segment (``sessions``) and names no prompt: the last message is
+    its prompt, which its agent takes from the history (app/agents/turn_agent.py).
 
     The caller has already checked the user may access the conversation.
     """
-    async with get_db_context() as db:
+    async with (sessions or get_db_context)() as db:
         conv_service = get_conversation_service(db)
         _, total = await conv_service.list_messages(UUID(conversation_id), limit=1, complete_only=True)
         messages, _ = await conv_service.list_messages(
@@ -812,6 +814,7 @@ async def resolve_kb_collections(
 {%- endif %}
     override_kb_ids: list[str] | None = None,
     organization_id: str | None = None,
+    sessions: SessionFactory | None = None,
 ) -> list[str]:
     """Return active KB collection names for the conversation.
 
@@ -823,7 +826,8 @@ async def resolve_kb_collections(
 
     Keelstone: it also sets the reader of the turn (app/services/rag/tenancy.py), so the
     vector store returns only vectors of the user, of an organization they still belong to,
-    and of the application, whichever collection the tools search.
+    and of the application, whichever collection the tools search. A durable turn reads through
+    the sessions of its segment (``sessions``).
     """
 {%- if websocket_auth_jwt %}
     reader_id = user_id
@@ -831,7 +835,7 @@ async def resolve_kb_collections(
     reader_id = None
 {%- endif %}
     org_uuid = UUID(organization_id) if organization_id else None
-    async with get_db_context() as db:
+    async with (sessions or get_db_context)() as db:
         kb_service = KnowledgeBaseService(db)
         set_reader(await kb_service.reader(reader_id, org_uuid))
         if override_kb_ids is not None:

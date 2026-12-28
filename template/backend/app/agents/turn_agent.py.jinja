@@ -1,0 +1,126 @@
+{%- if use_pydantic_ai %}
+"""Pydantic AI on the turn worker (Keelstone, decision record 0006).
+
+``turn_agent`` is the agent the turn worker runs (app/worker/turn_worker.py): it runs the
+assistant (app/agents/assistant.py) for one segment of a turn and yields its AG-UI events.
+
+- **Events.** ``pydantic_ai.ui.ag_ui.AGUIEventStream`` translates the events of the library, so
+  no translation is written here. ``TurnEventStream`` changes its edges only: the run starts
+  with the event of the segment (its run, the run before it); it writes no ``RUN_FINISHED`` and
+  no ``RUN_ERROR``, which are the worker's terminal write. The library's ``RUN_ERROR`` carries
+  the text of the exception, which can hold a provider's answer or a prompt: here the error is
+  raised to the worker after the events that close what was open, and the turn ends with a
+  code.
+- **The prompt and the history** are read from PostgreSQL through the sessions of the segment:
+  the complete messages of the conversation, the last of which is the prompt of the turn. An
+  incomplete message is never among them. Attachments of a prompt are not read yet (#132).
+- **Options.** The model, the thinking effort, the knowledge bases and the language are those
+  the turn was admitted with (``TurnOptions``); the worker is told the model that ran.
+- **Tools and PostgreSQL.** A tool reads and writes PostgreSQL only through
+  ``ctx.deps.sessions``, the sessions of the segment: when the segment ends the worker
+  invalidates their connections, so a tool of a turn that timed out or was stopped writes
+  nothing. A tool that opens a connection of its own is outside that guarantee. The memory
+  capability of the assistant writes through a pool of its own (app/db/memory_pool.py): it is
+  not rendered today, and it is not given to a turn here; it needs a decision of its own
+  before it runs on the worker. The same holds for the MCP toolsets and deep research.
+- **Questions.** ``ask_user`` answers that no one can be asked until durable waits (slice 9).
+- **Usage** is metered by the model (app/agents/usage.py) under the turn the worker meters.
+"""
+
+from collections.abc import AsyncGenerator, AsyncIterator
+from dataclasses import dataclass, field
+
+from ag_ui.core import BaseEvent
+from pydantic_ai.exceptions import RunCancelled
+from pydantic_ai.ui.ag_ui import AGUIEventStream
+
+from app.agents.assistant import Deps, get_agent
+from app.core.api_keys import PERSON, KeyScopes
+from app.core.i18n import LanguageSource, set_language
+from app.db.tenancy import current_principal
+from app.services.agent import build_message_history, load_conversation_history
+{%- if enable_rag %}
+from app.services.agent import resolve_kb_collections
+{%- endif %}
+from app.worker.turn_worker import TurnContext
+
+
+@dataclass
+class TurnEventStream(AGUIEventStream[Deps, str]):
+    """The AG-UI events of one segment, without the end of its run."""
+
+    turn: TurnContext = field(kw_only=True)
+    # The error that ended the run, for the caller to raise once the stream has closed.
+    error: Exception | None = field(default=None, init=False)
+
+    async def before_stream(self) -> AsyncIterator[BaseEvent]:
+        started = self.turn.run_started()
+        started.timestamp = self._get_timestamp()
+        yield started
+
+    async def on_error(self, error: Exception) -> AsyncIterator[BaseEvent]:
+        self.error = error
+        return
+        yield  # an async generator, as the library's is
+
+    async def on_cancelled(self, cancelled: RunCancelled) -> AsyncIterator[BaseEvent]:
+        # A run cancelled by the application (``ctx.cancel()``, a timeout of the run) is not an
+        # answer: the library ends it as a success, and the turn would store its cut text as
+        # complete. Raised to the worker as any other error.
+        self.error = cancelled
+        return
+        yield
+
+    async def after_stream(self) -> AsyncIterator[BaseEvent]:
+        return
+        yield  # the worker writes the end of the run
+
+
+async def turn_agent(turn: TurnContext) -> AsyncGenerator[BaseEvent]:
+    """Run the assistant for one segment of ``turn`` as the principal bound by the worker."""
+    principal = current_principal()
+    if principal is None:
+        raise RuntimeError("a turn runs as its principal")
+    options = turn.options
+    set_language(options.language, LanguageSource.USER)
+    history = await load_conversation_history(str(turn.conversation_id), sessions=turn.sessions)
+    if not history or history[-1]["role"] != "user":
+        raise RuntimeError("the turn has no prompt")
+    prompt = history.pop()["content"]
+    assistant = get_agent(
+        principal=KeyScopes(principal.scopes) if principal.service else PERSON,
+        model_name=options.model,
+        thinking_effort=options.thinking_effort,
+    )
+    turn.ran_model(assistant.model_name)
+    deps = Deps(user_id=str(principal.user_id) if principal.user_id else None, sessions=turn.sessions)
+{%- if enable_rag %}
+    selected = options.knowledge_base_ids
+    deps.kb_collection_names = await resolve_kb_collections(
+        str(turn.conversation_id),
+        principal.user_id,
+        override_kb_ids=[str(chosen) for chosen in selected] if selected is not None else None,
+        organization_id=str(turn.organization_id),
+        sessions=turn.sessions,
+    )
+{%- endif %}
+    stream = TurnEventStream(thread_id=str(turn.conversation_id), run_id=turn.run_id, turn=turn)
+    async with assistant.agent.run_stream_events(
+        prompt, deps=deps, message_history=build_message_history(history)
+    ) as events:
+        async for event in stream.transform_stream(events):
+            yield event
+    if stream.error is not None:
+        raise stream.error
+{%- else %}
+"""The agent the turn worker runs (Keelstone, decision record 0006).
+
+The framework of this project does not run on the turn worker yet: it keeps its turns in the
+WebSocket handler until its slice of block F, and a turn claimed by the worker fails with
+``turn_failed`` (``no_agent``).
+"""
+
+from app.worker.turn_worker import no_agent as turn_agent
+
+__all__ = ["turn_agent"]
+{%- endif %}

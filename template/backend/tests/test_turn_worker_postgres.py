@@ -146,13 +146,15 @@ class Stage:
         self.organizations[created] = organization
         return created
 
-    async def prompt(self, organization: uuid.UUID, user: uuid.UUID, conversation: uuid.UUID | None = None) -> uuid.UUID:
+    async def prompt(
+        self, organization: uuid.UUID, user: uuid.UUID, conversation: uuid.UUID | None = None, content: str = "hello"
+    ) -> uuid.UUID:
         """A prompt as a request sends it: admitted by ``app_security.admit_turn`` and stored, in
         one transaction of the application login (``admit_prompt``); the turn it admitted."""
         conversation = conversation or await self.row("conversations", user_id=user, organization_id=organization)
         with acting_as(Principal(user_id=user, organization_id=organization)):
             async with self.db.app() as session:
-                admission = await admit_prompt(session, conversation, "hello")
+                admission = await admit_prompt(session, conversation, content)
                 await session.commit()
         assert admission.refusal is None and admission.turn_id is not None
         self.organizations[admission.turn_id] = organization
@@ -980,6 +982,7 @@ async def test_the_answer_is_stored_with_its_thinking_and_its_tool_calls(stage: 
     async def fail_the_second(turn: TurnContext) -> None:
         if turn.id == failed:
             raise RuntimeError("a private detail")
+        turn.ran_model(f"ran-{turn.options.model}")  # the agent says which model it ran
 
     agent = ScriptedAgent(
         ReasoningMessageStartEvent(message_id="r1"),
@@ -1004,8 +1007,8 @@ async def test_the_answer_is_stored_with_its_thinking_and_its_tool_calls(stage: 
     thinking = "First, the sources.\n\nThen the answer."
     calls = [("search_documents", {"query": "returns"}, "returns-policy.md: 30 days", "completed"), ("never_returned", {}, "", "failed")]
     expected = {
-        completed: ("Hello, world", thinking, "model-of-the-turn", "complete"),
-        failed: ("Hello, ", thinking, settings.AI_MODEL, "incomplete"),
+        completed: ("Hello, world", thinking, "ran-model-of-the-turn", "complete"),
+        failed: ("Hello, ", thinking, None, "incomplete"),  # its agent named no model
     }
     for turn, stored in expected.items():
         rows = await stage.sql("SELECT id, content, thinking, model_name, status FROM messages WHERE turn_id = :t", t=turn)

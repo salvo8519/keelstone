@@ -89,6 +89,25 @@ or the OAuth and single sign-on client secrets (`OIDC_PROVIDERS`).
 `backend/tests/test_turn_worker_deployment.py` compares every manifest with the list, and the
 settings that the code of the worker reads with the list.
 
+## The agent
+
+The worker runs the agent of the project, `app/agents/turn_agent.py`.
+
+- **Pydantic AI** runs on the worker. Its events are AG-UI events, one run for each segment
+  of a turn; the prompt and the history are the complete messages of the conversation. A turn
+  that fails ends with a code (`turn_failed`, `turn_timeout`): the text of an error is never
+  written to the stream.
+- **The other frameworks** do not run on the worker yet: a project generated with one of them
+  keeps its turns in the WebSocket handler, and a turn claimed by the worker fails with
+  `turn_failed`.
+- **Tools and the database.** A tool of the agent reads and writes PostgreSQL only through
+  `ctx.deps.sessions`, the sessions of the segment. The worker ends them with the segment, so a
+  tool of a turn that timed out or was stopped writes nothing. A tool that opens a connection
+  of its own is outside that guarantee: do not write one.
+- **Not yet.** The agent cannot ask the user a question from the worker, and it does not read
+  the attachments of a prompt. The WebSocket route still runs its own turns until it admits
+  durable ones.
+
 ## Incomplete messages
 
 A turn that fails or is stopped keeps the text it produced as an incomplete message. The reader
