@@ -188,6 +188,17 @@ KEY_TURN_LOCK_TRIGGER = f"{POLICY_PREFIX}key_deletion_locks_turns"
 # and those that ended within the retention of the event log.
 TURN_KEYS_TRIGGER = f"{POLICY_PREFIX}deleted_turns_lose_their_keys"
 TURN_KEYS_FUNCTION = "queue_turn_keys_removal()"
+
+
+def turn_keys_alive_sql(alias: str = "") -> str:
+    """Keelstone (0006, #137): the keys of a turn's event log may still exist. The turn is not
+    terminal, or it ended within the retention of the keys. ``alias`` is the table alias with its
+    dot, or "". The one rule of the trigger of deleted turns and of the turns a purge keeps
+    (``agent_turn_repo.with_keys``)."""
+    return (
+        f"({alias}finished_at IS NULL"
+        f" OR {alias}finished_at > now() - make_interval(secs => {EVENTS_RETENTION_SECONDS}))"
+    )
 # Keelstone (block C, #70, k0025): the trigger that lets only an owner loosen the maximum age of
 # an organization's API keys (raise or remove it; app/core/api_keys.py, ``loosens``); an
 # administrator may tighten it. The system (no acting user) is not limited. Its function, dropped
@@ -1876,7 +1887,7 @@ def _turn_trigger_statements(schema: str) -> list[str]:
                        jsonb_build_object('turns', jsonb_agg(jsonb_build_array(g.organization_id, g.id) ORDER BY g.id)),
                        '{TURN_KEYS_REMOVAL}:' || gen_random_uuid()
                   FROM gone g
-                 WHERE g.finished_at IS NULL OR g.finished_at > now() - make_interval(secs => {EVENTS_RETENTION_SECONDS})
+                 WHERE {turn_keys_alive_sql("g.")}
                 HAVING count(*) > 0;
                 RETURN NULL;
             END $$""",

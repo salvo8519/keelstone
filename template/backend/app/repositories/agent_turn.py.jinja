@@ -22,7 +22,6 @@ from sqlalchemy import ColumnElement, Row, and_, delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.core.turns import (
-    EVENTS_RETENTION_SECONDS,
     TERMINAL_STATUSES,
     TRANSITIONS,
     TURN_RETENTION_BATCH,
@@ -40,6 +39,7 @@ from app.db.tenancy import (
     TURN_ADMISSION_FUNCTION,
     TURN_LOCK_FUNCTION,
     security_schema,
+    turn_keys_alive_sql,
 )
 
 # What a status may carry as its error code: required, optional or none.
@@ -250,13 +250,11 @@ async def open_turns(db: AsyncSession, turns: ColumnElement[bool]) -> list[Row[A
 
 
 async def with_keys(db: AsyncSession, turns: ColumnElement[bool]) -> list[Row[Any]]:
-    """The turns among ``turns`` whose keys of the event log may still exist: those that are not
-    terminal, and those that ended within the retention of the keys (the rule of
-    ``TURN_KEYS_TRIGGER`` in app/db/tenancy.py, for turns that are kept)."""
-    kept = func.now() - func.make_interval(0, 0, 0, 0, 0, 0, EVENTS_RETENTION_SECONDS)
-    query = select(AgentTurn.organization_id, AgentTurn.id).where(
-        turns, or_(AgentTurn.finished_at.is_(None), AgentTurn.finished_at > kept)
-    )
+    """The turns among ``turns`` whose keys of the event log may still exist, by the rule of the
+    trigger of deleted turns (``turn_keys_alive_sql`` in app/db/tenancy.py), for turns that are
+    kept."""
+    alive = text(turn_keys_alive_sql(f"{AgentTurn.__tablename__}."))
+    query = select(AgentTurn.organization_id, AgentTurn.id).where(turns, alive)
     result: Any = await db.execute(query.order_by(AgentTurn.id))
     return list(result)
 
