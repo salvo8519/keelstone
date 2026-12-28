@@ -32,6 +32,7 @@ from app.db.tenancy import (
     UNCHANGEABLE_TABLES,
     Principal,
     login_statements,
+    role_statements,
     security_schema,
 )
 from tests.postgres import SegregatedDatabase, acting_as, insert_row, require_postgres, segregated_database
@@ -1383,6 +1384,20 @@ async def test_tables_created_later_stay_closed_to_the_application(world: World)
     assert open_tables == [], f"tables open to the application without row level security: {open_tables}"
 
 
+async def test_the_application_login_creates_no_table(world: World) -> None:
+    """Keelstone (#155, review of #158): the application login cannot create a table, so it cannot
+    plant one the owner would later take for its own (a vector table). The rules revoke CREATE on
+    the schema from PUBLIC and the tenant role, also where PostgreSQL before 15 granted it."""
+    await _system(world, f'GRANT CREATE ON SCHEMA "{world.db.schema}" TO PUBLIC')
+    await _system(world, f'GRANT CREATE ON SCHEMA "{world.db.schema}" TO "{TENANT_ROLE}"')
+    for statement in role_statements(world.db.schema):
+        await _system(world, statement)
+    with acting_as(_user(world, world.a1, world.org_a)):
+        async with world.db.app() as session:
+            with pytest.raises(DBAPIError, match="permission denied for schema"):
+                await session.execute(text("CREATE TABLE vectors_planted (id int)"))
+
+
 async def test_an_organization_name_used_by_another_tenant_is_not_an_error(world: World) -> None:
     """Row level security hides other tenants' slugs; the unique index decides (was a 500)."""
     from collections.abc import AsyncIterator
@@ -2022,6 +2037,45 @@ async def test_vectors_are_read_by_the_application_login_within_its_tenants(worl
     assert await seen(None, TenantFilter.for_reader(world.a2, world.org_a, personal=False)) == set()
     # Administration without a principal (the command line) reads every tenant, on the owner login.
     assert await seen(None) == {"org_a", "org_b", "personal_a1", "app"}
+
+
+async def test_a_collection_deleted_elsewhere_is_created_again_under_its_policy(world: World, vectors) -> None:
+    """Keelstone (#155, review of #158): a long-lived store (the API's, the agent tool's) creates
+    again a collection another process deleted, with its policy: the store remembers no table as
+    segregated, so the recreated table is not left closed (every search failed)."""
+    from app.services.rag.tenancy import TenantFilter, organization_tenant
+    from app.services.rag.vectorstore import PgVectorStore
+    from tests.test_rag_tenancy import _document, _embedder, _settings
+
+    collection = "kb_vectors"
+    await vectors._ensure_collection(collection)
+    elsewhere = PgVectorStore(
+        _settings(), _embedder(), owner_sessions=vectors.async_session, read_sessions=vectors.read_session
+    )
+    await elsewhere.delete_collection(collection)
+    await vectors.insert_document(collection, _document("org_a"), tenant=organization_tenant(world.org_a))
+    with acting_as(_user(world, world.a2, world.org_a)):
+        hits = await vectors.search(collection, "q", tenants=TenantFilter.everything(), limit=10)
+    assert {hit.content for hit in hits} == {"org_a"}
+
+
+async def test_a_vector_table_of_another_owner_is_refused_not_segregated(world: World, vectors) -> None:
+    """Keelstone (#155, review of #158): a table named like a collection that the owner login does
+    not own (planted by another role) is never opened to the application login: the store and the
+    migration refuse it."""
+    from app.db.tenancy import ForeignVectorTableError, segregate_vector_tables
+    from app.services.rag.errors import KnowledgeBaseMisconfiguredError
+
+    table = vectors._table("kb_planted")
+    await _system(world, f"CREATE TABLE {table} (id text, embedding public.vector(3), tenant text)")
+    await _system(world, f'ALTER TABLE {table} OWNER TO "{TENANT_ROLE}"')
+    with pytest.raises(KnowledgeBaseMisconfiguredError):
+        await vectors._ensure_collection("kb_planted")
+    async with vectors.async_session() as session:
+        with pytest.raises(ForeignVectorTableError, match=table):
+            await session.run_sync(lambda sync_session: segregate_vector_tables(sync_session.connection()))
+    assert await _system(world, "SELECT count(*) FROM pg_policies WHERE tablename = :table", table=table) == [(0,)]
+    assert await _system(world, "SELECT relrowsecurity FROM pg_class WHERE relname = :table", table=table) == [(False,)]
 
 
 async def test_the_application_login_writes_no_vector(world: World, vectors) -> None:

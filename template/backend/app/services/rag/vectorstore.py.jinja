@@ -386,7 +386,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.config import settings as app_settings
 from app.db.session import SessionFactory, get_db_context
-from app.db.tenancy import VECTOR_TABLE_LOCK, current_principal, vector_table_statements
+from app.db.tenancy import (
+    VECTOR_EXTENSION_LOCK,
+    VECTOR_TABLE_LOCK,
+    ForeignVectorTableError,
+    current_principal,
+    segregate_vector_tables,
+)
 from app.services.rag.config import (
 {%- if not embeddings_take_dimensions %}
     DEFAULT_EMBEDDING_MODEL,
@@ -437,8 +443,6 @@ class PgVectorStore(BaseVectorStore):
         self.dim = settings.embeddings_config.dim
         # Keelstone (#121): the tables whose vectors were found of this dimension.
         self._checked_tables: set[str] = set()
-        # Keelstone (#155): the tables found under row level security.
-        self._segregated_tables: set[str] = set()
         self.engine: AsyncEngine | None = None
         if owner_sessions is None:
             self.engine = create_async_engine(
@@ -470,11 +474,14 @@ class PgVectorStore(BaseVectorStore):
         if self.dim > PGVECTOR_INDEX_MAX_DIMENSIONS:
             raise misconfigured(self._over_the_limit())
         async with self.async_session() as session:
-            await session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-            # Keelstone (#155): one creation of a collection at a time, with its policy.
-            await session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": VECTOR_TABLE_LOCK + table}
-            )
+            # Keelstone (#155): the extension is installed by one creation at a time, while it is
+            # missing; then one creation of a collection at a time, with its policy (same order in
+            # every transaction, so no deadlock).
+            installed = await session.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"))
+            if installed.scalar() is None:
+                await self._lock(session, VECTOR_EXTENSION_LOCK)
+                await session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            await self._lock(session, VECTOR_TABLE_LOCK + table)
             await session.execute(text(f"""
                 CREATE TABLE IF NOT EXISTS {table} (
                     id VARCHAR(100) PRIMARY KEY,
@@ -485,6 +492,7 @@ class PgVectorStore(BaseVectorStore):
                     {TENANT_FIELD} VARCHAR(80)
                 )
             """))
+            await self._segregate(session, table)
             await self._require_dimensions(session, table)
             await session.execute(text(f"""
                 CREATE INDEX IF NOT EXISTS {table}_{TENANT_FIELD}_idx ON {table} ({TENANT_FIELD})
@@ -493,27 +501,21 @@ class PgVectorStore(BaseVectorStore):
                 CREATE INDEX IF NOT EXISTS {table}_embedding_idx
                 ON {table} USING hnsw (embedding vector_cosine_ops)
             """))
-            await self._segregate(session, table)
             await session.commit()
 
+    @staticmethod
+    async def _lock(session: AsyncSession, key: str) -> None:
+        await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key})
+
     async def _segregate(self, session: AsyncSession, table: str) -> None:
-        """Keelstone (#155): put ``table`` under row level security (``vector_table_statements``)
-        unless it already has its policy: a new collection, or one an earlier version created
-        after the migration that segregates the existing ones."""
-        if table in self._segregated_tables:
-            return
-        result = await session.execute(
-            text(
-                "SELECT current_schema(), EXISTS (SELECT 1 FROM pg_policies"
-                " WHERE schemaname = current_schema() AND tablename = :table)"
-            ),
-            {"table": table},
-        )
-        schema, segregated = result.one()
-        if not segregated:
-            for statement in vector_table_statements(table, schema):
-                await session.execute(text(statement))
-        self._segregated_tables.add(table)
+        """Keelstone (#155): put ``table`` under row level security unless it already is, checked
+        in this transaction every time (``segregate_vector_tables``): a new collection, one created
+        again after another process dropped it, or one an earlier version created. A table of
+        another owner is refused, never opened to the application login."""
+        try:
+            await session.run_sync(lambda sync_session: segregate_vector_tables(sync_session.connection(), table))
+        except ForeignVectorTableError as refused:
+            raise misconfigured(str(refused)) from refused
 
     def _reading_session(self, tenants: TenantFilter) -> AbstractAsyncContextManager[AsyncSession]:
         """Keelstone (#155): the session of a search. The application login, under row level
@@ -683,7 +685,6 @@ class PgVectorStore(BaseVectorStore):
             await session.execute(text(f"DROP TABLE IF EXISTS {table}"))
             await session.commit()
         self._checked_tables.discard(table)
-        self._segregated_tables.discard(table)
 
     async def delete_document(self, collection_name: str, document_id: str) -> None:
         table = self._table(collection_name)

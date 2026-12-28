@@ -1,4 +1,4 @@
-<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: 7ee6efe975c8 -->
+<!-- i18n source: concepts/tenancy-and-api-keys.md source_hash: c40d19675617 -->
 # Tenancy e API key
 
 I progetti Keelstone servono più organizzazioni con un solo deploy. Questa pagina spiega come
@@ -212,7 +212,8 @@ e ogni transazione del login applicativo lo scrive in impostazioni locali alla t
 - le tabelle sono aperte al login applicativo una alla volta, con le loro policy: una tabella
   creata in seguito da una migrazione resta chiusa finché una migrazione non la segrega. Lo
   store pgvector crea la tabella di ogni collezione con la sua policy (vedi Knowledge base e
-  vettori);
+  vettori). Solo il login proprietario crea oggetti nello schema: il privilegio CREATE è revocato
+  a ogni altro ruolo, senza contare sul default di PostgreSQL 15;
 - l'audit log è in sola aggiunta per l'applicazione: una voce indica il proprio autore e
   l'applicazione non può leggerla, modificarla o cancellarla.
 
@@ -267,16 +268,20 @@ pgvector il confine è il database, come per ogni altra lettura di dati di un te
   uno che il principal che agisce può leggere, con la regola delle knowledge base (una personale
   nell'organizzazione personale del proprietario, una di un'organizzazione ai suoi membri in
   vigore e alle sue chiavi con `knowledge:read`, quelle dell'applicazione a ogni principal
-  autenticato). Non scrive alcun vettore;
+  autenticato). Non scrive alcun vettore. Lo store verifica la policy della tabella a ogni
+  creazione, quindi una collezione eliminata e ricreata da un altro processo la riceve di nuovo;
+  una tabella con il nome di una collezione che il login proprietario non possiede è rifiutata,
+  mai aperta;
 - una ricerca di una richiesta o di un turno dell'agente legge attraverso il login applicativo,
   con il principal della richiesta o del segmento del turno. Un filtro falsificato o dimenticato
   dall'applicazione non la allarga, e un agente il cui segmento è finito non legge nulla;
 - ingestione ed eliminazione girano nei worker e nel lavoro di sistema con il login
   proprietario, dopo che l'applicazione ha verificato il diritto di modificare la knowledge base;
-- due letture restano sul login proprietario per scelta, e non sono ricerche di un tenant: la
-  riga di comando (tutti i tenant, nessuno che agisce) e le route dell'amministrazione della
+- tre letture restano sul login proprietario per scelta, e non sono ricerche di un tenant: la
+  riga di comando (tutti i tenant, nessuno che agisce), le route dell'amministrazione della
   piattaforma sotto `/rag` (statistiche delle collezioni ed elenchi dei documenti, dopo il
-  controllo di amministratore);
+  controllo di amministratore) e l'elenco delle collezioni (solo i nomi delle tabelle, nessun
+  vettore), che l'agente legge in ogni turno che cerca in tutte le sue collezioni;
 - una migrazione mette sotto la stessa policy le collezioni create prima di questa regola.
 
 Eliminare un documento ne elimina i vettori, ed eliminare una knowledge base ne elimina i

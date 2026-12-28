@@ -203,7 +203,9 @@ every transaction of the application login writes it into transaction-local sett
   default, a stored object as a storage migration in progress;
 - tables are opened to the application login one by one, with their policies: a table created
   later by a migration stays closed until a migration segregates it. The pgvector store creates
-  the table of each collection with its policy (see Knowledge bases and vectors);
+  the table of each collection with its policy (see Knowledge bases and vectors). Only the owner
+  login creates objects in the schema: CREATE on it is revoked from every other role, without
+  relying on the default of PostgreSQL 15;
 - the audit log is append-only for the application: an entry names its own actor and cannot
   be read, changed or deleted by it.
 
@@ -254,15 +256,20 @@ database is the boundary, as it is for every other read of tenant data:
   level security and one policy: the application login reads a vector only if its tenant is one
   the acting principal may read, by the rule of the knowledge bases (a personal one in its
   owner's personal organization, an organization's to its members in force and to its keys with
-  `knowledge:read`, the application's to every authenticated principal). It writes no vector;
+  `knowledge:read`, the application's to every authenticated principal). It writes no vector.
+  The store checks the policy of the table in every creation, so a collection deleted and
+  created again by another process gets it again; a table named like a collection that the
+  owner login does not own is refused, never opened;
 - a search by a request or by an agent turn reads through the application login, with the
   principal of the request or of the turn's segment. A filter forged or forgotten by the
   application does not widen it, and an agent whose segment has ended reads nothing;
 - ingestion and deletion run in workers and system work with the owner login, after the
   application has checked the right to write the knowledge base;
-- two reads stay on the owner login by design, and are not searches of a tenant: the command
-  line (every tenant, nobody acting) and the platform administration's routes under `/rag`
-  (collection statistics and document lists, after the administrator check);
+- three reads stay on the owner login by design, and are not searches of a tenant: the command
+  line (every tenant, nobody acting), the platform administration's routes under `/rag`
+  (collection statistics and document lists, after the administrator check), and the list of
+  collections (the names of the tables only, no vector), which the agent reads in every turn
+  that searches all its collections;
 - a migration puts the collections created before this rule under the same policy.
 
 Deleting a document removes its vectors, and deleting a knowledge base removes its documents

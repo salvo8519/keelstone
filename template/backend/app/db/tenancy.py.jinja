@@ -1693,7 +1693,15 @@ def role_statements(schema: str = "public") -> list[str]:
         f'REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM "{TENANT_ROLE}"',
         f'ALTER DEFAULT PRIVILEGES IN SCHEMA "{schema}" '
         f'REVOKE USAGE, SELECT ON SEQUENCES FROM "{TENANT_ROLE}"',
+        *schema_creation_statements(schema),
     ]
+
+
+def schema_creation_statements(schema: str = "public") -> list[str]:
+    """Keelstone (#155): nobody but the owner creates objects in the schema, so the application
+    login cannot plant a table the owner would take for its own (a vector table). PostgreSQL 15
+    stopped granting CREATE on public to PUBLIC; the rules no longer rely on that default. Idempotent."""
+    return [f'REVOKE CREATE ON SCHEMA "{schema}" FROM PUBLIC', f'REVOKE CREATE ON SCHEMA "{schema}" FROM "{TENANT_ROLE}"']
 
 
 _ROLE_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
@@ -1849,11 +1857,15 @@ def table_statements(table: str, schema: str = "public") -> list[str]:
     return statements
 
 
+def _policy_name(policy: Policy, index: int) -> str:
+    return f"{POLICY_PREFIX}{policy.command.lower()}_{index}"
+
+
 def _policy_statements(table: str, policies: list[Policy], schema: str) -> list[str]:
     """``CREATE POLICY`` for each of ``policies`` on ``table``, named by its command and position."""
     statements = []
     for index, policy in enumerate(policies):
-        clause = f'CREATE POLICY {POLICY_PREFIX}{policy.command.lower()}_{index} ON "{table}" '
+        clause = f'CREATE POLICY {_policy_name(policy, index)} ON "{table}" '
         clause += f'FOR {policy.command} TO "{TENANT_ROLE}"'
         if policy.using:
             clause += f" USING ({policy.using})"
@@ -1881,13 +1893,64 @@ VECTORS_VISIBLE = (
     f" OR ({TENANT_FIELD} = '{APP_TENANT}' AND ({ME} IS NOT NULL OR {_key_holds(KeyScope.KNOWLEDGE_READ)}))"
 )
 VECTOR_POLICIES = [Policy("SELECT", using=VECTORS_VISIBLE)]
-# The prefix of the advisory lock under which the store creates a vector table and its policy, so
-# that two workers creating one collection do not run the same DDL at once.
+# The advisory locks under which the store creates a vector table and its policy: one per table,
+# so that two workers creating one collection do not run the same DDL at once, and one for the
+# extension, taken first and only while it is missing (two first creations both installed it).
 VECTOR_TABLE_LOCK = "keelstone.vector_table:"
-# The vector tables of the schema of the transaction (the migrations).
+VECTOR_EXTENSION_LOCK = "keelstone.vector_extension"
+# The vector tables of the schema of the transaction (or one of them): whether the current login
+# owns each, and whether it is segregated (row level security and every policy of VECTOR_POLICIES).
 VECTOR_TABLES_SQL = (
-    "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND starts_with(tablename, :prefix)"
+    "SELECT c.relname, n.nspname, pg_get_userbyid(c.relowner) = current_user,"
+    " c.relrowsecurity AND (SELECT count(*) FROM pg_policies p WHERE p.schemaname = n.nspname"
+    " AND p.tablename = c.relname AND p.policyname = ANY (CAST(:policies AS text[])))"
+    " = cardinality(CAST(:policies AS text[]))"
+    " FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+    " WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND starts_with(c.relname, :prefix)"
+    " AND (CAST(:table AS text) IS NULL OR c.relname = CAST(:table AS text)) ORDER BY c.relname"
 )
+
+
+class ForeignVectorTableError(RuntimeError):
+    """A table named like a collection that the owner login does not own: another role created it,
+    so it is never opened to the application login."""
+
+    def __init__(self, table: str) -> None:
+        super().__init__(
+            f"The vector table {table} is owned by another role than the owner login: it is not put under"
+            " row level security nor read. Drop it, or give it to the owner login after checking its content"
+        )
+
+
+def _vector_tables(connection: Connection, table: str | None) -> list[tuple[str, str, bool]]:
+    """The vector tables of the connection's schema (or ``table``): name, schema, segregated.
+    Refuses a table the current login does not own (``ForeignVectorTableError``)."""
+    policies = [_policy_name(policy, index) for index, policy in enumerate(VECTOR_POLICIES)]
+    rows = connection.execute(
+        text(VECTOR_TABLES_SQL), {"prefix": PGVECTOR_TABLE_PREFIX, "policies": policies, "table": table}
+    ).all()
+    for name, _, own, _ in rows:
+        if not own:
+            raise ForeignVectorTableError(name)
+    return [(name, schema, segregated) for name, schema, own, segregated in rows]
+
+
+def segregate_vector_tables(connection: Connection, table: str | None = None) -> None:
+    """Put the vector tables of the connection's schema (or ``table``) that are not segregated under
+    row level security (``vector_table_statements``), as the owner login: the store for a new
+    collection, the migrations for the existing ones. Nothing is remembered between calls, so a
+    table dropped and created again elsewhere is segregated again."""
+    for name, schema, segregated in _vector_tables(connection, table):
+        if not segregated:
+            for statement in vector_table_statements(name, schema):
+                connection.execute(text(statement))
+
+
+def desegregate_vector_tables(connection: Connection) -> None:
+    """Undo ``segregate_vector_tables`` for every vector table of the schema (a downgrade)."""
+    for name, schema, _ in _vector_tables(connection, None):
+        for statement in vector_table_removal_statements(name, schema):
+            connection.execute(text(statement))
 
 
 def vector_table_statements(table: str, schema: str = "public") -> list[str]:
