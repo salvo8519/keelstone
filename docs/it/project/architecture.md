@@ -1,6 +1,6 @@
 ---
 source: project/architecture.md
-source_hash: 0556b20670d5
+source_hash: 46584c581c10
 ---
 # Mappa dell'architettura e piano di consolidamento
 
@@ -89,8 +89,10 @@ con la #131.
   `threadId` è la conversazione; ogni evento porta `turnId` e `segment` nei metadata, scritti
   in un solo punto da chi scrive lo stream, e chi legge aggiunge `seq`.
 - **Opzioni.** `TurnOptions` (`app/core/turns.py`) è l'unica definizione di ciò che contiene
-  `agent_turn_data.options`: modello, livello di ragionamento, knowledge base, lingua e il
-  contesto di traccia della richiesta. Il worker le legge in una sessione di sistema; opzioni
+  `agent_turn_data.options`: modello, livello di ragionamento (`thinking_effort`, il nome del
+  contratto del client), knowledge base, lingua e il contesto di traccia della richiesta.
+  L'ammissione le salva (`usage_limits.admit_turn` riceve un `TurnOptions`) e il worker le
+  legge in una sessione di sistema; opzioni
   che non si possono leggere fanno fallire il turno prima che il suo agente parta. Lo span di
   un turno continua la traccia della richiesta che lo ha ammesso.
 - **La risposta salvata.** Il worker legge il testo, il ragionamento e le chiamate agli
@@ -100,12 +102,17 @@ con la #131.
   altrimenti. Il testo salvato è la concatenazione dei delta di testo dello stream. Le fonti
   di una risposta da knowledge base sono il risultato della sua chiamata allo strumento
   `search_documents`; non esiste una tabella separata. Una chiamata a uno strumento che non è
-  mai tornata viene salvata come fallita, senza argomenti troncati. Un turno chiuso dalla
-  scansione salva solo il testo trasmesso.
+  mai tornata viene salvata come fallita, senza argomenti troncati; argomenti che non sono un
+  oggetto JSON vengono salvati come `{}`. Un turno chiuso dalla scansione viene letto dal suo
+  stream con la stessa regola (`streamed_transcript`), quindi salva anche il ragionamento e le
+  chiamate agli strumenti, per intero o per nulla. Una volta finito un segmento, niente di ciò
+  che il suo agente dice entra nella risposta o nello stream: un agente abbandonato non può
+  rendere il testo salvato diverso da quello trasmesso.
 - **Consumo.** Le chiamate al modello di un segmento sono misurate sotto l'id del turno e
   scritte prima della scrittura terminale, quelle ancora in corso stimate. La misurazione del
   turno poi si chiude: una chiamata riportata da un agente abbandonato non viene scritta una
-  seconda volta, e una nuova chiamata di quell'agente non ha chi la paga e viene rifiutata.
+  seconda volta, e una nuova chiamata di quell'agente non ha chi la paga e viene rifiutata
+  (`usage_unattributed_call`, motivo `turn_ended`).
 - **Budget di tempo.** A `AGENT_TURN_TIME_BUDGET_SECONDS`, sommato sui segmenti, l'esecuzione
   viene annullata e il turno finisce con `turn_timeout`. Un agente che ignora l'annullamento
   viene abbandonato dopo cinque secondi (`turn_agent_abandoned`): tiene il suo posto nel

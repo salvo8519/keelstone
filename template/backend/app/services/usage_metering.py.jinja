@@ -254,11 +254,14 @@ def end_call(
 
 def require_payer() -> None:
     """Refuse a model call with no organization to meter it to: outside a turn and outside
-    ``metered_work``, or in a turn not yet attributed. Logged as ``usage_unattributed_call``."""
-    scope = current_turn()
-    if scope is not None and (scope.organization_id is not None or scope.application):
+    ``metered_work``, in a turn not yet attributed, or in a turn whose metering has ended (an
+    agent that outlived its turn: reason ``turn_ended``). Logged as ``usage_unattributed_call``."""
+    scope = _turn.get()
+    ended = scope is not None and scope.closed
+    if scope is not None and not ended and (scope.organization_id is not None or scope.application):
         return
-    logger.error("usage_unattributed_call", extra={"in_turn": scope is not None})
+    details = {"in_turn": scope is not None, **({"reason": "turn_ended"} if ended else {})}
+    logger.error("usage_unattributed_call", extra=details)
     raise UnattributedUsageError("a model call with no organization to meter it to")
 
 

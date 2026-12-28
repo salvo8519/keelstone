@@ -45,7 +45,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.i18n import N_
-from app.core.turns import AdmissionRefusal
+from app.core.turns import AdmissionRefusal, TurnOptions
 from app.db.models.organization import Organization
 from app.db.session import system_session
 from app.repositories import agent_turn_repo, organization_repo, usage_event_repo
@@ -129,7 +129,7 @@ async def admit_turn(
     conversation_id: UUID | None = None,
     idempotency_key: str | None = None,
     request_hash: str | None = None,
-    options: dict[str, Any] | None = None,
+    options: TurnOptions | None = None,
 ) -> Admission:
     """Admit a new turn of the principal of ``db``, the request's session, in its organization, or
     say why not. With ``conversation_id`` the turn is durable: queued for the turn worker, once per
@@ -142,7 +142,7 @@ async def admit_turn(
         conversation=conversation_id,
         idempotency=idempotency_key,
         body_hash=request_hash,
-        turn_options=json.dumps(options or {}),
+        turn_options=json.dumps((options or TurnOptions()).model_dump(mode="json")),
         **admission_limits(),
     )
     if row.refusal is None:

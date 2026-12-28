@@ -12,6 +12,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.config import ThinkingEffort
+
 
 class TurnStatus(StrEnum):
     QUEUED = "queued"
@@ -134,14 +136,17 @@ def segment_run_id(turn_id: uuid.UUID, segment: int) -> str:
 
 
 class TurnOptions(BaseModel):
-    """What a turn runs with, as ``agent_turn_data.options`` holds it: written at admission,
-    read by the turn worker. The one definition of its keys; a key it does not name is ignored."""
+    """What a turn runs with, as ``agent_turn_data.options`` holds it. The one definition of its
+    keys, for both sides: admission stores it (``usage_limits.admit_turn``) and the turn worker
+    reads it; a key it does not name is ignored. ``model`` and ``thinking_effort`` are the names
+    of the client's contract. ``knowledge_base_ids`` and ``language`` are the contract of the
+    frameworks that move to the worker: nothing reads them until the first one does."""
 
     model_config = ConfigDict(extra="ignore")
 
     model: str | None = None
-    effort: str | None = None  # the thinking effort
-    knowledge_base_ids: list[str] | None = None  # None: those of the conversation
+    thinking_effort: ThinkingEffort | None = None
+    knowledge_base_ids: list[uuid.UUID] | None = None  # None: those of the conversation
     language: str | None = None
     # The W3C trace context of the request that admitted the turn: its span continues that trace.
     trace_context: dict[str, str] = Field(default_factory=dict)

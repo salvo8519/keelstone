@@ -188,7 +188,10 @@ security, which today refuses a turn the database refuses).
 - **Protocol.** The events are those of 0002. A segment is one AG-UI run: its `runId` is new,
   its `parentRunId` is the run of the previous segment, `threadId` is the conversation, and the
   turn id, the segment and the sequence number are in the event metadata. This amends 0002,
-  where the run was the turn.
+  where the run was the turn. Precision (#130): the `runId` is a version 5 UUID of the turn id
+  and the segment number, so the `parentRunId` is computed and no run id is stored. A run id
+  is an identifier, not a secret: whoever may read a turn may compute it. The metadata keys
+  are `turnId`, `segment` and `seq`.
 - **Keys**, all under `agent:{<organization>:turn:<turn>}:`: `events` (the stream), `owner`,
   `seq` and `cancel`. The braces are a hash tag: the keys of a turn share one slot, so the
   script also runs on a Redis Cluster.

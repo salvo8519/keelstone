@@ -18,7 +18,8 @@ It is independent of the task backend (Taskiq, Celery, ARQ) and started as its o
   carry the turn and the segment in their metadata. It runs with the options stored at
   admission (``TurnOptions``), under a span that continues the trace of the request.
 - **The answer** is what the segment streamed (``Transcript``): text, thinking and tool calls,
-  stored as one message, complete or incomplete.
+  stored as one message, complete or incomplete. Once the segment has ended nothing more
+  enters the answer or the stream, so an agent left behind cannot make them differ.
 - **Usage.** The model calls of a segment are metered under the turn id
   (app/services/usage_metering.py) and written before the terminal write; the metering then
   closes, so an agent left behind writes no second row for a call already recorded.
@@ -71,7 +72,6 @@ from app.core.turns import (
     TurnOptions,
     TurnStatus,
     segment_run_id,
-    turn_metadata,
 )
 from app.db.migration_state import ensure_migrated
 from app.db.session import (
@@ -86,7 +86,7 @@ from app.db.session import (
 from app.db.tenancy import forget_principal
 from app.repositories import agent_turn_repo
 from app.services import usage_metering
-from app.services.turn_events import Transcript, TurnEventWriter, WriteRefusal, turn_keys
+from app.services.turn_events import Transcript, TurnEventWriter, WriteRefusal
 from app.services.turns import bind_turn_principal, end_expired, end_turn
 from app.worker.telemetry import setup_worker, shutdown_worker
 
@@ -293,8 +293,7 @@ class TurnWorker:
         """One claimed turn, in its own task: its segment, then its terminal write."""
         details = {"turn_id": str(turn.id), "attempt": turn.attempt, "segment": turn.segment}
         logger.info("turn_claimed", extra=details)
-        metadata = turn_metadata(turn.id, turn.segment)
-        writer = TurnEventWriter(self.redis, turn_keys(turn.organization_id, turn.id), turn.attempt, metadata=metadata)
+        writer = TurnEventWriter.for_turn(self.redis, turn, turn.attempt)
         left = self.time_budget - turn.running_seconds
         answer = Transcript()
         try:
@@ -352,10 +351,11 @@ class TurnWorker:
     ) -> Ending | None:
         """Run the agent of ``context`` under the lease and the budget of its turn."""
         left = context.budget_seconds
+        ended = asyncio.Event()  # set when the segment ends: its agent adds nothing after it
         stopped: list[Ending | None] = []  # set by the renewal when it stops the run
         # The context of the run is kept, to take its principal away if it is left behind.
         own = contextvars.copy_context()
-        run = asyncio.create_task(self._events(context, writer, answer), context=own)
+        run = asyncio.create_task(self._events(context, writer, answer, ended), context=own)
         run.add_done_callback(lambda task: task.cancelled() or task.exception())  # never unread
         renewal = asyncio.create_task(self._renew(turn, stopped))
         try:
@@ -383,6 +383,8 @@ class TurnWorker:
                 return TurnStatus.FAILED, TurnErrorCode.TURN_FAILED
             return run.result()
         finally:
+            # Before anything is awaited: what the answer and the stream hold now is the segment.
+            ended.set()
             await sessions.close()
             renewal.cancel()
             if run not in self._abandoned:
@@ -393,9 +395,15 @@ class TurnWorker:
         self._abandoned.discard(run)
         self._wake.set()
 
-    async def _events(self, context: TurnContext, writer: TurnEventWriter, answer: Transcript) -> Ending | None:
+    async def _events(
+        self, context: TurnContext, writer: TurnEventWriter, answer: Transcript, ended: asyncio.Event
+    ) -> Ending | None:
         async with aclosing(self.agent(context)) as events:
             async for event in events:
+                if ended.is_set():
+                    # The segment ended without this agent (left behind): the stored answer is
+                    # what was streamed before, and neither takes anything more.
+                    return None
                 answer.add(event)
                 refusal = await writer.emit(event)
                 if refusal is WriteRefusal.NOT_OWNER:

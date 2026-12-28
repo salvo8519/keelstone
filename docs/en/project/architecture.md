@@ -81,8 +81,10 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
   conversation; every event carries `turnId` and `segment` in its metadata, written in one
   place by the stream writer, and a reader adds `seq`.
 - **Options.** `TurnOptions` (`app/core/turns.py`) is the one definition of what
-  `agent_turn_data.options` holds: model, thinking effort, knowledge bases, language and the
-  trace context of the request. The worker reads it in a system session; options that cannot
+  `agent_turn_data.options` holds: model, thinking effort (`thinking_effort`, the name of the
+  client's contract), knowledge bases, language and the trace context of the request.
+  Admission stores it (`usage_limits.admit_turn` takes a `TurnOptions`) and the worker reads
+  it in a system session; options that cannot
   be read fail the turn before its agent runs. The span of a turn continues the trace of the
   request that admitted it.
 - **The stored answer.** The worker reads the text, the thinking and the tool calls of a
@@ -91,12 +93,15 @@ and `app/services/turns.py`. No framework runs on it yet (`no_agent` fails a cla
   when the turn completed, incomplete otherwise. The stored text is the concatenation of the
   text deltas of the stream. The sources of a knowledge base answer are the result of its
   `search_documents` tool call; there is no separate table. A tool call that never returned is
-  stored as failed, without arguments that were cut. A turn ended by the sweep stores the
-  streamed text only.
+  stored as failed, without arguments that were cut; arguments that are not a JSON object are
+  stored as `{}`. A turn ended by the sweep is read from its stream by the same rule
+  (`streamed_transcript`), so it stores its thinking and its tool calls too, whole or not at
+  all. Once a segment has ended, nothing its agent says enters the answer or the stream: an
+  agent left behind cannot make the stored text differ from the streamed one.
 - **Usage.** The model calls of a segment are metered under the turn id and are written before
   the terminal write, the calls still running estimated. The metering of a turn then closes: a
   call reported by an agent left behind is not written a second time, and a new call of that
-  agent has no payer and is refused.
+  agent has no payer and is refused (`usage_unattributed_call`, reason `turn_ended`).
 - **Time budget.** At `AGENT_TURN_TIME_BUDGET_SECONDS`, summed over the segments, the run is
   cancelled and the turn ends with `turn_timeout`. An agent that ignores its cancellation is
   left behind after five seconds (`turn_agent_abandoned`): it keeps its slot of the process

@@ -9,7 +9,9 @@ time in the database and calls the sweep; no test waits for a real expiry.
 
 import asyncio
 import inspect
+import io
 import json
+import logging
 import os
 import signal
 import sys
@@ -24,6 +26,7 @@ from unittest.mock import patch
 
 import pytest
 from ag_ui.core import (
+    BaseEvent,
     ReasoningMessageContentEvent,
     ReasoningMessageStartEvent,
     RunStartedEvent,
@@ -38,7 +41,9 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.api_keys import Scope, effective_scopes
+from app.core import telemetry_context
 from app.core.config import settings
+from app.core.logging import _AppHandler, setup_logging
 from app.core.turns import (
     TERMINAL_STATUSES,
     TURN_NOTIFY_CHANNEL,
@@ -69,6 +74,7 @@ from tests.postgres import (
     segregated_database,
 )
 from tests.redis_server import live_redis
+from tests.tracing import global_spans
 
 pytestmark = pytest.mark.anyio
 
@@ -170,18 +176,21 @@ class Stage:
                     session, turn, attempt=attempt, source=source, target=target, **needs
                 )
 
-    async def interrupted(self, organization: uuid.UUID, user: uuid.UUID, *deltas: str | None) -> uuid.UUID:
-        """A turn whose worker died after it streamed ``deltas`` (None: a new run begins):
-        claimed, its lease expired."""
+    async def interrupted(
+        self, organization: uuid.UUID, user: uuid.UUID, *deltas: str | BaseEvent | None
+    ) -> uuid.UUID:
+        """A turn whose worker died after it streamed ``deltas`` (None: a new run begins; an
+        event: as it is): claimed, its lease expired."""
         turn = await self.admit(organization, user)
         async with self.system() as session:
             claimed = await agent_turn_repo.claim(session, lease_seconds=30, organization_limit=99)
         assert claimed is not None and claimed.id == turn
-        writer = TurnEventWriter(self.redis, turn_keys(organization, turn), claimed.attempt)
+        writer = TurnEventWriter.for_turn(self.redis, claimed, claimed.attempt)
         await writer.start(0, 300)
         flush = ToolCallStartEvent(tool_call_id="c", tool_call_name="flush")
         started = RunStartedEvent(thread_id="t", run_id="r")
-        for event in (started, *(said(delta) if delta else started for delta in deltas), flush):
+        said_or_started = [(said(delta) if delta else started) if isinstance(delta, str | None) else delta for delta in deltas]
+        for event in (started, *said_or_started, flush):
             await writer.emit(event)
         await writer.aclose()
         await self.sql("UPDATE agent_turns SET lease_expires_at = now() - interval '1 second' WHERE id = :t", t=turn)
@@ -1056,7 +1065,9 @@ async def test_usage_is_written_under_the_turn_before_its_end_and_counted_once(
     assert await stage.sql("SELECT turn_id FROM turn_starts") == [(turn,)], "one turn start, admitted"
 
 
-async def test_an_agent_left_behind_writes_no_second_row_for_a_call_already_recorded(stage: Stage) -> None:
+async def test_an_agent_left_behind_writes_no_second_row_for_a_call_already_recorded(
+    stage: Stage, caplog: pytest.LogCaptureFixture
+) -> None:
     """The call still running at the time budget is recorded, estimated, before the turn ends.
     When the agent that ignored its cancellation ends it later, nothing more is written."""
     user, organization = await stage.member("a")
@@ -1089,4 +1100,127 @@ async def test_an_agent_left_behind_writes_no_second_row_for_a_call_already_reco
 
     assert recorded == [(100, 0, True)]
     assert late == ["refused"], "a model call of an agent whose turn ended has no payer"
+    refusals = [record for record in caplog.records if record.message == "usage_unattributed_call"]
+    assert [(record.in_turn, record.reason) for record in refusals] == [(True, "turn_ended")]  # type: ignore[attr-defined]
     assert await stage.usage(turn) == recorded
+
+
+async def test_an_agent_left_behind_adds_nothing_to_the_answer_or_to_the_stream(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The agent that ignored its cancellation goes on while the answer of its turn is being
+    stored: what it says then enters neither the message nor the stream, so the stored text is
+    still the text of the stream (review of #147)."""
+    user, organization = await stage.member("a")
+    turn = await stage.admit(organization, user)
+    release = asyncio.Event()
+    create_message = conversation_repo.create_message
+
+    async def stubborn(context: TurnContext) -> None:
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()  # swallows the cancellation and goes on
+
+    async def slow_create_message(db: AsyncSession, **message: Any) -> Any:
+        release.set()  # the agent goes on while the terminal write is in progress
+        await asyncio.sleep(0.3)
+        return await create_message(db, **message)
+
+    monkeypatch.setattr(conversation_repo, "create_message", slow_create_message)
+    late = (said("late"), ToolCallStartEvent(tool_call_id="late", tool_call_name="late"))
+    worker = stage.worker(ScriptedAgent(said("before "), stubborn, *late), time_budget=0.3, cancel_grace=0.1)
+    async with stage.running(worker):
+        assert outcome(await stage.ended(turn)) == ("failed", "turn_timeout")
+        await until(lambda: worker.idle)
+
+    events = await stage.events(turn)
+    streamed = "".join(event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT")
+    assert release.is_set() and streamed == "before "
+    assert await stage.messages(turn) == [("assistant", streamed, "incomplete")]
+    assert "TOOL_CALL_START" not in {event["type"] for event in events}
+    assert await stage.sql("SELECT count(*) FROM tool_calls") == [(0,)]
+
+
+async def test_the_sweep_stores_what_the_stream_holds_by_the_rule_of_the_worker(stage: Stage) -> None:
+    """Thinking and tool calls too, a subagent's text left out: one rule (``Transcript``) for the
+    worker of a segment and for whoever ends a turn without it."""
+    user, organization = await stage.member("a")
+    turn = await stage.interrupted(
+        organization,
+        user,
+        "an earlier run",
+        None,
+        ReasoningMessageStartEvent(message_id="r"),
+        ReasoningMessageContentEvent(message_id="r", delta="The sources first."),
+        "kept ",
+        TextMessageContentEvent(message_id="other", delta="a subagent", subagent_run_id="s"),
+        ToolCallStartEvent(tool_call_id="c1", tool_call_name="search_documents"),
+        ToolCallArgsEvent(tool_call_id="c1", delta='{"query": "returns"}'),
+        ToolCallResultEvent(message_id="t", tool_call_id="c1", content="returns-policy.md: 30 days"),
+        "whole",
+    )
+    assert await stage.sweep() == 1
+
+    rows = await stage.sql("SELECT id, content, thinking, model_name, status FROM messages WHERE turn_id = :t", t=turn)
+    assert [tuple(row)[1:] for row in rows] == [("kept whole", "The sources first.", None, "incomplete")]
+    tools = await stage.sql("SELECT tool_name, args, result, status FROM tool_calls WHERE message_id = :m ORDER BY tool_call_id", m=rows[0].id)
+    assert [tuple(row) for row in tools] == [
+        ("flush", {}, "", "failed"),  # the call the stream ends with never returned
+        ("search_documents", {"query": "returns"}, "returns-policy.md: 30 days", "completed"),
+    ]
+    assert all(event["metadata"] == turn_metadata(turn, 0) for event in await stage.events(turn))
+
+
+@pytest.mark.parametrize("fmt", ["json", "text"])
+async def test_a_whole_turn_leaves_no_content_in_its_logs_or_its_spans(stage: Stage, fmt: str) -> None:
+    """The log trap over whole turns (threat model of 0006): one that completes, one that fails,
+    one whose options cannot be read and one ended by the sweep. Their text, thinking, tool
+    arguments and results, the message of the error and the options are in no log line, at any
+    level, and in no span."""
+    canary = {name: f"canary-{name}-{uuid.uuid4().hex}" for name in ("text", "thinking", "arguments", "result", "error", "option")}
+    said_all = (
+        ReasoningMessageStartEvent(message_id="r"),
+        ReasoningMessageContentEvent(message_id="r", delta=canary["thinking"]),
+        said(canary["text"]),
+        ToolCallStartEvent(tool_call_id="c", tool_call_name="search_documents"),
+        ToolCallArgsEvent(tool_call_id="c", delta=json.dumps({"query": canary["arguments"]})),
+        ToolCallResultEvent(message_id="t", tool_call_id="c", content=canary["result"]),
+    )
+    user, organization = await stage.member("a")
+    completed, failed, unreadable = [await stage.admit(organization, user) for _ in range(3)]
+    options = json.dumps({"model": [canary["option"]]})
+    await stage.sql("UPDATE agent_turn_data SET options = CAST(:o AS jsonb) WHERE turn_id = :t", o=options, t=unreadable)
+
+    async def model_call(turn: TurnContext) -> None:
+        usage_metering.start_call("call", provider="p", model="m", input_characters=len(canary["text"]))
+        if turn.id == failed:
+            raise RuntimeError(canary["error"])
+
+    spans = global_spans()
+    setup_logging(level="DEBUG", fmt=fmt)
+    written = io.StringIO()
+    next(h for h in logging.getLogger().handlers if isinstance(h, _AppHandler)).setStream(written)
+    try:
+        with stage.metering():
+            async with stage.running(stage.worker(ScriptedAgent(*said_all, model_call))):
+                states = [await stage.ended(turn) for turn in (completed, failed, unreadable)]
+            await usage_metering.finish_writes()
+        swept = await stage.interrupted(organization, user, *said_all)
+        assert await stage.sweep() == 1
+    finally:
+        setup_logging()
+
+    assert [outcome(state) for state in states] == [("completed", None), ("failed", "turn_failed"), ("failed", "turn_failed")]
+    stored = await stage.sql("SELECT content, thinking FROM messages WHERE turn_id = ANY(:t) ORDER BY turn_id", t=[completed, failed, swept])
+    assert [tuple(row) for row in stored] == [(canary["text"], canary["thinking"])] * 3, "the content was there to leak"
+    logs = written.getvalue()
+    for line in ("turn_claimed", "turn_ended", "turn_agent_failed", "turn_options_invalid"):
+        assert line in logs, f"{line} was not logged: the trap would pass vacuously"
+    turn_spans = [span for span in spans.get_finished_spans() if span.name == telemetry_context.TURN_SPAN]
+    assert len(turn_spans) == 2, "a span for each turn whose agent ran"
+    traces = "".join(span.to_json() for span in spans.get_finished_spans())
+    # The identifiers are there (a text line carries the message only), the content is not.
+    assert str(completed) in traces and (str(completed) in logs) == (fmt == "json")
+    leaked = [name for name, value in canary.items() if value in logs or value in traces]
+    assert leaked == [], f"content of a turn in its logs or spans: {leaked}"

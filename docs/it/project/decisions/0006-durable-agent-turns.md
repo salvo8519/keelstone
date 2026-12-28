@@ -1,6 +1,6 @@
 ---
 source: project/decisions/0006-durable-agent-turns.md
-source_hash: c5cc5a21a13e
+source_hash: 14de3796cc9d
 ---
 # 0006. Turni dell'agente durevoli
 
@@ -212,7 +212,11 @@ scritto sotto row level security, che oggi rifiuta un turno che il database rifi
 - **Protocollo.** Gli eventi sono quelli della 0002. Un segmento è una run AG-UI: il suo
   `runId` è nuovo, il suo `parentRunId` è la run del segmento precedente, `threadId` è la
   conversazione, e l'id del turno, il segmento e il numero di sequenza sono nei metadati
-  dell'evento. Questo modifica la 0002, dove la run era il turno.
+  dell'evento. Questo modifica la 0002, dove la run era il turno. Precisazione (#130): il
+  `runId` è un UUID versione 5 dell'id del turno e del numero del segmento, quindi il
+  `parentRunId` si calcola e nessun run id viene salvato. Un run id è un identificatore, non un
+  segreto: chi può leggere un turno può calcolarlo. Le chiavi dei metadati sono `turnId`,
+  `segment` e `seq`.
 - **Chiavi**, tutte sotto `agent:{<organization>:turn:<turn>}:`: `events` (il flusso), `owner`,
   `seq` e `cancel`. Le parentesi graffe sono un hash tag: le chiavi di un turno stanno in un solo
   slot, quindi lo script gira anche su un Redis Cluster.

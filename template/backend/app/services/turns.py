@@ -33,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.api_keys import Scope, effective_scopes
 from app.core.config import settings
 from app.core.security import sign_in_refusal
-from app.core.turns import MessageStatus, TurnErrorCode, TurnStatus, segment_run_id, turn_metadata
+from app.core.turns import MessageStatus, TurnErrorCode, TurnStatus, segment_run_id
 from app.db.session import SessionFactory
 from app.db.tenancy import bind_organization, bind_service, bind_user
 from app.repositories import (
@@ -47,7 +47,7 @@ from app.repositories import (
 )
 from app.services import usage_limits, usage_metering
 from app.services.session import impersonator_in_force
-from app.services.turn_events import Transcript, TurnEventWriter, streamed_text, turn_keys
+from app.services.turn_events import Transcript, TurnEventWriter, streamed_transcript, turn_keys
 
 logger = logging.getLogger(__name__)
 
@@ -156,16 +156,17 @@ async def end_turn(
 
     The worker of the segment passes its ``writer`` and what the segment streamed (``answer``).
     Any other caller (the sweep, the API) passes none: it takes the keys with the attempt plus
-    one, after which the worker is refused in Redis too, and stores the text streamed so far. A
+    one, after which the worker is refused in Redis too, and stores what the stream holds of the
+    segment, read by the same rule (``streamed_transcript``). A
     turn that completes stores a complete message, any other end an incomplete one; a segment
     that streamed no text and called no tool stores none.
     """
     source = TurnStatus(turn.status)
     if writer is None:
-        keys = turn_keys(turn.organization_id, turn.id)
-        writer = TurnEventWriter(redis, keys, turn.attempt + 1, metadata=turn_metadata(turn.id, turn.segment))
+        writer = TurnEventWriter.for_turn(redis, turn, turn.attempt + 1)
         await writer.start(turn.last_seq, 0)
-        answer = Transcript(text=[await streamed_text(redis, keys)] if source is TurnStatus.RUNNING else [])
+        if source is TurnStatus.RUNNING:
+            answer = await streamed_transcript(redis, turn_keys(turn.organization_id, turn.id))
     if answer is not None and (answer.content or answer.tool_calls):
         status = MessageStatus.COMPLETE if target is TurnStatus.COMPLETED else MessageStatus.INCOMPLETE
         await _store_answer(db, turn, answer, status)

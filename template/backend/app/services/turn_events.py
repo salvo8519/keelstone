@@ -58,6 +58,7 @@ import redis.exceptions
 from ag_ui.core import (
     BaseEvent,
     CustomEvent,
+    Event,
     EventType,
     ReasoningMessageContentEvent,
     ReasoningMessageStartEvent,
@@ -66,7 +67,10 @@ from ag_ui.core import (
     ToolCallResultEvent,
     ToolCallStartEvent,
 )
+from pydantic import TypeAdapter
 from redis import asyncio as aioredis
+
+from app.core.turns import turn_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -87,9 +91,11 @@ SUBSCRIBE_BLOCK_SECONDS = 5.0
 # Entries returned by one read at most.
 READ_COUNT = 100
 RESYNC_EVENT_NAME = "keelstone.resync"
-# The partial text the sweep rebuilds from a stream is stored whole or not at all: above this
-# length none is stored.
+# What the sweep rebuilds from a stream (text, thinking, tool arguments and results) is stored
+# whole or not at all: above this many characters nothing is stored.
 PARTIAL_TEXT_MAX_CHARACTERS = 200_000
+# An entry of a stream read back as the AG-UI event it is, or refused.
+_EVENT = TypeAdapter[BaseEvent](Event)
 # The metadata field of an event that carries its sequence number.
 SEQ_METADATA_KEY = "seq"
 # The field of a stream entry that holds the event.
@@ -251,7 +257,9 @@ class ToolCallRecord:
 
     @property
     def args(self) -> dict[str, Any]:
-        """The arguments, when they are whole: a call cut by the end of its segment has none."""
+        """The arguments, when they are whole and a JSON object, as a tool call stores them: a
+        call cut by the end of its segment has none, and neither has one whose arguments are
+        any other JSON value (a list, a string, a number)."""
         try:
             parsed = json.loads("".join(self.arguments) or "{}")
         except ValueError:
@@ -269,6 +277,7 @@ class Transcript:
     text: list[str] = field(default_factory=list)
     reasoning: list[str] = field(default_factory=list)
     tool_calls: dict[str, ToolCallRecord] = field(default_factory=dict)
+    characters: int = 0  # of everything kept: the cap of what the sweep rebuilds
 
     @property
     def content(self) -> str:
@@ -281,6 +290,7 @@ class Transcript:
     def add(self, event: BaseEvent) -> None:
         if getattr(event, "subagent_run_id", None) is not None:
             return
+        self.characters += len(getattr(event, "delta", None) or "")
         if isinstance(event, TextMessageContentEvent):
             self.text.append(event.delta)
         elif isinstance(event, ReasoningMessageStartEvent):
@@ -301,6 +311,7 @@ class Transcript:
                 if not isinstance(content, str):  # a result in parts: its text, not its files
                     content = "\n".join(part.text for part in content if part.type == "text")
                 call.result, call.completed_at = content, datetime.now(UTC)
+                self.characters += len(content)
 
 
 class TurnEventWriter:
@@ -335,6 +346,14 @@ class TurnEventWriter:
         self._last_seq: int | None = None
         self._held: list[BaseEvent] = []  # refused by a stop: written with the terminal event
         self._lost = False  # events dropped: the terminal event leaves a gap
+
+    @classmethod
+    def for_turn(cls, client: aioredis.Redis, turn: Any, token: int) -> "TurnEventWriter":
+        """The writer of a segment of ``turn`` (its row): the keys of the turn, and the turn and
+        the segment in the metadata of every event. The one constructor of the worker and of
+        whoever ends a turn, so no event of a turn is written without them."""
+        keys = turn_keys(turn.organization_id, turn.id)
+        return cls(client, keys, token, metadata=turn_metadata(turn.id, turn.segment))
 
     @property
     def refusal(self) -> WriteRefusal | None:
@@ -498,38 +517,38 @@ async def request_cancel(client: aioredis.Redis, keys: TurnKeys) -> bool:
     return True
 
 
-async def streamed_text(client: aioredis.Redis, keys: TurnKeys) -> str:
-    """The text of the last run in the stream, as its readers received it: what the sweep
-    stores as an incomplete message for a turn whose worker is gone. Read after ``start`` took
-    the keys, so nothing is appended later, in pages of ``READ_COUNT`` entries.
+async def streamed_transcript(client: aioredis.Redis, keys: TurnKeys) -> Transcript:
+    """What the last run in the stream said, as its readers received it: what the sweep stores
+    as an incomplete message for a turn whose worker is gone. Each entry is read as the AG-UI
+    event it is and added to a ``Transcript``, the one rule of what a segment said, which the
+    worker of a segment applies to the events it writes. Read after ``start`` took the keys, so
+    nothing is appended later, in pages of ``READ_COUNT`` entries.
 
     Whole or nothing: it is empty when the stream is missing, when it or one of its entries
-    cannot be read, and when the text of that run is longer than ``PARTIAL_TEXT_MAX_CHARACTERS``
-    (logged as ``turn_partial_text_dropped``). A cut text is never returned."""
-    pieces: list[str] = []
-    size, first = 0, "-"
+    cannot be read, and when that run holds more than ``PARTIAL_TEXT_MAX_CHARACTERS`` (logged as
+    ``turn_partial_text_dropped``). A cut text is never returned."""
+    transcript, too_long, first = Transcript(), False, "-"
     try:
         while True:
             entries: Any = await client.xrange(keys.events, min=first, count=READ_COUNT)
             if not entries:
                 break
             for _, fields in entries:
-                event = json.loads(fields.get(_EVENT_FIELD, fields.get(_EVENT_FIELD.encode())))
-                if event["type"] == EventType.RUN_STARTED.value:
-                    pieces, size = [], 0  # an earlier run, however long, does not count
-                elif event["type"] == EventType.TEXT_MESSAGE_CONTENT.value:
-                    size += len(event["delta"])
-                    if size <= PARTIAL_TEXT_MAX_CHARACTERS:
-                        pieces.append(event["delta"])
+                event = _EVENT.validate_json(fields.get(_EVENT_FIELD, fields.get(_EVENT_FIELD.encode())))
+                if event.type == EventType.RUN_STARTED:
+                    transcript, too_long = Transcript(), False  # an earlier run, however long, does not count
+                if not too_long:
+                    transcript.add(event)
+                    too_long = transcript.characters > PARTIAL_TEXT_MAX_CHARACTERS
             milliseconds, _, sequence = _text(entries[-1][0]).partition("-")
             first = f"{milliseconds}-{int(sequence) + 1}"
     except (redis.exceptions.RedisError, OSError, ValueError, TypeError, AttributeError, LookupError) as error:
         logger.warning("turn_partial_text_dropped", extra={"key": keys.events, "reason": type(error).__name__})
-        return ""
-    if size > PARTIAL_TEXT_MAX_CHARACTERS:
+        return Transcript()
+    if too_long:
         logger.warning("turn_partial_text_dropped", extra={"key": keys.events, "reason": "too_long"})
-        return ""
-    return "".join(pieces)
+        return Transcript()
+    return transcript
 
 
 class TurnPhase(Enum):
