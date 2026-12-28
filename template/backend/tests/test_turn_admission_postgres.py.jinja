@@ -469,4 +469,35 @@ async def test_a_refused_turn_leaves_an_untitled_conversation_as_it_was_and_an_a
             await agent_service.persist_user_turn(user, "one too many", [], str(refused), None)
     assert refusal.value.code == QUOTA.value
     assert await stored(admitted) == ("the first prompt", 1) and await stored(refused) == (None, 0)
+{%- if use_pydantic_deep and use_jwt %}
+
+
+async def test_a_conversation_of_a_project_admits_no_durable_turn_and_is_refused_as_one_out_of_reach(
+    world: World,
+) -> None:
+    """Keelstone (#132, security review of #149): the deletion of a project does not lock the
+    turns of its conversations first, so a durable turn is never admitted on one. The refusal is
+    the one of a conversation the caller cannot write: it does not tell that the conversation
+    exists. The chat of a project stays bound to its connection."""
+    from tests.postgres import project_values
+
+    async with world.db.system() as session:
+        project = await insert_row(
+            session, "projects", **project_values(owner_id=world.owner.user_id, organization_id=world.org, name="p")
+        )
+        await session.commit()
+    chat = await world.conversation(world.owner)
+    await world.sql("UPDATE conversations SET project_id = :p WHERE id = :c", p=project, c=chat)
+    theirs = await world.conversation(world.outsider)
+    errors = []
+    for conversation in (chat, theirs):
+        with pytest.raises(DBAPIError) as refused:
+            await world.admit(world.owner, conversation, prompt=True)
+        errors.append((refused.value.orig.sqlstate, str(refused.value.orig).splitlines()[0]))
+    assert errors[0] == errors[1] and errors[0][0] == "42501"
+    assert [await world.count(table) for table in WRITTEN] == [0] * len(WRITTEN)
+    # Out of its project, the same conversation admits a turn.
+    await world.sql("UPDATE conversations SET project_id = NULL WHERE id = :c", c=chat)
+    assert (await world.admit(world.owner, chat)).turn_id is not None
+{%- endif %}
 {%- endif %}

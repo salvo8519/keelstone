@@ -12,10 +12,13 @@ application login only reads turns, and cannot write an incomplete message):
   other than the worker of the segment first takes the keys with the attempt plus one.
   The message is what the segment streamed (``Transcript``): its text, its thinking and its
   tool calls with their results, complete when the turn completed, incomplete otherwise.
+- ``stop_turn`` is the stop control of the principal that started a turn: the flag, then a
+  queued or waiting turn ends at once, and the worker of a running one is told.
 - ``end_expired`` is the sweep: expired leases (``turn_interrupted``, with the text streamed so
-  far stored as an incomplete message), expired waits, and turns never claimed within the queue
-  timeout (``turn_not_started``, their turn start withdrawn). Every turn worker runs it; the
-  API applies it to the turn a subscriber reads, so a turn also ends when no worker is alive.
+  far stored as an incomplete message), expired waits, turns never claimed within the queue
+  timeout (``turn_not_started``, their turn start withdrawn), and turns whose stop was requested
+  but that no worker runs (``cancelled``). Every turn worker runs it; the API applies it to the
+  turn a subscriber reads, so a turn also ends when no worker is alive.
 
 A turn that was claimed is never run again: nothing here moves a turn back to ``queued``.
 """
@@ -32,8 +35,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.api_keys import Scope, effective_scopes
 from app.core.config import settings
+from app.core.exceptions import NotFoundError
 from app.core.security import sign_in_refusal
-from app.core.turns import MessageStatus, TurnErrorCode, TurnStatus, segment_run_id
+from app.core.turns import TERMINAL_STATUSES, MessageStatus, TurnErrorCode, TurnStatus, segment_run_id
 from app.db.session import SessionFactory
 from app.db.tenancy import bind_organization, bind_service, bind_user
 from app.repositories import (
@@ -47,7 +51,7 @@ from app.repositories import (
 )
 from app.services import usage_limits, usage_metering
 from app.services.session import impersonator_in_force
-from app.services.turn_events import Transcript, TurnEventWriter, streamed_transcript, turn_keys
+from app.services.turn_events import Transcript, TurnEventWriter, request_cancel, streamed_transcript, turn_keys
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +61,10 @@ _EXPIRY_ENDINGS = {
     TurnStatus.WAITING_FOR_USER: (TurnStatus.CANCELLED, TurnErrorCode.ASK_USER_TIMEOUT),
     TurnStatus.QUEUED: (TurnStatus.FAILED, TurnErrorCode.TURN_NOT_STARTED),
 }
+# How the sweep ends a turn whose stop was requested, whatever its status: as the stop would have.
+_STOP_ENDING: tuple[TurnStatus, TurnErrorCode | None] = (TurnStatus.CANCELLED, None)
+# The turns a stop ends itself: no worker runs them.
+_ENDED_BY_STOP = (TurnStatus.QUEUED, TurnStatus.WAITING_FOR_USER)
 
 
 async def bind_turn_principal(db: AsyncSession, turn: Row[Any]) -> bool:
@@ -196,6 +204,47 @@ async def end_turn(
     return ended
 
 
+async def stop_turn(
+    db: AsyncSession, sessions: SessionFactory, redis: aioredis.Redis, turn_id: UUID
+) -> TurnStatus:
+    """Stop ``turn_id`` for the principal of ``db``, the request's session, which is committed:
+    the status the turn had when the stop was recorded. Only the principal that started the turn
+    may stop it; any other caller gets ``NotFoundError``, as for a turn that does not exist.
+
+    The flag is committed first, so no worker claims the turn from then on
+    (``agent_turn_repo.claim``). A queued or waiting turn is then ended as ``cancelled`` in a
+    system session, under its lock (``end_turn``; a turn never claimed gives its start back). The
+    worker of a running turn learns of the stop at its next event through the stop key of Redis,
+    or at its next lease renewal through the flag, which covers a Redis that is down; it stores
+    the partial answer as an incomplete message. A turn that could not be ended here is left to
+    the sweep, which ends it as cancelled. A turn that has ended is not changed."""
+    stopped = await agent_turn_repo.request_stop(db, turn_id)
+    if stopped is None:
+        raise NotFoundError(message="Turn not found", details={"turn_id": str(turn_id)})
+    await db.commit()
+    status = TurnStatus(stopped.state)
+    if status in TERMINAL_STATUSES:
+        return status
+    if status in _ENDED_BY_STOP:
+        try:
+            async with sessions() as system:
+                locked = await agent_turn_repo.lock(system, turn_id, attempt=stopped.attempt, status=status)
+                if locked is not None and await end_turn(system, redis, locked, *_STOP_ENDING):
+                    return status
+        except Exception as error:
+            # The flag is committed: the sweep ends the turn.
+            logger.error("turn_stop_deferred", extra={"turn_id": str(turn_id), "error_type": type(error).__name__})
+            return status
+    # A running turn, or one that moved on meanwhile (claimed before the flag, or answered).
+    await request_cancel(redis, turn_keys(stopped.organization, turn_id))
+    return status
+
+
+def _sweep_ending(turn: Row[Any]) -> tuple[TurnStatus, TurnErrorCode | None]:
+    """How the sweep ends ``turn``: as its stop would have, when one was requested."""
+    return _STOP_ENDING if turn.cancel_requested_at is not None else _EXPIRY_ENDINGS[TurnStatus(turn.status)]
+
+
 async def end_expired(
     sessions: SessionFactory,
     redis: aioredis.Redis,
@@ -219,7 +268,7 @@ async def end_expired(
                 locked = await agent_turn_repo.expired(
                     db, queue_timeout_seconds=timeout, turn_id=candidate.id, lock=True
                 )
-                if locked and await end_turn(db, redis, locked[0], *_EXPIRY_ENDINGS[TurnStatus(locked[0].status)]):
+                if locked and await end_turn(db, redis, locked[0], *_sweep_ending(locked[0])):
                     ended += 1
         except Exception as error:
             # One turn that cannot be ended stops no other: the next sweep tries it again.

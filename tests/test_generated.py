@@ -94,12 +94,15 @@ PYDANTIC_DEEP_TESTS = [
     "tests/test_pydantic_deep_history.py",
     "tests/test_conversation_resume.py",
     "tests/test_schema_equivalence_postgres.py",
+    # The admission of a durable turn refuses a conversation of a project (#132): only these
+    # answers have projects.
+    "tests/test_turn_admission_postgres.py",
 ]
 
 
 def test_pydantic_deep_agent_keeps_its_history(render: Render) -> None:
-    """The tests of Pydantic Deep that only a run of its answers reaches: the agent, and the
-    schema equivalence with the rules of projects."""
+    """The tests of Pydantic Deep that only a run of its answers reaches: the agent, the schema
+    equivalence with the rules of projects, and the admission of a turn with projects."""
     answers = next(a for a in TYPE_CHECKED_ANSWERS if a.get("ai_framework") == "pydantic_deep")
     backend = render({"project_name": "acme_service", **answers}) / "backend"
     _run(SYNC, backend)

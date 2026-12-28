@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: bed832146c3b
+source_hash: 8bc8a8440afd
 ---
 # Worker dei turni
 
@@ -194,6 +194,26 @@ incompleto. Chi legge lo vede; non viene mai inviato a un modello come cronologi
 - **Compatibilità.** Il campo è facoltativo nel contratto e ha come default `complete`. Un
   client generato prima legge le stesse risposte e ignora il campo.
 
+## Fermare un turno
+
+Solo la persona o la chiave API che ha avviato un turno può fermarlo (`stop_turn` in
+`app/services/turns.py`). A chiunque altro, compreso un altro editor della conversazione, viene
+detto che il turno non esiste. Fermare un turno già terminato non cambia nulla.
+
+- **Prima il flag.** L'arresto imposta `cancel_requested_at` attraverso la funzione del
+  database `app_security.request_turn_stop` e lo conferma; da quel momento nessun worker prende
+  in carico il turno.
+- **Un turno in coda** termina subito come `cancelled`, e il suo avvio di turno viene
+  restituito: non conta nella quota giornaliera. **Un turno in attesa** termina subito come
+  `cancelled` anch'esso.
+- **A un turno in esecuzione** l'arresto arriva attraverso Redis, e il turno si ferma al suo
+  evento successivo. Con Redis non disponibile, il worker legge il flag al rinnovo successivo
+  del lease, entro 10 secondi. Il suo testo parziale viene salvato come messaggio incompleto,
+  le chiamate al modello che ha fatto sono addebitate, e conta come un turno della quota. Un
+  arresto che arriva dopo l'ultimo evento della risposta lascia che il turno si completi.
+- **Un turno che l'arresto non ha potuto chiudere** (il database ha fallito nel frattempo)
+  conserva il suo flag, e lo sweep lo chiude come `cancelled`.
+
 ## Metriche e log
 
 L'API calcola le metriche dei turni da PostgreSQL quando Prometheus legge l'endpoint delle
@@ -234,6 +254,7 @@ e una raccolta ne legge uno). Le righe nominano il turno, mai la sua organizzazi
 | `turn_first_event` | il worker, al primo evento di un segmento | `turn_id`, `seconds_since_claim`, e `seconds_since_admission` per un primo segmento |
 | `turn_admission_refused` | l'API, per ogni ammissione rifiutata | `reason`: `organization_queue_full` e `platform_queue_full` sono la pressione della coda |
 | `turn_resync` | l'API, per ogni sottoscrittore a cui invia `keelstone.resync` | `turn_id`, `reason` |
+| `turn_stop_deferred` | l'API, per un arresto lasciato allo sweep | `turn_id`, `error_type` |
 | `turn_event_write_refused`, `turn_event_write_failed` | lo scrittore di un segmento | `turn_id`, `mode`, `reason` o `error` |
 | `turn_event_write_error` | lo scrittore di un segmento, per un errore che non prevedeva | `turn_id` e lo stack trace |
 | `turn_sweep_transcript_dropped` | la pulizia, per una trascrizione che non ha potuto conservare | `turn_id`, `reason` |
@@ -252,6 +273,9 @@ stessa persona sostituisce termina dentro `admit_turn`, in PostgreSQL, senza una
 
 ## Limiti noti
 
+- La chat di progetto di Pydantic Deep resta legata alla propria connessione: l'ammissione
+  rifiuta una conversazione di un progetto come una che il chiamante non può scrivere, senza
+  dire che esiste.
 - Il limite di turni in esecuzione per organizzazione viene letto alla presa in carico senza
   lock. Worker che prendono in carico nello stesso istante possono superarlo del numero di
   worker meno uno, per un momento.

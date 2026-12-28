@@ -988,21 +988,25 @@ class TestMigrations:
             return self._sql(
                 "SELECT to_regclass('agent_turns') IS NOT NULL, to_regclass('agent_turn_data') IS NOT NULL,"
                 " to_regprocedure('app_security.refuse_turn_transition()') IS NOT NULL,"
+                " to_regprocedure('app_security.request_turn_stop(uuid)') IS NOT NULL,"
                 " to_regclass('conversations_id_organization_idx') IS NOT NULL,"
                 " (SELECT count(*) FROM information_schema.columns WHERE table_name = 'messages'"
                 "  AND column_name IN ('turn_id', 'status'))"
             )[0]
 
         self._alembic("upgrade", "head")
-        assert state() == (True, True, True, True, 2)
+        assert state() == (True, True, True, True, True, 2)
         assert self._sql(
             "SELECT has_any_column_privilege(:r, 'agent_turns', 'SELECT'), has_table_privilege(:r, 'agent_turns', 'INSERT'),"
             " has_column_privilege(:r, 'agent_turns', 'actor_session_id', 'SELECT'),"
             " has_table_privilege(:r, 'agent_turn_data', 'SELECT'),"
             " has_column_privilege(:r, 'messages', 'content', 'UPDATE'), has_column_privilege(:r, 'messages', 'status', 'UPDATE'),"
-            " has_column_privilege(:r, 'messages', 'turn_id', 'UPDATE')",
+            " has_column_privilege(:r, 'messages', 'turn_id', 'UPDATE'),"
+            # The stop control (#132): the application login calls the function, PUBLIC does not.
+            " has_function_privilege(:r, 'app_security.request_turn_stop(uuid)', 'EXECUTE'),"
+            " has_function_privilege('public', 'app_security.request_turn_stop(uuid)', 'EXECUTE')",
             r=TENANT_ROLE,
-        ) == [(True, False, False, False, False, False, False)]
+        ) == [(True, False, False, False, False, False, False, True, False)]
         insert_rule = "SELECT with_check FROM pg_policies WHERE tablename = 'messages' AND cmd = 'INSERT'"
         assert "turn_id IS NULL" in self._sql(insert_rule)[0][0]
         user, org, conversation, message = (uuid.uuid4() for _ in range(4))
@@ -1020,7 +1024,7 @@ class TestMigrations:
                 m=message, c=conversation,
             )
             self._alembic("downgrade", "k0031_organization_creations")
-            assert state() == (False, False, False, False, 0)
+            assert state() == (False, False, False, False, False, 0)
             assert self._sql("SELECT content FROM messages WHERE id = :m", m=message) == [("cut",)]
             # The application login still writes messages, under the rule of before.
             rules = self._sql(insert_rule)

@@ -816,3 +816,6 @@ msgstr "I turni con l'agente consentiti al giorno sono esauriti"
 
 msgid "Too many turns are waiting to start"
 msgstr "Troppi turni sono in attesa di partire"
+
+msgid "Turn not found"
+msgstr "Turno non trovato"

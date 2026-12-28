@@ -7,8 +7,9 @@ update that changes no row means the caller no longer owns the turn: it stops an
 more. Leases and expiries are computed with PostgreSQL's ``now()``, never with a caller's clock.
 Run in a system session: the application login only reads turns (app/db/tenancy.py). A turn
 begins in ``admit``, the one write a request's session makes, through the definer function.
-The turn worker claims a turn (``claim``), renews its lease (``renew_lease``) and locks its row
-for the terminal write (``lock``); the sweep reads the turns to end (``expired``). A deletion
+A request stops a turn of its principal through another one (``request_stop``). The turn worker
+claims a turn (``claim``), renews its lease (``renew_lease``) and locks its row for the terminal
+write (``lock``); the sweep reads the turns to end (``expired``). A deletion
 locks the turns of its conversations first (``lock_of_conversations``, ``lock_for_deletion``).
 """
 
@@ -38,6 +39,7 @@ from app.db.tenancy import (
     TURN_ADMISSION_ARGUMENTS,
     TURN_ADMISSION_FUNCTION,
     TURN_LOCK_FUNCTION,
+    TURN_STOP_FUNCTION,
     security_schema,
     turn_keys_alive_sql,
 )
@@ -55,6 +57,7 @@ _EXPIRED = {
 # The columns of a turn as the worker and the sweep read them, the hidden one included.
 _COLUMNS = tuple(AgentTurn.__table__.c)
 _RUNNING = AgentTurn.status == TurnStatus.RUNNING.value
+_STOPPED = AgentTurn.cancel_requested_at.is_not(None)
 
 
 class InvalidTransition(ValueError):
@@ -124,6 +127,15 @@ async def admit(db: AsyncSession, **arguments: Any) -> Row[Any]:
     return (await db.execute(text(call), arguments)).one()
 
 
+async def request_stop(db: AsyncSession, turn_id: UUID) -> Row[Any] | None:
+    """Call ``TURN_STOP_FUNCTION`` on the request's session: the stop flag is set on the turn if
+    its principal started it and it has not ended. The turn's ``state``, ``attempt`` and
+    ``organization``, or None when it is not a turn of the principal. Nothing is committed here."""
+    schema = security_schema(await db.scalar(text("SELECT current_schema()")) or "public")
+    call = f'SELECT state, attempt, organization FROM "{schema}".{TURN_STOP_FUNCTION}(:turn)'  # noqa: S608 - constant names
+    return (await db.execute(text(call), {"turn": turn_id})).first()
+
+
 async def transition(
     db: AsyncSession,
     turn_id: UUID,
@@ -170,8 +182,9 @@ async def claim(db: AsyncSession, *, lease_seconds: int, organization_limit: int
     Rows locked by another transaction are skipped, so workers never wait for each other. The
     limit is read without a lock: workers that claim at the same instant may each take a turn
     of one organization, so it can run its limit plus the number of workers minus one for a
-    moment. The row returned carries the stop flag (``cancel_requested_at``); the worker reads
-    it again before the agent starts (``stop_requested``).
+    moment. A turn whose stop was requested is never claimed: the stop or the sweep ends it. A
+    stop committed after the claim is in the row returned (``cancel_requested_at``), and the
+    worker reads the flag again before the agent starts (``stop_requested``).
     """
     running = AgentTurn.__table__.alias("running")
     below_limit = (
@@ -181,7 +194,7 @@ async def claim(db: AsyncSession, *, lease_seconds: int, organization_limit: int
     ) < organization_limit
     oldest = (
         select(AgentTurn.id)
-        .where(AgentTurn.status == TurnStatus.QUEUED.value, below_limit)
+        .where(AgentTurn.status == TurnStatus.QUEUED.value, ~_STOPPED, below_limit)
         .order_by(AgentTurn.created_at)
         .limit(1)
         .with_for_update(skip_locked=True)
@@ -219,10 +232,14 @@ async def options(db: AsyncSession, turn_id: UUID) -> dict[str, Any]:
     return await db.scalar(select(AgentTurnData.options).where(AgentTurnData.turn_id == turn_id)) or {}
 
 
-async def lock(db: AsyncSession, turn_id: UUID, *, attempt: int) -> Row[Any] | None:
-    """Lock the row of the turn the caller runs at ``attempt`` (``FOR UPDATE`` with the fencing
-    condition) for its wait or terminal write; None when it no longer owns the turn."""
-    query = select(*_COLUMNS).where(AgentTurn.id == turn_id, AgentTurn.attempt == attempt, _RUNNING)
+async def lock(
+    db: AsyncSession, turn_id: UUID, *, attempt: int, status: TurnStatus = TurnStatus.RUNNING
+) -> Row[Any] | None:
+    """Lock the row of the turn at ``attempt`` in ``status`` (``FOR UPDATE`` with the fencing
+    condition) for its wait or terminal write; None when the turn has moved on."""
+    query = select(*_COLUMNS).where(
+        AgentTurn.id == turn_id, AgentTurn.attempt == attempt, AgentTurn.status == status.value
+    )
     result: Any = await db.execute(query.with_for_update())
     return result.first()
 
@@ -295,7 +312,8 @@ async def expired(
     db: AsyncSession, *, queue_timeout_seconds: int, turn_id: UUID | None = None, lock: bool = False
 ) -> list[Row[Any]]:
     """The turns the sweep ends, by the database's clock: running with an expired lease, waiting
-    past their wait, and queued without ever being claimed for longer than the queue timeout.
+    past their wait, queued without ever being claimed for longer than the queue timeout, and
+    queued or waiting with a stop requested, which no worker runs (a stop that could not end them).
     ``turn_id`` reads that turn only; ``lock`` locks the rows and skips those another
     transaction holds (it is ending them)."""
     never_claimed = and_(
@@ -308,6 +326,7 @@ async def expired(
             and_(_RUNNING, _EXPIRED[TurnErrorCode.TURN_INTERRUPTED]),
             and_(AgentTurn.status == TurnStatus.WAITING_FOR_USER.value, _EXPIRED[TurnErrorCode.ASK_USER_TIMEOUT]),
             never_claimed,
+            and_(AgentTurn.status.in_([TurnStatus.QUEUED.value, TurnStatus.WAITING_FOR_USER.value]), _STOPPED),
         )
     )
     if turn_id is not None:

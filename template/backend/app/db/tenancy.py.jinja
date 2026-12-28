@@ -157,6 +157,11 @@ TURN_ADMISSION_ARGUMENTS: dict[str, str] = {
     "key_turns": "integer", "organization_queue": "integer", "platform_queue": "integer",
 }
 TURN_ADMISSION_COLUMNS = ("idempotency_key", "request_hash")
+# Keelstone (0006, #132): the definer function of the stop control. It takes the turn and reads the
+# principal from the transaction; it sets ``cancel_requested_at`` only on a turn that principal
+# started and that has not ended (maintainer decision: as for answers to waits, another editor of
+# the conversation is told what a caller without access is told).
+TURN_STOP_FUNCTION = "request_turn_stop"
 # Tables the application login must not touch at all (no privilege), with the reason: the one list
 # of the tables without policies. A test fails when a table of the project is in neither POLICIES
 # nor here, so a new table cannot be forgotten, and when an entry names no table of the project.
@@ -2035,7 +2040,67 @@ def _turn_trigger_statements(schema: str) -> list[str]:
             f'CREATE OR REPLACE TRIGGER {TURN_KEYS_TRIGGER} AFTER DELETE ON "agent_turns"'
             f" REFERENCING OLD TABLE AS gone FOR EACH STATEMENT EXECUTE FUNCTION {keys}",
             *(f'ALTER TABLE "agent_turns" ENABLE ALWAYS TRIGGER {trigger}' for trigger in always),
+            *_turn_stop_statements(schema),
         )
+    ]
+
+
+# Keelstone (0006): the principal of a turn as the definer functions of turns read it from the
+# transaction, never from their arguments: the organization, the person (none for an API key) and
+# the key lineage. ``_TURN_OF_PRINCIPAL`` is a turn ``t`` that principal started.
+_TURN_PRINCIPAL = f"""org uuid := {S}.current_organization_id();
+            person uuid := CASE WHEN NOT {S}.is_service() THEN {S}.current_user_id() END;
+            lineage uuid := {S}.current_api_key_lineage();"""
+_TURN_OF_PRINCIPAL = "t.user_id IS NOT DISTINCT FROM person AND t.api_key_lineage_id IS NOT DISTINCT FROM lineage"
+
+
+def _turn_principal_refused(schema: str) -> str:
+    """The principal of ``_TURN_PRINCIPAL`` may not act on turns: no organization, not exactly one
+    of a person and a lineage, outside its organization, or a lineage without a usable key that may
+    run the agent. A lineage is counted while one of its keys is usable in the organization: a
+    forged lineage would otherwise start a quota of its own (security review of #127, defence in
+    depth)."""
+    usable_key = (
+        f'{_key_holds(KeyScope.AGENT_RUN)} AND EXISTS (SELECT 1 FROM "{schema}".api_keys k'
+        f" WHERE k.lineage_id = lineage AND k.organization_id = org AND {usable_key_sql('now()', 'k.')}"
+        f" AND '{KeyScope.AGENT_RUN.value}' = ANY (k.scopes))"
+    )
+    return (
+        f"org IS NULL OR (person IS NULL) = (lineage IS NULL) OR NOT {S}.in_organization(org)"
+        f" OR (lineage IS NOT NULL AND NOT ({usable_key}))"
+    )
+
+
+def _turn_stop_statements(schema: str) -> list[str]:
+    """Keelstone (0006, #132): ``TURN_STOP_FUNCTION``, created with its table. It sets the stop flag
+    on a turn of the caller that has not ended (the first request is kept) and returns the turn's
+    status, attempt and organization; for a turn of the caller that has ended it returns them
+    without a change, and for any other turn nothing, the answer to a turn that does not exist.
+    It waits for a turn that is ending as an admission does (``ADMISSION_LOCK_TIMEOUT``)."""
+    function = f"{S}.{TURN_STOP_FUNCTION}"
+    turns, owned = f'"{schema}".agent_turns t', f"t.id = turn AND t.organization_id = org AND {_TURN_OF_PRINCIPAL}"
+    create = f"""CREATE OR REPLACE FUNCTION {function}(turn uuid,
+            OUT state text, OUT attempt integer, OUT organization uuid) RETURNS SETOF record
+            {plpgsql_definer_clause(schema)} SET lock_timeout = '{ADMISSION_LOCK_TIMEOUT}' AS
+        $stop$ #variable_conflict use_column
+        DECLARE
+            {_TURN_PRINCIPAL}
+        BEGIN
+            IF {_turn_principal_refused(schema)} THEN
+                RETURN;
+            END IF;
+            RETURN QUERY UPDATE {turns} SET cancel_requested_at = COALESCE(t.cancel_requested_at, now())
+             WHERE {owned} AND t.finished_at IS NULL
+             RETURNING t.status::text, t.attempt, t.organization_id;
+            IF NOT FOUND THEN
+                RETURN QUERY SELECT t.status::text, t.attempt, t.organization_id FROM {turns} WHERE {owned};
+            END IF;
+        END $stop$"""
+    # As segregation_statements does for the functions of _functions.
+    return [
+        create,
+        f"REVOKE EXECUTE ON FUNCTION {function}(uuid) FROM PUBLIC",
+        f'GRANT EXECUTE ON FUNCTION {function}(uuid) TO "{TENANT_ROLE}"',
     ]
 
 
@@ -2045,17 +2110,11 @@ def _turn_admission_statement(schema: str) -> str:
     on the request's session, so the turn commits or rolls back with the prompt. Under the lock of
     the organization, in order: the idempotency key, one turn per conversation (the caller's own
     question is superseded), the budget of the month, the turns of the day, the queue thresholds.
-    Every check comes before the first write, so a refusal writes nothing."""
+    Every check comes before the first write, so a refusal writes nothing. A conversation of a
+    project is refused as one the caller may not write (#132): nothing tells it exists."""
     queued, waiting = TurnStatus.QUEUED.value, TurnStatus.WAITING_FOR_USER.value
-    mine = "t.user_id IS NOT DISTINCT FROM person AND t.api_key_lineage_id IS NOT DISTINCT FROM lineage"
+    mine = _TURN_OF_PRINCIPAL
     limits = ", ".join(list(TURN_ADMISSION_ARGUMENTS)[4:])
-    # A lineage is counted while one of its keys is usable in the organization: a forged lineage
-    # would otherwise start a quota of its own (security review of #127, defence in depth).
-    usable_key = (
-        f'{_key_holds(KeyScope.AGENT_RUN)} AND EXISTS (SELECT 1 FROM "{schema}".api_keys k'
-        f" WHERE k.lineage_id = lineage AND k.organization_id = org AND {usable_key_sql('now()', 'k.')}"
-        f" AND '{KeyScope.AGENT_RUN.value}' = ANY (k.scopes))"
-    )
     arguments = ", ".join(f"{name} {kind}" for name, kind in TURN_ADMISSION_ARGUMENTS.items())
     function = f"{S}.{TURN_ADMISSION_FUNCTION}"
 
@@ -2066,19 +2125,19 @@ def _turn_admission_statement(schema: str) -> str:
             OUT turn uuid, OUT refusal text, OUT replayed boolean, OUT decided_at timestamptz) LANGUAGE plpgsql VOLATILE SECURITY DEFINER
             SET search_path = pg_catalog, "{schema}", pg_temp SET lock_timeout = '{ADMISSION_LOCK_TIMEOUT}' AS
         $admit$ DECLARE
-            org uuid := {S}.current_organization_id();
-            person uuid := CASE WHEN NOT {S}.is_service() THEN {S}.current_user_id() END;
-            lineage uuid := {S}.current_api_key_lineage();
+            {_TURN_PRINCIPAL}
             own record; previous record; open_turn record; used numeric; started bigint;
         BEGIN
             IF num_nulls({limits}) > 0 THEN
                 RAISE EXCEPTION 'agent turn: every limit of an admission is required';
             ELSIF conversation IS NULL AND idempotency IS NOT NULL THEN
                 RAISE EXCEPTION 'agent turn: an idempotency key needs a conversation';
-            ELSIF org IS NULL OR (person IS NULL) = (lineage IS NULL) OR NOT {S}.in_organization(org)
-                    OR (lineage IS NOT NULL AND NOT ({usable_key}))
+            ELSIF {_turn_principal_refused(schema)}
                     OR (conversation IS NOT NULL
-                        AND COALESCE({S}.conversation_access(conversation) NOT IN ('owner', 'edit'), true)) THEN
+                        AND COALESCE({S}.conversation_access(conversation) NOT IN ('owner', 'edit'), true))
+                    -- The chat of a project stays bound to its connection (#132): the deletion of a
+                    -- project does not lock the turns of its conversations first.
+                    OR (conversation IS NOT NULL AND {S}.conversation_project_role(conversation) IS DISTINCT FROM 'none') THEN
                 RAISE EXCEPTION 'agent turn: the principal may not start this turn' USING ERRCODE = '42501';
             END IF;
             PERFORM pg_advisory_xact_lock(hashtextextended('{ADMISSION_LOCK}' || org::text, 0));

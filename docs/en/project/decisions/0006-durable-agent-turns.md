@@ -325,6 +325,16 @@ answer as an incomplete message and writes the terminal event. Model calls made 
 stop are billed; a call stopped while streaming is estimated, as today. The daily quota is
 given back only for `queued` to `cancelled`; a turn that was claimed counts as one.
 
+Precision (maintainer decision, 2026-12-28, #132): only the principal that started the turn may
+stop it, as for answers to waits. Another editor of the conversation gets the refusal of a turn
+that does not exist, the one a caller without access gets. The request sets the flag through
+the definer function `app_security.request_turn_stop`, which reads the principal from the
+transaction; the application login still cannot write the flag. The flag is committed before
+anything else, and a worker never claims a turn that carries it. A `queued` or
+`waiting_for_user` turn is then ended as `cancelled` in a system session, under the lock of its
+row; a running one is told through the `cancel` key. A turn the stop could not end is ended as
+`cancelled` by the sweep.
+
 ### Metering, budgets and rate limits
 
 Unchanged in meaning. Rate limits are checked by the API before admission. Budget and quota
@@ -481,7 +491,9 @@ Slices 1 and 3 run in parallel. After 4: 5, 6 and 12. After 5: 7, 8 and 10.
   loses only its live view.
 - Experimental frameworks: LangChain moves to the turn worker with the LangGraph adapter in a
   later slice, without waits; the Pydantic Deep project chat stays bound to its connection in
-  0.2.0, and the documentation says so.
+  0.2.0, and the documentation says so. Precision (#132): `admit_turn` refuses a conversation
+  of a project, with the refusal of a conversation the caller may not write.
+- The stop control: only the principal that started a turn stops it (Cancellation).
 
 No question of this record is open.
 
