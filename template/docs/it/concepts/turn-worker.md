@@ -1,6 +1,6 @@
 ---
 source: concepts/turn-worker.md
-source_hash: e4eec6f15c88
+source_hash: e55e7d6e11fb
 ---
 # Worker dei turni
 
@@ -103,3 +103,11 @@ impostazioni lette dal codice del worker con la lista.
 - Il limite di turni in esecuzione per organizzazione viene letto alla presa in carico senza
   lock. Worker che prendono in carico nello stesso istante possono superarlo del numero di
   worker meno uno, per un momento.
+- Un worker Taskiq avviato con l'`APP_PROCESS` sbagliato non esce: il suo supervisore riavvia i
+  processi figli, che si fermano di nuovo al controllo, quindi nessun task viene eseguito. La
+  protezione delle migrazioni si comporta allo stesso modo.
+- Flower e un Alembic lanciato a mano non chiamano `require_process`. Nessuno dei due gira con
+  l'ambiente del worker dei turni: Flower riceve solo il broker, e le migrazioni girano con il
+  login proprietario dell'API.
+- `LOG_REFERENCE_KEY` è una chiave a sé: un ambiente in deploy la rifiuta se uguale a
+  `SECRET_KEY`, ad `AUDIT_PSEUDONYM_KEY` o a una chiave di cifratura dei dati.

@@ -1205,10 +1205,26 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def separate_log_reference_key(self) -> "Settings":
+        """Keelstone (record 0006): every process that logs holds LOG_REFERENCE_KEY, the turn
+        worker included, so a deployed environment refuses it equal to another key: a copy of
+        SECRET_KEY would hand the signing key to the worker."""
+        if self.ENVIRONMENT not in DEPLOYED_ENVIRONMENTS:
+            return self
+        key = self.LOG_REFERENCE_KEY
+        for other in ("SECRET_KEY", "AUDIT_PSEUDONYM_KEY", "DATA_ENCRYPTION_KEYS"):
+            value = self.__dict__.get(other)
+            if key == value or (isinstance(value, list) and key in value):
+                raise ValueError(f"LOG_REFERENCE_KEY must differ from {other} in {self.ENVIRONMENT} (openssl rand -hex 32)")
+        return self
+
+    @model_validator(mode="after")
     def withhold_the_signing_key(self) -> "Settings":
         """Keelstone (record 0006): a deployed turn worker does not receive SECRET_KEY, so its
         value here would be the published default. It is removed, and a read raises
-        (``__getattr__``) instead of signing or hashing with a publicly known key."""
+        (``__getattr__``) instead of signing or hashing with a publicly known key. By design this
+        includes ``hasattr(settings, "SECRET_KEY")`` and ``getattr`` with a default: they raise
+        too, so no code can take the absence for a value."""
         if self.APP_PROCESS == "turn_worker" and self.ENVIRONMENT in DEPLOYED_ENVIRONMENTS:
             self.__dict__.pop("SECRET_KEY", None)
         return self

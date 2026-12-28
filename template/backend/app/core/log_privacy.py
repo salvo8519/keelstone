@@ -45,8 +45,9 @@ from sqlalchemy.exc import DBAPIError
 
 from app.db.results import sqlstate
 
-# The label of the key of the references, kept from the key they had before (SECRET_KEY).
-KEYED_REF_LABEL = b"keelstone:log-reference:v1"
+# The label of the key of the references. v2 came with LOG_REFERENCE_KEY: a copy of SECRET_KEY
+# does not keep the references of v1, so nothing invites reusing the signing key.
+KEYED_REF_LABEL = b"keelstone:log-reference:v2"
 # Hexadecimal digits kept: 64 bits, enough to tell apart the values of one deployment.
 KEYED_REF_DIGITS = 16
 

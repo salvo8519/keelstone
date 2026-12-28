@@ -94,3 +94,11 @@ settings that the code of the worker reads with the list.
 - The limit of running turns per organization is read at the claim without a lock. Workers
   that claim at the same instant can exceed it by the number of workers minus one, for a
   moment.
+- A Taskiq worker started with the wrong `APP_PROCESS` does not exit: its supervisor restarts
+  the child processes, which stop again at the check, so no task runs. The guard of the
+  migrations behaves the same way.
+- Flower and a hand-run Alembic do not call `require_process`. Neither runs with the
+  environment of the turn worker: Flower receives the broker only, and the migrations run with
+  the owner login of the API.
+- `LOG_REFERENCE_KEY` is a key of its own: a deployed environment refuses it equal to
+  `SECRET_KEY`, `AUDIT_PSEUDONYM_KEY` or a data encryption key.

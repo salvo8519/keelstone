@@ -7,6 +7,7 @@ grace period covers the time budget the manifest pins next to it.
 
 import ast
 import json
+import re
 import subprocess
 import sys
 import typing
@@ -15,7 +16,8 @@ from typing import Any
 
 import pytest
 import yaml
-from pydantic import BaseModel
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, SecretBytes, SecretStr
+from pydantic.fields import FieldInfo
 
 from app.core.config import TURN_WORKER_SECRETS, Settings
 from app.core.logging import is_secret_name
@@ -56,23 +58,40 @@ CONNECTION_SETTINGS = {
 } | ({"QDRANT_HOST", "QDRANT_PORT", "QDRANT_API_KEY"} if "QDRANT_HOST" in Settings.model_fields else set())
 
 
+def _alias_names(field: FieldInfo) -> set[str]:
+    names = set()
+    for alias in (field.alias, field.validation_alias):
+        choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+        for choice in choices:
+            if isinstance(choice, str):
+                names.add(choice)
+            elif isinstance(choice, AliasPath):
+                names |= {part for part in choice.path if isinstance(part, str)}
+    return names
+
+
+def _is_secret_field(name: str, field: FieldInfo, seen: frozenset[type] = frozenset()) -> bool:
+    """Named as a secret, under its name or an alias, or typed as one, or holding one."""
+    return any(is_secret_name(each) for each in {name} | _alias_names(field)) or _holds_a_secret(
+        field.annotation, seen
+    )
+
+
 def _holds_a_secret(annotation: Any, seen: frozenset[type] = frozenset()) -> bool:
-    """A type with a model inside (a list of providers, say) one of whose fields is a secret."""
+    """A type that is a secret (SecretStr, SecretBytes) or has one inside: a model, in a list or
+    an optional say, one of whose fields is a secret."""
+    if annotation in (SecretStr, SecretBytes):
+        return True
     if isinstance(annotation, type) and issubclass(annotation, BaseModel) and annotation not in seen:
         return any(
-            is_secret_name(name) or _holds_a_secret(field.annotation, seen | {annotation})
-            for name, field in annotation.model_fields.items()
+            _is_secret_field(name, field, seen | {annotation}) for name, field in annotation.model_fields.items()
         )
     return any(_holds_a_secret(argument, seen) for argument in typing.get_args(annotation))
 
 
-# The settings that hold a secret: named as one, or holding a model with one (OIDC_PROVIDERS and
-# the client_secret of each provider), derived from the model of the settings.
-SECRET_SETTINGS = {
-    name
-    for name, field in Settings.model_fields.items()
-    if is_secret_name(name) or _holds_a_secret(field.annotation)
-}
+# The settings that hold a secret: named as one (or aliased so), typed as one, or holding a model
+# with one (OIDC_PROVIDERS and the client_secret of each provider), derived from the settings.
+SECRET_SETTINGS = {name for name, field in Settings.model_fields.items() if _is_secret_field(name, field)}
 
 
 def _example_names() -> set[str]:
@@ -98,7 +117,14 @@ def test_a_setting_holding_a_model_with_a_secret_is_a_secret() -> None:
     class Outer(BaseModel):
         providers: list[Provider] = []
 
+    class Typed(BaseModel):
+        value: SecretStr | None = None
+
+    class Aliased(BaseModel):
+        value: str = Field(default="", validation_alias=AliasChoices("value", "api_token"))
+
     assert _holds_a_secret(list[Provider]) and _holds_a_secret(Outer | None)
+    assert _holds_a_secret(list[Typed]) and _holds_a_secret(SecretBytes) and _holds_a_secret(Aliased)
     assert not _holds_a_secret(list[str])
     if "OIDC_PROVIDERS" in Settings.model_fields:
         assert "OIDC_PROVIDERS" in SECRET_SETTINGS
@@ -147,6 +173,11 @@ def test_the_production_stack_gives_the_worker_its_secrets_only() -> None:
     received = (universe - withheld) | set_here
     assert received == {name for name in universe if name in TURN_WORKER_SECRETS}
     assert not received & NEVER_RECEIVED
+    # No entry brings a withheld secret back under another name (``X=${SECRET_KEY}``): every
+    # secret a value interpolates is one of the worker's.
+    for name, value in environment.items():
+        interpolated = set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)", value))
+        assert not {each for each in interpolated if each in universe and each not in TURN_WORKER_SECRETS}, name
     # Every connection it opens is configured, from backend/.env or the service.
     assert CONNECTION_SETTINGS <= (_example_names() - withheld) | set(environment)
 
@@ -172,6 +203,8 @@ def test_kubernetes_gives_the_worker_its_secrets_only() -> None:
     keys = {}
     for entry in container["env"]:
         assert set(entry) in ({"name", "value"}, {"name", "valueFrom"}), entry
+        if "value" in entry:  # a literal: never a secret
+            assert not is_secret_name(entry["name"]) and entry["name"] not in _secret_names(), entry
         if "valueFrom" in entry:
             (source,) = entry["valueFrom"].items()
             assert source[0] == "secretKeyRef" and source[1]["name"] == secret["metadata"]["name"], entry

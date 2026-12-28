@@ -175,7 +175,9 @@ def test_stand_ins_are_recognised_in_any_spelling(value: str) -> None:
 def test_random_secrets_are_not_stand_ins() -> None:
     rng = _draws("random secrets are not stand-ins")
     assert not is_placeholder_secret(rng.randbytes(32).hex())
-    assert not is_placeholder_secret(base64.urlsafe_b64encode(rng.randbytes(32)).decode().replace("x", "y"))
+    assert not is_placeholder_secret(
+        base64.urlsafe_b64encode(rng.randbytes(32)).decode().replace("x", "y")
+    )
 
 
 def _env_values(path: Path) -> set[str]:
@@ -320,7 +322,9 @@ def test_secrets_of_16_to_31_characters_are_refused(name: str, length: int) -> N
 
 
 def test_the_project_name_is_refused_in_a_secret() -> None:
-    value = f"{PROJECT_SECRET_WORD}-{PROJECT_SECRET_WORD}-" + _random(_BASE62, 20, _draws("project name"))
+    value = f"{PROJECT_SECRET_WORD}-{PROJECT_SECRET_WORD}-" + _random(
+        _BASE62, 20, _draws("project name")
+    )
     if len(PROJECT_SECRET_WORD) >= MIN_PROJECT_SECRET_WORD_LENGTH:
         _assert_refused_by_the_rule("POSTGRES_APP_PASSWORD", value)
     else:
@@ -351,8 +355,15 @@ def test_secrets_at_the_minimum_strength_start() -> None:
         MIN_DEPLOYED_SECRET_DISTINCT_CHARACTERS,
     )
     assert not is_weak_secret(value)
-    names = [name for name in (*DEPLOYED_SECRETS, *OPTIONAL_SECRETS) if name != "SECRET_KEY"]
-    assert _production(**dict.fromkeys(names, value)).ENVIRONMENT == "production"
+    names = [
+        name
+        for name in (*DEPLOYED_SECRETS, *OPTIONAL_SECRETS)
+        if name not in ("SECRET_KEY", "LOG_REFERENCE_KEY")
+    ]
+    # The log reference key at the same strength, as a key of its own (it may not copy another).
+    assert not is_weak_secret(value[::-1])
+    values = {**dict.fromkeys(names, value), "LOG_REFERENCE_KEY": value[::-1]}
+    assert _production(**values).ENVIRONMENT == "production"
 
 
 def _random(alphabet: str, length: int, rng: random.Random) -> str:
@@ -399,18 +410,24 @@ CONSTRUCTED_KEY_IDS = [
     "".join(("AK", "IA", "SECRET", "QZ2XW6VBNM")),
     "".join(("AK", "IA", "Q2ZWKAIZQW2IAKZQ")),
 ]
+
+
 @pytest.mark.parametrize("fmt", sorted(SECRET_FORMATS))
 def test_generated_and_provider_secrets_are_never_refused(fmt: str) -> None:
     """A real key must start: no check of the rule may refuse one by chance."""
     rng = _draws(fmt)
-    refused = [value for value in (SECRET_FORMATS[fmt](rng) for _ in range(3000)) if is_weak_secret(value)]
+    refused = [
+        value for value in (SECRET_FORMATS[fmt](rng) for _ in range(3000)) if is_weak_secret(value)
+    ]
     assert refused == []
 
 
 @pytest.mark.parametrize("fmt", sorted(KEY_ID_FORMATS))
 def test_generated_and_provider_key_ids_are_never_refused(fmt: str) -> None:
     rng = _draws(fmt)
-    refused = [value for value in (KEY_ID_FORMATS[fmt](rng) for _ in range(3000)) if is_weak_key_id(value)]
+    refused = [
+        value for value in (KEY_ID_FORMATS[fmt](rng) for _ in range(3000)) if is_weak_key_id(value)
+    ]
     assert refused == []
 
 
@@ -496,7 +513,9 @@ def test_doubled_characters_refuse_a_generated_secret_less_than_once_in_ten_mill
     hexadecimal digits, 31 neighbouring pairs, each equal with probability 1/16)."""
     pairs, p = MIN_DEPLOYED_SECRET_LENGTH - 1, 1 / 16
     needed = math.ceil(_MIN_DOUBLED_SHARE * pairs)
-    chance = sum(math.comb(pairs, k) * p**k * (1 - p) ** (pairs - k) for k in range(needed, pairs + 1))
+    chance = sum(
+        math.comb(pairs, k) * p**k * (1 - p) ** (pairs - k) for k in range(needed, pairs + 1)
+    )
     assert chance < 1e-7
 
 
@@ -505,7 +524,9 @@ def test_access_key_ids_have_their_own_minimum(name: str) -> None:
     key_id = KEY_ID_FORMATS["aws access key id"](_draws(name))
     assert _production(**{name: key_id}).ENVIRONMENT == "production"
     with pytest.raises(ValidationError, match=_refused_by_the_rule(name)):
-        _production(**{name: _random(_BASE62, MIN_DEPLOYED_KEY_ID_LENGTH - 1, _draws(f"{name}, short"))})
+        _production(
+            **{name: _random(_BASE62, MIN_DEPLOYED_KEY_ID_LENGTH - 1, _draws(f"{name}, short"))}
+        )
 
 
 def test_a_well_known_word_inside_a_random_key_is_not_refused() -> None:
@@ -716,7 +737,9 @@ def test_the_deletion_grace_period_is_a_bounded_setting() -> None:
 
 
 @pytest.mark.parametrize("name", ["AUDIT_PSEUDONYM_KEY", "LOG_REFERENCE_KEY"])
-def test_the_pseudonym_and_log_reference_keys_need_their_length_in_every_environment(name: str) -> None:
+def test_the_pseudonym_and_log_reference_keys_need_their_length_in_every_environment(
+    name: str,
+) -> None:
     short = secrets.token_hex(MIN_SIGNING_KEY_LENGTH // 2 - 1)
     with pytest.raises(ValidationError, match=f"{name} must be at least"):
         _production("local", **{name: short})
@@ -765,3 +788,28 @@ def test_a_deployed_turn_worker_refuses_every_read_of_the_signing_key() -> None:
     # The API, and the worker in development, read it as before.
     assert _production().SECRET_KEY
     assert _turn_worker(ENVIRONMENT="local").SECRET_KEY
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize("process", ["api", "turn_worker"])
+@pytest.mark.parametrize("other", ["SECRET_KEY", "AUDIT_PSEUDONYM_KEY", "DATA_ENCRYPTION_KEYS"])
+def test_the_log_reference_key_is_a_key_of_its_own(
+    environment: str, process: str, other: str
+) -> None:
+    """A copy of another key would give it to every process that logs, the turn worker included."""
+    shared = secrets.token_hex(32)
+    value: object = [secrets.token_hex(32), shared] if other == "DATA_ENCRYPTION_KEYS" else shared
+    with pytest.raises(ValidationError, match=f"LOG_REFERENCE_KEY must differ from {other}"):
+        _production(environment, APP_PROCESS=process, LOG_REFERENCE_KEY=shared, **{other: value})
+
+
+def test_log_references_do_not_survive_a_copied_signing_key() -> None:
+    """The label changed with the key: a copy of SECRET_KEY does not give the old references."""
+    import hashlib
+    import hmac
+
+    from app.core import log_privacy
+
+    old_key = hmac.new(b"x" * 32, b"keelstone:log-reference:v1", hashlib.sha256).digest()
+    assert log_privacy.KEYED_REF_LABEL != b"keelstone:log-reference:v1"
+    assert log_privacy._key("x" * 32) != old_key
